@@ -2938,9 +2938,10 @@ pub fn subscribed(
     id: Option<i64>,
     thread: &str,
     on_board: Option<crate::lookout::subs::Sub>,
+    fence: Option<&crate::lookout::subs::loss::Fence>,
 ) -> Option<Value> {
     match on_board {
-        Some(follow) => _ = crate::lookout::subs::put(store, bot, follow).ok()?,
+        Some(follow) => _ = crate::lookout::subs::put_at(store, bot, follow, fence).ok()?,
         None => _ = subscribe(store, bot, id, thread).ok()?,
     }
     let name = crate::lookout::subs::Sub::commons(thread, id).name;
@@ -5564,7 +5565,7 @@ mod tests {
             std::process::id()
         ));
         std::fs::create_dir_all(store.parent().unwrap()).unwrap();
-        let said = subscribed(&store, "a.x", Some(1), "t", None).unwrap();
+        let said = subscribed(&store, "a.x", Some(1), "t", None, None).unwrap();
         assert_eq!(said["name"], "commons.t");
         let about = said["about"].as_str().unwrap();
         assert!(about.contains("as commons.t"), "{about}");
@@ -5573,7 +5574,7 @@ mod tests {
         assert!(crate::lookout::subs::remove(&store, "a.x", "commons.t").unwrap());
         assert!(crate::lookout::subs::read(&store, "a.x").is_empty());
         assert_eq!(
-            subscribed(&store, "a.x", Some(1), "t", None).unwrap()["name"],
+            subscribed(&store, "a.x", Some(1), "t", None, None).unwrap()["name"],
             "commons.t"
         );
         assert_eq!(crate::lookout::subs::read(&store, "a.x").len(), 1);

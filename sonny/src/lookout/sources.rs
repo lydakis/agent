@@ -1341,8 +1341,9 @@ async fn next_line<R: tokio::io::AsyncBufRead + Unpin>(
 pub struct Heard {
     pub event: Event,
     pub subs: Vec<String>,
-    /// Where in the daemon's stream an agent source's event happened, 0
-    /// for any other: a task's events are told in this order.
+    /// Where in the daemon's stream an agent source's event happened:
+    /// a task's events are told in this order. For another source 0,
+    /// or a close cursor known to bound this event from above.
     pub order: i64,
     /// Its digest came due while it waited: it goes in the notes that
     /// follow one another then, with no other window to wait, as

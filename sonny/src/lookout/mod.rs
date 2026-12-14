@@ -1325,15 +1325,17 @@ impl Service {
         let gone = std::mem::take(&mut self.made.gone);
         self.made = Made::again(&self.records, gone);
         let revisions = subs::revisions(&self.store);
-        self.subscribers = subs::all(&self.store).into_iter().collect();
-        // Bots deleted while it was away: their subscriptions end now, as
-        // ones it hears deleted do.
-        if self.unheld(listed_at) {
-            self.subscribers = subs::all(&self.store).into_iter().collect();
+        if self.files.1.as_deref() != client.store() {
+            self.files = subs::Read::default();
+            self.files.1 = client.store().map(str::to_owned);
+            self.lookouts.clear();
         }
-        // And bots closed while it was away, or before it first watched.
+        self.unheld(listed_at, &revisions);
+        // The listing fences delivery, not a reason to fetch history.
+        // A subscriber resolves a missed close on its next tool call.
+        self.snapshot(&revisions);
         if self.closed_unheard() {
-            self.subscribers = subs::all(&self.store).into_iter().collect();
+            self.snapshot(&revisions);
         }
         self.read_at.clear();
         subs::take(&mut self.read_at, &revisions, epoch_ms());
@@ -1342,7 +1344,7 @@ impl Service {
             .filter_map(subs::Sub::ends_at)
             .min();
         for bot in &bots {
-            self.seat(bot);
+            self.setup_seat(bot);
         }
         // What the checkpoint held for a subscriber not listed now is no
         // one's: a bot seated later starts afresh.
@@ -1506,6 +1508,11 @@ impl Service {
                     {
                         let mut record = event["data"].clone();
                         record["name"] = json!(name);
+                        if let Some(had)=self.records.get(name)
+                            && had["bot_id"]==record["bot_id"]
+                            && let Some(cursor)=had["last_close_cursor"].as_i64() {
+                            record["last_close_cursor"]=json!(cursor);
+                        }
                         if let Some(had) = self.records.insert(name.to_owned(), record.clone()) {
                             self.made.remove(name, &had);
                         }
@@ -1515,6 +1522,11 @@ impl Service {
                     if event["event"] == "deleted"
                         && let Some(name) = event["bot"].as_str()
                     {
+                        if event["bot_id"].is_i64()
+                            && self.records.get(name).is_some_and(|r| r["bot_id"] != event["bot_id"])
+                        {
+                            continue;
+                        }
                         self.in_flight.retain(|(bot, _), _| bot != name);
                         let had = self.records.remove(name);
                         if let Some(had) = &had {
@@ -1527,7 +1539,7 @@ impl Service {
                         // Only as news: what the replay shows from before the
                         // lookout last watched it saw then.
                         if news {
-                            let id = had.as_ref().and_then(|had| had["bot_id"].as_i64());
+                            let id = event["bot_id"].as_i64();
                             // In force at once: a bot made again under the
                             // name is never heard by what ended.
                             if self.ended_with(name, id) {
@@ -1535,16 +1547,12 @@ impl Service {
                             }
                         }
                     }
-                    // Closed, it still is: what it held ends but what
-                    // outlives a close, only as news, as for a delete. A
-                    // close the replay tells ends it only if the listing
-                    // shows it closed still: one a turn opened again since
-                    // keeps what it holds now.
-                    if news
-                        && event["event"] == "closed"
-                        && let Some(name) = event["bot"].as_str()
-                        && (live || self.listed_closed(name))
-                        && self.closed(name)
+                    // A replay can be news even after the listing and
+                    // the subscriber's files are newer than this event.
+                    // Use the event's own owner and durable generation.
+                    if news && event["event"] == "closed"
+                        && let Some(store) = client.store()
+                        && self.close_event(store, &event)
                     {
                         self.reread();
                     }
@@ -2102,7 +2110,21 @@ impl Service {
         let mut changed = Vec::new();
         let mut took = false;
         for name in names {
-            let (revision, mut read) = self.files.one(&self.store, &name);
+            let (revision, mut read, close) = self.files.one(&self.store, &name);
+            if let Some((id, cursor)) = close {
+                self.crossed(&name, id, cursor);
+            }
+            // A failure to read or replace the receipt must not seat
+            // the old definitions on the very next file notification.
+            if let Some(record) = self.records.get(&name)
+                && let (Some(id), Some(cursor)) = (
+                    record["bot_id"].as_i64(),
+                    record["last_close_cursor"].as_i64(),
+                )
+                && close != Some((id, cursor))
+            {
+                read.retain(|s| s.outlives_close);
+            }
             took |= subs::take_one(&mut self.read_at, &name, revision, now);
             for sub in read.iter().filter(|sub| sub.over(now_s)) {
                 self.end_sub(&name, sub, "its until came");
@@ -2194,11 +2216,75 @@ impl Service {
         );
     }
 
+    /// An active snapshot and its own close generation, taken from
+    /// the same atomic file read. Identities and generations never mix.
+    fn snapshot(&mut self, files: &subs::Revisions) {
+        self.subscribers.clear();
+        for name in files.keys() {
+            self.snapshot_one(name);
+        }
+    }
+
+    fn snapshot_one(&mut self, name: &str) {
+        let (_, mut read, close) = self.files.one(&self.store, name);
+        if let Some((id, cursor)) = close {
+            self.crossed(name, id, cursor);
+        }
+        if !read.is_empty()
+            && let Some(record) = self.records.get(name)
+            && let (Some(id), Some(cursor)) = (
+                record["bot_id"].as_i64(),
+                record["last_close_cursor"].as_i64(),
+            )
+            && close != Some((id, cursor))
+        {
+            read.retain(|s| s.outlives_close);
+        }
+        if read.is_empty() {
+            self.subscribers.remove(name);
+        } else {
+            self.subscribers.insert(name.to_owned(), read);
+        }
+    }
+
+    fn setup_seat(&mut self, bot: &Value) {
+        let name = bot["name"].as_str().unwrap_or_default();
+        if !self.subscribers.contains_key(name) {
+            return;
+        }
+        let latest = self
+            .records
+            .get(name)
+            .filter(|r| {
+                r["bot_id"] == bot["bot_id"] && r["last_close_cursor"] != bot["last_close_cursor"]
+            })
+            .cloned();
+        let bot = latest.as_ref().unwrap_or(bot);
+        let fresh = self
+            .lookouts
+            .get(name)
+            .is_none_or(|l| replaced(&l.record, bot));
+        self.seat(bot);
+        // The held file is checkpointed, not committed together
+        // with submit. Do not infer a remaining limit for a follow
+        // that could have an uncheckpointed charge after a crash.
+        if fresh && let Some(l) = self.lookouts.get_mut(name) {
+            l.uncertain = l
+                .subs
+                .iter()
+                .filter(|s| s.runs.is_some())
+                .map(subs::Sub::counter)
+                .collect();
+        }
+    }
+
     /// Subscribers no bot now listed holds, as after deletes the lookout
     /// was away for: what they held ends. Whether any did.
-    fn unheld(&self, listed: std::time::SystemTime) -> bool {
+    fn unheld(&self, listed: std::time::SystemTime, files: &subs::Revisions) -> bool {
         let mut any = false;
-        for name in self.subscribers.keys() {
+        // Receipt-only files do not seat a lookout, but still belong
+        // to the deleted identity.
+        for name in files.keys() {
             let live = (self.records.get(name)).and_then(|bot| bot["bot_id"].as_i64());
             let ended = subs::unheld(&self.store, name, live, listed);
             if ended.as_ref().is_ok_and(|n| *n > 0) || ended.is_err() {
@@ -2216,7 +2302,8 @@ impl Service {
     /// Whether any ended.
     fn ended_with(&self, gone: &str, id: Option<i64>) -> bool {
         let mut any = false;
-        if self.subscribers.contains_key(gone) {
+        // A subscriber with only a receipt left is no longer seated.
+        if id.is_some() || self.subscribers.contains_key(gone) {
             let forgot = subs::forget(&self.store, gone, id);
             if forgot.as_ref().is_ok_and(|n| *n > 0) || forgot.is_err() {
                 any = true;
@@ -2241,6 +2328,90 @@ impl Service {
             }
         }
         any
+    }
+
+    /// Keep the watermark even when the last subscription goes away:
+    /// after a fast re-add a new seat can still see the old held file.
+    fn crossed(&mut self, name: &str, id: i64, cursor: i64) {
+        if let Some(record) = self.records.get_mut(name)
+            && record["bot_id"] == id
+        {
+            if record["last_close_cursor"].as_i64() < Some(cursor) {
+                record["last_close_cursor"] = json!(cursor);
+            }
+            if let Some(lookout) = self.lookouts.get_mut(name) {
+                lookout.crossed(id, cursor);
+            }
+        }
+    }
+
+    /// Retire from the exact stream event, whether or not a later
+    /// reopening turn has already started.
+    fn close_event(&mut self, lineage: &str, event: &Value) -> bool {
+        let (Some(name), Some(id), Some(cursor)) = (
+            event["bot"].as_str(),
+            event["data"]["bot_id"].as_i64(),
+            event["cursor"].as_i64(),
+        ) else {
+            return false;
+        };
+        if self.records.get(name).is_none_or(|record| {
+            record["bot_id"] != id || record["last_close_cursor"].as_i64() >= Some(cursor)
+        }) {
+            return false;
+        }
+        let owner = subs::loss::Owner::new(lineage, id);
+        let Some(close) = subs::loss::Close::of(event, name, &owner, cursor) else {
+            return false;
+        };
+        // Only a delivery membership to retire can cause a write. A
+        // survivor beside stale definitions is not a reason to catch up.
+        if self
+            .subscribers
+            .get(name)
+            .is_none_or(|subs| subs.iter().all(|sub| sub.outlives_close))
+        {
+            self.crossed(name, id, cursor);
+            return false;
+        }
+        let spent = |sub: &subs::Sub| -> Option<u64> {
+            let lookout = self.lookouts.get(name)?;
+            if lookout.lead_id != Some(id) || !lookout.subs.contains(sub) {
+                return None;
+            }
+            let counter = sub.counter();
+            if lookout.ended.contains(sub) {
+                return sub.runs;
+            }
+            if lookout.charged.contains(&counter)
+                || lookout.uncertain.contains(&counter)
+                || !lookout.resend.is_empty()
+            {
+                return None;
+            }
+            Some(
+                lookout
+                    .runs_told
+                    .get(&counter)
+                    .map_or(0, |times| times.len() as u64),
+            )
+        };
+        let result = subs::loss::advance(&self.store, name, &owner, close, Some(&spent));
+        self.crossed(name, id, cursor);
+        let changed = result.as_ref().is_ok_and(|changed| *changed);
+        // A tool may have retired these rows while we still had them
+        // seated. Don't wait for a file notification before retiring
+        // that membership, even when there was nothing left to write.
+        if !changed {
+            self.reread_files([name.to_owned()].into());
+        }
+        if changed || result.is_err() {
+            self.write(
+                &json!({"at_ms":epoch_ms(),"lead":name,"ended":"all but what outlives a close",
+                "why":"its subscriber was closed","error":result.err()}),
+            );
+        }
+        changed
     }
 
     /// A bot was closed: the subscriptions it held end, but those that
@@ -2268,7 +2439,9 @@ impl Service {
     fn closed_unheard(&self) -> bool {
         let mut any = false;
         for name in self.subscribers.keys() {
-            if self.listed_closed(name) {
+            // A store upgraded with an already closed bot has the
+            // mark only. Retire, but do not invent a receipt for it.
+            if self.listed_closed(name) && self.records[name]["last_close_cursor"].is_null() {
                 any |= self.closed(name);
             }
         }
@@ -2353,7 +2526,13 @@ impl Service {
         {
             had.unheld();
         }
-        if self.lookouts.contains_key(lead) {
+        if let Some(lookout) = self.lookouts.get_mut(lead) {
+            if let (Some(id), Some(cursor)) = (
+                record["bot_id"].as_i64(),
+                record["last_close_cursor"].as_i64(),
+            ) {
+                lookout.crossed(id, cursor);
+            }
             return true;
         }
         let mut lookout = Lookout::new(lead);
@@ -2370,6 +2549,7 @@ impl Service {
         lookout.subs = file.into_iter().filter(|sub| sub.held_by(record)).collect();
         lookout.watch_quiet();
         lookout.roots(&self.records, &self.made);
+        lookout.store_lineage = self.files.1.clone();
         lookout.restore(held_file(&self.store, lead));
         // What the last lookout held in memory for it, unless it held it
         // for another bot of the name: reads it owed start again once live.
@@ -3030,6 +3210,9 @@ struct Lookout {
     /// tells, by `Sub::counter` as they were when it went: one replaced
     /// meanwhile is not charged for it.
     charged: Vec<String>,
+    /// Run counters present on startup; a crash could have interrupted
+    /// the last checkpoint. Only a fully observed budget is reported.
+    uncertain: Vec<String>,
     /// Subscriptions whose notes ran out, for the service to end, as they
     /// were read: one put in its place since stays.
     ended: Vec<subs::Sub>,
@@ -3044,6 +3227,7 @@ struct Lookout {
     /// Where what waits is kept, untold, so a restart loses none of what
     /// a digest or a note on its way held.
     held: Option<PathBuf>,
+    store_lineage: Option<String>,
     /// What is held changed since it was last handed to the writer.
     dirty: bool,
     /// A note under way when the lookout last stopped, sent again as it
@@ -3101,12 +3285,14 @@ impl Lookout {
             told_subs: HashMap::new(),
             runs_told: HashMap::new(),
             charged: Vec::new(),
+            uncertain: Vec::new(),
             ended: Vec::new(),
             over: Vec::new(),
             counts: subs::Counts::default(),
             counts_file: None,
             counts_dirty: false,
             held: None,
+            store_lineage: None,
             dirty: false,
             resend: Vec::new(),
             sending: None,
@@ -3327,6 +3513,10 @@ impl Lookout {
     /// has, as they are, for this bot.
     fn counting(&mut self) {
         let subs = &self.subs;
+        self.uncertain.retain(|counter| {
+            subs.iter()
+                .any(|s| s.runs.is_some() && &s.counter() == counter)
+        });
         self.runs_told.retain(|counter, _| {
             subs.iter()
                 .any(|sub| sub.runs.is_some() && &sub.counter() == counter)
@@ -3443,11 +3633,20 @@ impl Lookout {
     /// naming its source, or its source and topic. Of those, the ones
     /// whose filter, if any, matches it. What the subscriber itself said
     /// is no news to it.
+    #[cfg(test)]
     fn hearing(&self, event: &sources::Event) -> Vec<String> {
+        self.hearing_at(event, 0)
+    }
+
+    fn hearing_at(&self, event: &sources::Event, order: i64) -> Vec<String> {
         if event.from.as_deref() == Some(self.lead.as_str()) {
             return Vec::new();
         }
+        // A task read may finish after a close even when its event
+        // came before it. Only the subscriptions that survived hear it.
+        let before_close = order > 0 && self.record["last_close_cursor"].as_i64() >= Some(order);
         (self.hearers(event).into_iter())
+            .filter(|sub| !before_close || sub.outlives_close)
             .map(|sub| sub.name.clone())
             .collect()
     }
@@ -3482,13 +3681,14 @@ impl Lookout {
     /// What `event` says to the subscriptions with a `quiet` that hear it,
     /// its subscriber's own words too: something came, so each watches
     /// afresh.
-    fn not_quiet(&mut self, event: &sources::Event) {
+    fn not_quiet(&mut self, event: &sources::Event, order: i64) {
         if self.quiet.is_empty() || event.lookout {
             return;
         }
         let id = self.lead_id;
+        let before_close = order > 0 && self.record["last_close_cursor"].as_i64() >= Some(order);
         let heard: Vec<String> = (self.hearers(event).into_iter())
-            .filter(|sub| sub.quiet_span().is_some())
+            .filter(|sub| (!before_close || sub.outlives_close) && sub.quiet_span().is_some())
             .map(|sub| sub.identity(id))
             .collect();
         let now = Instant::now();
@@ -3633,8 +3833,8 @@ impl Lookout {
         if event.source == activity::SOURCE && !event.lookout {
             self.sampled.push(event.clone());
         }
-        self.not_quiet(&event);
-        let subs = self.hearing(&event);
+        self.not_quiet(&event, order);
+        let subs = self.hearing_at(&event, order);
         if subs.is_empty() || self.holds(&event) {
             return;
         }
@@ -3926,6 +4126,9 @@ impl Lookout {
         let Some((sent, key)) = self.sending.take() else {
             return;
         };
+        if sent.is_empty() {
+            return;
+        }
         match submitted {
             // Its connection dropped: nothing says the daemon refused it.
             // It waits again, as at a reconnect, which comes at once.
@@ -4131,13 +4334,80 @@ impl Lookout {
         }
     }
 
+    /// If a close and a new subscription both landed between reads,
+    /// do not let the new one pick up the old one's queued news.
+    fn crossed(&mut self, id: i64, cursor: i64) -> bool {
+        if self.lead_id != Some(id) || self.record["last_close_cursor"].as_i64() >= Some(cursor) {
+            return false;
+        }
+        self.record["last_close_cursor"] = json!(cursor);
+        self.keep_survivors();
+        true
+    }
+
+    fn keep_survivors(&mut self) {
+        let next = std::mem::take(&mut self.subs);
+        self.subs = next.iter().filter(|s| s.outlives_close).cloned().collect();
+        let resent = self.resend.len();
+        self.rehear();
+        if self.resend.len() != resent {
+            self.resend.clear();
+        }
+        // A refused note may return to the queue on an answer or a
+        // disconnect. Never carry a partial old batch under a new key:
+        // delivery may have succeeded and the daemon deduplicates the
+        // whole batch. Discard an ambiguous mixed batch.
+        if let Some((sent, _)) = &self.sending
+            && sent
+                .iter()
+                .any(|h| self.hearing_at(&h.event, h.order).is_empty())
+        {
+            // Keep its slot until the matching answer; a late answer
+            // cannot then be mistaken for the next note's.
+            self.sending = Some((Vec::new(), Vec::new()));
+            self.charged.clear();
+            self.sourced(false);
+            self.unkept_sent = Unkept::default();
+        }
+        // For a source without an event cursor the close itself is
+        // an upper bound. Keep it across rereads and restarts, so a
+        // new follow never takes credit for a survivor's older news.
+        let cursor = self.record["last_close_cursor"]
+            .as_i64()
+            .unwrap_or_default();
+        for h in self
+            .heard
+            .iter_mut()
+            .chain(&mut self.resend)
+            .chain(self.sending.iter_mut().flat_map(|(sent, _)| sent))
+        {
+            let remains = |name: &String| self.subs.iter().any(|s| &s.name == name);
+            h.subs.retain(remains);
+            if h.order == 0 {
+                h.order = cursor;
+            }
+            if h.event.steer_by.as_ref().is_some_and(|name| !remains(name)) {
+                h.event.steer_by = None;
+                h.event.steer = false;
+                h.due = false;
+            }
+        }
+        self.counting();
+        self.watch_quiet();
+        self.told_subs
+            .retain(|name, _| self.subs.iter().any(|s| &s.name == name));
+        self.subs = next;
+        self.watch_quiet();
+        self.keep();
+    }
+
     /// Events still waiting, told through the subscriptions that hear
     /// them now: a source no longer heard is dropped.
     fn rehear(&mut self) {
         let mut changed = false;
         let mut rehear = |held: &mut Vec<sources::Heard>, lookout: &Self| {
             held.retain_mut(|heard| {
-                let subs = lookout.hearing(&heard.event);
+                let subs = lookout.hearing_at(&heard.event, heard.order);
                 // Dropped is a change too, though it was read back from
                 // the file with no subscriptions named.
                 let kept = !subs.is_empty();
@@ -4198,6 +4468,8 @@ impl Lookout {
         };
         let (told, told_subs) = (at_ms(&self.told_sources), at_ms(&self.told_subs));
         let (lead_id, events) = (self.lead_id, self.heard.clone());
+        let close = self.record["last_close_cursor"].as_i64();
+        let lineage = self.store_lineage.clone();
         let runs_told = (!self.runs_told.is_empty()).then(|| json!(self.runs_told));
         let unkept = (unkept.count > 0).then(|| unkept.to_json());
         let unkept_sending = (unkept_sending.count > 0).then(|| unkept_sending.to_json());
@@ -4221,6 +4493,12 @@ impl Lookout {
                 let events: Vec<Value> = events.iter().map(json).collect();
                 let mut body = json!({"bot_id": lead_id, "sending": sending,
                     "events": events, "told": told});
+                if let Some(lineage) = lineage {
+                    body["store"] = json!(lineage);
+                }
+                if let Some(cursor) = close {
+                    body["last_close_cursor"] = json!(cursor);
+                }
                 // Only when a subscription's own digest told something, so
                 // a file reads as it did before there were any.
                 if !told_subs.is_empty() {
@@ -4279,7 +4557,14 @@ impl Lookout {
             .and_then(|text| serde_json::from_str(&text).ok())
             .unwrap_or_default();
         self.held = Some(path);
-        if kept.is_null() || kept["bot_id"] != json!(self.lead_id) {
+        if kept.is_null()
+            || kept["bot_id"] != json!(self.lead_id)
+            || self
+                .store_lineage
+                .as_deref()
+                .zip(kept["store"].as_str())
+                .is_some_and(|(now, then)| now != then)
+        {
             self.keep();
             return;
         }
@@ -4319,6 +4604,9 @@ impl Lookout {
         self.resend = heard("sending");
         self.unkept = Unkept::from_json(&kept["unkept"]);
         self.unkept_sent = Unkept::from_json(&kept["unkept_sending"]);
+        if kept["last_close_cursor"].as_i64() < self.record["last_close_cursor"].as_i64() {
+            self.keep_survivors();
+        }
         self.rehear();
     }
 
@@ -8078,6 +8366,170 @@ mod tests {
     }
 
     #[test]
+    fn a_missed_close_filters_delivery_without_rewriting_the_subscribers_file() {
+        let dir = crate::testing::follow_dir();
+        let store = dir.join("store");
+        let name = "calc.lead";
+        let listed = json!({"name":name,"bot_id":7,"last_close_cursor":83});
+        let mut service = service(store.clone(), std::slice::from_ref(&listed));
+        service.files.1 = Some("first".into());
+        let mut chat = hears("chat");
+        chat.owner = Some(7);
+        let keep = subs::Sub::commons("thread", Some(7));
+        subs::ensure(&store, name, chat.clone()).unwrap();
+        subs::ensure(&store, name, keep.clone()).unwrap();
+        let before = subs::revisions(&store);
+        service.snapshot(&before);
+        service.setup_seat(&listed);
+        assert_eq!(service.lookouts[name].subs, std::slice::from_ref(&keep));
+        let replay = json!({"event":"closed","bot":name,"cursor":83,
+            "data":{"bot_id":7,"closed_ms":110,"previous_close_cursor":null}});
+        assert!(!service.close_event("first", &replay));
+        service.reread_files([name.to_owned()].into());
+        assert_eq!(service.lookouts[name].subs, std::slice::from_ref(&keep));
+        assert_eq!(subs::revisions(&store), before);
+        assert_eq!(subs::read(&store, name), [keep, chat]);
+    }
+
+    #[test]
+    fn a_close_the_caller_won_retires_the_old_seat_before_a_file_notice() {
+        let dir = crate::testing::follow_dir();
+        let store = dir.join("store");
+        let name = "calc.lead";
+        let listed = json!({"name":name,"bot_id":7});
+        let mut service = service(store.clone(), std::slice::from_ref(&listed));
+        service.files.1 = Some("first".into());
+        let mut chat = hears("chat");
+        chat.owner = Some(7);
+        let keep = subs::Sub::commons("thread", Some(7));
+        subs::ensure(&store, name, chat).unwrap();
+        subs::ensure(&store, name, keep.clone()).unwrap();
+        service.snapshot(&subs::revisions(&store));
+        service.setup_seat(&listed);
+        assert_eq!(service.lookouts[name].subs.len(), 2);
+        let event = json!({"event":"closed","bot":name,"cursor":83,
+            "data":{"bot_id":7,"closed_ms":110,"previous_close_cursor":null}});
+        let owner = subs::loss::Owner::new("first", 7);
+        let close = subs::loss::Close::of(&event, name, &owner, 83).unwrap();
+        assert!(subs::loss::advance(&store, name, &owner, close, None).unwrap());
+        assert!(!service.close_event("first", &event));
+        assert_eq!(service.lookouts[name].subs, [keep]);
+    }
+
+    #[test]
+    fn a_first_close_between_listing_and_seating_fences_the_old_held_file() {
+        let dir = crate::testing::follow_dir();
+        let store = dir.join("store");
+        let name = "calc.lead";
+        let mut chat = hears("chat");
+        chat.owner = Some(7);
+        let listed = json!({"name":name,"bot_id":7});
+        let mut service = service(store.clone(), std::slice::from_ref(&listed));
+        let mut before = seated();
+        before.lead_id = Some(7);
+        before.subs = vec![chat.clone()];
+        before.restore(held_file(&store, name));
+        before.heard_from(&slack("before", false));
+        before.flush();
+        held::written();
+        let held: Value =
+            serde_json::from_str(&std::fs::read_to_string(held_file(&store, name)).unwrap())
+                .unwrap();
+        assert_eq!(held["events"].as_array().unwrap().len(), 1);
+        let event = json!({"event":"closed","bot":name,"cursor":83,
+            "data":{"bot_id":7,"closed_ms":110,"previous_close_cursor":null}});
+        let owner = subs::loss::Owner::new("first", 7);
+        let close = subs::loss::Close::of(&event, name, &owner, 83).unwrap();
+        subs::loss::advance(&store, name, &owner, close, None).unwrap();
+        subs::ensure(&store, name, chat).unwrap();
+        // A tool won after the listing, before the initial files.
+        service.files.1 = Some("first".into());
+        service.snapshot(&subs::revisions(&store));
+        service.setup_seat(&listed);
+        let seated = &service.lookouts[name];
+        assert_eq!(seated.record["last_close_cursor"], 83);
+        assert!(seated.heard.is_empty());
+        assert_eq!(seated.subs[0].name, "chat");
+    }
+
+    #[test]
+    fn a_late_close_does_not_move_a_replacement_or_a_new_seat_backwards() {
+        let name = "calc.lead";
+        let bot = json!({"name":name,"bot_id":7});
+        let mut service = service(PathBuf::new(), &[bot]);
+        let close = |cursor, id| json!({"event":"closed","bot":name,"cursor":cursor,"data":{"bot_id":id,"closed_ms":71,"previous_close_cursor":null}});
+        assert!(!service.close_event("a", &close(53, 7)));
+        assert!(!service.close_event("a", &close(7, 7)));
+        assert!(!service.close_event("a", &close(61, 3)));
+        assert_eq!(service.records[name]["last_close_cursor"], 53);
+    }
+
+    #[test]
+    fn a_survivor_keeps_the_news_but_not_a_lost_follows_steer() {
+        let mut l = seated();
+        l.record = json!({"name":"calc.lead","bot_id":1});
+        let mut survivor = hears("keep");
+        survivor.outlives_close = true;
+        survivor.digest = Some("15m".into());
+        let mut gone = hears("lost");
+        gone.steer = Some(json!({}));
+        l.resubscribed(vec![survivor, gone]);
+        l.heard_from(&slack("news", false));
+        assert_eq!(l.heard[0].event.steer_by.as_deref(), Some("lost"));
+        assert!(l.crossed(1, 73));
+        l.rehear();
+        assert_eq!(l.heard[0].subs, ["keep"]);
+        assert!(!l.heard[0].event.steer);
+        assert!(l.heard[0].event.steer_by.is_none());
+    }
+
+    #[test]
+    fn the_same_follow_added_after_close_does_not_replay_its_old_digest() {
+        let dir = crate::testing::follow_dir();
+        let path = dir.join("calc.lead.json");
+        let make = || {
+            let mut l = lookout();
+            l.lead_id = Some(7);
+            l.record = json!({"name":"calc.lead","bot_id":7});
+            l.subs.push(hears("chat"));
+            l
+        };
+        let mut live = make();
+        live.store_lineage = Some("first".into());
+        live.restore(path.clone());
+        live.heard_from(&slack("before", false));
+        assert_eq!(live.heard.len(), 1);
+        live.flush();
+        held::written();
+        live.sending = Some((live.heard.clone(), vec!["old".into()]));
+        let mut other = make();
+        other.store_lineage = Some("second".into());
+        other.restore(path.clone());
+        assert!(other.heard.is_empty());
+        let mut again = make();
+        again.store_lineage = Some("first".into());
+        again.record["last_close_cursor"] = json!(83);
+        again.restore(path.clone());
+        assert!(again.heard.is_empty());
+        assert!(live.crossed(7, 83));
+        live.answered(Err("quote_gone".into()));
+        assert!(live.heard.is_empty());
+        let mut sub = hears("chat");
+        sub.quiet = Some("10m".into());
+        live.resubscribed(vec![sub]);
+        let at = live.quiet.clone();
+        live.hear(slack("earlier read", false), 79);
+        assert!(live.heard.is_empty());
+        assert_eq!(at, live.quiet);
+        live.heard_from(&slack("after", false));
+        assert!(!live.crossed(7, 83));
+        assert!(!live.crossed(7, 64));
+        assert!(!live.crossed(4, 88));
+        assert_eq!(live.heard.len(), 1);
+        assert_eq!(live.heard[0].event.text, "after");
+    }
+
+    #[test]
     fn what_waits_to_be_told_outlasts_the_lookout() {
         let dir = std::env::temp_dir().join(format!("sonny-held-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -8278,11 +8730,14 @@ mod tests {
         );
         service.subscribers = subs::all(&store).into_iter().collect();
         let after = std::time::SystemTime::now() + Duration::from_secs(5);
-        assert!(service.unheld(after));
+        assert!(service.unheld(after, &subs::revisions(&store)));
         assert!(subs::read(&store, "shop.gone").is_empty());
         assert_eq!(names(&store), ["fix", "glob", "ci"]);
         service.subscribers = subs::all(&store).into_iter().collect();
-        assert!(!service.unheld(after), "nothing more");
+        assert!(
+            !service.unheld(after, &subs::revisions(&store)),
+            "nothing more"
+        );
         // A file written since the listing is left: a bot made since may
         // have written it.
         add(
@@ -8292,7 +8747,7 @@ mod tests {
         );
         service.subscribers = subs::all(&store).into_iter().collect();
         let before = std::time::SystemTime::now() - Duration::from_secs(5);
-        assert!(!service.unheld(before));
+        assert!(!service.unheld(before, &subs::revisions(&store)));
         assert_eq!(subs::read(&store, "shop.new").len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }

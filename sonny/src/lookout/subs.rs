@@ -4,6 +4,8 @@
 //! seconds. The lookout watches for whoever has a file and knows no leads:
 //! Sonny writes a lead's `tasks` subscription when it opens the lead's
 //! project (`lead`, `ensure`), and it lasts while the lead is closed.
+pub(crate) mod loss;
+
 use agent_client::config::COMMONS_SOURCE;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -793,34 +795,104 @@ pub fn taken(store: &Path, subscriber: &str) -> Value {
 
 /// A subscriber's subscriptions, as its file holds them.
 pub fn read(store: &Path, subscriber: &str) -> Vec<Sub> {
+    active(store, subscriber, None).0
+}
+
+pub(crate) type Generation = Option<(i64, i64)>;
+/// Read the close generation alongside the subscriptions. A close and
+/// identical re-add between reads look like no change without it.
+pub(crate) fn active(
+    store: &Path,
+    subscriber: &str,
+    lineage: Option<&str>,
+) -> (Vec<Sub>, Generation) {
     let Ok(text) = std::fs::read_to_string(file(store, subscriber)) else {
-        return Vec::new();
+        return Default::default();
     };
     let value: Value = serde_json::from_str(&text).unwrap_or_default();
-    (value["subscriptions"].as_array().into_iter())
+    if let Some(lineage) = lineage
+        && (value["last_close"]["owner"]["store"]
+            .as_str()
+            .is_some_and(|known| known != lineage)
+            || value["authored"]
+                .as_object()
+                .is_some_and(|rows| rows.values().any(|r| r["store"] != lineage)))
+    {
+        return Default::default();
+    }
+    let subs = (value["subscriptions"].as_array().into_iter())
         .flatten()
         .filter_map(Sub::from_json)
-        .collect()
+        .collect();
+    let close = &value["last_close"];
+    (
+        subs,
+        close["owner"]["id"].as_i64().zip(close["cursor"].as_i64()),
+    )
 }
 
 /// The subscriber's file as it is, none when it has none: one it cannot
 /// read, or that holds what is not a subscription, is refused, so a
 /// change never writes over what it could not read.
-fn read_whole(store: &Path, subscriber: &str) -> Result<Vec<Sub>, String> {
+fn read_whole(store: &Path, subscriber: &str) -> Result<Book, String> {
     let path = file(store, subscriber);
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Book::default()),
         Err(e) => return Err(format!("{}: {e}", path.display())),
     };
     let unreadable = || format!("{}: not a subscriptions file", path.display());
     let value: Value = serde_json::from_str(&text).map_err(|_| unreadable())?;
-    (value["subscriptions"]
+    let active = (value["subscriptions"]
         .as_array()
         .ok_or_else(unreadable)?
         .iter())
     .map(|sub| Sub::from_json(sub).ok_or_else(unreadable))
-    .collect()
+    .collect::<Result<Vec<_>, _>>()?;
+    let last = value
+        .get("last_close")
+        .map(|v| serde_json::from_value(v.clone()).map_err(|_| unreadable()))
+        .transpose()?;
+    let authored = value
+        .get("authored")
+        .map(|v| serde_json::from_value(v.clone()).map_err(|_| unreadable()))
+        .transpose()?
+        .unwrap_or_default();
+    Ok(Book {
+        active,
+        last,
+        authored,
+    })
+}
+
+#[derive(Default)]
+struct Book {
+    active: Vec<Sub>,
+    last: Option<loss::Receipt>,
+    // Only the individual rows created by an authenticated call have
+    // a lineage. Editing a neighbour never vouches for an older row.
+    authored: std::collections::HashMap<String, loss::Owner>,
+}
+
+impl Book {
+    fn check(&self, fence: Option<&loss::Fence>) -> Result<(), String> {
+        if let Some(fence) = fence {
+            fence.check(self.last.as_ref())?;
+            if self.authored.values().any(|o| o.store != fence.owner.store) {
+                return Err(loss::STALE.into());
+            }
+        }
+        Ok(())
+    }
+    fn bind(&mut self, sub: &Sub, fence: Option<&loss::Fence>) {
+        self.authored.remove(&sub.name);
+        if let Some(fence) = fence
+            && sub.owner == Some(fence.owner.id)
+            && !sub.outlives_close
+        {
+            self.authored.insert(sub.name.clone(), fence.owner.clone());
+        }
+    }
 }
 
 /// Each subscriber file's revision, by subscriber.
@@ -830,7 +902,10 @@ pub(super) type Revisions = std::collections::HashMap<String, crate::kept::Stamp
 /// stamp: a look at the folder reads only the files that changed since,
 /// so a thousand subscribers cost a thousand stats, not a thousand reads.
 #[derive(Default)]
-pub(super) struct Read(std::collections::HashMap<String, (crate::kept::Stamp, Vec<Sub>)>);
+pub(super) struct Read(
+    std::collections::HashMap<String, (crate::kept::Stamp, Vec<Sub>, Generation)>,
+    pub(super) Option<String>,
+);
 
 impl Read {
     /// The subscribers whose files may differ from what was read last:
@@ -849,7 +924,7 @@ impl Read {
                 continue;
             };
             let stamp = crate::kept::stamp(&entry.path());
-            if stamp.is_none() || self.0.get(&bot).map(|(had, _)| *had) != stamp {
+            if stamp.is_none() || self.0.get(&bot).map(|(had, ..)| *had) != stamp {
                 changed.insert(bot.clone());
             }
             if let Some(stamp) = stamp {
@@ -871,44 +946,82 @@ impl Read {
         &mut self,
         store: &Path,
         bot: &str,
-    ) -> (Option<crate::kept::Stamp>, Vec<Sub>) {
+    ) -> (Option<crate::kept::Stamp>, Vec<Sub>, Generation) {
         // Stamped before the read, so a change during it is read next time.
         let stamp = crate::kept::stamp(&file(store, bot));
-        let subs = match (stamp, self.0.remove(bot)) {
-            (None, _) => Vec::new(),
-            (Some(now), Some((had, subs))) if now == had => subs,
-            _ => read(store, bot),
+        let (subs, close) = match (stamp, self.0.remove(bot)) {
+            (None, _) => (Vec::new(), None),
+            (Some(now), Some((had, subs, close))) if now == had => (subs, close),
+            _ => active(store, bot, self.1.as_deref()),
         };
         if let Some(stamp) = stamp.filter(crate::kept::Stamp::settled) {
-            self.0.insert(bot.to_owned(), (stamp, subs.clone()));
+            self.0.insert(bot.to_owned(), (stamp, subs.clone(), close));
         }
-        (stamp, subs)
+        (stamp, subs, close)
     }
 }
 
 /// Every subscriber with a file, and what it holds.
+#[cfg(test)]
 pub fn all(store: &Path) -> Vec<(String, Vec<Sub>)> {
+    all_for(store, None)
+        .into_iter()
+        .map(|book| (book.bot, book.subs))
+        .collect()
+}
+
+#[derive(Clone)]
+pub(crate) struct Saved {
+    pub bot: String,
+    pub subs: Vec<Sub>,
+    pub stamp: Option<crate::kept::Stamp>,
+    pub close: Generation,
+}
+
+pub(crate) fn all_for(store: &Path, lineage: Option<&str>) -> Vec<Saved> {
     let Ok(entries) = std::fs::read_dir(dir(store)) else {
         return Vec::new();
     };
-    let mut all: Vec<(String, Vec<Sub>)> = entries
+    let mut all: Vec<Saved> = entries
         .filter_map(|entry| {
-            let name = entry.ok()?.file_name().to_string_lossy().into_owned();
-            let bot = name.strip_suffix(".json")?.to_owned();
-            let subs = read(store, &bot);
-            Some((bot, subs))
+            let entry = entry.ok()?;
+            let bot = subscriber(&entry.file_name())?;
+            let stamp = revision(&entry.path());
+            let (subs, close) = active(store, &bot, lineage);
+            (!subs.is_empty()).then_some(Saved {
+                bot,
+                subs,
+                stamp,
+                close,
+            })
         })
-        .filter(|(_, subs)| !subs.is_empty())
         .collect();
-    all.sort_by(|a, b| a.0.cmp(&b.0));
+    all.sort_by(|a, b| a.bot.cmp(&b.bot));
     all
 }
 
 /// Add `sub` to the subscriber's file unless one by its name is there,
 /// which is kept as it is: whether it was added.
 pub fn ensure(store: &Path, subscriber: &str, sub: Sub) -> Result<bool, String> {
+    ensure_at(store, subscriber, sub, None)
+}
+
+pub fn ensure_at(
+    store: &Path,
+    subscriber: &str,
+    sub: Sub,
+    fence: Option<&loss::Fence>,
+) -> Result<bool, String> {
     let _held = held(store)?;
-    let mut subs = read_whole(store, subscriber)?;
+    let mut book = read_whole(store, subscriber)?;
+    book.check(fence)?;
+    if sub
+        .owner
+        .is_some_and(|id| book.active.iter().any(|s| s.owner.is_some_and(|o| o > id)))
+    {
+        return Err(loss::STALE.into());
+    }
+    let subs = &mut book.active;
     // One made for another bot of the name gives way to this bot's own.
     let theirs = |s: &Sub| {
         s.name == sub.name && s.owner.is_some() && sub.owner.is_some() && s.owner != sub.owner
@@ -917,8 +1030,9 @@ pub fn ensure(store: &Path, subscriber: &str, sub: Sub) -> Result<bool, String> 
     if subs.iter().any(|s| s.name == sub.name) {
         return Ok(false);
     }
-    subs.insert(0, sub);
-    write(store, subscriber, &subs)?;
+    book.bind(&sub, fence);
+    book.active.insert(0, sub);
+    write(store, subscriber, &book)?;
     Ok(true)
 }
 
@@ -936,9 +1050,27 @@ pub fn sonnys(sub: &Sub) -> bool {
 /// is: whether the file changed. What Sonny sets as an agent's part in
 /// work changes, as taking work changes why its thread reaches the agent;
 /// what the agent set for itself wins.
+#[cfg(test)]
 pub fn put(store: &Path, subscriber: &str, sub: Sub) -> Result<bool, String> {
+    put_at(store, subscriber, sub, None)
+}
+
+pub fn put_at(
+    store: &Path,
+    subscriber: &str,
+    sub: Sub,
+    fence: Option<&loss::Fence>,
+) -> Result<bool, String> {
     let _held = held(store)?;
-    let mut subs = read_whole(store, subscriber)?;
+    let mut book = read_whole(store, subscriber)?;
+    book.check(fence)?;
+    if sub
+        .owner
+        .is_some_and(|id| book.active.iter().any(|s| s.owner.is_some_and(|o| o > id)))
+    {
+        return Err(loss::STALE.into());
+    }
+    let subs = &mut book.active;
     // One made for another bot of the name gives way to this bot's own.
     let theirs = |s: &Sub| {
         s.name == sub.name && s.owner.is_some() && sub.owner.is_some() && s.owner != sub.owner
@@ -951,10 +1083,16 @@ pub fn put(store: &Path, subscriber: &str, sub: Sub) -> Result<bool, String> {
                 return Ok(false);
             }
         }
-        Some(had) => *had = sub,
-        None => subs.insert(0, sub),
+        Some(had) => {
+            *had = sub.clone();
+            book.bind(&sub, fence);
+        }
+        None => {
+            book.bind(&sub, fence);
+            book.active.insert(0, sub);
+        }
     }
-    write(store, subscriber, &subs)?;
+    write(store, subscriber, &book)?;
     Ok(true)
 }
 
@@ -969,6 +1107,26 @@ const BOT_NAME_MAX: usize = 128;
 /// person's words, so it holds nothing that reads as more.
 fn named_plainly(name: &str) -> bool {
     plain(name, NAME_MAX)
+}
+
+/// A change on another agent's behalf may only revise what it still
+/// holds. Never recreate a dropped or retired follow.
+pub fn replace_if(
+    store: &Path,
+    subscriber: &str,
+    old: Sub,
+    new: Sub,
+    fence: Option<&loss::Fence>,
+) -> Result<bool, String> {
+    let _held = held(store)?;
+    let mut book = read_whole(store, subscriber)?;
+    book.check(fence)?;
+    let Some(found) = book.active.iter_mut().find(|s| **s == old) else {
+        return Ok(false);
+    };
+    *found = new;
+    write(store, subscriber, &book)?;
+    Ok(true)
 }
 
 /// The most of a follow's `about`.
@@ -1014,9 +1172,10 @@ fn held(store: &Path) -> Result<std::fs::File, String> {
     Ok(file)
 }
 
-fn write(store: &Path, subscriber: &str, subs: &[Sub]) -> Result<(), String> {
+fn write(store: &Path, subscriber: &str, book: &Book) -> Result<(), String> {
+    let subs = &book.active;
     let path = file(store, subscriber);
-    if subs.is_empty() {
+    if subs.is_empty() && book.last.is_none() {
         return match std::fs::remove_file(&path) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                 Err(format!("{}: {e}", path.display()))
@@ -1025,51 +1184,160 @@ fn write(store: &Path, subscriber: &str, subs: &[Sub]) -> Result<(), String> {
         };
     }
     super::make_dir(&dir(store)).map_err(|e| e.to_string())?;
-    let body = json!({"subscriptions": subs.iter().map(Sub::to_json).collect::<Vec<_>>()});
+    let mut body = json!({"subscriptions": subs.iter().map(Sub::to_json).collect::<Vec<_>>()});
+    if let Some(last) = &book.last {
+        body["last_close"] = json!(last);
+    }
+    if !book.authored.is_empty() {
+        let mut authored = serde_json::Map::new();
+        for sub in subs {
+            if let Some(by) = book.authored.get(&sub.name)
+                && sub.owner == Some(by.id)
+                && !sub.outlives_close
+            {
+                authored.insert(sub.name.clone(), json!(by));
+            }
+        }
+        if !authored.is_empty() {
+            body["authored"] = Value::Object(authored);
+        }
+    }
     // Written whole, then moved in, so the lookout never reads half a file.
     let partial = path.with_extension(format!("json.{}.partial", std::process::id()));
     super::write_moved(&partial, &path, &format!("{body:#}\n")).map_err(|e| e.to_string())
 }
 
+/// A saved definition is not proof of active membership. Raw readers
+/// making decisions use the daemon's current identity and close.
+pub(crate) fn current(store: &Path, bot: &str, fence: &loss::Fence) -> Vec<Sub> {
+    let Ok(book) = read_whole(store, bot) else {
+        return Vec::new();
+    };
+    if fence.closed || book.check(Some(fence)).is_err() {
+        return Vec::new();
+    }
+    book.active
+        .into_iter()
+        .filter(|s| s.owner.is_none_or(|id| id == fence.owner.id))
+        .collect()
+}
+
+/// A removal confirmed in the background card belongs to the exact file
+/// and definition shown, even if an identical one takes its place.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Selection {
+    lineage: String,
+    revision: crate::kept::Stamp,
+    sub: Sub,
+}
+
+impl Selection {
+    pub(crate) fn new(lineage: &str, revision: crate::kept::Stamp, sub: Sub) -> Self {
+        Self {
+            lineage: lineage.into(),
+            revision,
+            sub,
+        }
+    }
+
+    pub(crate) async fn confirm(
+        self: Box<Self>,
+        client: &agent_client::Client,
+        store: PathBuf,
+        bot: String,
+    ) -> Result<(), String> {
+        let page = client
+            .request("bots", json!({"name":bot,"limit":1}))
+            .await
+            .map_err(|e| e.to_string())?;
+        let listed = &page["bots"][0];
+        if listed["name"] != bot {
+            return Err(loss::STALE.into());
+        }
+        let fence = loss::Fence::listed(client.store(), listed).ok_or(loss::STALE)?;
+        tokio::task::spawn_blocking(move || self.remove(&store, &bot, &fence))
+            .await
+            .map_err(|e| e.to_string())?
+    }
+
+    pub(crate) fn remove(
+        &self,
+        store: &Path,
+        bot: &str,
+        fence: &loss::Fence,
+    ) -> Result<(), String> {
+        let _lock = held(store)?;
+        if self.lineage != fence.owner.store
+            || revision(&file(store, bot)) != Some(self.revision)
+            || self.sub.owner.is_some_and(|id| id != fence.owner.id)
+            || fence.closed && !self.sub.outlives_close
+        {
+            return Err(loss::STALE.into());
+        }
+        let mut book = read_whole(store, bot)?;
+        // A survivor in the same lifetime is removable even if the
+        // subscriber hasn't reopened to resolve a missed close. Never
+        // touch its mortal neighbours or vouch for another store.
+        if self.sub.outlives_close {
+            if self.sub.owner != Some(fence.owner.id)
+                || book
+                    .last
+                    .as_ref()
+                    .is_some_and(|last| last.owner != fence.owner)
+                || book
+                    .authored
+                    .values()
+                    .any(|owner| owner.store != fence.owner.store)
+            {
+                return Err(loss::STALE.into());
+            }
+        } else {
+            book.check(Some(fence))?;
+        }
+        if !book.active.contains(&self.sub) {
+            return Err(loss::STALE.into());
+        }
+        drop_named(store, bot, &mut book, &self.sub.name).map(drop)
+    }
+}
+
 /// Remove the subscriber's subscription by that name: whether it had one.
+#[cfg(test)]
 pub fn remove(store: &Path, subscriber: &str, name: &str) -> Result<bool, String> {
     let _held = held(store)?;
-    let mut subs = read_whole(store, subscriber)?;
-    drop_named(store, subscriber, &mut subs, name)
+    let mut book = read_whole(store, subscriber)?;
+    drop_named(store, subscriber, &mut book, name)
 }
 
 /// End `sub` of `subscriber`'s, as the lookout read it: one put in its
 /// place under the name since, by another call, stays. Whether it went.
 pub fn end(store: &Path, subscriber: &str, sub: &Sub) -> Result<bool, String> {
     let _held = held(store)?;
-    let mut subs = read_whole(store, subscriber)?;
+    let mut book = read_whole(store, subscriber)?;
+    let subs = &mut book.active;
     let before = subs.len();
     subs.retain(|s| s != sub);
     if subs.len() == before {
         return Ok(false);
     }
-    write(store, subscriber, &subs)?;
+    write(store, subscriber, &book)?;
     Ok(true)
 }
 
-fn drop_named(
-    store: &Path,
-    subscriber: &str,
-    subs: &mut Vec<Sub>,
-    name: &str,
-) -> Result<bool, String> {
+fn drop_named(store: &Path, subscriber: &str, book: &mut Book, name: &str) -> Result<bool, String> {
+    let subs = &mut book.active;
     let before = subs.len();
     subs.retain(|s| s.name != name);
     // Written even when nothing went: the lookout takes the file again.
-    write(store, subscriber, subs)?;
-    Ok(subs.len() < before)
+    write(store, subscriber, book)?;
+    Ok(book.active.len() < before)
 }
 
 /// End the subscriptions the deleted bot of `id` held as `subscriber`:
 /// all of them, but one held by another bot of the name. How many ended.
 pub fn forget(store: &Path, subscriber: &str, id: Option<i64>) -> Result<usize, String> {
     let _held = held(store)?;
-    end_held(store, subscriber, id, |_| false)
+    end_held(store, subscriber, id, true)
 }
 
 /// End the subscriptions the closed bot of `id` held as `subscriber`, as
@@ -1077,25 +1345,35 @@ pub fn forget(store: &Path, subscriber: &str, id: Option<i64>) -> Result<usize, 
 /// How many ended.
 pub fn closed(store: &Path, subscriber: &str, id: Option<i64>) -> Result<usize, String> {
     let _held = held(store)?;
-    end_held(store, subscriber, id, |sub| sub.outlives_close)
+    end_held(store, subscriber, id, false)
 }
 
-/// End what the bot of `id` held as `subscriber`, but what `keep` keeps
-/// and what another bot of the name holds, with the edit lock held. How
-/// many ended.
+/// End one identity's follows under the edit lock. Only deletion
+/// forgets the last close and the follows that survive one.
 fn end_held(
     store: &Path,
     subscriber: &str,
     id: Option<i64>,
-    keep: impl Fn(&Sub) -> bool,
+    deleted: bool,
 ) -> Result<usize, String> {
-    let mut subs = read_whole(store, subscriber)?;
+    let mut book = read_whole(store, subscriber)?;
+    let subs = &mut book.active;
     let before = subs.len();
-    subs.retain(|sub| sub.owner.is_some_and(|owner| Some(owner) != id) || keep(sub));
-    if subs.len() < before {
-        write(store, subscriber, &subs)?;
+    subs.retain(|sub| {
+        sub.owner.is_some_and(|owner| Some(owner) != id) || (!deleted && sub.outlives_close)
+    });
+    let forget = deleted
+        && book
+            .last
+            .as_ref()
+            .is_some_and(|last| Some(last.owner.id) == id);
+    if forget {
+        book.last = None;
     }
-    Ok(before - subs.len())
+    if subs.len() < before || forget {
+        write(store, subscriber, &book)?;
+    }
+    Ok(before - book.active.len())
 }
 
 /// What `subscriber` holds that no bot now listed holds: all of it when
@@ -1114,13 +1392,21 @@ pub fn unheld(
     if written.is_ok_and(|at| at >= listed) {
         return Ok(0);
     }
-    let mut subs = read_whole(store, subscriber)?;
+    let mut book = read_whole(store, subscriber)?;
+    let subs = &mut book.active;
     let before = subs.len();
     subs.retain(|sub| live.is_some_and(|live| sub.owner.is_none_or(|owner| owner == live)));
-    if subs.len() < before {
-        write(store, subscriber, &subs)?;
+    let forget = book
+        .last
+        .as_ref()
+        .is_some_and(|last| Some(last.owner.id) != live);
+    if forget {
+        book.last = None;
     }
-    Ok(before - subs.len())
+    if subs.len() < before || forget {
+        write(store, subscriber, &book)?;
+    }
+    Ok(before - book.active.len())
 }
 
 /// A `follows` call of `subscriber`'s: `add` one, as `to_json`
@@ -1130,6 +1416,7 @@ pub fn unheld(
 /// again changes nothing; one under a name in use that differs is refused
 /// with the field, and one naming a source there is not with the sources
 /// there are.
+#[cfg(test)]
 pub fn change(
     store: &Path,
     subscriber: &str,
@@ -1137,6 +1424,18 @@ pub fn change(
     add: Option<&Value>,
     remove: Option<&str>,
     sources: &[String],
+) -> Result<Value, String> {
+    change_at(store, subscriber, owner, add, remove, sources, None)
+}
+
+pub fn change_at(
+    store: &Path,
+    subscriber: &str,
+    owner: Option<i64>,
+    add: Option<&Value>,
+    remove: Option<&str>,
+    sources: &[String],
+    fence: Option<&loss::Fence>,
 ) -> Result<Value, String> {
     if !plain(subscriber, BOT_NAME_MAX) {
         return Err(format!("{subscriber:?} is not a bot's name"));
@@ -1150,17 +1449,19 @@ pub fn change(
         ..sub
     });
     if add.is_none() && remove.is_none() {
-        return listing(store, subscriber, owner, sources, 0);
+        return listing(store, subscriber, owner, sources, 0, fence);
     }
     // One change at a time, so two at once both land.
     let _held = held(store)?;
-    let mut subs = mine(store, subscriber, owner)?;
+    let mut book = read_whole(store, subscriber)?;
+    book.check(fence)?;
+    retain_mine(store, subscriber, owner, &mut book)?;
     let mut said = json!({});
     // What it added is all a change lists, one removed being gone: the
     // listing is for a call that changes nothing.
     let mut changed: Vec<Sub> = Vec::new();
     if let Some(name) = remove {
-        said["removed"] = json!(drop_named(store, subscriber, &mut subs, name)?);
+        said["removed"] = json!(drop_named(store, subscriber, &mut book, name)?);
     }
     if let Some(sub) = &add {
         let of: Vec<String> = (sub.sources.iter().cloned())
@@ -1196,6 +1497,7 @@ pub fn change(
                 said["examples"] = tried["examples"].clone();
             }
         }
+        let subs = &mut book.active;
         match subs.iter().find(|s| s.name == sub.name) {
             Some(had) => match had.differs(&sub) {
                 None => {
@@ -1211,8 +1513,9 @@ pub fn change(
             },
             None => {
                 changed.push(sub.clone());
-                subs.push(sub);
-                write(store, subscriber, &subs)?;
+                book.bind(&sub, fence);
+                book.active.push(sub);
+                write(store, subscriber, &book)?;
                 said["added"] = json!(true);
             }
         }
@@ -1235,14 +1538,40 @@ pub fn change(
 /// `subscriber`'s follows held by the bot `owner`, as its file holds
 /// them: what another bot of the name held is gone with it, and written
 /// so. Taken with the file held.
-fn mine(store: &Path, subscriber: &str, owner: Option<i64>) -> Result<Vec<Sub>, String> {
-    let mut subs = read_whole(store, subscriber)?;
-    let mine = |s: &Sub| s.owner.is_none() || owner.is_none() || s.owner == owner;
-    if !subs.iter().all(mine) {
-        subs.retain(mine);
-        write(store, subscriber, &subs)?;
+fn mine(
+    store: &Path,
+    subscriber: &str,
+    owner: Option<i64>,
+    fence: Option<&loss::Fence>,
+) -> Result<Book, String> {
+    let mut book = read_whole(store, subscriber)?;
+    book.check(fence)?;
+    retain_mine(store, subscriber, owner, &mut book)?;
+    Ok(book)
+}
+fn retain_mine(
+    store: &Path,
+    subscriber: &str,
+    owner: Option<i64>,
+    book: &mut Book,
+) -> Result<(), String> {
+    let subs = &mut book.active;
+    if owner.is_some_and(|id| subs.iter().any(|s| s.owner.is_some_and(|o| o > id))) {
+        return Err(loss::STALE.into());
     }
-    Ok(subs)
+    let mine = |s: &Sub| s.owner.is_none() || owner.is_none() || s.owner == owner;
+    let replaced = book
+        .last
+        .as_ref()
+        .is_some_and(|last| owner.is_some_and(|id| last.owner.id < id));
+    if replaced {
+        book.last = None;
+    }
+    if replaced || !subs.iter().all(mine) {
+        subs.retain(mine);
+        write(store, subscriber, book)?;
+    }
+    Ok(())
 }
 
 /// One follow whole, as `add` would take it again, with what it told
@@ -1273,13 +1602,14 @@ pub fn listing(
     owner: Option<i64>,
     sources: &[String],
     from: usize,
+    fence: Option<&loss::Fence>,
 ) -> Result<Value, String> {
     if !plain(subscriber, BOT_NAME_MAX) {
         return Err(format!("{subscriber:?} is not a bot's name"));
     }
     let subs = {
         let _held = held(store)?;
-        mine(store, subscriber, owner)?
+        mine(store, subscriber, owner, fence)?.active
     };
     let (counts, now) = (counts(store, subscriber), super::epoch_ms() as u64);
     let lines: Vec<Value> = (subs.iter())
@@ -1331,13 +1661,14 @@ pub fn read_one(
     owner: Option<i64>,
     name: &str,
     sources: &[String],
+    fence: Option<&loss::Fence>,
 ) -> Result<Value, String> {
     if !plain(subscriber, BOT_NAME_MAX) {
         return Err(format!("{subscriber:?} is not a bot's name"));
     }
     let subs = {
         let _held = held(store)?;
-        mine(store, subscriber, owner)?
+        mine(store, subscriber, owner, fence)?.active
     };
     let sub = (subs.iter().find(|sub| sub.name == name))
         .ok_or_else(|| format!("no follow {name:?}: a call with nothing lists yours"))?;
@@ -1364,11 +1695,12 @@ pub fn source(
     owner: Option<i64>,
     name: &str,
     sources: &[String],
+    fence: Option<&loss::Fence>,
 ) -> Result<Value, String> {
     let reading = checked(&json!({"name": "source", "sources": [name]}), sources)?;
     let subs = {
         let _held = held(store)?;
-        mine(store, subscriber, owner)?
+        mine(store, subscriber, owner, fence)?.active
     };
     let (shape, examples) =
         super::sources::listed(store, &[super::sources::named(name).0.to_owned()], &subs);
@@ -2132,7 +2464,7 @@ mod tests {
                 .collect()
         };
         // A source: each topic's newest, newest first, as data.
-        let said = source(&store, "shop.lead", None, "prs", &names).unwrap();
+        let said = source(&store, "shop.lead", None, "prs", &names, None).unwrap();
         assert_eq!(topics(&said["source"]["now"]), ["0", "2", "1"], "{said}");
         assert_eq!(said["source"]["name"], "prs");
         let newest = &said["source"]["now"][0];
@@ -2146,14 +2478,14 @@ mod tests {
         assert_eq!(newest["fields"], json!({"state": "open"}));
         assert!(said["outside"].as_str().is_some());
         // One topic, as a follow names it.
-        let one = source(&store, "shop.lead", None, "prs:2", &names).unwrap();
+        let one = source(&store, "shop.lead", None, "prs:2", &names, None).unwrap();
         assert_eq!(topics(&one["source"]["now"]), ["2"]);
         // A follow of the caller's, by its name: it whole, what it hears,
         // and that its agents and the commons keep nothing here.
         let follow = json!({"name": "mine", "sources": ["prs:1", format!("{COMMONS_SOURCE}:t")],
             "agents": ["shop.*"]});
         change(&store, "shop.lead", None, Some(&follow), None, &names).unwrap();
-        let mine = read_one(&store, "shop.lead", None, "mine", &names).unwrap();
+        let mine = read_one(&store, "shop.lead", None, "mine", &names, None).unwrap();
         assert_eq!(mine["follow"], follow, "{mine}");
         assert_eq!(topics(&mine["now"][0]["topics"]), ["1"]);
         assert_eq!(mine["now"].as_array().unwrap().len(), 1, "{mine}");
@@ -2165,17 +2497,17 @@ mod tests {
         // A filter of a follow's narrows what its read says.
         let red = json!({"name": "red", "sources": ["prs"], "filter": {"state": ["red"]}});
         change(&store, "shop.lead", None, Some(&red), None, &names).unwrap();
-        let red = read_one(&store, "shop.lead", None, "red", &names).unwrap();
+        let red = read_one(&store, "shop.lead", None, "red", &names, None).unwrap();
         assert_eq!(topics(&red["now"][0]["topics"]), ["2"], "{red}");
         // Reading adds nothing.
         assert_eq!(super::read(&store, "shop.lead").len(), 2);
         // What it cannot read it says.
-        let none = read_one(&store, "shop.lead", None, "theirs", &names).unwrap_err();
+        let none = read_one(&store, "shop.lead", None, "theirs", &names, None).unwrap_err();
         assert_eq!(
             none,
             "no follow \"theirs\": a call with nothing lists yours"
         );
-        let none = source(&store, "shop.lead", None, "mail", &names).unwrap_err();
+        let none = source(&store, "shop.lead", None, "mail", &names, None).unwrap_err();
         assert!(
             none.contains("no source \"mail\"") && none.contains("prs"),
             "{none}"
@@ -2183,7 +2515,7 @@ mod tests {
         // More than a tool's answer shows is counted, and the answer whole
         // still fits.
         kept_log(&store, "prs", 300, 300);
-        let all = source(&store, "shop.lead", None, "prs", &names).unwrap();
+        let all = source(&store, "shop.lead", None, "prs", &names, None).unwrap();
         let shown = all["source"]["now"].as_array().unwrap().len();
         assert!(
             all.to_string().len() <= crate::served::OUTPUT_BYTES,
@@ -2214,7 +2546,7 @@ mod tests {
             json!({"events": 300, "fields": fields, "topics": topics, "recent": []}).to_string(),
         )
         .unwrap();
-        let shaped = source(&store, "shop.lead", None, "prs", &names).unwrap();
+        let shaped = source(&store, "shop.lead", None, "prs", &names, None).unwrap();
         assert!(
             shaped.to_string().len() <= crate::served::OUTPUT_BYTES,
             "{}",
@@ -2223,7 +2555,7 @@ mod tests {
         assert!(shaped["source"]["now"].as_array().unwrap().len() < shown);
         // A source with nothing kept reads empty, and says nothing is outside.
         let names = ["ci".to_owned()];
-        let empty = source(&store, "shop.lead", None, "ci", &names).unwrap();
+        let empty = source(&store, "shop.lead", None, "ci", &names, None).unwrap();
         assert_eq!(
             empty,
             json!({"source": {"name": "ci", "events": 0, "now": []}})
@@ -2779,7 +3111,7 @@ mod tests {
         // The listing's line says how many it heard; a read, the rest.
         let listed = change(&store, "shop.lead", None, None, None, &[]).unwrap();
         assert_eq!(listed["follows"][0]["lately"], 4, "{listed}");
-        let read = read_one(&store, "shop.lead", None, "prs", &[]).unwrap();
+        let read = read_one(&store, "shop.lead", None, "prs", &[], None).unwrap();
         let lately = &read["follow"]["lately"];
         assert_eq!(
             (&lately["heard"], &lately["notes"], &lately["steers"]),
@@ -2913,7 +3245,7 @@ mod tests {
         // Examples only from the newest event its subscriptions hear, the
         // billing one rather than the later one its filter leaves out, with
         // the outside-content warning.
-        let cr = source(&store, "shop.lead", None, "cr", &sources).unwrap();
+        let cr = source(&store, "shop.lead", None, "cr", &sources, None).unwrap();
         let listed = &cr["source"];
         assert_eq!(listed["name"], "cr");
         assert_eq!(
@@ -2923,7 +3255,7 @@ mod tests {
         assert_eq!(listed["fields"]["meta.team"], "string, as \"core\"");
         assert_eq!(cr["examples"], super::super::sources::EXAMPLES);
         // A caller hearing none of them sees each field's kinds alone.
-        let other = source(&store, "ops.lead", None, "cr", &sources).unwrap();
+        let other = source(&store, "ops.lead", None, "cr", &sources, None).unwrap();
         assert_eq!(other["source"]["fields"]["paths"], "list of strings");
         assert_eq!(other["source"]["fields"]["text"], "string");
         assert!(other.get("examples").is_none(), "{other}");
@@ -3066,7 +3398,15 @@ mod tests {
         // moves in 10 ms steps gives two writes within one step.
         let tick = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
         let written = |name: &str| {
-            write(&store, "shop.lead", &[sub(name).unwrap()]).unwrap();
+            write(
+                &store,
+                "shop.lead",
+                &Book {
+                    active: vec![sub(name).unwrap()],
+                    ..Book::default()
+                },
+            )
+            .unwrap();
             (std::fs::File::options().write(true))
                 .open(file(&store, "shop.lead"))
                 .unwrap()
@@ -3130,7 +3470,7 @@ mod tests {
         assert_eq!(changed(&files), ["shop.lead"]);
         assert_eq!(read(&mut files), ["aaaa"]);
         // Kept under its stamp, so the next look reads nothing.
-        let kept = |files: &Read| files.0.get("shop.lead").map(|(stamp, _)| *stamp);
+        let kept = |files: &Read| files.0.get("shop.lead").map(|(stamp, ..)| *stamp);
         assert_eq!(kept(&files), crate::kept::stamp(&path));
         assert!(changed(&files).is_empty());
         // Read again once it changed.
@@ -3153,7 +3493,7 @@ mod tests {
         assert_eq!(read(&mut files), ["dddd"]);
         // A file gone is no subscriber.
         std::fs::remove_file(&path).unwrap();
-        assert_eq!(files.one(&store, "shop.lead"), (None, Vec::new()));
+        assert_eq!(files.one(&store, "shop.lead"), (None, Vec::new(), None));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3211,7 +3551,7 @@ mod tests {
     #[test]
     fn a_listing_is_one_line_each_paged_and_names_the_sources() {
         let (store, sources) = thirty("bare");
-        let listed = listing(&store, "shop.lead", Some(1), &sources, 0).unwrap();
+        let listed = listing(&store, "shop.lead", Some(1), &sources, 0, None).unwrap();
         // What a call with nothing answered before, built of the same.
         let subs = read(&store, "shop.lead");
         let counts = counts(&store, "shop.lead");
@@ -3237,7 +3577,7 @@ mod tests {
         assert_eq!(listed["follows"][2]["runs"], 5);
         // A source no longer there is the follow's problem.
         let fewer: Vec<String> = sources.iter().filter(|s| *s != "mail").cloned().collect();
-        let listed = listing(&store, "shop.lead", Some(1), &fewer, 0).unwrap();
+        let listed = listing(&store, "shop.lead", Some(1), &fewer, 0, None).unwrap();
         assert_eq!(listed["follows"][2]["problem"], "no source mail now");
         // Pages go on where next says, as every tool that lists pages.
         let mut all = Vec::new();
@@ -3247,7 +3587,7 @@ mod tests {
         }
         let mut from = 0;
         loop {
-            let page = listing(&store, "big.lead", None, &sources, from).unwrap();
+            let page = listing(&store, "big.lead", None, &sources, from, None).unwrap();
             assert!(page.to_string().len() <= crate::served::PAGE_BYTES + 1024);
             let shown = page["follows"].as_array().unwrap();
             all.extend(shown.iter().map(|line| line["name"].clone()));

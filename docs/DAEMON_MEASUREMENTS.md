@@ -18205,6 +18205,46 @@ already removed the agents-axis open-range exception. The correction
 on #1836 base `1977f18a` changes only the three surviving keys, not
 their limits. The measurements above precede that correction.
 
+## Reopening a subscriber: one close receipt (#1845, 2026-12-13 UTC)
+
+[Hosted Linux release screen](https://github.com/lydakis/agent/actions/runs/49046025146/job/150863519393):
+`7032f81f` (close cursor, without receipt) against merge `37dd2119`
+(head `df5f91f7`), two alternating rounds. In the matched Sonny screen
+at 100 leads × 10 tasks the lookout seated in 0.1 s on both, used
+4.75 → 4.94 ms CPU per 1,000 deltas and delivered notes at p95
+2,304 → 2,297.5 ms. Quiet-window CPU was 0.78 ms/s on both, with no
+requests or reads observed. Lifecycle p95 was 573.219 → 573.072 ms;
+admission and completion p99 were 3.454 → 3.382 and 7.254 → 7.361 ms.
+Idle RSS was 21.582 → 21.668 MiB, 2.400 → 2.418 KiB per idle bot.
+These are regression checks, not repeated close or receipt workloads.
+
+**Separate, head only.** After the final matched sample,
+`bench.receipt_observation` used those same head binaries in a fresh
+home. One tool host answered 24 synthetic agents with one follow each,
+without a running lookout. Each agent listed its follows, closed, asked
+for the loss on its reopening turn, then asked again. The clock ran
+from submit through terminal, including provider simulation, tool
+execution and daemon work. Nearest ranks 12 and 23 of 24 per case:
+
+| Call | p50, ms | p95, ms |
+| --- | ---: | ---: |
+| Ordinary list | 6.428 | 7.394 |
+| First lookup after close | 7.119 | 8.373 |
+| Repeat lookup | 6.477 | 7.586 |
+
+Each case saw 24 each of `bots`, `turns`, `take_call`, `approve_step`,
+`step_result` and `tool_result` on the host socket. Only the first
+lookups also saw 24 each of `hello`, `events` and `flagged`. These are
+operations during the interval, not attributed store jobs: the host may
+also be processing the close. The full subscriber file measured 371 B at
+both ranks. After re-adding and closing each again, a fresh lookout took
+18.466 ms from launch until all 24 second receipts were observed on
+disk. This last phase describes the superseded eager implementation
+only. The current lookout filters by generation, never fetching or writing
+historical receipts. The observer no longer waits for that obsolete
+endpoint. No new timing of the lazy revision is implied. No speedup
+or causal cost follows from this fixed-order, single-head observation.
+
 ## Workspace reservations: hosted comparison contract (2026-12-12)
 
 The predecessor is the open-bot index schema (129) and the candidate adds

@@ -101,6 +101,7 @@ mod restore;
 mod resume;
 mod reviewer;
 mod rex;
+mod routes;
 mod rules;
 mod said;
 mod scheduler;
@@ -1821,6 +1822,7 @@ fn project_mark(
         let standing::Agent {
             name,
             bot_id,
+            last_close_cursor,
             head,
             running_turn,
             status,
@@ -1836,7 +1838,7 @@ fn project_mark(
             profile,
             closed,
         } = agent;
-        (name, bot_id, head, running_turn, status).hash(&mut mark);
+        (name, bot_id, last_close_cursor, head, running_turn, status).hash(&mut mark);
         waiting_on.to_string().hash(&mut mark);
         (last, started_ms, expire_ms, created_by, created_by_id).hash(&mut mark);
         (model, provider, workspace, profile, closed).hash(&mut mark);
@@ -2029,9 +2031,13 @@ async fn read_status_of(
         glob: pattern,
     } = scope;
     let behind = match view.details {
-        true => background::read(options_store, client.store(), turns, |bot| {
-            lookout::subs::matches(&pattern, bot)
-        }),
+        true => {
+            let mut items = background::read(options_store, client.store(), turns, |bot| {
+                lookout::subs::matches(&pattern, bot)
+            });
+            background::current(&mut items, listed);
+            items
+        }
         false => Vec::new(),
     };
     // What waits on the person, read as every surface reads it: the
@@ -8633,7 +8639,8 @@ enum Told {
 /// A read of the leads this one follows ([`Fleet::follow_leads`]): those
 /// followed now, and what was known before.
 struct Following {
-    followed: Vec<String>,
+    graph: Arc<routes::Graph>,
+    epoch: u64,
     /// A reconcile reads every call after: the new ones' are not listed.
     now: bool,
     lineage: std::collections::HashSet<String>,
@@ -8645,6 +8652,7 @@ struct Following {
 
 /// What that read found.
 struct Followed {
+    epoch: u64,
     followed: Vec<String>,
     raised: std::collections::HashSet<String>,
     /// Their bots with no turn running.
@@ -8663,11 +8671,14 @@ struct Followed {
 impl Following {
     /// Which bots are the followed leads': the asked back when a listing
     /// fails.
-    async fn read(self, client: &Client) -> Result<Followed, Box<Following>> {
+    async fn read(mut self, client: &Client) -> Result<Followed, Box<Following>> {
         let mut raised = std::collections::HashSet::new();
         let (mut sure, mut heads) = (Vec::new(), Vec::new());
         let mut closed = std::collections::HashSet::new();
-        for lead in &self.followed {
+        let Some(followed) = self.graph.resolve(client).await else {
+            return Err(Box::new(self));
+        };
+        for lead in &followed {
             let Some(project) = project::lead_project(lead) else {
                 continue;
             };
@@ -8690,15 +8701,19 @@ impl Following {
             raised.extend(theirs);
         }
         raised.retain(|bot| !self.lineage.contains(bot));
-        let mut new = self.unheld;
+        let mut new = std::mem::take(&mut self.unheld);
         new.extend(raised.difference(&self.was).cloned());
         new.retain(|bot| raised.contains(bot));
         let held = match !self.now && !new.is_empty() {
             true => Some(needs::listing(client, None).await),
             false => None,
         };
+        if !self.graph.current().await {
+            return Err(Box::new(self));
+        }
         Ok(Followed {
-            followed: self.followed,
+            followed,
+            epoch: self.epoch,
             raised,
             sure,
             heads,
@@ -8744,8 +8759,12 @@ struct Fleet {
     /// tasks here, and their Sonny opens only when asked for.
     leads: std::collections::HashSet<String>,
     /// The leads of other projects this lead follows by name, and those
-    /// they follow in turn ([`followed_leads`]), as last read.
+    /// they follow in turn ([`routes::Graph`]), as last read.
     followed: Vec<String>,
+    graph: Arc<routes::Graph>,
+    epoch: u64,
+    scanning: Option<routes::Scan>,
+    validating: bool,
     /// When the followed leads were last read.
     followed_at: Option<Instant>,
     /// A bot no agent made appeared in a followed project: whose it is,
@@ -9070,11 +9089,9 @@ fn lineage<'a>(
     (mine, looked)
 }
 
-/// The leads `lead` follows by name, as its `follows` subscriptions name
-/// them (`read`), and those they follow in turn, at any depth, each once
-/// and never `lead`: what waits on the person in theirs is raised to the
-/// window the person is in. A pattern names no lead.
-fn followed_leads(lead: &str, read: impl Fn(&str) -> Vec<lookout::subs::Sub>) -> Vec<String> {
+/// Historical conversation bars use saved project colors even when
+/// a lead is offline or a route has retired. Never use this to route.
+fn palette_leads(lead: &str, read: impl Fn(&str) -> Vec<lookout::subs::Sub>) -> Vec<String> {
     let mut seen: std::collections::HashSet<String> = [lead.to_owned()].into();
     let mut at = vec![lead.to_owned()];
     while let Some(follower) = at.pop() {
@@ -9235,12 +9252,8 @@ const FLEET_KINDS: [&str; 18] = [
     "related",
 ];
 
-/// A file as it was when read: when it was changed and its length, none
-/// when there was none.
-type Stamp = Option<(Option<std::time::SystemTime>, u64)>;
-
 /// The leads a window's agent follows by name, and those they follow
-/// ([`followed_leads`]).
+/// ([`routes::Graph`]).
 #[derive(Default)]
 struct Follows {
     leads: Vec<String>,
@@ -9248,8 +9261,10 @@ struct Follows {
     at: Option<Instant>,
     /// How many times they changed.
     changes: u64,
-    /// Each file read for them, as it was.
-    read: Vec<(String, Stamp)>,
+    graph: Arc<routes::Graph>,
+    epoch: u64,
+    scanning: Option<routes::Scan>,
+    checking: Option<tokio::sync::oneshot::Receiver<Option<Vec<String>>>>,
 }
 
 /// How often a lead's window reads again which leads it follows.
@@ -9309,6 +9324,10 @@ impl Fleet {
             lineage: [lead.to_owned()].into(),
             leads: Default::default(),
             followed: Vec::new(),
+            graph: Arc::default(),
+            epoch: 0,
+            scanning: None,
+            validating: false,
             followed_at: None,
             refollow: false,
             unheld: Default::default(),
@@ -9366,6 +9385,10 @@ impl Fleet {
             lineage: [lead.to_owned()].into(),
             leads: Default::default(),
             followed: Vec::new(),
+            graph: Arc::default(),
+            epoch: 0,
+            scanning: None,
+            validating: false,
             followed_at: None,
             refollow: false,
             unheld: Default::default(),
@@ -9402,6 +9425,7 @@ impl Fleet {
         // Every page of them: a project past one page still finds a task
         // running that sorts after it.
         let Some(bots) = bots_named(&self.client, &format!("{}.*", self.project)).await else {
+            self.invalidate_routes();
             return;
         };
         // Whose bots, in other projects, raise what waits on the person here.
@@ -9547,36 +9571,95 @@ impl Fleet {
     /// theirs waits on the person. Returns those whose questions are to be
     /// read, with the head each is at, as the lineage's are.
     async fn follow_leads(&mut self, now: bool) -> Vec<(String, Value)> {
-        let Some(asked) = self.follow_due(now) else {
+        if !now && !self.routes_due() {
+            return Vec::new();
+        }
+        self.scanning = None;
+        let Ok(graph) = self
+            .graph
+            .scan(self.store.clone(), self.client.store(), &self.lead, None)
+            .finish()
+            .await
+        else {
+            self.invalidate_routes();
+            return Vec::new();
+        };
+        let Some(asked) = self.follow_due(now, graph) else {
             return Vec::new();
         };
         let read = asked.read(&self.client).await;
         self.followed_read(read)
     }
 
-    /// What [`Fleet::follow_leads`] reads, when it is due.
-    fn follow_due(&mut self, now: bool) -> Option<Following> {
-        if !now
+    fn routes_due(&self) -> bool {
+        !self.down
             && self
                 .followed_at
-                .is_some_and(|at| at.elapsed() < FOLLOWED_EVERY)
-        {
-            return None;
+                .is_none_or(|at| at.elapsed() >= FOLLOWED_EVERY)
+    }
+
+    /// Never open subscriber files on the key loop, including the stat
+    /// checks of an unchanged graph. One probe at a time.
+    fn poll_routes(&mut self, woken: &Arc<tokio::sync::Notify>) -> Option<Following> {
+        if let Some(read) = &mut self.scanning {
+            match read.ready()? {
+                Ok(graph) => {
+                    self.scanning = None;
+                    return self.follow_due(false, graph);
+                }
+                Err(_) => self.invalidate_routes(),
+            }
         }
+        if self.routes_due() {
+            self.scanning = Some(self.graph.scan(
+                self.store.clone(),
+                self.client.store(),
+                &self.lead,
+                Some(woken.clone()),
+            ));
+        }
+        None
+    }
+
+    fn follow_due(&mut self, now: bool, graph: Arc<routes::Graph>) -> Option<Following> {
+        let changed = !graph.same(&self.graph);
+        let revoked = changed && !graph.keeps(&self.graph);
+        self.graph = graph;
         self.followed_at = Some(Instant::now());
-        self.raised_since.clear();
-        let store = self.store.clone();
-        let followed = followed_leads(&self.lead, |bot| lookout::subs::read(&store, bot));
-        if !now && !self.refollow && followed == self.followed {
+        if self.down || !now && !self.refollow && !changed {
             return None;
         }
+        if revoked {
+            self.invalidate_routes();
+            self.followed_at = Some(Instant::now());
+        }
+        self.raised_since.clear();
+        self.refollow = false;
+        self.validating = true;
         Some(Following {
-            followed,
+            graph: self.graph.clone(),
+            epoch: self.epoch,
             now,
             lineage: self.lineage.clone(),
             was: self.raised.clone(),
             unheld: std::mem::take(&mut self.unheld),
         })
+    }
+
+    // Never keep routing through a graph whose subscribers may have
+    // changed. A read already out cannot put the old routes back.
+    fn invalidate_routes(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.scanning = None;
+        self.validating = false;
+        self.followed.clear();
+        for gone in self.raised.drain() {
+            self.needs.forget(&gone);
+            self.scanned.remove(&gone);
+        }
+        self.raised_since.clear();
+        self.refollow = true;
+        self.followed_at = None;
     }
 
     /// What a read of the followed leads found, kept: none when a listing
@@ -9585,11 +9668,18 @@ impl Fleet {
         let read = match read {
             Ok(read) => read,
             Err(asked) => {
-                self.unheld.extend(asked.unheld);
-                self.refollow = true;
+                if asked.epoch == self.epoch {
+                    self.unheld.extend(asked.unheld);
+                    self.invalidate_routes();
+                    self.followed_at = Some(Instant::now());
+                }
                 return Vec::new();
             }
         };
+        if read.epoch != self.epoch {
+            return Vec::new();
+        }
+        self.validating = false;
         // A turn that ended while away ends what its events left unsure:
         // its history, read next, says.
         for name in &read.sure {
@@ -9616,7 +9706,6 @@ impl Fleet {
         }
         self.raised = raised;
         self.followed = read.followed;
-        self.refollow = false;
         // A reconcile reads every call after; else the new ones' now, and
         // when that fails, next time.
         match read.held {
@@ -9685,7 +9774,7 @@ impl Fleet {
         if self.rescanning.is_some() {
             return;
         }
-        let following = self.follow_due(false);
+        let following = self.poll_routes(woken);
         let due: Vec<_> = (self.needs.due().into_iter())
             .map(|(bot, turn)| {
                 let stirred = self.needs.stirred(&bot);
@@ -9703,10 +9792,6 @@ impl Fleet {
         }
         let (client, woken) = (self.client.clone(), woken.clone());
         self.rescanning = Some(tokio::spawn(async move {
-            let followed = match following {
-                Some(asked) => Some(asked.read(&client).await),
-                None => None,
-            };
             let mut scanned = Vec::new();
             for (bot, turn, stirred) in due {
                 if let Some(seen) = needs::scan(&client, &bot).await {
@@ -9718,6 +9803,12 @@ impl Fleet {
                 Some((bot, head, stirred)) => {
                     (needs::scan(&client, &bot).await).map(|seen| (bot, head, seen, stirred))
                 }
+                None => None,
+            };
+            // Finish with the route check: a file may have changed
+            // while any of the history or roster reads were out.
+            let followed = match following {
+                Some(asked) => Some(asked.read(&client).await),
                 None => None,
             };
             woken.notify_one();
@@ -9736,6 +9827,9 @@ impl Fleet {
             self.unread.extend(raised);
         }
         for (bot, turn, seen, stirred) in read.scanned {
+            if !self.below(&bot) {
+                continue;
+            }
             // An event since changed its question: what was read is older
             // than what it said, and is read again.
             if self.needs.stirred(&bot) != stirred {
@@ -10143,6 +10237,9 @@ impl Fleet {
         let kind = event["event"].as_str().unwrap_or("");
         let bot = event["bot"].as_str()?;
         let data = &event["data"];
+        if matches!(kind, "closed" | "deleted" | "created" | "forked") && self.graph.contains(bot) {
+            self.invalidate_routes();
+        }
         if self.lineage.contains(bot) {
             self.taken(bot, kind, event);
             self.resolving.event(event, &self.lead);
@@ -10237,6 +10334,12 @@ impl Fleet {
                                 })
                             }) =>
                     {
+                        self.refollow = true;
+                        self.followed_at = None;
+                    }
+                    // Its maker may appear only in the pending snapshot.
+                    // If this event overtook its project page, list it again.
+                    Kin::None if self.validating && self.graph.may_cover(bot) => {
                         self.refollow = true;
                         self.followed_at = None;
                     }
@@ -10939,6 +11042,7 @@ impl App {
                     let Some(event) = event else {
                         if let Some(fleet) = &mut self.fleet {
                             fleet.down = true;
+                            fleet.invalidate_routes();
                         }
                         self.retry.get_or_insert_with(Instant::now);
                         continue;
@@ -12502,6 +12606,7 @@ impl App {
     /// behind, or it stopped. Sonny connects again; a reply cut off
     /// mid-stream is drawn whole from the bot's items once back.
     fn dropped(&mut self) {
+        self.clear_routes();
         // Words whose message came are past the replay's start: written
         // now, or lost. Words still streaming come again with their message.
         if let Some(live) = self.live.take()
@@ -14880,7 +14985,7 @@ impl App {
             .is_none_or(|(at, _)| at.elapsed() >= FOLLOWED_EVERY)
         {
             let store = self.store();
-            let followed = followed_leads(&self.bot, |bot| lookout::subs::read(&store, bot));
+            let followed = palette_leads(&self.bot, |bot| lookout::subs::read(&store, bot));
             let palette = colors::palette(&followed, &self.pinned);
             self.palette = Some((Instant::now(), palette));
         }
@@ -17641,12 +17746,14 @@ impl App {
                 self.related(data)
             }
             "deleted" => {
+                self.clear_routes();
                 self.notice = Some(format!("{} was deleted", self.bot));
                 self.running = None;
             }
             // Done: by itself, its lead or the person. A task at rest
             // closes its window, as its lead's close does.
             "closed" => {
+                self.clear_routes();
                 self.own_closed = true;
                 if self.running.is_none() {
                     self.done_resting(true);
@@ -18447,7 +18554,7 @@ impl App {
                 || w.audit.as_ref().is_some_and(audit::View::due)
                 || w.background
                     .as_ref()
-                    .is_some_and(background::View::commands_due)
+                    .is_some_and(|view| view.commands_due() || view.removal_ready())
         })
     }
 
@@ -20100,6 +20207,27 @@ impl App {
                             }
                             background::Key::Open(url) => self.follow(&url),
                             background::Key::Stop { bot, handle } => self.stop_process(bot, handle),
+                            background::Key::Remove {
+                                bot,
+                                name,
+                                selected,
+                            } => {
+                                let (client, store, woken) = (
+                                    self.client.clone(),
+                                    self.options.store.clone(),
+                                    self.woken.clone(),
+                                );
+                                let said = view.removing();
+                                tokio::spawn(async move {
+                                    let result = selected.confirm(&client, store, bot).await;
+                                    let words = match result {
+                                        Ok(()) => format!("removed {name}"),
+                                        Err(error) => format!("could not remove {name}: {error}"),
+                                    };
+                                    let _ = said.send(words);
+                                    woken.notify_one();
+                                });
+                            }
                         }
                         // A page opened or left is scrolled to anew.
                         if let Some(watch) = &mut self.watch
@@ -24961,37 +25089,113 @@ impl App {
         }
     }
 
-    /// The leads this window's agent follows, read again at most every
-    /// [`FOLLOWED_EVERY`]: the fleet's, where it reads them; else from the
-    /// files beside the store, nothing asked of the daemon.
+    /// Only a change to the candidate edges or an identity event needs
+    /// another batched validation. No old routes while an answer is out.
     fn read_follows(&mut self) {
-        let followed = match &self.fleet {
-            Some(fleet) if fleet.followed == self.follows.leads => return,
-            Some(fleet) => fleet.followed.clone(),
-            None if self.other_projects.is_none() => return,
-            None if (self.follows.at).is_some_and(|at| at.elapsed() < FOLLOWED_EVERY) => return,
-            None => {
-                self.follows.at = Some(Instant::now());
-                let store = self.store();
-                let dir = lookout::subs::dir(&store);
-                let stamp = |bot: &str| -> Stamp {
-                    let file = std::fs::metadata(dir.join(format!("{bot}.json"))).ok()?;
-                    Some((file.modified().ok(), file.len()))
-                };
-                // No file changed since they were read: nothing to read.
-                let read = &self.follows.read;
-                if !read.is_empty() && read.iter().all(|(bot, was)| stamp(bot) == *was) {
+        if let Some(fleet) = &self.fleet {
+            if fleet.followed != self.follows.leads {
+                self.install_routes(fleet.followed.clone());
+            }
+            return;
+        }
+        let Some((hub, _)) = &self.other_projects else {
+            self.clear_routes();
+            return;
+        };
+        let (epoch, changed) = {
+            let shared = hub.waiting.borrow();
+            (
+                shared.leads.epoch,
+                shared
+                    .leads
+                    .affects(self.follows.epoch, &self.follows.graph),
+            )
+        };
+        if hub.ended() || epoch == 0 || self.down.is_some() {
+            self.clear_routes();
+            return;
+        }
+        if changed {
+            self.clear_routes();
+        }
+        self.follows.epoch = epoch;
+        if let Some(read) = &mut self.follows.checking {
+            match read.try_recv() {
+                Ok(Some(leads)) => self.install_routes(leads),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => return,
+                _ => {
+                    self.follows.graph = Arc::default();
+                    self.install_routes(Vec::new());
+                }
+            }
+            self.follows.checking = None;
+            return;
+        }
+        if let Some(scan) = &mut self.follows.scanning {
+            let Some(scanned) = scan.ready() else {
+                return;
+            };
+            let graph = match scanned {
+                Ok(graph) => graph,
+                Err(_) => {
+                    self.clear_routes();
                     return;
                 }
-                let read = std::cell::RefCell::new(Vec::new());
-                let followed = followed_leads(&self.bot, |bot| {
-                    read.borrow_mut().push((bot.to_owned(), stamp(bot)));
-                    lookout::subs::read(&store, bot)
-                });
-                self.follows.read = read.into_inner();
-                followed
+            };
+            self.follows.scanning = None;
+            let prior = std::mem::replace(&mut self.follows.graph, graph.clone());
+            if graph.same(&prior) {
+                return;
             }
-        };
+            if !graph.keeps(&prior) {
+                self.install_routes(Vec::new());
+            }
+            if graph.empty() {
+                return;
+            }
+            let (client, woken) = (self.client.clone(), self.woken.clone());
+            let (mut send, recv) = tokio::sync::oneshot::channel();
+            self.follows.checking = Some(recv);
+            tokio::spawn(async move {
+                let found = tokio::select! {
+                    () = send.closed() => return,
+                    found = async {
+                        let leads = graph.resolve(&client).await?;
+                        graph.current().await.then_some(leads)
+                    } => found,
+                };
+                let _ = send.send(found);
+                woken.notify_one();
+            });
+            return;
+        }
+        if self
+            .follows
+            .at
+            .is_none_or(|at| at.elapsed() >= FOLLOWED_EVERY)
+        {
+            self.follows.at = Some(Instant::now());
+            self.follows.scanning = Some(self.follows.graph.scan(
+                self.options.store.clone(),
+                self.client.store(),
+                &self.bot,
+                Some(self.woken.clone()),
+            ));
+        }
+    }
+
+    fn clear_routes(&mut self) {
+        self.install_routes(Vec::new());
+        self.follows.epoch = 0;
+        self.follows.at = None;
+        self.follows.scanning = None;
+        self.follows.checking = None;
+        if !self.follows.graph.empty() {
+            self.follows.graph = Arc::default();
+        }
+    }
+
+    fn install_routes(&mut self, followed: Vec<String>) {
         if followed != self.follows.leads {
             self.follows.leads = followed;
             self.follows.changes += 1;
@@ -44809,11 +45013,84 @@ mod tests {
             "pay.lead.cards" => vec![sub(&["shop.lead", "web.*"])],
             _ => Vec::new(),
         };
+        let dir = crate::testing::follow_dir();
+        let store = dir.join("store");
+        for bot in ["home.lead", "shop.lead", "pay.lead.cards"] {
+            for edge in read(bot) {
+                lookout::subs::ensure(&store, bot, edge).unwrap();
+            }
+        }
+        let graph = |root| routes::Graph::read(&store, None, root).verified(&[]);
+        assert_eq!(graph("home.lead"), ["pay.lead.cards", "shop.lead"]);
+        assert!(graph("calc.lead").is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_graph_with_unchanged_files_is_not_reused_across_store_replacement() {
+        use lookout::subs;
+        let dir = crate::testing::follow_dir();
+        let store = dir.join("store");
+        let mut sub = subs::Sub::commons("work", Some(7));
+        sub.outlives_close = false;
+        sub.agents = vec!["shop.lead".into()];
+        let fence = subs::loss::Fence::listed(Some("first"), &json!({"bot_id":7})).unwrap();
+        subs::ensure_at(&store, "home.lead", sub, Some(&fence)).unwrap();
+        let first = Arc::new(routes::Graph::read(&store, Some("first"), "home.lead"));
+        assert!(!first.empty());
+        let other = first
+            .scan(store.clone(), Some("other"), "home.lead", None)
+            .finish()
+            .await
+            .unwrap();
+        assert!(other.empty());
+        let back = other
+            .scan(store, Some("first"), "home.lead", None)
+            .finish()
+            .await
+            .unwrap();
+        assert!(back.same(&first));
+        let store = dir.join("store");
+        subs::ensure(&store, "home.lead", subs::Sub::commons("ci", Some(7))).unwrap();
+        assert!(back.current().await);
+        subs::remove(&store, "home.lead", "commons.work").unwrap();
+        assert!(!back.current().await);
+    }
+
+    #[test]
+    fn a_transitive_route_needs_the_current_identity_and_close_of_each_follower() {
+        use routes::Graph;
+        let dir = crate::testing::follow_dir();
+        let store = dir.join("store");
+        let file = |agent: &str, id: i64, target: &str| {
+            let mut sub = lookout::subs::Sub::commons("work", Some(id));
+            sub.outlives_close = false;
+            sub.agents = vec![target.into()];
+            lookout::subs::ensure(&store, agent, sub).unwrap();
+        };
+        file("home.lead", 7, "shop.lead");
+        file("shop.lead", 9, "pay.lead");
+        let graph = Graph::read(&store, Some("first"), "home.lead");
+        let row = |name: &str, id, last| standing::Agent {
+            name: name.into(),
+            bot_id: Some(id),
+            last_close_cursor: last,
+            ..Default::default()
+        };
+        let home = row("home.lead", 7, None);
+        let shop = row("shop.lead", 9, None);
+        let via = |rows: &[standing::Agent]| graph.verified(rows);
         assert_eq!(
-            followed_leads("home.lead", read),
-            ["pay.lead.cards", "shop.lead"]
+            via(&[home.clone(), shop.clone()]),
+            ["pay.lead", "shop.lead"]
         );
-        assert!(followed_leads("calc.lead", read).is_empty());
+        assert_eq!(via(std::slice::from_ref(&home)), ["shop.lead"]);
+        assert_eq!(
+            via(&[home.clone(), row("shop.lead", 9, Some(83))]),
+            ["shop.lead"]
+        );
+        assert_eq!(via(&[home, row("shop.lead", 10, None)]), ["shop.lead"]);
+        assert!(via(&[row("home.lead", 7, Some(91)), shop]).is_empty());
+        assert!(via(&[]).is_empty());
     }
 
     /// A followed lead's bots are the lead and its lineage: never a
@@ -44856,7 +45133,7 @@ mod tests {
     /// followed first lead's project; idle ones are read afresh.
     #[tokio::test]
     async fn a_followed_leads_bots_are_listed_and_a_loose_one_joins_them() {
-        let dir = std::env::temp_dir().join(format!("followed-{}", std::process::id()));
+        let dir = crate::testing::follow_dir();
         let store = dir.join("store");
         let mut sub = lookout::subs::Sub::lead("home.lead", "home");
         sub.tasks_of = vec!["shop.lead".into()];
@@ -44906,7 +45183,9 @@ mod tests {
         assert!(!fleet.closed.contains("shop.lead"));
         // A read that lands after the events since it was asked for keeps
         // what they changed: a task made and one deleted meanwhile.
-        let asked = fleet.follow_due(true).expect("asked now");
+        let asked = fleet
+            .follow_due(true, fleet.graph.clone())
+            .expect("asked now");
         let read = asked.read(&fleet.client).await;
         fleet.event(&json!({"event": "created", "bot": "shop.new",
             "data": {"created_by": "shop.lead"}}));
@@ -44914,7 +45193,12 @@ mod tests {
         fleet.followed_read(read);
         assert!(fleet.raised.contains("shop.new"));
         assert!(!fleet.raised.contains("shop.fix"));
-        let _ = std::fs::remove_dir_all(dir);
+        let asked = fleet.follow_due(true, fleet.graph.clone()).unwrap();
+        let read = asked.read(&fleet.client).await;
+        fleet.event(&json!({"event":"closed","bot":"home.lead","cursor":90,
+            "data":{"bot_id":7,"closed_ms":400}}));
+        assert!(fleet.followed_read(read).is_empty());
+        assert!(fleet.raised.is_empty());
     }
 
     /// A followed lead's bots that a reconnect could not list are listed on
@@ -45888,13 +46172,29 @@ mod tests {
         assert!(app.elsewhere_waiting().agents.is_empty());
     }
 
+    async fn routes_read(app: &mut App) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while app.follows.scanning.is_some() || app.follows.checking.is_some() {
+                tokio::task::yield_now().await;
+                app.pin_task_asks();
+            }
+        })
+        .await
+        .unwrap();
+    }
+
     #[tokio::test]
     async fn every_question_below_pins_from_the_store_with_nothing_tracked() {
-        let store = std::env::temp_dir()
-            .join(format!("sonny-hoist-below-{}", std::process::id()))
-            .join("store.sqlite");
-        std::fs::create_dir_all(store.parent().unwrap()).unwrap();
-        let (client, _events) = daemon_with_events(json!({}), |_| json!({})).await;
+        let store = crate::testing::follow_dir().join("store.sqlite");
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let listed = calls.clone();
+        let (client, _events) = daemon_with_events(json!({}), move |asked| {
+            if asked["op"] == "bots" {
+                listed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            json!({"bots":[{"name":"calc.lead","bot_id":7}]})
+        })
+        .await;
         let mut app = app(client);
         app.options.store = store.clone();
         app.bot = "calc.lead".into();
@@ -45908,6 +46208,7 @@ mod tests {
         };
         let chain = |bots: &[&str]| bots.iter().map(|bot| (*bot).to_owned()).collect::<Vec<_>>();
         tell.send_modify(|shared| {
+            shared.leads.epoch = 1;
             shared.above = [
                 (
                     "calc.changelog".to_owned(),
@@ -45923,6 +46224,7 @@ mod tests {
             .into();
         });
         app.pin_task_asks();
+        routes_read(&mut app).await;
         let pinned = |app: &App| -> Vec<(String, String)> {
             (app.asks.iter())
                 .map(|ask| {
@@ -45935,6 +46237,7 @@ mod tests {
             pinned(&app),
             [("calc.changelog".to_owned(), "changelog".to_owned())]
         );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 0);
         // The lead follows shop's: its task's question pins here too, by
         // its whole name.
         let subs = crate::lookout::subs::dir(&store);
@@ -45946,6 +46249,8 @@ mod tests {
         .unwrap();
         app.follows.at = None;
         app.pin_task_asks();
+        assert_eq!(pinned(&app).len(), 1);
+        routes_read(&mut app).await;
         assert_eq!(
             pinned(&app),
             [
@@ -45967,7 +46272,37 @@ mod tests {
         // its question goes from here.
         app.follows.at = None;
         app.read_follows();
+        routes_read(&mut app).await;
         assert_eq!(app.follows.leads, ["shop.lead"]);
+        assert!(app.follows.checking.is_none());
+        // Editing another follow in that file does not lose a card
+        // or launch another validation.
+        let cards = app.card_count;
+        std::fs::write(
+            subs.join("calc.lead.json"),
+            json!({"subscriptions": [
+                {"name":"shop", "agents":["shop.lead"]},
+                {"name":"ci", "sources":["builds"]}
+            ]})
+            .to_string(),
+        )
+        .unwrap();
+        app.follows.at = None;
+        app.pin_task_asks();
+        routes_read(&mut app).await;
+        assert_eq!(app.card_count, cards);
+        // A close and a second one before validation finishes both
+        // invalidate the old routes without another file write.
+        tell.send_modify(|shared| shared.leads.note("other.lead"));
+        app.pin_task_asks();
+        assert_eq!(app.follows.leads, ["shop.lead"]);
+        assert!(app.follows.scanning.is_none() && app.follows.checking.is_none());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+        tell.send_modify(|shared| shared.leads.note("calc.lead"));
+        app.pin_task_asks();
+        assert!(pinned(&app).is_empty());
+        assert!(app.follows.scanning.is_some());
+        tell.send_modify(|shared| shared.leads.note("calc.lead"));
         std::fs::write(
             subs.join("calc.lead.json"),
             json!({"subscriptions": []}).to_string(),
@@ -45975,8 +46310,8 @@ mod tests {
         .unwrap();
         app.follows.at = None;
         app.pin_task_asks();
+        routes_read(&mut app).await;
         assert_eq!(pinned(&app), []);
-        let _ = std::fs::remove_dir_all(store.parent().unwrap());
     }
 
     /// A row of `/status`: `bot`, titled `title`, in `group`, saying
@@ -46017,9 +46352,11 @@ mod tests {
         app.project = Some(project.into());
         app.follows.leads = leads.iter().map(|lead| (*lead).to_owned()).collect();
         app.follows.at = Some(Instant::now());
+        app.follows.epoch = 1;
         let (open, tell) = elsewhere::Elsewhere::told(project);
         app.other_projects = Some((open, Instant::now()));
         tell.send_modify(|shared| {
+            shared.leads.epoch = 1;
             shared.order.insert(project.to_owned(), 0);
             for (asker, above, open) in asks {
                 let of = asker
@@ -46985,9 +47322,7 @@ mod tests {
     /// elsewhere goes alone. The footer counts them as this window's.
     #[tokio::test]
     async fn every_open_question_of_a_followed_lead_pins_each_drawn_once() {
-        let store = std::env::temp_dir()
-            .join(format!("sonny-hoist-every-{}", std::process::id()))
-            .join("store.sqlite");
+        let store = crate::testing::follow_dir().join("store.sqlite");
         let subs = crate::lookout::subs::dir(&store);
         std::fs::create_dir_all(&subs).unwrap();
         std::fs::write(
@@ -46995,7 +47330,11 @@ mod tests {
             json!({"subscriptions": [{"name": "shop", "agents": ["shop.lead"]}]}).to_string(),
         )
         .unwrap();
-        let (client, _events) = daemon_with_events(json!({}), |_| json!({})).await;
+        let (client, _events) = daemon_with_events(
+            json!({}),
+            |_| json!({"bots":[{"name":"top.lead","bot_id":7}]}),
+        )
+        .await;
         let mut app = app(client);
         app.options.store = store.clone();
         app.bot = "top.lead".into();
@@ -47007,6 +47346,7 @@ mod tests {
         };
         let tell_asks = |asks: Vec<asks::Ask>| {
             tell.send_modify(|shared| {
+                shared.leads.epoch = 1;
                 shared.order = [("top".to_owned(), 0), ("shop".to_owned(), 1)].into();
                 shared.agents = vec![(1, "shop".into(), "shop.lead".into())];
                 shared.asks = [("shop.lead".to_owned(), asks)].into();
@@ -47017,6 +47357,32 @@ mod tests {
         };
         tell_asks(vec![ask(2, "Ship it?"), ask(3, "Tag it?")]);
         app.pin_task_asks();
+        routes_read(&mut app).await;
+        assert_eq!(pinned(&app), ["Ship it?", "Tag it?"]);
+        assert_eq!(app.card_count, 2);
+        // Adding pay can't revoke either already visible shop question,
+        // not even while the daemon answers. Neither gets a new number.
+        std::fs::write(
+            subs.join("top.lead.json"),
+            json!({"subscriptions":[
+                {"name":"shop","agents":["shop.lead"]},
+                {"name":"pay","agents":["pay.lead"]}
+            ]})
+            .to_string(),
+        )
+        .unwrap();
+        app.follows.at = None;
+        app.pin_task_asks();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while app.follows.scanning.is_some() || app.follows.checking.is_some() {
+                assert_eq!(pinned(&app), ["Ship it?", "Tag it?"]);
+                tokio::task::yield_now().await;
+                app.pin_task_asks();
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(app.follows.leads, ["pay.lead", "shop.lead"]);
         assert_eq!(pinned(&app), ["Ship it?", "Tag it?"]);
         assert_eq!(app.card_count, 2);
         // No count until the window's own lands, then every question.
@@ -47036,7 +47402,6 @@ mod tests {
         app.pin_task_asks();
         assert_eq!(pinned(&app), ["Tag it?", "Pin it?"]);
         assert_eq!(app.card_count, 3);
-        let _ = std::fs::remove_dir_all(store.parent().unwrap());
     }
 
     /// With no multiplexer and nothing tracked, a call a task's helper

@@ -405,7 +405,8 @@ fn follows() -> Value {
             linked machine coming or going. Add steer for what you own; quiet for what should not go silent, \
             as work you hold or a build you wait on; a filter or a digest only when the person asks: what a filter leaves out you never hear, a digest makes you late. Add or remove one by \
             name, as {{\"name\": \"leads\", \"agents\": [\"web.lead\"], \"sources\": [\"mail\"]}}. \
-            {LISTS} It names the sources too; source NAME or NAME:TOPIC shows one."),
+            {LISTS} It names the sources too; source NAME or NAME:TOPIC shows one. \
+            After reopening, lost:true shows what the last close ended. Choose what still matters."),
         "parameters": {
             "type": "object",
             "properties": {
@@ -452,6 +453,7 @@ fn follows() -> Value {
                 "test": {"type": "boolean", "description": "What add would have heard of its sources' last day; adds nothing."},
                 "read": {"type": "string"},
                 "source": {"type": "string"},
+                "lost": {"type":"boolean","description":"Previous definitions, not events. Never reset an unknown runs budget."},
                 "from": from_arg()
             },
             "additionalProperties": false
@@ -754,6 +756,8 @@ pub struct Invocation {
     /// finds.
     pub store: Option<PathBuf>,
     pub socket: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub follows: Option<crate::lookout::subs::loss::Fence>,
 }
 
 impl Invocation {
@@ -865,6 +869,17 @@ async fn called(invocation: &Invocation, name: &str, arguments: &Value) -> Answe
         return Err(("no_caller", "the call names no agent".into()));
     }
     let caller = invocation.bot.clone();
+    if let Some(fence) = &invocation.follows
+        && (name == FOLLOWS
+            || (name == COMMONS
+                && (arguments["post"].is_object() || arguments["reply"].is_object())))
+    {
+        let (store, socket) = invocation.daemon().map_err(|e| ("no_store", e))?;
+        fence
+            .prepare(&store, &socket, &caller)
+            .await
+            .map_err(|e| ("follow_refused", e))?;
+    }
     match name {
         START => {
             let line = Line::of(&caller, &here);
@@ -921,7 +936,12 @@ async fn called(invocation: &Invocation, name: &str, arguments: &Value) -> Answe
             // one follows none.
             let member = (joined.iter().rev()).find_map(|(_, bot)| {
                 let name = bot["name"].as_str()?;
-                let board = crate::board::followed(store.as_deref()?, name)?;
+                let fence = invocation.follows.as_ref()?.for_bot(bot)?;
+                let board = crate::board::followed_by(crate::lookout::subs::current(
+                    store.as_deref()?,
+                    name,
+                    &fence,
+                ))?;
                 Some((bot, board))
             });
             let (title, board) = match joined.last() {
@@ -955,6 +975,17 @@ async fn called(invocation: &Invocation, name: &str, arguments: &Value) -> Answe
                 }
                 None => (text("title").unwrap_or_default(), text("board")),
             };
+            // Joining an existing group can supply the board even though
+            // the caller omitted it. No other start touches a follow.
+            if board.is_some()
+                && let Some(fence) = &invocation.follows
+            {
+                let (store, socket) = invocation.daemon().map_err(|e| ("no_store", e))?;
+                fence
+                    .prepare(&store, &socket, &caller)
+                    .await
+                    .map_err(|e| ("follow_refused", e))?;
+            }
             let title = crate::title::checked(&title).map_err(|e| ("invalid_arguments", e))?;
             // Work that one of the starter's tasks may hold already goes to
             // it, unless the starter says why it is separate. Joining one
@@ -1105,7 +1136,13 @@ async fn called(invocation: &Invocation, name: &str, arguments: &Value) -> Answe
                 && let Ok((store, _)) = invocation.daemon()
             {
                 let caller_id = invocation.bot_id;
-                crate::board::follow_kept(&store, &caller, board, caller_id);
+                crate::board::follow_kept(
+                    &store,
+                    &caller,
+                    board,
+                    caller_id,
+                    invocation.follows.as_ref(),
+                );
             }
             // What the lead's gone tasks left, which only it can clear.
             let left = match line.lead {
@@ -1169,7 +1206,7 @@ async fn called(invocation: &Invocation, name: &str, arguments: &Value) -> Answe
             let caller_id = invocation.bot_id;
             let sources = crate::lookout::sources::names();
             let alone = |key: &str| {
-                let others = ["add", "remove", "test", "read", "source"]
+                let others = ["add", "remove", "test", "read", "source", "lost"]
                     .iter()
                     .any(|other| {
                         *other != key && arguments.get(*other).is_some_and(|v| !v.is_null())
@@ -1179,25 +1216,56 @@ async fn called(invocation: &Invocation, name: &str, arguments: &Value) -> Answe
                     false => Ok(()),
                 }
             };
+            if arguments["lost"] == true {
+                alone("lost")?;
+                let fence = invocation.follows.as_ref().ok_or((
+                    "follow_refused",
+                    "the caller's identity is unknown".to_string(),
+                ))?;
+                let from = arguments["from"].as_u64().unwrap_or(0) as usize;
+                return crate::lookout::subs::loss::lost(
+                    &store,
+                    &caller,
+                    &fence.owner,
+                    fence.cursor,
+                    from,
+                )
+                .map(|read| read.to_string())
+                .map_err(|e| ("follow_refused", e));
+            }
             if let Some(name) = arguments.get("read").filter(|read| !read.is_null()) {
                 alone("read")?;
                 let name = (name.as_str())
                     .ok_or(("follow_refused", "read takes a follow's name".to_owned()))?;
-                return crate::lookout::subs::read_one(&store, &caller, caller_id, name, &sources)
-                    .map(|read| read.to_string())
-                    .map_err(|e| ("follow_refused", e));
+                return crate::lookout::subs::read_one(
+                    &store,
+                    &caller,
+                    caller_id,
+                    name,
+                    &sources,
+                    invocation.follows.as_ref(),
+                )
+                .map(|read| read.to_string())
+                .map_err(|e| ("follow_refused", e));
             }
             if let Some(name) = arguments.get("source").filter(|source| !source.is_null()) {
                 alone("source")?;
                 let name = (name.as_str())
                     .ok_or(("follow_refused", "source takes a source's name".to_owned()))?;
-                return crate::lookout::subs::source(&store, &caller, caller_id, name, &sources)
-                    .map(|mut read| {
-                        crate::lookout::sources::say_wants(&mut read);
-                        crate::mcp_events::say_events(&mut read);
-                        read.to_string()
-                    })
-                    .map_err(|e| ("follow_refused", e));
+                return crate::lookout::subs::source(
+                    &store,
+                    &caller,
+                    caller_id,
+                    name,
+                    &sources,
+                    invocation.follows.as_ref(),
+                )
+                .map(|mut read| {
+                    crate::lookout::sources::say_wants(&mut read);
+                    crate::mcp_events::say_events(&mut read);
+                    read.to_string()
+                })
+                .map_err(|e| ("follow_refused", e));
             }
             // What an MCP server's events cannot be followed by, said now.
             if let Some(add) = arguments.get("add") {
@@ -1213,12 +1281,25 @@ async fn called(invocation: &Invocation, name: &str, arguments: &Value) -> Answe
             }
             let (add, remove) = (arguments.get("add"), arguments["remove"].as_str());
             let said = match add.is_some() || remove.is_some() {
-                true => {
-                    crate::lookout::subs::change(&store, &caller, caller_id, add, remove, &sources)
-                }
+                true => crate::lookout::subs::change_at(
+                    &store,
+                    &caller,
+                    caller_id,
+                    add,
+                    remove,
+                    &sources,
+                    invocation.follows.as_ref(),
+                ),
                 false => {
                     let from = arguments["from"].as_u64().unwrap_or(0) as usize;
-                    crate::lookout::subs::listing(&store, &caller, caller_id, &sources, from)
+                    crate::lookout::subs::listing(
+                        &store,
+                        &caller,
+                        caller_id,
+                        &sources,
+                        from,
+                        invocation.follows.as_ref(),
+                    )
                 }
             };
             said.map(|said| said.to_string())
@@ -1320,16 +1401,39 @@ async fn called(invocation: &Invocation, name: &str, arguments: &Value) -> Answe
             // follow is how they do, the invite only how it came.
             if (arguments["post"].is_object() || arguments["reply"].is_object())
                 && let Some(thread) = said["thread"].as_str().map(str::to_owned)
-                && let Ok((store, _)) = invocation.daemon()
+                && let Ok((store, socket)) = invocation.daemon()
             {
+                let mut holder = None;
+                if arguments["reply"]["do"] == "drop" && said["dropped_from"].is_object() {
+                    if let Some(fence) = invocation.follows.as_ref() {
+                        holder = fence.holder(&socket, &said["dropped_from"]).await;
+                    }
+                    if holder.is_none() {
+                        said.as_object_mut().map(|s| s.remove("dropped_from"));
+                    }
+                }
                 // Work's thread is followed for why the agent is there,
                 // and work opened or taken follows its board.
                 let on_board = (crate::board::on())
-                    .then(|| crate::board::follows(&store, &caller, caller_id, arguments, &said))
+                    .then(|| {
+                        crate::board::follows(
+                            &store,
+                            &caller,
+                            caller_id,
+                            arguments,
+                            &said,
+                            holder.as_ref().or(invocation.follows.as_ref()),
+                        )
+                    })
                     .flatten();
-                if let Some(subscribed) =
-                    crate::commons::subscribed(&store, &caller, caller_id, &thread, on_board)
-                {
+                if let Some(subscribed) = crate::commons::subscribed(
+                    &store,
+                    &caller,
+                    caller_id,
+                    &thread,
+                    on_board,
+                    invocation.follows.as_ref(),
+                ) {
                     said["follow"] = subscribed;
                 }
                 said.as_object_mut().map(|said| said.remove("dropped_from"));
@@ -3481,6 +3585,12 @@ async fn answer(
         pointer,
         store: Some(store.to_owned()),
         socket: Some(socket.to_owned()),
+        follows: match name {
+            FOLLOWS | START | COMMONS => {
+                crate::lookout::subs::loss::Fence::listed(client.store(), &caller)
+            }
+            _ => None,
+        },
     };
     let mut command = tokio::process::Command::new(me);
     command
@@ -4780,6 +4890,7 @@ mod tests {
         let cases = [
             (json!({}), "read"),
             (json!({"read": "prs"}), "read"),
+            (json!({"lost":true}), "read"),
             (json!({"source": "github"}), "read"),
             (json!({"add": {"name": "prs"}, "test": true}), "read"),
             (json!({"add": {"name": "prs", "agents": ["a"]}}), "write"),

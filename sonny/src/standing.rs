@@ -58,6 +58,8 @@ pub const KINDS: [&str; 18] = [
 pub struct Agent {
     pub name: String,
     pub bot_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_close_cursor: Option<i64>,
     pub head: Option<i64>,
     pub running_turn: Option<i64>,
     pub status: Option<String>,
