@@ -665,15 +665,16 @@ impl Client {
         let budget = Arc::new(Semaphore::new(QUEUE_BYTES));
         let routed = pending.clone();
         let gone = closed.clone();
+        // However the reader ends, stopped too, even before it first ran:
+        // every request still waiting fails with `daemon_disconnected`
+        // now, and every later one fails as it is made. The flag is set
+        // under the lock a request registers under, so none slips between.
+        let gone = Gone {
+            pending: routed.clone(),
+            closed: gone,
+        };
         let reader = tokio::spawn(async move {
-            // However the reader ends, stopped too: every request still
-            // waiting fails with `daemon_disconnected` now, and every
-            // later one fails as it is made. The flag is set under the
-            // lock a request registers under, so none slips between.
-            let _gone = Gone {
-                pending: routed.clone(),
-                closed: gone,
-            };
+            let _gone = gone;
             let mut lagged = false;
             while let Ok(Some(line)) = lines.next_line().await {
                 let Ok(Envelope(id)) = serde_json::from_str::<Envelope>(&line) else {
@@ -1102,6 +1103,24 @@ mod tests {
             }
         }
         assert!(taken <= QUEUE + 1, "{taken}");
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn a_hang_up_before_the_reader_first_ran_fails_what_was_asked() {
+        let path = flooding(1).await;
+        let (client, _events) = Client::connect(&path).await.unwrap();
+        // Asked without yielding: the reader has not run yet.
+        let mut asked = std::pin::pin!(client.request("stats", json!({})));
+        std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(asked.as_mut(), cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        client.hang_up();
+        let failed = tokio::time::timeout(Duration::from_secs(1), asked).await;
+        let failed = failed.expect("a hang-up must fail what was asked");
+        assert_eq!(failed.unwrap_err().code, "daemon_disconnected");
         let _ = std::fs::remove_file(path);
     }
 

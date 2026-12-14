@@ -8438,6 +8438,12 @@ struct App {
     /// When the conversation is read and drawn again, as [`App::repaint`]
     /// does: a page it drew was cut short ([`READ_AGAIN`]).
     repaint_at: Option<Instant>,
+    /// What a repaint due at [`App::repaint_at`] reads, read before the
+    /// window is cleared for it: one that fails leaves the rows as they
+    /// are, to be tried again after a pause.
+    repaint_ahead: Option<tokio::sync::oneshot::Receiver<Option<History>>>,
+    /// That read, come: what the repaint draws.
+    repaint_ready: Option<History>,
     /// The conversation read again for [`App::repaint`], beside the loop,
     /// and what to do with it once it comes.
     repaint_read: Option<(tokio::sync::oneshot::Receiver<Option<History>>, Repainted)>,
@@ -10651,6 +10657,8 @@ impl App {
             older_since: Instant::now(),
             reads_wait: None,
             repaint_at: None,
+            repaint_ahead: None,
+            repaint_ready: None,
             repaint_read: None,
             again: None,
             verbose: false,
@@ -11465,8 +11473,9 @@ impl App {
             self.repaint |= term::switched();
             if self.repaint_at.is_some_and(|at| at <= Instant::now()) {
                 self.repaint_at = None;
-                self.repaint = true;
+                self.read_ahead_of_repaint();
             }
+            self.repaint |= self.read_ahead_came();
             if self.repaint && self.running.is_none() {
                 self.repaint = false;
                 self.repaint(terminal)?;
@@ -12460,6 +12469,7 @@ impl App {
         if self.repaint_read.is_some() {
             return Ok(());
         }
+        let (after, every) = self.repaint_from();
         // The pages of older items above stay, as blank rows drawn again
         // as the view nears them: only the newest rows are drawn now.
         let pages = self.screen.pages();
@@ -12495,32 +12505,91 @@ impl App {
         // What was cut short is drawn again whole.
         self.short_read.set(false);
         self.repaint_at = None;
+        self.repaint_ahead = None;
         self.bar = None;
         self.barred = false;
-        let (after, every, then) = match (newest, self.first_node) {
+        let then = match (newest, self.first_node) {
             // What calls older than the oldest page returned stays its own.
-            (Some(newest), _) => (
-                newest,
-                true,
-                Repainted::Pages(pages, std::mem::take(&mut self.unpaired)),
-            ),
+            (Some(_), _) => Repainted::Pages(pages, std::mem::take(&mut self.unpaired)),
             // Back to the first node this window drew, not only the newest page.
-            (None, Some(first)) => (first - 1, true, Repainted::First),
-            (None, None) => {
-                let after = self.options.side.unwrap_or(0);
-                (after, after > 0, Repainted::Attach)
-            }
+            (None, Some(_)) => Repainted::First,
+            (None, None) => Repainted::Attach,
         };
-        let (client, bot, woken) = (self.client.clone(), self.bot.clone(), self.woken.clone());
         let (send, receive) = tokio::sync::oneshot::channel();
-        tokio::spawn(async move {
-            let history = read_conversation(&client, &bot, after, every).await;
-            let _ = send.send(history);
-            woken.notify_one();
-        });
+        let ready =
+            (self.repaint_ready.take()).filter(|read| (read.after, read.every) == (after, every));
+        match ready {
+            Some(read) => {
+                let _ = send.send(Some(read));
+            }
+            None => {
+                let (client, bot, woken) =
+                    (self.client.clone(), self.bot.clone(), self.woken.clone());
+                tokio::spawn(async move {
+                    let history = read_conversation(&client, &bot, after, every).await;
+                    let _ = send.send(history);
+                    woken.notify_one();
+                });
+            }
+        }
         self.repaint_read = Some((receive, then));
         self.repainting = Some(Instant::now());
         Ok(())
+    }
+
+    /// Where [`App::repaint`] reads from, as it would now: after the newest
+    /// page kept, else the first node drawn, else as on attach.
+    fn repaint_from(&mut self) -> (i64, bool) {
+        let newest = (self.screen.pages().last())
+            .and_then(|(id, _)| self.pages.get(id))
+            .and_then(|paged| paged.nodes.last().copied());
+        match (newest, self.first_node) {
+            (Some(newest), _) => (newest, true),
+            (None, Some(first)) => (first - 1, true),
+            (None, None) => {
+                let after = self.options.side.unwrap_or(0);
+                (after, after > 0)
+            }
+        }
+    }
+
+    /// The repaint a page cut short asked for, read first, so the rows
+    /// drawn stay until it can be drawn.
+    fn read_ahead_of_repaint(&mut self) {
+        let (after, every) = self.repaint_from();
+        let (client, bot, woken) = (self.client.clone(), self.bot.clone(), self.woken.clone());
+        let (send, receive) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let _ = send.send(read_conversation(&client, &bot, after, every).await);
+            woken.notify_one();
+        });
+        self.repaint_ahead = Some(receive);
+    }
+
+    /// Whether the read ahead of a repaint came: the repaint is due. One
+    /// that failed is tried again after a pause, the rows kept.
+    fn read_ahead_came(&mut self) -> bool {
+        let Some(reading) = &mut self.repaint_ahead else {
+            return false;
+        };
+        let read = match reading.try_recv() {
+            Ok(read) => read,
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => return false,
+            Err(_) => None,
+        };
+        self.repaint_ahead = None;
+        match read {
+            Some(read) => {
+                self.repaint_ready = Some(read);
+                true
+            }
+            None => {
+                let at = Instant::now() + READ_AGAIN;
+                self.repaint_at = Some(at);
+                self.wake_at(at);
+                false
+            }
+        }
     }
 
     /// Whether the conversation is to be read again or being read again:
@@ -52678,7 +52747,11 @@ mod tests {
     /// first of the call's steps fails `failing` times, then is read.
     async fn steps_failing_once_read(
         failing: usize,
-    ) -> (Arc<Client>, Arc<std::sync::atomic::AtomicUsize>) {
+    ) -> (
+        Arc<Client>,
+        Arc<std::sync::atomic::AtomicUsize>,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let said = |words: &str| {
             json!({"type": "message", "role": "assistant",
@@ -52696,7 +52769,17 @@ mod tests {
         });
         let continued = Arc::new(AtomicUsize::new(0));
         let asked_again = continued.clone();
+        // How many of the next `history_nodes` reads fail.
+        let listing_fails = Arc::new(AtomicUsize::new(0));
+        let fails = listing_fails.clone();
         let client = daemon_answering_as_asked(move |asked| match asked["op"].as_str() {
+            Some("history_nodes")
+                if fails
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                    .is_ok() =>
+            {
+                json!({"error": "store_busy"})
+            }
             Some("history_nodes") => {
                 let listed = |nodes: &[i64]| -> Vec<Value> {
                     nodes
@@ -52740,7 +52823,7 @@ mod tests {
             _ => json!({}),
         })
         .await;
-        (client, continued)
+        (client, continued, listing_fails)
     }
 
     fn rows_with(app: &mut App, words: &str) -> usize {
@@ -52753,7 +52836,7 @@ mod tests {
     #[tokio::test]
     async fn an_older_page_cut_short_is_read_again_after_a_pause_and_drawn_once() {
         use std::sync::atomic::Ordering;
-        let (client, continued) = steps_failing_once_read(1).await;
+        let (client, continued, _) = steps_failing_once_read(1).await;
         let mut app = app(client.clone());
         app.width = 80;
         let page = read_gap(&client, "b", &[4], &[]).await;
@@ -52796,7 +52879,7 @@ mod tests {
     /// missing and nothing twice.
     #[tokio::test]
     async fn a_reconnect_cut_short_is_drawn_again_whole_after_a_pause() {
-        let (client, _continued) = steps_failing_once_read(1).await;
+        let (client, _, _) = steps_failing_once_read(1).await;
         let mut app = app(client.clone());
         app.width = 80;
         let mut terminal = Terminal::new(Shot(ratatui::backend::TestBackend::new(80, 30))).unwrap();
@@ -52815,6 +52898,52 @@ mod tests {
         }
         assert!(app.repaint_at.is_none());
         assert!(!app.short_read.get());
+        for words in ["Older words.", "Newest words.", "plan 1/2"] {
+            assert_eq!(
+                rows_with(&mut app, words),
+                1,
+                "{words}: {:#?}",
+                drawn(&mut app)
+            );
+        }
+    }
+
+    /// The repaint a page cut short asks for is read before the window is
+    /// cleared: while its reads fail the rows drawn stay, and once one
+    /// comes the conversation is drawn whole, once.
+    #[tokio::test]
+    async fn a_repaint_whose_reads_fail_keeps_the_rows_until_one_comes() {
+        let (client, _, listing_fails) = steps_failing_once_read(1).await;
+        let mut app = app(client.clone());
+        app.width = 80;
+        let mut terminal = Terminal::new(Shot(ratatui::backend::TestBackend::new(80, 30))).unwrap();
+        let history = read_conversation(&client, "b", 0, true).await.unwrap();
+        app.draw_since(history).await;
+        assert!(app.repaint_at.is_some());
+        listing_fails.store(2, std::sync::atomic::Ordering::SeqCst);
+        for fails in [true, true, false] {
+            app.repaint_at = None;
+            app.read_ahead_of_repaint();
+            let mut due = false;
+            for _ in 0..400 {
+                due = app.read_ahead_came();
+                if app.repaint_ahead.is_none() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(due, !fails);
+            assert_eq!(app.repaint_at.is_some(), fails, "tried again after a pause");
+            assert_eq!(rows_with(&mut app, "Newest words."), 1, "the rows stay");
+        }
+        app.repaint(&mut terminal).unwrap();
+        for _ in 0..400 {
+            if app.repaint_came().await {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(app.repaint_at.is_none() && !app.short_read.get());
         for words in ["Older words.", "Newest words.", "plan 1/2"] {
             assert_eq!(
                 rows_with(&mut app, words),
