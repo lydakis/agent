@@ -177,17 +177,6 @@ picking the main window's own agent goes back to the conversation, the
 pane put aside for Ctrl+]. A side
 chat keeps to its agent, and `/new` is for the main window only.
 
-While the window goes to another agent, the screen you left stays until
-the other agent's conversation is read and drawn. Past half a second the
-line above the composer says `reading…`. Type meanwhile and that line
-names where the words will go, `reading shop.lead…`, its time after two
-seconds, and the words are in the composer, unsent. Enter there sends
-nothing and says `not sent yet: shop.lead is still being read`; once the
-other agent's window draws, the words are in its composer and Enter sends
-them. Esc goes back, the words kept for that agent.
-
-![Typing during a switch: the old conversation stays, the line above the composer says reading shop.lead… 3s, the words in the composer](../docs/sonny/switch-typing-dark-100.png)
-
 ![The pane after /switch tally.docs typed in it: its title docs ↗ with ← back, the docs task's conversation under it](../docs/sonny/pane-switch.png)
 
 ![shop.refunds clicked in shop.webhooks in the pane: refunds in its place, ‹ back to webhooks](../docs/sonny/pane-link-in-place.png)
@@ -829,6 +818,7 @@ When opened inside **Rex**, **Herdr**, or **cmux**, Sonny gives each project one
 - **Tab policy:** By default (`task_tabs = "asked"`), tasks run quietly without cluttering tabs; tabs open when you click a task, open it from `/status`, or ask an agent to `show_agent`. With `task_tabs = "every"`, each task opens a tab automatically and closes it once its result is collected (unless failed, interrupted, or waiting on you).
 - **Tab cap (`most_task_tabs = 32`):** Past the limit, Sonny closes the least-recently-used tab—never closing unread, failed, or needs-you tabs (`~/.agent/sonny/used/`, `held/`, `aside/`).
 - **Active terminal tracking:** Agents act in whichever terminal window you last interacted with (`~/.agent/sonny/places`; agents query this via `sonny where`). Use `--rex-host HOST` for remote Rex or `--no-layout` to disable multiplexer integration.
+- **Window title (other terminals):** once the agent's state is known, the title (OSC 2) is the same mark and full name as Rex's.
 - **Multiplexer details:**
   - **Rex:** An automatic tab title is the agent's state mark, then its full name (`? calc.halves`, `● calc.halves`, `○ calc.halves`), with no state word; the mark comes first so a tab cut short still shows it. It follows the agent after Projects or `/switch`, and is written only when it changes. It says **Sonny Sky** for `sonny sky` or while `/sky` is showing, then returns to the agent. Rex chooses which program titles and icons to display. A custom tab name can take precedence; clear it in Rex to return to automatic titles. Sonny sends [program status](https://www.superlogical.com/rex/docs/build/program-status#keys) (OSC 7501, `app=sonny`) separately from the title (OSC 2) and the resume command (OSC 7577). The app identifier can help Rex choose an icon, but does not supply artwork.
   - **Herdr:** Registers each agent via `herdr pane report-agent` (`Sonny: NAME`), supports `herdr agent wait`/`prompt`, and restores the exact bot on Herdr restart.
@@ -845,10 +835,26 @@ folder (`agent run --workspace`) comes back with the next message Sonny sends it
 its own, history and all. When Sonny runs in a Rex block (`rex` found as
 `$REX`, on the PATH, or in the Mac app), a Herdr pane (`herdr` found as
 `$HERDR` or on the PATH) or a cmux tab (`cmux` found as the tab's own CLI,
-on the PATH, or in the Mac app), the project gets one home there: in Rex a
-session (the one Sonny was opened in, else the one the lead is in, else one
-labelled with the project's name), in Herdr or cmux a workspace, chosen the
-same way. A task the lead (or one of its tasks) starts gets a window there
+on the PATH, or in the Mac app), the project gets one home there: in Rex
+the terminal's session, in Herdr or cmux a workspace.
+
+In [Rex 1.x](https://www.superlogical.com/rex/docs/automate/cli#command-targets),
+Sonny keeps the terminal's full `REX_BLOCK` ID. Move its tab to another
+session and `sonny where`, new task tabs and splits follow the block.
+If Rex can't find that block, Sonny doesn't pick another session or
+create one. You can still read the agent in Sonny. SSH alone doesn't
+select Rex. An explicit `--rex-host HOST` asks for the project's home
+on that server instead: the session with its lead, else one labelled
+with the project's name, created if missing. Task tabs there keep the
+server and identify themselves by their own block, not the lead's session.
+New Rex tabs use automatic titles. Sonny does not rename an existing
+tab or overwrite a custom name on the terminal pane you opened it in.
+After `/switch`, a live Sonny window's record takes precedence over
+the pane's old label.
+A label alone never authorizes the lead to close a Rex task pane.
+If the task can't be confirmed, the pane stays open.
+
+A task the lead (or one of its tasks) starts gets a window there
 (a Herdr tab; in cmux a tab in the lead's pane) running Sonny on that task,
 without taking focus, its block (pane, cmux tab) labelled with the task's
 name, when someone asks for one: an agent that shows it (`show_agent`),
@@ -902,12 +908,12 @@ window used last of those showing it is, that Herdr or cmux workspace or
 Rex session; a task no window shows goes where the agent that made it is
 spoken to; and only a lead's own window, or one in the same home, opens
 tabs for its new tasks. An agent no window shows, made by none that is,
-goes by the project's window used last. A task's window keeps the home it
-opened in. This is tmux's rule for a command that names no client, the one
+goes by the project's window used last. This is tmux's rule for a command that names no client, the one
 used most recently, taken per agent. So with the lead in a bare terminal and
 another lead of the project in Rex, each acts where it is spoken to: the
 first's calls open nothing anywhere and say nothing opened would be seen,
-while the Rex lead opens its tasks' tabs as before. With every window closed, the last one used still names the place. A
+while the Rex lead opens its tasks' tabs as before. With every window closed,
+the last one used still names the place; a Rex block must still exist. A
 project whose lead is in no multiplexer gets none, and its agents get no
 layout skill. A tab asked for stays until you or an agent close it, or the
 task is closed, done. With `task_tabs = "every"`, a task's window
@@ -1475,7 +1481,10 @@ Type `/` to open the fuzzy command menu (ranked by frequency and recency in `~/.
 `/voice` in any window (a superlead's, a lead's, a worker's, a task's or a side chat's) puts a voice model in front of that window's agent: you talk, it passes your words to the agent, and when the agent replies it tells you the gist. The composer keeps working, so you can mix typing and talking. `/voice` again stops it (the menu reads `Stop voice` while it is on). `F9`, `/voice mute` or a click on the footer's `voice` shuts the microphone and opens it again; `F9` works whatever is typed and wherever the keys are, only while voice is on.
 
 - **Your own words reach the agent.** When you ask for something, the voice model calls `send`, which gives the agent what you said since its last call, exactly as heard, the same as typing it and pressing Enter (a steer of the running turn, or a new turn). The agent is also told the message was spoken, so it reads it as a transcript that may be unpunctuated or contain recognition errors. A message you spoke is drawn as your own, its last row ending in a muted `spoken`, in every window and after a reopen.
-- **Replies, questions and approvals come back as text.** Each turn's reply goes to the voice model, which says the key point; the whole reply stays on screen, and what the voice says is not drawn. It reads out the agent's open questions with their choices and answers the one you pick, through the same path a click takes. It tells you when an approval waits; approvals are still answered on screen, and `Esc` still stops a turn. It starts silent: what is on screen when you turn it on (the last reply, questions and approvals already waiting) isn't read out, and it waits for you to speak.
+- **You can talk about what you typed and what came back.** Sending a message interrupts playback, even on a linked speaker. While voice is on, the voice provider gets submitted text and the agent’s replies from that conversation as background, including messages typed to the same agent in another window. It doesn’t have to wait for the reply to get your question. That includes submitted messages still in line: taking one back doesn’t withdraw what was already shared. Recent history also goes to the provider on startup and when you switch agents. **Muting only shuts the microphone.** Turn voice off to stop sharing.
+- **What it says.** Only short answers to your spoken words (up to 3,960 bytes) are offered for narration. Speaking during a typed turn doesn’t turn an earlier answer into a spoken reply. Typing stops playback until the voice hears you speak again. Questions and approvals still go to the voice; you can answer a question aloud, but approvals need an on-screen decision. `Esc` still stops a turn.
+- **What may be missing.** Screen updates keep the ends of long messages (up to 4,800 bytes each, with a truncation note); your actual conversation is unchanged. GPT-Live gets silent updates, which can lag a fast question. After an interruption Sonny checks for fresh mic input and uses GPT-Live’s approximate transcript times to reject late words. Those times aren’t exact, so check what reached the agent before repeating an action. Nova Sonic accepts history only before audio, so it automatically opens a new stream in the same `/voice`, combining nearby updates and keeping up to 16 KiB of recent screen text. Sonic also starts a fresh stream when you unmute or change agents. This repeats some context and can add cost and delay. While the footer says `voice catching up`, new mic audio waits briefly for that stream. It doesn’t replay audio sent to the previous stream. If Sonny detects a possible split question, the refresh fails or the buffer fills (about three seconds), voice stops and asks you to restart `/voice` and repeat.
+- **Switching agents or unmuting** waits for the mic here or on the linked machine to confirm that earlier audio was discarded. Wait for `voice catching up` to clear before speaking. A linked machine needs a matching voice helper: if it doesn’t confirm within three seconds, voice stops rather than sending earlier speech to the new agent.
 - **The footer** leads with `voice` and, while the microphone is open, a level meter: six bars, the newest on the right, one a tenth of a second, in your prompt's color for what the microphone heard and in the agents' color for the voice's speech. A flat `▁` is silence; where you talk over the voice, the bar is yours. With the microphone shut it says `voice muted`, `voice starting` or `voice waiting for mic permission`. With `NO_COLOR` the bars keep their heights and lose their colors.
 - **Voice goes where typing goes:** it stays on when the window goes to another agent and talks to whoever the composer names (`Message NAME`).
 - **One microphone per machine:** the newest `/voice` takes it, and the window that had it says `voice moved to NAME`.
@@ -1554,7 +1563,7 @@ reviewer = "model"      # model, you, or none (refuse without asking)
 
 ### `/status` — Project task monitor
 
-Opens the project's agents in the side pane grouped by **Needs you**, **Failed**, **Working**, **Idle** (folded), and **Done** (folded), plus system health alerts at the top (crashing companions, held turns, disk pressure, low temporary space or inodes, unseen `/background` failures).
+Opens the project's agents in the side pane grouped by **Needs you**, **Failed**, **Working**, **Idle** (folded), and **Done** (folded), plus system health alerts at the top (crashing companions, held turns, unseen `/background` failures), open questions under **Asks** and **Asks elsewhere**, and last **Machine** (folded: disk pressure, low temporary space or inodes).
 
 **Universal state marks** (used consistently across `/status`, `/switch`, `/projects`, `/sky`, rosters, and the footer):
 
@@ -1975,22 +1984,33 @@ Renders every open agent on the daemon as a live constellation (you at the cente
 
   ![A task whose command a restart cut: a muted ■ before Ran ./deploy.sh, and under it cut by a restart: it may have run, and was not run again](../docs/sonny/call-cut-by-restart.png)
 
+  After the last group, `/status` lists every open question under `Asks`
+  and `Asks elsewhere`, each card whole: the question bold on its row,
+  then why it asks, its options and what happens meanwhile, one row after
+  another, and one empty row between two cards.
+
   Under its heading, `/status` says only what is broken around the
   agents, each with a red `✗`: a companion of the daemon that keeps
   restarting (down and waiting for its next start, or up for less than a
   minute after a restart), with how it exits and its log, turns held
-  on something only you can fix, with how to fix it, and a temporary
+  on something only you can fix, with how to fix it, and how many of
+  `/background`'s failures you have not seen yet.
+
+  How the machine is doing is the last thing in `/status`, under
+  `Machine · N ▸`, folded each time `/status` opens: `→`, `enter` or a
+  click opens it and `←` folds it, and it is not drawn when it has
+  nothing. Opened, each alert is a red `✗` and its words: a temporary
   folder every agent's commands share with under a tenth of its space or
   inodes left (`temp folder /tmp: 3% inodes left`, from the daemon's
-  `stats`, read every 30 seconds), and how many of `/background`'s
-  failures you have not seen yet. It also shows [disk pressure](../docs/LOOKOUT.md#disk-pressure)
+  `stats`, read every 30 seconds), and [disk pressure](../docs/LOOKOUT.md#disk-pressure)
   once per affected volume, refreshing available bytes every 30 seconds
   while open. Rows arrive independently. The last warning stays visible
   until the current scan finishes. A disk warning replaces the same temporary space warning,
   never an inode warning. Only Sonny reads `[sonny.disk]` watermarks;
   invalid settings show up here, without affecting Agent. Nothing is removed.
+  Nothing of it is in the footer; agents hear disk pressure from the lookout.
 
-  ![The same status card with room and under critical disk pressure](../docs/sonny/status-disk.png)
+  ![/status with its questions tighter and Machine folded last, then opened](../docs/sonny/status-machine-machine-dark-100.png)
 
   When all is well it
   says nothing; the lookout's own line is in `/background`. Each Sonny start keeps the reviewer again on its own binary
@@ -2579,9 +2599,26 @@ Renders every open agent on the daemon as a live constellation (you at the cente
   or the quote's `>` marks. Sonny never runs it. Empty or unfinished blocks
   and missing files are skipped. The picker checks up to 512 distinct
   path candidates and lists up to 512 parts; above either limit use `/copy`.
-  A remote terminal may not honor clipboard requests.
 
   ![Opening a file or picking a block to copy](../docs/sonny/parts.gif)
+
+- **Where copies go.** For selections, `/copy` and code in `/parts`, Sonny
+  asks the terminal to copy the text (OSC 52) over SSH and in a direct
+  Rex terminal. That lets the computer showing a Rex session handle the
+  copy instead of putting it on the Mac running Sonny. A copy notice is a
+  request, not a receipt: the terminal can decline it.
+
+  **Shared Rex sessions:** forwarding is automatic. The clipboard event
+  can include the full copied text. Other subscribers, **even read-only
+  viewers** who cannot type in the terminal, may receive it. Sonny cannot
+  tell who is listening or restrict a copy to one client. Copy sensitive
+  text only when you trust everyone who can receive those events.
+
+  On macOS, Sonny keeps using `pbcopy` locally unless `SSH_CONNECTION` is
+  present or the window identifies itself as Rex (`TERM_PROGRAM=rex`,
+  nonempty `REX_BLOCK`, no sign of an intervening multiplexer). An inner
+  terminal can have its own clipboard policy. On other systems Sonny
+  uses OSC 52 as before.
 
 - Project colors (experimental, `[sonny] project_colors`) color a busy
   lead's window by project: when

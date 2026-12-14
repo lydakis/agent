@@ -10987,6 +10987,85 @@ fn the_history_index_keeps_up_with_freed_nodes() {
     assert_eq!(turns, vec![2, 1]);
 }
 
+/// A search while the index is built again from the start (an upgrade to
+/// another layout) finds what it found before: the index it reads and how
+/// far that index reaches are read in one snapshot, so a search that saw
+/// the old index reach a node never asks the new, emptier one for it.
+#[test]
+fn a_search_while_the_index_is_built_again_misses_nothing() {
+    let searches = Searches::every().nth(1).unwrap();
+    let mut db = searches.db();
+    db.create("Bob", Some("/synthetic"), binding()).unwrap();
+    for n in 1..=30 {
+        let reply = format!("the needle is {n}");
+        searched_turn(&mut db, "Bob", &format!("k{n}"), "task", &reply, true);
+    }
+    let index = history_index::path(&searches.path);
+    let indexer = history_index::Indexer::open(&searches.path).unwrap();
+    while indexer.step().unwrap() {}
+    drop(indexer);
+    let reached: i64 = Connection::open(&index)
+        .unwrap()
+        .query_row("SELECT indexed_to FROM progress", [], |r| r.get(0))
+        .unwrap();
+    // Newer turns the index has not reached, which the walk reads before
+    // it gives the older ones to the index.
+    for n in 31..=60 {
+        searched_turn(
+            &mut db,
+            "Bob",
+            &format!("k{n}"),
+            "task",
+            "nothing here",
+            true,
+        );
+    }
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let building = {
+        let (stop, store, index) = (stop.clone(), searches.path.clone(), index.clone());
+        std::thread::spawn(move || {
+            let mut rounds = 0;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                // Another layout: the next open builds it again from nothing.
+                Connection::open(&index)
+                    .unwrap()
+                    .execute_batch("PRAGMA user_version=99")
+                    .unwrap();
+                let indexer = history_index::Indexer::open(&store).unwrap();
+                while indexer.step().unwrap() {}
+                drop(indexer);
+                Connection::open(&index)
+                    .unwrap()
+                    .execute("UPDATE progress SET indexed_to=?", [reached])
+                    .unwrap();
+                rounds += 1;
+            }
+            rounds
+        })
+    };
+    let reader = Database::reader(Connection::open(&searches.path).unwrap(), db.shared()).unwrap();
+    let started = std::time::Instant::now();
+    let mut searched = 0;
+    while started.elapsed() < std::time::Duration::from_secs(3) {
+        let found = reader.history_search("Bob", "needle", None, false).unwrap();
+        let turns: Vec<i64> = (found["matches"].as_array().unwrap().iter())
+            .map(|m| m["turn"].as_i64().unwrap())
+            .collect();
+        assert_eq!(
+            turns,
+            (11..=30).rev().collect::<Vec<_>>(),
+            "search {searched}"
+        );
+        searched += 1;
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let rounds = building.join().unwrap();
+    assert!(
+        rounds > 0 && searched > 0,
+        "{rounds} builds, {searched} searches"
+    );
+}
+
 /// An index of another layout, or one that reaches past the store's newest
 /// node (a store put back to an older copy), is built again from the
 /// start, and searches read the store as before until it is.
@@ -11005,6 +11084,9 @@ fn an_index_that_does_not_fit_its_store_is_built_again() {
     };
     for change in [
         "UPDATE progress SET indexed_to=indexed_to+1",
+        // Layout 1, which a busy store could leave with too many parts to
+        // write another.
+        "PRAGMA user_version=1",
         "PRAGMA user_version=99",
     ] {
         let indexer = history_index::Indexer::open(&searches.path).unwrap();
@@ -11533,6 +11615,74 @@ async fn a_store_keeps_its_history_index_in_the_background() {
         .await
         .unwrap();
     assert_eq!(found["matches"].as_array().unwrap().len(), 5);
+    // `stats` tells how the index fares, apart from the store's own jobs.
+    let stats = store.stats();
+    let kept = &stats["history_index"];
+    assert!(kept["writes"].as_u64() > Some(0), "{kept}");
+    assert_eq!(
+        (&kept["failed_writes"], &kept["failed_opens"]),
+        (&0.into(), &0.into())
+    );
+    assert!(stats["operations"].get("history_index").is_none());
+    close_store(store, publications).await;
+}
+
+/// An index its thread cannot open (another holds its write lock as it
+/// is to be built again) is told in `stats`, and opened at a later round
+/// once it can be.
+#[tokio::test]
+async fn an_index_that_cannot_be_opened_is_told_and_opened_later() {
+    let searches = Searches::every().nth(1).unwrap();
+    let mut db = searches.db();
+    db.create("Bob", Some("/synthetic"), binding()).unwrap();
+    searched_turn(&mut db, "Bob", "k1", "a turn", "needle 1", true);
+    drop(db);
+    let index = history_index::path(&searches.path);
+    let indexer = history_index::Indexer::open(&searches.path).unwrap();
+    while indexer.step().unwrap() {}
+    drop(indexer);
+    let lock = Connection::open(&index).unwrap();
+    lock.execute_batch("PRAGMA user_version=99; BEGIN IMMEDIATE")
+        .unwrap();
+    let (store, publications) = Store::open(&searches.path).await.unwrap();
+    let kept = || store.stats()["history_index"].clone();
+    let started = std::time::Instant::now();
+    while kept()["failed_opens"] == 0 {
+        assert!(started.elapsed() < std::time::Duration::from_secs(30));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(kept()["last_error"]["code"], "storage_error", "{}", kept());
+    lock.execute_batch("ROLLBACK").unwrap();
+    // The next commit starts a round, which opens it.
+    store
+        .op("test", |db| {
+            searched_turn(db, "Bob", "k2", "a turn", "needle 2", true);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let newest: i64 = Connection::open(&searches.path)
+        .unwrap()
+        .query_row("SELECT max(id) FROM nodes", [], |r| r.get(0))
+        .unwrap();
+    let indexed = || -> Option<i64> {
+        Connection::open(&index)
+            .ok()?
+            .query_row("SELECT indexed_to FROM progress", [], |r| r.get(0))
+            .ok()
+    };
+    while indexed() != Some(newest) {
+        assert!(started.elapsed() < std::time::Duration::from_secs(60));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let found = store
+        .read("history_search", |db| {
+            db.history_search("Bob", "needle", None, false)
+        })
+        .await
+        .unwrap();
+    assert_eq!(found["matches"].as_array().unwrap().len(), 2);
+    assert!(kept()["writes"].as_u64() > Some(0), "{}", kept());
     close_store(store, publications).await;
 }
 

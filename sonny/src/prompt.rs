@@ -70,20 +70,6 @@ impl Deref for Prompt {
 }
 
 impl Prompt {
-    /// Away from this composer only the text and cursor are needed. No
-    /// layout proportional to a past paste or yank buffer goes with it.
-    pub fn forget_layout(&mut self) {
-        self.styled.take();
-        self.laid.take();
-        self.killed = String::new();
-        self.text.shrink_to_fit();
-    }
-
-    /// Selection direction matters: the cursor need not be at the end.
-    pub fn position(&self) -> (usize, Option<usize>) {
-        (self.at, self.anchor)
-    }
-
     pub fn clear(&mut self) {
         self.goal = None;
         self.anchor = None;
@@ -205,31 +191,6 @@ impl Prompt {
                 self.anchor = None;
                 false
             }
-        }
-    }
-
-    /// Only a carry combined with pending edits needs a second copy of
-    /// the text to paint. Its original stays untouched until commit.
-    pub fn with_pending(&self, pending: &Self) -> Self {
-        let mut shown = Self {
-            text: self.text.clone(),
-            at: self.at,
-            ..Self::default()
-        };
-        shown.insert_pending(pending);
-        shown
-    }
-
-    /// The words edited in an empty composer while looking up a name:
-    /// insert that segment once at this cursor. An unseen selection is
-    /// not consent to overwrite anything. Keep the segment's cursor.
-    pub fn insert_pending(&mut self, pending: &Self) {
-        if !pending.is_empty() {
-            self.unselect();
-            let start = self.at;
-            self.insert(pending);
-            self.at = start + pending.at;
-            self.settle();
         }
     }
 

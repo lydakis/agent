@@ -75,8 +75,13 @@ pub struct Agent {
     /// The profile it was made in, which the daemon keeps on it.
     pub profile: Option<String>,
     /// Whether it is closed (its `closed_ms` set): done, which a window
-    /// lists under Done.
-    #[serde(rename = "closed_ms", deserialize_with = "is_set")]
+    /// lists under Done. When one window tells another, leave it out
+    /// for open agents: even a false value would be a set field.
+    #[serde(
+        rename = "closed_ms",
+        deserialize_with = "is_set",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
     pub closed: bool,
 }
 

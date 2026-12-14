@@ -7,12 +7,7 @@ use std::io::Write;
 const SKY: &str = "Sonny Sky";
 
 fn rex_terminal() -> bool {
-    let set = |key: &str| std::env::var_os(key).is_some_and(|v| !v.is_empty());
-    std::env::var("TERM_PROGRAM").as_deref() == Ok("rex")
-        && set("REX_BLOCK")
-        && !["TMUX", "STY", "ZELLIJ", "HERDR_PANE_ID", "CMUX_SURFACE_ID"]
-            .into_iter()
-            .any(set)
+    crate::rex::direct(&|key| std::env::var_os(key))
 }
 
 /// What this window last named in the terminal. A switch, including
@@ -30,13 +25,11 @@ impl Tab {
         }
     }
 
-    /// Only changes produce bytes. In Rex the title is the state's mark,
-    /// then the agent's whole name (`? calc.halves`), the mark first so a
-    /// tab cut short still shows it; the sky keeps its own, and a title is
-    /// written only when it changes. Before the agent's state arrives,
-    /// name it without inventing one. A status change behind the sky is
-    /// reported without replacing the sky's title. Elsewhere each status
-    /// report names the short name and the state word.
+    /// Only changes produce bytes. The title is the state's mark, then the
+    /// agent's whole name (`? calc.halves`), the mark first so a tab cut
+    /// short still shows it; the sky keeps its own. Before the agent's
+    /// state arrives, name it without inventing one. A status change
+    /// behind the sky is reported without replacing the sky's title.
     pub fn update(
         &mut self,
         bot: &str,
@@ -44,23 +37,15 @@ impl Tab {
         state: Option<&str>,
         word: &str,
     ) -> Option<String> {
-        let title = if !self.rex {
-            let name = bot.split_once('.').map_or(bot, |(_, name)| name);
-            match word.is_empty() {
-                true => name.to_owned(),
-                false => format!("{name} · {word}"),
-            }
-        } else if sky {
+        let title = if self.rex && sky {
             SKY.to_owned()
         } else if word.is_empty() {
             bot.to_owned()
         } else {
             format!("{} {bot}", crate::status::State::of(word).mark)
         };
-        let changed = match self.rex {
-            true => self.named != title,
-            false => state.is_some(),
-        };
+        // Elsewhere than Rex nothing is named before the state is known.
+        let changed = self.named != title && (self.rex || !word.is_empty());
         if !changed && state.is_none() {
             return None;
         }
@@ -214,7 +199,7 @@ mod tests {
     }
 
     #[test]
-    fn other_terminals_keep_the_short_name_and_their_existing_record() {
+    fn other_terminals_name_the_agent_once_its_state_is_known() {
         let mut tab = Tab {
             rex: false,
             named: String::new(),
@@ -222,7 +207,7 @@ mod tests {
         assert!(tab.update("a.lead", false, None, "").is_none());
         assert_eq!(
             tab.update("a.lead", false, Some("idle"), "idle").unwrap(),
-            "\x1b]7501;state=idle:app=agent:title=YS5sZWFk\x1b\\\x1b]2;lead · idle\x07"
+            "\x1b]7501;state=idle:app=agent:title=YS5sZWFk\x1b\\\x1b]2;○ a.lead\x07"
         );
         assert!(tab.update("a.lead", true, None, "idle").is_none());
         assert_eq!(tab.clear(true), tab.clear(false));

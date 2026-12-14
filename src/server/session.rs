@@ -576,7 +576,13 @@ async fn open(
         .and_then(|pid| u32::try_from(pid).ok());
     let (read, write) = stream.into_split();
     let output = Output::writer(write);
-    let renewals = hub.cloned().map(|hub| (hub, output.clone()));
+    let reader = socket_reader(
+        id,
+        BufReader::new(read),
+        sender.clone(),
+        Some(output.clone()),
+        hub.cloned(),
+    );
     if sender
         .send(Inbound::Open(id, output, caller, peer, launch))
         .await
@@ -584,12 +590,7 @@ async fn open(
     {
         return false;
     }
-    tokio::spawn(socket_reader(
-        id,
-        BufReader::new(read),
-        sender.clone(),
-        renewals,
-    ));
+    tokio::spawn(reader);
     true
 }
 
@@ -657,12 +658,18 @@ fn renewal(hub: &Hub, session: u64, request: &Request) -> Option<Result<serde_js
     )
 }
 
+/// Read `id`'s requests off its socket and hand them on, until the client
+/// stops sending. One that hung up for good, not only done sending, can
+/// take no answer: its `output` is closed then, so what it asked that has
+/// not started is dropped rather than read for nobody.
 pub async fn socket_reader(
     id: u64,
     mut reader: BufReader<tokio::net::unix::OwnedReadHalf>,
     sender: Sender,
-    renewals: Option<(Hub, Output)>,
+    output: Option<Output>,
+    hub: Option<Hub>,
 ) {
+    let renewals = hub.zip(output.clone());
     while let Some((result, credit)) = sender.read_line(&mut reader).await {
         match result {
             Ok(line) if line.len() <= LINE_LIMIT && line.ends_with(b"\n") => {
@@ -707,7 +714,25 @@ pub async fn socket_reader(
             }
         }
     }
+    if let Some(output) = output.filter(|_| hung_up(reader.get_ref())) {
+        output.close();
+    }
     let _ = sender.send(Inbound::Closed(id)).await;
+}
+
+/// Whether the client at the other end of `stream` closed its end, not
+/// only stopped sending: poll's `POLLHUP`, which Linux gives once both
+/// ways are shut and macOS, asked about writing, once the peer closed.
+fn hung_up(stream: &tokio::net::unix::OwnedReadHalf) -> bool {
+    use std::os::fd::AsRawFd;
+    let mut asked = libc::pollfd {
+        fd: AsRef::<tokio::net::UnixStream>::as_ref(stream).as_raw_fd(),
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    // SAFETY: one pollfd, for a descriptor `stream` keeps open, and no wait.
+    let ready = unsafe { libc::poll(&mut asked, 1, 0) };
+    ready > 0 && asked.revents & libc::POLLHUP != 0
 }
 
 #[cfg(test)]
@@ -932,6 +957,7 @@ mod tests {
                 BufReader::new(read),
                 sender.clone(),
                 None,
+                None,
             ));
             writers.push(Some(client.into_split().1));
         }
@@ -982,6 +1008,7 @@ mod tests {
                 BufReader::new(read),
                 sender.clone(),
                 None,
+                None,
             ));
             let mut line = br#"{"id":1,"op":"bots"}"#.to_vec();
             line.resize((2 << 20) - 1, b' ');
@@ -1004,6 +1031,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_client_that_hung_up_closes_its_output_and_one_done_sending_does_not() {
+        for hangs_up in [false, true] {
+            let (daemon, client) = tokio::net::UnixStream::pair().unwrap();
+            let (read, write) = daemon.into_split();
+            let output = Output::writer(write);
+            let closed = output.subscribe_closed();
+            let (sender, mut inbound) = channel(64);
+            tokio::spawn(socket_reader(
+                5,
+                BufReader::new(read),
+                sender,
+                Some(output),
+                None,
+            ));
+            let (client_read, mut client_write) = client.into_split();
+            client_write
+                .write_all(b"{\"id\":1,\"op\":\"bots\"}\n")
+                .await
+                .unwrap();
+            match hangs_up {
+                // Gone for good, at once, as `Client::hang_up` lets go.
+                true => {
+                    client_write.forget();
+                    drop(client_read);
+                }
+                // Done sending, still waiting for its answer.
+                false => client_write.shutdown().await.unwrap(),
+            }
+            let mut taken = Vec::new();
+            while let Some(message) = inbound.recv().await {
+                let closed = matches!(message, Inbound::Closed(_));
+                taken.push(message.session());
+                if closed {
+                    break;
+                }
+            }
+            assert_eq!(taken, [5, 5]);
+            assert_eq!(*closed.borrow(), hangs_up);
+        }
+    }
+
+    #[tokio::test]
     async fn a_renewal_is_answered_while_the_service_loop_is_busy() {
         let (daemon, client) = tokio::net::UnixStream::pair().unwrap();
         let (read, write) = daemon.into_split();
@@ -1018,7 +1087,8 @@ mod tests {
             7,
             BufReader::new(read),
             sender,
-            Some((hub, output)),
+            Some(output),
+            Some(hub),
         ));
         let (client_read, mut client_write) = client.into_split();
         let line = serde_json::json!({"id":1,"op":"renew_approvals","tag":"auto","lease":lease});
@@ -1054,7 +1124,8 @@ mod tests {
             7,
             BufReader::new(read),
             sender,
-            Some((hub, output)),
+            Some(output),
+            Some(hub),
         ));
         let (client_read, mut client_write) = client.into_split();
         let renew = serde_json::json!({"id":3,"op":"renew_approvals","tag":"auto","lease":lease});

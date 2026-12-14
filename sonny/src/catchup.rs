@@ -17,6 +17,10 @@ use std::{
 };
 use tokio::sync::{Notify, oneshot};
 
+/// The most replies a gap holds that the window still places: one longer
+/// than many pages already read is uncertain.
+const GAP_REPLIES: usize = 1_600;
+
 /// The daemon's physical store identity survives restarts, not a copied
 /// or replaced store. A fork or an agent remade under the same name has
 /// a different id even if its first history nodes are identical.
@@ -146,7 +150,7 @@ impl Tracker {
         self.replies.insert(node, head);
         // An unresolved gap longer than many already-loaded pages is
         // uncertain. Withhold rather than evicting a skipped reply.
-        if self.replies.len() > 8 * crate::HISTORY_ITEMS as usize {
+        if self.replies.len() > GAP_REPLIES {
             *self = Self::default();
         }
     }
@@ -428,7 +432,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_cursor_survives_switches_but_never_crosses_an_identity_or_fork() {
-        let home = std::env::temp_dir().join(format!("sonny-catchup-{}", std::process::id()));
+        let (fixture, home) = crate::testing::fixture();
         let store = home.join("store");
         let identity = "a".repeat(32);
         let other = "b".repeat(32);
@@ -478,6 +482,6 @@ mod tests {
         std::fs::write(&path, b"invalid").unwrap();
         assert!(advance(&path, 70).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), b"invalid");
-        std::fs::remove_dir_all(home).unwrap();
+        crate::testing::cleaned(fixture, &home);
     }
 }

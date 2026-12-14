@@ -367,6 +367,7 @@ impl Agent {
             embedded: false,
             window_place: None,
             lead: project::Pick::Last,
+            send: None,
             draft: None,
             reopened: false,
             updated_from: None,
