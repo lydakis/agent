@@ -2157,8 +2157,9 @@ the failure (`✗ could not read usage: why`) that can take its place.
   chat that loads). While `/switch NAME` asks which agent it names, the
   window stays on and live, drawing what comes as it would, and Esc there
   stays on this one. What is typed meanwhile is typed in the
-  new window, in order; after Esc it is dropped, and where `/switch NAME`
-  finds no such agent it is typed here. In a pane the agent opens in the
+  new window, in order. If the lookup fails, opens a list of matches, or
+  is cancelled, the keys typed for that agent (including Enter) are
+  dropped, not applied to this chat or the list. In a pane the agent opens in the
   window the pane is drawn in, and what was typed meanwhile is dropped. A switch that takes past half a
   second says nothing yet: the new window drawn early, with a sign above
   its composer, is still to be built.

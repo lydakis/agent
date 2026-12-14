@@ -8233,9 +8233,12 @@ struct App {
     /// that loads), and a list it opens instead reads from the key.
     switching_to: Option<(String, Instant)>,
     /// Keys typed while `/switch NAME` reads: the next window's first keys
-    /// once it goes, this one's once it stays, none after Esc. With them,
+    /// once it goes, dropped if it stays or lists matches. With them,
     /// what came before this window first drew.
     typed_ahead: Vec<Event>,
+    /// A named switch stayed here. No pending input may act on the
+    /// source or pick from a list the person has not seen yet.
+    switch_stayed: bool,
     /// Taking a key of [`App::typed_ahead`]: typed before the person saw
     /// what it meets, it answers no call waiting on them.
     keyed_ahead: bool,
@@ -10589,6 +10592,7 @@ impl App {
             opening: None,
             switching_to: None,
             typed_ahead: Vec::new(),
+            switch_stayed: false,
             keyed_ahead: false,
             repainting: None,
             links_written: screen::Written::default(),
@@ -10777,6 +10781,17 @@ impl App {
         }
     }
 
+    /// The switch's voice seed ends where the newest page ends. Establish
+    /// that boundary before taking the voice, and before the first live event.
+    async fn open_history(&mut self) {
+        match self.page.take() {
+            Some(Some(history)) => self.draw_since(history).await,
+            Some(None) => {}
+            None => self.history().await,
+        }
+        self.voice_comes();
+    }
+
     async fn main(
         &mut self,
         terminal: &mut Terminal<impl Drawn>,
@@ -10788,7 +10803,6 @@ impl App {
         let (keys_tx, keys) = tokio::sync::mpsc::unbounded_channel();
         self.typed_ahead =
             std::mem::take(&mut *KEYS_LEFT.lock().unwrap_or_else(|e| e.into_inner()));
-        self.voice_comes();
         tokio::spawn(read_keys(keys_tx));
         term::laid_out().await;
         let _ = terminal.autoresize();
@@ -10813,13 +10827,7 @@ impl App {
             });
         }
         self.open_on_picked();
-        // The newest page, read with the agent before the window: drawn
-        // now, so the first frame holds the conversation.
-        match self.page.take() {
-            Some(Some(history)) => self.draw_since(history).await,
-            Some(None) => {}
-            None => self.history().await,
-        }
+        self.open_history().await;
         // What the first frame does not wait on, read beside the window
         // and each applied where it shows once in (the Rulebook's
         // Reading): what was sent and still waits, the calls that wait on
@@ -10917,8 +10925,8 @@ impl App {
         self.typed_before_drawn(&mut keys);
         loop {
             let due = drawn.is_none_or(|at| at.elapsed() >= DRAW_EVERY);
-            let wanted = keyed || changed || self.quit;
-            let skipped = !(keyed || due || self.quit);
+            let wanted = keyed || changed || self.quit || self.switch_stayed;
+            let skipped = !(keyed || due || self.quit || self.switch_stayed);
             if wanted && !skipped {
                 (keyed, changed) = (false, false);
                 drawn = Some(Instant::now());
@@ -10930,8 +10938,26 @@ impl App {
                         failed_draws += 1;
                         self.stale = true;
                         changed = true;
+                        if self.switch_stayed {
+                            tokio::time::sleep(DRAW_EVERY).await;
+                            continue;
+                        }
                     }
                     Err(error) => return Err(error.to_string()),
+                }
+                if std::mem::take(&mut self.switch_stayed) {
+                    // Include a burst's lookahead and the keys already in
+                    // the channel, not only those the lookup took itself.
+                    self.typed_ahead.extend(held.take());
+                    for _ in 0..keys.len() {
+                        let Ok(event) = keys.try_recv() else { break };
+                        self.typed_ahead.push(event);
+                    }
+                    self.typed_ahead.retain(|event| match event {
+                        Event::Key(key) => key.code == KeyCode::F(9),
+                        Event::Paste(_) | Event::Mouse(_) => false,
+                        _ => true,
+                    });
                 }
             }
             // Older items are read beside the loop and drawn above the view
@@ -21976,6 +22002,7 @@ impl App {
                 {
                     self.switching_to = None;
                     self.switch_reading = None;
+                    self.switch_stayed = true;
                     self.typed_ahead.clear();
                     if let Some(voice) = &mut self.voice {
                         voice.drop_held("going to another agent was stopped");
@@ -27065,6 +27092,10 @@ impl App {
                 }
             };
             let named = self.switching_to.take().map(|(_, since)| since);
+            if named.is_some() && matches!(read, Switching::Failed(_) | Switching::List { .. }) {
+                self.typed_ahead.clear();
+                self.switch_stayed = true;
+            }
             let (typed, agents, pick, closed, picks, whole) = match read {
                 Switching::To(bot) => {
                     self.switch_reading = None;
@@ -58543,7 +58574,16 @@ mod tests {
         let seen = asked.clone();
         let client = daemon_answering(move |request| {
             seen.lock().unwrap().push(request.clone());
-            json!({"message": 7, "turn": 7, "status": "accepted"})
+            match request["op"].as_str() {
+                Some("history_nodes") => json!({"nodes": [{"node": 2}, {"node": 1}]}),
+                Some("history_items") => json!({"items": [
+                    {"node": 2, "item": {"type":"message", "role":"assistant",
+                        "content":[{"type":"output_text", "text":"The flag is verbose."}]}},
+                    {"node": 1, "item": {"type":"message", "role":"user",
+                        "content":[{"type":"input_text", "text":"Which flag?"}]}},
+                ]}),
+                _ => json!({"message": 7, "turn": 7, "status": "accepted"}),
+            }
         })
         .await;
         let mut left = app(client.clone());
@@ -58604,7 +58644,9 @@ mod tests {
         // Nothing stopped it.
         let mut next = app(client);
         next.bot = "shop.fix".into();
-        next.voice_comes();
+        next.page = Some(read_conversation(&next.client, &next.bot, 0, false).await);
+        next.open_history().await;
+        assert_eq!(next.seen_node, 2);
         assert!(next.voice.is_some());
         assert!(
             next.footer_line(80)
@@ -58618,15 +58660,33 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         next.voice_seeded().await;
-        assert_eq!(
-            told(&mut hears).await,
-            json!({"type": "name", "name": spoken("shop.fix"), "context": ""})
-        );
+        let name = told(&mut hears).await;
+        assert_eq!(name["type"], "name");
+        assert_eq!(name["name"], spoken("shop.fix"));
+        let context = name["context"].as_str().unwrap();
+        assert!(context.contains("User:\nWhich flag?\n\nAssistant:\nThe flag is verbose."));
+        assert!(!context.contains("Which store?"));
         assert_eq!(told(&mut hears).await["type"], "fence");
+        // A replay from the page does not repeat the background. Only
+        // the next live answer comes through before the question.
+        for node in [2, 3, 3] {
+            next.heard(
+                json!({"event": "message", "bot": "shop.fix", "turn": 1, "data": {"node": node}}),
+                suggestion_item("assistant", None, "An update."),
+            );
+        }
+        screen_context(&mut hears, "[agent] An update.").await;
         // A fork keeps its source's question IDs and takes its own
         // answers: its question is told anew, and the words held for it
         // answer it, as words typed here would.
-        next.take_asks(Seen { asks: vec![ask] }.into(), Vec::new());
+        // Complete the question read started by open_history with this
+        // fixture's one pending card, as the window does before sending.
+        assert!(!next.voice_send_landed());
+        next.asks_reading = Some(AsksReading {
+            job: tokio::spawn(async move { Some((Seen { asks: vec![ask] }.into(), vec![])) }),
+            again: false,
+        });
+        asks_read(&mut next).await;
         next.voice_tell();
         assert!(
             told(&mut hears).await["text"]
@@ -58634,7 +58694,7 @@ mod tests {
                 .unwrap()
                 .starts_with("[ask] #2 ")
         );
-        next.voice_send_landed();
+        assert!(next.voice_send_landed());
         next.beside_done().await;
         let sent: Vec<Value> = (asked.lock().unwrap().iter())
             .filter(|asked| asked["op"] == "submit")

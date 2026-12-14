@@ -976,9 +976,11 @@ async fn the_switch_list_reads_from_the_key_and_a_failure_shows_in_its_place() {
     let (tell, told) = tokio::sync::mpsc::unbounded_channel();
     app.switch_reading = Some((app.acted, false, told));
     app.switching_to = Some(("fix".into(), key));
+    app.key(Event::Paste("for fix".into())).await;
+    app.key(self::key(KeyCode::Enter)).await;
     tell.send(first).unwrap();
     app.switch_came();
-    assert!(app.switching_to.is_none());
+    assert!(app.switching_to.is_none() && app.typed_ahead.is_empty());
     let agents = app.agents.as_ref().expect("the list opens");
     assert_eq!(agents.reading, Some(key));
     assert_eq!(agents.chosen().as_deref(), Some("calc.fix"));
@@ -1093,45 +1095,60 @@ async fn keys_typed_while_a_pane_goes_to_another_agent_stay_off_the_one_left() {
         .retain(|asked| asked != "calc.fix");
 }
 
-/// `/switch NAME` that finds no such agent leaves the window where it was,
-/// and what was typed meanwhile is typed here, in order.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn keys_typed_while_a_switch_fails_are_typed_here() {
+/// A failed lookup can meet keys held for the next window, an event
+/// already received, and more still in the input queue. None acts here.
+#[tokio::test]
+async fn a_failed_switch_never_types_or_submits_on_the_source() {
     let (client, mut events, _tell, asked, socket) =
-        held_daemon(Duration::from_millis(50), kept("A reply"), json!([])).await;
+        held_daemon(Duration::ZERO, kept("A reply"), json!([])).await;
     let mut app = window(client, socket);
+    let frames = Arc::new(Mutex::new(Vec::new()));
     let mut terminal = Terminal::new(Probe {
         screen: ratatui::backend::TestBackend::new(100, 30),
-        frames: Arc::new(Mutex::new(Vec::new())),
+        frames: frames.clone(),
     })
     .unwrap();
     let (tell, told) = tokio::sync::mpsc::unbounded_channel();
+    app.input.set("source");
     app.switch_reading = Some((app.acted, false, told));
     app.switching_to = Some(("calc.gone".into(), Instant::now()));
-    for c in "ok".chars() {
-        app.key(key(KeyCode::Char(c))).await;
-    }
+    app.key(Event::Paste("ok".into())).await;
     app.key(key(KeyCode::Enter)).await;
-    tell.send(Switching::Failed("calc.gone is not there".into()))
-        .unwrap();
     let (keys, taken) = tokio::sync::mpsc::unbounded_channel();
+    // Wake the loop after its first draw. The lookup fails while the
+    // suffix is still queued behind the first key.
     let drive = async {
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        for c in "/quit".chars() {
-            keys.send(key(KeyCode::Char(c))).unwrap();
+        while !screen_now(&frames).contains("› source") {
+            tokio::task::yield_now().await;
         }
+        tell.send(Switching::Failed("lookup failed".into()))
+            .unwrap();
+        keys.send(key(KeyCode::Char('y'))).unwrap();
+        keys.send(Event::Paste("suffix".into())).unwrap();
         keys.send(key(KeyCode::Enter)).unwrap();
+        while !screen_now(&frames).contains("lookup failed") {
+            tokio::task::yield_now().await;
+        }
+        // Fresh input after the failure still works.
+        keys.send(key(KeyCode::Char('!'))).unwrap();
+        while !screen_now(&frames).contains("› source!") {
+            tokio::task::yield_now().await;
+        }
     };
-    let (ran, ()) = tokio::time::timeout(Duration::from_secs(30), async {
-        tokio::join!(app.run(&mut terminal, &mut events, taken), drive)
+    tokio::time::timeout(HELD, async {
+        tokio::select! {
+            result = app.run(&mut terminal, &mut events, taken) => panic!("left: {result:?}"),
+            () = drive => {}
+        }
     })
     .await
-    .expect("the window quit");
-    ran.unwrap();
-    let submitted = (asked.lock().unwrap().iter())
-        .find(|(_, asked)| asked["op"] == "submit")
-        .map(|(_, asked)| asked["prompt"].clone());
-    assert_eq!(submitted, Some(json!("ok")));
+    .unwrap();
+    assert_eq!(&*app.input, "source!");
+    assert!(app.typed_ahead.is_empty() && app.lane.is_none() && app.writes.is_empty());
+    assert!(asked.lock().unwrap().iter().all(|(_, request)| !matches!(
+        request["op"].as_str(),
+        Some("submit" | "approve" | "answer")
+    )));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
