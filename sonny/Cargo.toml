@@ -101,7 +101,7 @@ sigstore-verify = { version = "0.18.0", default-features = false, features = ["a
 # codex-rs/app-server): musl's own allocator serializes every thread on one
 # lock. The Mac and glibc builds keep the system allocator.
 [target.'cfg(all(target_os = "linux", target_env = "musl", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
-tikv-jemallocator = "=0.7.0"
+tikv-jemallocator = "=0.8.0"
 
 [dev-dependencies]
 # A stand-in daemon on a Unix socket, for the event handling's tests.
