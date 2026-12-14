@@ -14220,9 +14220,12 @@ impl App {
         // Shut, it is its fold row alone.
         let open = self.screen.count_tagged(tag) == 1;
         let folder = std::path::PathBuf::from(&self.workspace);
+        // Its words as they landed, the pictures they do not name labeled.
+        let words = text(&item);
+        let shown = attach::labeled(&words, attach::pictures_in(&item));
         let rows = match quote {
-            true => transcript::prompt_quoted(&text(&item), self.prose(), open, Some(&folder)),
-            false => transcript::prompt_more(&text(&item), self.prose(), open, Some(&folder)),
+            true => transcript::prompt_quoted(&shown, self.prose(), open, Some(&folder)),
+            false => transcript::prompt_more(&shown, self.prose(), open, Some(&folder)),
         };
         let last = rows.len().saturating_sub(1);
         self.flush();
@@ -42594,6 +42597,38 @@ mod tests {
         );
         app.press_row("more/5").await;
         assert_eq!(texts(&mut app), shut);
+    }
+
+    #[tokio::test]
+    async fn a_long_message_with_a_picture_opens_whole_under_its_label() {
+        let long: String = (1..=10).map(|n| format!("line {n}\n")).collect();
+        let stored = long.clone();
+        let client = daemon_answering(move |asked| match asked["op"].as_str() {
+            Some("history_items") => json!({"items": [{"node": 5, "item": {
+                "type": "message", "role": "user",
+                "content": [{"type": "input_text", "text": stored},
+                    {"type": "input_image", "image_url": "data:image/png;base64,",
+                        "omitted_bytes": 9}]}}]}),
+            _ => json!({}),
+        })
+        .await;
+        let mut app = app(client);
+        app.land(5, (&long, "", 1), (None, false, false), false);
+        let texts = |app: &mut App| -> Vec<String> {
+            (drawn(app).into_iter())
+                .map(|row| row.trim().to_owned())
+                .filter(|row| !row.is_empty())
+                .collect()
+        };
+        let shut = texts(&mut app);
+        assert_eq!(shut[..2], ["› [Image #1]", "line 1"]);
+        app.press_row("more/5").await;
+        let open: Vec<String> = ["› [Image #1]".to_owned()]
+            .into_iter()
+            .chain((1..=10).map(|n| format!("line {n}")))
+            .chain(["+6 lines ▾".to_owned()])
+            .collect();
+        assert_eq!(texts(&mut app), open);
     }
 
     #[tokio::test]
