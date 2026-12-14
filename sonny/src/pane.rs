@@ -599,6 +599,18 @@ impl Pane {
         lines: Vec<Line<'static>>,
         marks: Vec<(usize, crate::screen::Mark)>,
     ) {
+        // A list of agents takes `i`, and says so.
+        let agents = (marks.iter()).any(|(_, mark)| {
+            matches!(mark, crate::screen::Mark::Link(url) if url.starts_with("sonny:task/"))
+        });
+        if agents != (self.keys != MARGIN_KEYS) {
+            self.keys = match agents {
+                true => (crate::hint::Keys::new().inspect())
+                    .esc(crate::hint::Esc::Close)
+                    .text(),
+                false => MARGIN_KEYS.into(),
+            };
+        }
         // The same rows for another note still point at the other note.
         if self.card.as_ref() != Some(&lines) || self.marks != marks {
             self.screen.replace_marked(lines.clone(), marks.clone());
