@@ -136,6 +136,14 @@ between the folder and the agent its window shows.
 
 </details>
 
+A window opens at once, whatever it still reads: its composer takes keys
+from the first frame (typing, editing, history and Enter, which sends to
+the agent at once), and its footer names the folder, leaving out the
+model, the counts and the context until each is read. The conversation
+stays empty for half a second; past it, a muted `reading…`, then its
+time, stands on its last row, above anything sent meanwhile, until the
+newest messages draw; older ones come in above them as you read.
+
 ### Switching agents
 
 A folder can host multiple peer leads (`<project>.lead`, `<project>.lead.NAME`) sharing the same checkout, rules, skills, and memory; each lead tracks only its own tasks and leaves other leads' edits and branches alone.
