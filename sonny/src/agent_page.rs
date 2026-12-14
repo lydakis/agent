@@ -1,6 +1,6 @@
 //! An agent's page, over the pane that opened it. Nothing is read by
-//! drawing or moving the pick. A page holds at most a screenful of
-//! direct children and one bounded read of the agent's own fields.
+//! drawing or moving the pick: its rows come from the lists the window
+//! follows, and only its own fields are read, beside the loop.
 use crate::{
     App, hint, project, reading, standing,
     status::{self, Row},
@@ -21,32 +21,11 @@ mod read;
 #[cfg(test)]
 mod tests;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Key {
-    pub id: Option<i64>,
-    maker: Option<i64>,
-    head: Option<i64>,
-    turn: Option<i64>,
-}
-
-impl Key {
-    pub fn of(bot: &standing::Agent) -> Self {
-        Self {
-            id: bot.bot_id,
-            maker: bot.created_by_id,
-            head: bot.head,
-            turn: bot
-                .running_turn
-                .or_else(|| bot.last.as_ref().map(|last| last.turn)),
-        }
-    }
-}
-
-/// What the abbreviated lists keep from the row so the first frame
-/// does not need to wait on another read.
+/// What the lists keep of a row beyond its name, title and state, so
+/// the page's first frame needs no read.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Origin {
-    key: Key,
+    head: Option<i64>,
     maker: String,
     running: bool,
     time: Option<u64>,
@@ -55,7 +34,7 @@ pub struct Origin {
 impl Origin {
     pub fn of(row: &Row) -> Self {
         Self {
-            key: row.key,
+            head: row.head,
             maker: row.maker.clone(),
             running: row.running,
             time: if row.running { row.at } else { row.seconds },
@@ -64,7 +43,7 @@ impl Origin {
 
     pub fn row(&self, bot: &str, name: &str, title: &str, state: &str) -> Row {
         Row {
-            key: self.key,
+            head: self.head,
             bot: bot.into(),
             name: name.into(),
             title: title.into(),
@@ -92,7 +71,7 @@ struct Holding {
     title: String,
 }
 
-type Answer = Result<read::Fields, &'static str>;
+type Answer = Result<read::Fields, String>;
 struct Job {
     task: JoinHandle<()>,
     reply: oneshot::Receiver<Answer>,
@@ -107,7 +86,6 @@ struct Page {
     row: Row,
     children: Vec<Row>,
     maker: Option<Row>,
-    total: usize,
     since: Instant,
     read: Option<Answer>,
     job: Option<Job>,
@@ -122,7 +100,6 @@ impl Page {
             row,
             children: Vec::new(),
             maker: None,
-            total: 0,
             since: Instant::now(),
             job: None,
             read: None,
@@ -132,31 +109,18 @@ impl Page {
         }
     }
 
-    // Never follow a different incarnation under this agent's old name.
+    /// The row as its list has it now: once it moves, a read under way
+    /// is dropped and it is read again.
     fn update(&mut self, row: Row) {
-        if self.row.bot != row.bot || self.row.key.id.is_some() && self.row.key.id != row.key.id {
+        if self.row.bot != row.bot {
             return;
         }
-        if self.row.key != row.key || self.row.running != row.running || self.row.state != row.state
+        if (self.row.head, self.row.running, &self.row.state) != (row.head, row.running, &row.state)
         {
-            // A refresh never returns to the opening state or hides
-            // the known rows. A plan step, unlike a holding, is scoped
-            // to one turn; discard only the obsolete step.
-            if self.row.key.turn != row.key.turn
-                && let Some(Ok(fields)) = &mut self.read
-            {
-                fields.step = None;
-            }
             self.dirty = true;
+            self.job = None;
         }
         self.row = row;
-    }
-
-    fn child(&mut self, row: impl FnOnce() -> Row) {
-        self.total += 1;
-        if self.children.len() < 64 {
-            self.children.push(row());
-        }
     }
 
     fn lead(&self) -> bool {
@@ -173,13 +137,13 @@ pub enum From {
 
 #[derive(Clone, PartialEq)]
 enum Pick {
-    Agent(String, Option<i64>),
+    Agent(String),
     Thread(String),
 }
 
 impl Pick {
     fn of(row: &Row) -> Self {
-        Self::Agent(row.bot.clone(), row.key.id)
+        Self::Agent(row.bot.clone())
     }
 }
 
@@ -225,7 +189,7 @@ impl Pages {
     }
 
     fn push(&mut self, row: Row) {
-        if self.page.row.bot == row.bot || self.parents.len() >= 32 {
+        if self.page.row.bot == row.bot {
             return;
         }
         self.parents
@@ -244,22 +208,18 @@ impl Pages {
                 .as_ref()
                 .and_then(|p| p.read_at.filter(|_| p.job.is_none())),
         };
-        if self.counted.is_none() || counted.is_some() && self.counted != Some(counted) {
-            let before = self.page.row.key;
-            if self.follow(app) {
-                self.counted = Some(counted);
-                changed = true;
-            }
-            if self.page.row.key != before {
-                self.page.job = None;
-            }
+        if (self.counted.is_none() || counted.is_some() && self.counted != Some(counted))
+            && self.follow(app)
+        {
+            self.counted = Some(counted);
+            changed = true;
         }
         if let Some(job) = &mut self.page.job {
             match job.reply.try_recv() {
                 Ok(answer) => self.page.read = Some(answer),
                 Err(oneshot::error::TryRecvError::Empty) => return changed,
                 Err(oneshot::error::TryRecvError::Closed) => {
-                    self.page.read = Some(Err("read stopped"))
+                    self.page.read = Some(Err("read stopped".into()))
                 }
             }
             self.page.job = None;
@@ -267,12 +227,10 @@ impl Pages {
         }
         let page = &mut self.page;
         if page.dirty
-            && page.row.key.id.is_some()
             && page
                 .requested
                 .is_none_or(|at| at.elapsed() >= crate::STATUS_AGAIN)
         {
-            let key = page.row.key;
             let (tx, reply) = oneshot::channel();
             let (name, client, store, wake) = (
                 page.row.bot.clone(),
@@ -283,10 +241,10 @@ impl Pages {
             let task = tokio::spawn(async move {
                 let answer = tokio::time::timeout(
                     std::time::Duration::from_secs(3),
-                    read::fields(&client, &store, &name, key),
+                    read::fields(&client, &store, &name),
                 )
                 .await
-                .unwrap_or(Err("timed out"));
+                .unwrap_or_else(|_| Err("timed out".into()));
                 let _ = tx.send(answer);
                 wake.notify_one();
             });
@@ -317,26 +275,14 @@ impl Pages {
                     return false;
                 };
                 page.update(row.clone());
-                page.maker = watch
-                    .rows
-                    .iter()
-                    .find(|r| {
-                        r.bot == page.row.maker
-                            && r.key.id.is_some()
-                            && r.key.id == page.row.key.maker
-                    })
+                let maker = &page.row.maker;
+                page.maker = (watch.rows.iter())
+                    .find(|r| !maker.is_empty() && r.bot == *maker && r.run.is_none())
                     .cloned();
-                page.children.clear();
-                page.total = 0;
-                for child in &watch.rows {
-                    if page.row.key.id.is_some()
-                        && child.key.maker == page.row.key.id
-                        && child.maker == page.row.bot
-                        && child.run.is_none()
-                    {
-                        page.child(|| child.clone());
-                    }
-                }
+                page.children = (watch.rows.iter())
+                    .filter(|child| child.maker == page.row.bot && child.run.is_none())
+                    .cloned()
+                    .collect();
                 true
             }
             From::Projects => {
@@ -409,13 +355,13 @@ impl Page {
         let shown = |bot: &standing::Agent| {
             if let Some((_, row)) = built.and_then(|b| b.rows.get(&crate::name_key(&bot.name)))
                 && row.bot == bot.name
-                && row.key == Key::of(bot)
+                && row.head == bot.head
             {
                 return row.clone();
             }
             if let Some(agent) = agents
                 .steps()
-                .find(|a| a.bot == bot.name && a.page.key == Key::of(bot))
+                .find(|a| a.bot == bot.name && a.page.head == bot.head)
             {
                 return agent.page_row();
             }
@@ -436,7 +382,7 @@ impl Page {
                 },
             );
             Row {
-                key: Key::of(bot),
+                head: bot.head,
                 name: crate::short(&bot.name, project, lead),
                 bot: bot.name.clone(),
                 maker: bot.maker().into(),
@@ -453,30 +399,21 @@ impl Page {
             }
         };
         self.children.clear();
-        self.total = 0;
         for bot in bots {
-            if bot.name == self.row.bot
-                && self.row.key.id.is_some()
-                && self.row.key.id == bot.bot_id
-            {
+            if bot.name == self.row.bot {
                 let mut row = shown(bot);
                 if row.title.is_empty() {
                     row.title.clone_from(&self.row.title);
                 }
                 self.update(row);
-            } else if bot.name == self.row.maker
-                && bot.bot_id.is_some()
-                && bot.bot_id == self.row.key.maker
-            {
+            } else if !self.row.maker.is_empty() && bot.name == self.row.maker {
                 self.maker = Some(shown(bot));
-            } else if bot.created_by_id.is_some()
-                && bot.created_by_id == self.row.key.id
-                && bot.maker() == self.row.bot
+            } else if bot.maker() == self.row.bot
                 && bot.expire_ms.is_none()
                 && !crate::workflow::is_worker(&bot.name)
                 && !project::is_internal(&bot.name)
             {
-                self.child(|| shown(bot));
+                self.children.push(shown(bot));
             }
         }
     }
@@ -487,16 +424,6 @@ impl App {
         let Some(mut pages) = self.agent_page.take() else {
             return false;
         };
-        if pages.from == From::Projects
-            && pages.page.row.key.id.is_none()
-            && self
-                .projects
-                .as_ref()
-                .is_some_and(|p| p.view.gone(&pages.page.row.bot))
-        {
-            self.notice = Some(format!("{} is not there", pages.page.row.bot));
-            return true;
-        }
         let changed = pages.tick(self);
         self.agent_page = Some(pages);
         changed
@@ -622,7 +549,8 @@ impl Pages {
                 }
             }
         }
-        if page.total > 0 && page.read.is_some() {
+        let total = page.children.len();
+        if total > 0 && page.read.is_some() {
             if lines.last().is_some_and(|l| l.width() > 0) {
                 lines.push(Line::default());
             }
@@ -630,10 +558,10 @@ impl Pages {
             lines.push(Line::from(vec![
                 Span::raw(" "),
                 Span::raw(section).bold(),
-                Span::raw(format!(" · {}", page.total)).dim(),
+                Span::raw(format!(" · {total}")).dim(),
             ]));
             let room = height.saturating_sub(lines.len());
-            let shown = if page.total > room || page.total > page.children.len() {
+            let shown = if total > room {
                 room.saturating_sub(1)
             } else {
                 room
@@ -673,7 +601,7 @@ impl Pages {
                 }
                 lines.push(line);
             }
-            let more = page.total.saturating_sub(shown.min(page.children.len()));
+            let more = total.saturating_sub(shown);
             if more > 0 {
                 lines.push(Line::from(format!(" … {more} more")).dim());
             }
@@ -707,11 +635,11 @@ impl Pages {
     fn picked(&self, index: usize, inspect: bool) -> Action {
         match self.drawn.get(index) {
             Some((_, _, Pick::Thread(thread))) if !inspect => Action::Thread(thread.clone()),
-            Some((_, _, Pick::Agent(bot, id))) => {
+            Some((_, _, Pick::Agent(bot))) => {
                 let row = std::iter::once(&self.page.row)
                     .chain(self.page.maker.as_ref())
                     .chain(&self.page.children)
-                    .find(|r| r.bot == *bot && r.key.id == *id);
+                    .find(|r| r.bot == *bot);
                 match row {
                     Some(row) if inspect => Action::Inspect(Box::new(row.clone())),
                     Some(_) => Action::Open(bot.clone()),

@@ -28,7 +28,7 @@ fn text(b: &Buffer, y: u16) -> String {
         .to_owned()
 }
 
-fn row(name: &str, id: i64, maker: &str, parent: i64) -> Row {
+fn row(name: &str, maker: &str) -> Row {
     let mut row = Row {
         bot: format!("tally.{name}"),
         name: name.into(),
@@ -36,12 +36,7 @@ fn row(name: &str, id: i64, maker: &str, parent: i64) -> Row {
         group: status::Group::Working,
         running: true,
         seconds: Some(240),
-        key: Key {
-            id: Some(id),
-            turn: Some(23),
-            head: Some(71),
-            maker: (parent != 0).then_some(parent),
-        },
+        head: Some(71),
         ..Default::default()
     };
     if !maker.is_empty() {
@@ -53,7 +48,7 @@ fn row(name: &str, id: i64, maker: &str, parent: i64) -> Row {
 fn task() -> Row {
     Row {
         title: "Check the README examples".into(),
-        ..row("readme", 12, "lead", 1)
+        ..row("readme", "lead")
     }
 }
 
@@ -108,17 +103,19 @@ fn ready(app: &mut App) {
             thread: "examples".into(),
         }],
     }));
-    page.child(|| Row {
-        seconds: Some(120),
-        ..row("readme.1", 13, "readme", 12)
-    });
-    page.child(|| Row {
-        running: false,
-        seconds: None,
-        state: status::IDLE.into(),
-        group: status::Group::Idle,
-        ..row("readme.2", 14, "readme", 12)
-    });
+    page.children = vec![
+        Row {
+            seconds: Some(120),
+            ..row("readme.1", "readme")
+        },
+        Row {
+            running: false,
+            seconds: None,
+            state: status::IDLE.into(),
+            group: status::Group::Idle,
+            ..row("readme.2", "readme")
+        },
+    ];
 }
 
 #[tokio::test]
@@ -141,7 +138,7 @@ async fn items_1_2_3_6_8_status_and_pane_list_open_at_once() {
     pages.page.since = Instant::now() - Duration::from_secs(3);
     assert!(text(&frame(&mut app, 60, 18), 7).starts_with(" reading… 3s"));
     let pages = app.agent_page.as_mut().unwrap();
-    pages.page.read = Some(Err("timed out"));
+    pages.page.read = Some(Err("timed out".into()));
     assert_eq!(
         text(&frame(&mut app, 60, 18), 7),
         "✗ could not read readme: timed out"
@@ -149,7 +146,7 @@ async fn items_1_2_3_6_8_status_and_pane_list_open_at_once() {
     app.key(key(KeyCode::Esc)).await;
     assert!(app.watch.is_some() && app.agent_page.is_none());
     app.watch = None;
-    let lead = row("lead", 1, "", 0);
+    let lead = row("lead", "");
     app.margin
         .set_agents(status::agents("Tally", &[lead, task()]), &app.bot);
     app.open_pane(pane::Pane::margin());
@@ -196,7 +193,8 @@ async fn items_4_5_7_links_open_work_and_inspect_a_helper_one_page_deeper() {
     let pages = app.agent_page.as_mut().unwrap();
     pages.page.row.running = false;
     pages.page.row.state = status::IDLE.into();
-    pages.page.total = 17;
+    let more = pages.page.children[0].clone();
+    pages.page.children.extend(std::iter::repeat_n(more, 15));
     let rest = frame(&mut app, 60, 13);
     assert_eq!(text(&rest, 7), " was on  Port examples to the new flags");
     assert_eq!(text(&rest, 12), " … 16 more");
@@ -215,7 +213,7 @@ async fn item_9_only_a_moved_subject_can_add_a_read_after_the_status_interval() 
         log.lock()
             .unwrap()
             .iter()
-            .filter(|(_, q)| q["op"] == "bots" && q["names"] == json!(["tally.readme"]))
+            .filter(|(_, q)| q["op"] == "history_nodes" && q["bot"] == "tally.readme")
             .count()
     };
     let wait = |n| async move {
@@ -246,12 +244,12 @@ async fn item_9_only_a_moved_subject_can_add_a_read_after_the_status_interval() 
     }
     assert_eq!(count(), 1);
     let watch = app.watch.as_mut().unwrap();
-    watch.rows.push(row("else", 32, "lead", 1));
+    watch.rows.push(row("else", "lead"));
     watch.read = Instant::now();
     app.page_tick();
     assert!(!app.agent_page.as_ref().unwrap().page.dirty);
     let watch = app.watch.as_mut().unwrap();
-    watch.rows[0].key.head = Some(72);
+    watch.rows[0].head = Some(72);
     watch.read += Duration::from_secs(1);
     app.page_tick();
     let page = &mut app.agent_page.as_mut().unwrap().page;
@@ -283,7 +281,7 @@ fn projects(app: &mut App) {
         group: status::Group::Idle,
         running: false,
         seconds: None,
-        ..row("lead", 1, "", 0)
+        ..row("lead", "")
     };
     let mut project = projects::Project {
         lead: lead.bot.clone(),
@@ -477,7 +475,7 @@ const LOOKS: [Look; 3] = [
 async fn all_cells_three_widths_three_looks_from_sonnys_draw() {
     let (mut app, _) = held().await;
     let watch = app.watch.as_mut().unwrap();
-    watch.rows.push(row("lead", 1, "", 0));
+    watch.rows.push(row("lead", ""));
     watch.drawn = Default::default();
     watch.pick = crate::card_picks(watch, 60)
         .iter()
@@ -515,7 +513,7 @@ async fn items_5_10_11_complete_projects_and_pane_cells() {
     frame(&mut app, 166, 24);
     app.key(inspect()).await;
     let page = &mut app.agent_page.as_mut().unwrap().page;
-    page.child(task);
+    page.children.push(task());
     page.read = Some(Ok(Default::default()));
     let drawn = frame(&mut app, 166, 24);
     let open = app.projects.as_ref().unwrap();
@@ -607,7 +605,7 @@ async fn items_5_10_11_complete_projects_and_pane_cells() {
 #[tokio::test]
 async fn items_2_and_7_the_windows_own_name_is_plain_the_maker_is_a_separate_link() {
     let (mut app, _) = held().await;
-    app.watch.as_mut().unwrap().rows.push(row("lead", 1, "", 0));
+    app.watch.as_mut().unwrap().rows.push(row("lead", ""));
     app.inspect_agent(From::Status, task());
     let pages = app.agent_page.as_mut().unwrap();
     let mut screen = Buffer::empty(Rect::new(0, 0, 60, 16));
@@ -652,54 +650,30 @@ async fn item_7_ordinary_pane_keeps_normal_focus_transfer_and_composition() {
 }
 
 #[tokio::test]
-async fn items_4_6_9_refresh_drops_only_a_previous_turn_step_not_the_known_rows() {
+async fn items_6_9_a_moved_row_reads_again_over_what_the_page_shows() {
     let (mut app, _) = held().await;
     app.key(inspect()).await;
     ready(&mut app);
     let page = &mut app.agent_page.as_mut().unwrap().page;
     page.since = Instant::now() - Duration::from_secs(30);
+    page.dirty = false;
     let mut next = task();
-    next.key.turn = Some(24);
+    next.head = Some(80);
     page.update(next);
+    assert!(page.dirty);
     let screen = frame(&mut app, 60, 16);
     let body = (0..16)
         .map(|y| text(&screen, y))
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(body.contains("Helpers · 2") && body.contains("Round half cents"));
-    assert!(!body.contains("Port examples") && !body.contains("reading…"));
-}
-
-#[tokio::test]
-async fn item_10_a_pending_pin_confirmed_gone_returns_to_projects_without_switching() {
-    let (mut app, _) = held().await;
-    projects(&mut app);
-    let name = "tally.other";
-    app.projects
-        .as_mut()
-        .unwrap()
-        .view
-        .set_pins(vec![name.into()], crate::now_ms());
-    frame(&mut app, 166, 24);
-    app.key(key(KeyCode::Up)).await;
-    frame(&mut app, 166, 24);
-    app.key(inspect()).await;
-    assert_eq!(app.agent_page.as_ref().unwrap().page.row.bot, name);
-    app.projects
-        .as_mut()
-        .unwrap()
-        .view
-        .set_gone(vec![name.into()]);
-    assert!(app.page_tick());
-    assert!(app.agent_page.is_none() && app.projects.is_some());
-    assert_eq!(app.notice.as_deref(), Some("tally.other is not there"));
-    assert!(app.switching_to.is_none());
+    assert!(body.contains("Helpers · 2") && body.contains("Port examples"));
+    assert!(!body.contains("reading…"));
 }
 
 #[tokio::test]
 async fn item_5_the_list_can_still_name_a_done_task_without_another_read() {
     let (mut app, _) = held().await;
-    let lead = row("lead", 1, "", 0);
+    let lead = row("lead", "");
     let child = standing::Agent {
         name: "tally.readme".into(),
         bot_id: Some(12),
@@ -709,7 +683,7 @@ async fn item_5_the_list_can_still_name_a_done_task_without_another_read() {
         ..Default::default()
     };
     let done = Row {
-        key: Key::of(&child),
+        head: child.head,
         running: false,
         state: status::DONE.into(),
         group: status::Group::Done,

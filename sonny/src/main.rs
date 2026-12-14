@@ -1384,7 +1384,7 @@ impl App {
             && key.kind != KeyEventKind::Release
             && key.modifiers.is_empty()
             && key.code == KeyCode::Char('i')
-            && let Some(row) = open.view.inspect()
+            && let Some(row) = open.view.inspected()
         {
             self.inspect_agent(agent_page::From::Projects, row);
             return;
@@ -2348,7 +2348,7 @@ async fn read_status_of(
         }
         .unwrap_or_default();
         rows.push(status::Row {
-            key: agent_page::Key::of(bot),
+            head: bot.head,
             name: short(name, &project, &lead),
             bot: name.to_owned(),
             title: title.unwrap_or_default(),

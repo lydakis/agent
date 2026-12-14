@@ -193,13 +193,13 @@ without taking your new edits back to the previous agent.
 
 ### An agent’s page
 
-On an agent in `/status` or in the pane’s list of the project’s agents, press **i** to inspect it. **Enter** on the list still goes to the agent. In Projects, **i** inspects the picked project’s lead or the pinned agent with Projects still beside it. The key is absent while finding, and in one-column Projects, where there is no pane.
+On an agent in `/status` or in the pane’s list of the project’s agents, press **i** to inspect it; **Enter** on the list still goes to the agent. In Projects, **i** shows the picked project’s lead, or the pinned agent, in the pane, with Projects still beside it. Not while finding, and not in one-column Projects, where there is no pane.
 
-The title, name, maker and state come from the row. The page shows **now** for a plan step in progress, **was on** for the step in progress when the last turn ended, and **holds** for each board item it can confirm. Under those come the agent’s tasks or helpers. Missing fields stay out. While waiting, the first missing row says `reading…` after half a second.
+The page opens with the title, the name, who made it and its state, as its row has them. Under those, **now** is the step of its plan in progress, **was on** the step in progress when its last turn ended, and **holds** each piece of board work it holds; a field with nothing found is left out. Then its agents: **Tasks** on a lead’s page, **Helpers** on a task’s. Past half a second the first missing row says `reading…`.
 
-- **↑** and **↓** pick a name, work item or row. **Enter** or a click goes to the agent or opens the work’s thread. The window’s own agent is plain text.
-- **i** on another agent inspects it one page deeper. **←** or **‹** goes back one page. **Esc** closes inspection. In Projects this gives the keys back to the same pick and restores the pane’s list.
-- The page reads on opening and after the agent’s row changes, at most once every two seconds. Drawing and moving the pick read nothing. The plan comes from a bounded look at the relevant turn, not a search through older history. The board check uses only that agent’s held-work subscriptions, without marking anything read.
+- **↑** and **↓** pick a name, work or row. **Enter** or a click goes to the agent or opens the work’s thread. The window’s own agent is plain text.
+- **i** on another agent inspects it one page deeper. **←** or **‹** goes back one page; **Esc** closes. In Projects either at the first page gives the keys back to Projects, its pick where it was.
+- The page reads when it opens and when the agent’s row moves, at most once every two seconds: one page of the agent’s newest history and the board threads it follows as their holder. Drawing and moving the pick read nothing.
 
 ### Projects
 

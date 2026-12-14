@@ -17,7 +17,8 @@ use unicode_width::UnicodeWidthStr;
 
 #[derive(Clone, Default)]
 pub struct Row {
-    pub key: crate::agent_page::Key,
+    /// Its history's newest node, which moves as it works.
+    pub head: Option<i64>,
     /// The agent's name in its project: `lead`, or the task's.
     pub name: String,
     /// The agent's own name, which a click on its row opens.

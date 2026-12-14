@@ -253,10 +253,8 @@ pub struct View {
     /// The rows in view, as last drawn, for the mouse: each line with the
     /// row it draws, among [`View::rows`].
     drawn: Vec<Option<usize>>,
-    /// Inspect only while there is room for a pane, and only the
-    /// identity the last frame showed, not a replacement since.
+    /// Whether the pane is drawn beside it, which `i` needs.
     pub beside: bool,
-    painted: Option<(String, Option<i64>)>,
     /// The pinned agents' names, in their order: the first is `1`.
     pins: Vec<String>,
     /// The pinned agents the last read did not find: not there any more.
@@ -404,10 +402,6 @@ impl View {
         self.set(projects, now);
     }
 
-    pub fn gone(&self, name: &str) -> bool {
-        self.gone.iter().any(|gone| gone == name)
-    }
-
     /// The pinned agents a read looked for and did not find.
     pub fn set_gone(&mut self, gone: Vec<String>) {
         self.gone = gone;
@@ -485,6 +479,8 @@ impl View {
         self.projects.iter().position(|p| p.lead == lead)
     }
 
+    /// The row `i` inspects: the picked project's lead or pinned agent,
+    /// as the read last found it.
     pub fn inspected(&self) -> Option<status::Row> {
         if !self.beside || self.finding.is_some() {
             return None;
@@ -518,12 +514,6 @@ impl View {
             }
             _ => None,
         }
-    }
-
-    pub fn inspect(&self) -> Option<status::Row> {
-        let (bot, id) = self.painted.as_ref()?;
-        self.inspected()
-            .filter(|r| r.bot == *bot && (id.is_none() || *id == r.key.id))
     }
 
     /// The project picked, which the pane shows: on a pinned agent, its
@@ -756,7 +746,7 @@ impl View {
     /// is answered.
     fn go_pin(&self, name: &str) -> Act {
         match () {
-            _ if self.gone(name) => Act::Gone(name.to_owned()),
+            _ if self.gone.iter().any(|gone| gone == name) => Act::Gone(name.to_owned()),
             _ if name == self.window => Act::Close,
             _ => Act::Go(name.to_owned()),
         }
@@ -1093,7 +1083,6 @@ impl View {
             .unwrap_or(0)
             .min(room.saturating_sub(2 + widest));
         let top = self.top;
-        self.painted = None;
         for (at, part) in body.into_iter().enumerate().skip(top).take(room_rows) {
             let (mut line, row) = match part {
                 Body::Line(line, row, link) => {
@@ -1126,9 +1115,6 @@ impl View {
                 }
             };
             if Some(at) == picked_at {
-                if out.len() < height {
-                    self.painted = self.inspected().map(|r| (r.bot, r.key.id));
-                }
                 crate::list::pick(&mut line);
             }
             out.push(line);

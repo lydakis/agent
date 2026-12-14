@@ -599,15 +599,16 @@ impl Pane {
         lines: Vec<Line<'static>>,
         marks: Vec<(usize, crate::screen::Mark)>,
     ) {
-        let inspect=marks.iter().any(|(_,mark)|matches!(mark,crate::screen::Mark::Link(url) if url.starts_with("sonny:task/")));
-        if inspect != (self.keys != MARGIN_KEYS) {
-            self.keys = if inspect {
-                crate::hint::Keys::new()
-                    .inspect()
+        // A list of agents takes `i`, and says so.
+        let agents = (marks.iter()).any(|(_, mark)| {
+            matches!(mark, crate::screen::Mark::Link(url) if url.starts_with("sonny:task/"))
+        });
+        if agents != (self.keys != MARGIN_KEYS) {
+            self.keys = match agents {
+                true => (crate::hint::Keys::new().inspect())
                     .esc(crate::hint::Esc::Close)
-                    .text()
-            } else {
-                MARGIN_KEYS.into()
+                    .text(),
+                false => MARGIN_KEYS.into(),
             };
         }
         // The same rows for another note still point at the other note.
