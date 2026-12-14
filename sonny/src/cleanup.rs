@@ -9,9 +9,11 @@
 //! last cleanup ([`crate::said::changed`]), it starts a new agent in the
 //! memory folder, as start_task starts one ([`crate::made`]), sends it
 //! [`agent_client::memory::CLEANUP_ASK`], waits for its turn to end, and
-//! deletes the night before's agent: no night reads another's
-//! conversation, and one night's is there to read until the next ends. No
-//! budget caps its turn. What it did, and the agent under way, is
+//! closes the agent when the turn completed and nothing came for it since:
+//! no night reads another's conversation, and each one's stays to read.
+//! The agent's name is one of Sonny's own (`.memory-cleanup-N`), so the
+//! person's lists leave it out. One that failed stays open. No budget caps
+//! its turn. What it did, and the agent under way, is
 //! `~/.agent/sonny/memory-cleanup.json`, written before each step, so a
 //! night cut short is carried on by the next: the same agent, the same
 //! request, which the daemon takes once.
@@ -339,8 +341,7 @@ impl Night {
 }
 
 /// What the nights left: the number the next takes, the night under way,
-/// the latest that ended, agents whose delete did not go yet, and what
-/// the last look found.
+/// the latest that ended, and what the last look found.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 struct State {
     #[serde(default)]
@@ -349,8 +350,6 @@ struct State {
     running: Option<Night>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last: Option<Night>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    retiring: Vec<Night>,
     /// The last night's look: when, and what it found (`changed`,
     /// `unchanged`, `busy`, `failed`) and why.
     #[serde(default)]
@@ -382,7 +381,10 @@ fn now_ms() -> i64 {
 /// cleanup one night cut short and the next carried on has one owner.
 pub fn night_of(home: &Path, store_id: Option<&str>, bot: &str, id: i64) -> bool {
     // No other agent is a night's: one read of the file for those only.
+    // A night from before the names were Sonny's own has no mark.
     let numbered = bot
+        .strip_prefix(crate::project::INTERNAL)
+        .unwrap_or(bot)
         .strip_prefix(AGENT)
         .and_then(|rest| rest.strip_prefix('-'))
         .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
@@ -505,7 +507,7 @@ async fn tonight(
             state.next = n + 1;
             Night {
                 n,
-                bot: format!("{AGENT}-{n}"),
+                bot: name(n),
                 ..Night::default()
             }
         }
@@ -526,7 +528,7 @@ async fn tonight(
                 let n = state.next.max(night.n + 1);
                 state.next = n + 1;
                 night.n = n;
-                night.bot = format!("{AGENT}-{n}");
+                night.bot = name(n);
             }
             // Any other failure keeps the night: the daemon may have made
             // the agent and lost the answer, and the next run asks again
@@ -589,26 +591,40 @@ async fn tonight(
         None => status.to_owned(),
     });
     night.ended_ms = Some(now_ms());
-    state.running = None;
-    // The night before goes now that this one ended, with any whose delete
-    // did not go before.
-    state.retiring.extend(state.last.replace(night));
-    let mut retiring = Vec::new();
-    for old in std::mem::take(&mut state.retiring) {
-        let (Some(old_id), true) = (old.id, old.store_id == store_id) else {
-            continue;
-        };
-        match client
-            .request("delete", json!({"bot": old.bot, "bot_id": old_id}))
-            .await
-        {
-            Ok(_) => {}
-            Err(error) if error.code == "bot_not_found" => {}
-            Err(_) => retiring.push(old),
+    // Its agent closes, and the night before's, one from before nights
+    // closed theirs. A close whose answer was lost keeps the night under
+    // way: the next run waits on its ended turn and closes again.
+    for done in [state.last.as_ref(), Some(&night)].into_iter().flatten() {
+        if done.store_id == store_id {
+            close(client, done).await?;
         }
     }
-    state.retiring = retiring;
+    state.running = None;
+    state.last = Some(night);
     keep(home, state)
+}
+
+/// Night `n`'s agent, one of Sonny's own.
+fn name(n: u64) -> String {
+    crate::project::internal(&format!("{AGENT}-{n}"))
+}
+
+/// Closes `night`'s agent if its turn completed and nothing came for it
+/// since: the daemon checks both as it closes, and keeps its history.
+async fn close(client: &Client, night: &Night) -> Result<(), String> {
+    let turn = (night.handle.as_deref())
+        .and_then(|handle| handle.rsplit_once('/'))
+        .and_then(|(_, turn)| turn.parse::<i64>().ok());
+    let (Some(id), Some(turn), Some("completed")) = (night.id, turn, night.ended.as_deref()) else {
+        return Ok(());
+    };
+    let asked = json!({"bot": night.bot, "bot_id": id, "if_completed_turn": turn});
+    match client.request("close", asked).await {
+        Err(e) if !matches!(e.code.as_str(), "bot_not_found" | "close_condition_failed") => {
+            Err(e.to_string())
+        }
+        _ => Ok(()),
+    }
 }
 
 /// A night's agent, made in the memory folder as start_task makes a task:
@@ -1210,7 +1226,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_night_starts_an_agent_sends_the_ask_and_deletes_the_night_before() {
+    async fn a_night_starts_an_agent_sends_the_ask_and_closes_its_agent_and_the_night_before() {
         let home = home("tonight");
         std::fs::create_dir_all(memory_root(&home)).unwrap();
         let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -1238,6 +1254,7 @@ mod tests {
             n: 2,
             bot: "memory-cleanup-2".into(),
             id: Some(20),
+            handle: Some("memory-cleanup-2/7".into()),
             ended: Some("completed".into()),
             ..Night::default()
         };
@@ -1251,11 +1268,11 @@ mod tests {
             .unwrap();
         let log = asked.lock().unwrap().clone();
         let ops: Vec<&str> = log.iter().map(|r| r["op"].as_str().unwrap()).collect();
-        assert_eq!(ops, ["create", "submit", "wait", "delete"]);
+        assert_eq!(ops, ["create", "submit", "wait", "close", "close"]);
         assert_eq!(
             (&log[0]["bot"], &log[0]["workspace"], &log[0]["model"]),
             (
-                &json!("memory-cleanup-3"),
+                &json!(".memory-cleanup-3"),
                 &json!(memory_root(&home)),
                 &json!("openai/mini")
             )
@@ -1266,7 +1283,7 @@ mod tests {
         assert_eq!(
             (&submit["bot"], &submit["bot_id"], &submit["prompt"]),
             (
-                &json!("memory-cleanup-3"),
+                &json!(".memory-cleanup-3"),
                 &json!(31),
                 &json!(agent_client::memory::CLEANUP_ASK)
             )
@@ -1281,9 +1298,21 @@ mod tests {
                 .all(|key| !key.contains("budget")),
             "{submit}"
         );
+        // Each closes only if still idle after the turn it waited for.
+        let close = |r: &Value| {
+            (
+                r["bot"].clone(),
+                r["bot_id"].clone(),
+                r["if_completed_turn"].clone(),
+            )
+        };
         assert_eq!(
-            (&log[3]["bot"], &log[3]["bot_id"]),
-            (&json!("memory-cleanup-2"), &json!(20))
+            close(&log[3]),
+            (json!("memory-cleanup-2"), json!(20), json!(7))
+        );
+        assert_eq!(
+            close(&log[4]),
+            (json!(".memory-cleanup-3"), json!(31), json!(1))
         );
         let kept = read_state(&home);
         assert_eq!(kept, state);
@@ -1291,11 +1320,59 @@ mod tests {
         let last = kept.last.unwrap();
         assert_eq!(
             (last.bot.as_str(), last.id, last.ended.as_deref()),
-            ("memory-cleanup-3", Some(31), Some("completed"))
+            (".memory-cleanup-3", Some(31), Some("completed"))
         );
-        assert!(kept.retiring.is_empty());
         // As /background shows it: none while it is not scheduled.
         assert_eq!(row(&home), None);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_lost_close_keeps_the_night_and_a_failed_one_is_never_closed() {
+        let home = home("close");
+        let schedule = asked(&args(&["--model", "openai/mini"]), None).unwrap();
+        let night = Night {
+            n: 4,
+            bot: ".memory-cleanup-4".into(),
+            id: Some(44),
+            handle: Some(".memory-cleanup-4/55".into()),
+            ..Night::default()
+        };
+        let mut state = State {
+            next: 5,
+            running: Some(night.clone()),
+            ..State::default()
+        };
+        let lost = crate::tests::daemon_answering(|r| match r["op"].as_str() {
+            Some("wait") => json!({"results": {".memory-cleanup-4/55": {"status": "completed"}}}),
+            _ => json!({"error": "daemon_disconnected"}),
+        })
+        .await;
+        assert!(tonight(&lost, &home, &schedule, &mut state).await.is_err());
+        // The next run waits on the ended turn and closes again; a night
+        // that failed stays open.
+        let mut state = read_state(&home);
+        assert_eq!(state.running, Some(night.clone()));
+        for (status, ops) in [
+            ("completed", vec!["wait", "close"]),
+            ("failed", vec!["wait"]),
+        ] {
+            (state.running, state.last) = (Some(night.clone()), None);
+            let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let seen = asked.clone();
+            let client = crate::tests::daemon_answering(move |r| {
+                seen.lock()
+                    .unwrap()
+                    .push(r["op"].as_str().unwrap().to_owned());
+                json!({"results": {".memory-cleanup-4/55": {"status": status}}})
+            })
+            .await;
+            tonight(&client, &home, &schedule, &mut state)
+                .await
+                .unwrap();
+            assert_eq!(*asked.lock().unwrap(), ops);
+            assert_eq!(state.running, None);
+        }
         std::fs::remove_dir_all(home).unwrap();
     }
 }

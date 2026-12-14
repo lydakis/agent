@@ -232,7 +232,8 @@ pub fn end_room(end: &str) -> usize {
 }
 
 /// The mark that starts the name of each bot Sonny makes for itself, not
-/// for the person (the reviewer's base and its forks): a leading dot, as
+/// for the person (the reviewer, the nightly memory cleanup, and the
+/// copies that write a haiku or guess a next message): a leading dot, as
 /// a hidden file has. No project name starts with one
 /// (`agent_client::project::valid_name`), so no agent named from a folder
 /// shares the names, and what lists the person's agents (the sky, /status,
@@ -242,6 +243,15 @@ pub const INTERNAL: &str = ".";
 /// `name` as one of Sonny's own bots, under [`INTERNAL`].
 pub fn internal(name: &str) -> String {
     format!("{INTERNAL}{name}")
+}
+
+/// One of Sonny's own short-lived copies of `bot`, for `kind` of work:
+/// `.BOT.KIND-STAMP`, `bot` cut short so the name and the submit's
+/// request id after it (`.1`) stay within the daemon's 128 bytes.
+pub fn internal_copy(bot: &str, kind: &str, stamp: u128) -> String {
+    let tail = format!(".{kind}-{:06x}", stamp % 0x100_0000);
+    let keep = bot.floor_char_boundary(126 - INTERNAL.len() - tail.len());
+    format!("{INTERNAL}{}{tail}", &bot[..keep])
 }
 
 /// Whether `bot` is one of Sonny's own, under [`INTERNAL`].
@@ -261,8 +271,12 @@ pub fn namespace(bot: &str) -> Option<&str> {
 
 /// The project `bot` leads: `shop` for its first lead, `shop.lead`, and
 /// for another lead of the same folder, `shop.lead.NAME`; `None` for any
-/// other bot, a lead's side chat (`shop.lead.side-1a2b`) included.
+/// other bot, a lead's side chat (`shop.lead.side-1a2b`) and Sonny's own
+/// copies of a lead (`.shop.lead.suggest-1a2b`) included.
 pub fn lead_project(bot: &str) -> Option<&str> {
+    if is_internal(bot) {
+        return None;
+    }
     if let Some(project) = bot.strip_suffix(".lead") {
         return Some(project).filter(|p| !p.is_empty());
     }
@@ -1741,6 +1755,13 @@ mod tests {
             assert!(!is_internal(bot), "{bot}");
         }
         assert_eq!(lead_project(&base), None);
+        // A copy of a lead is Sonny's, not another lead of the folder.
+        let copy = internal_copy("shop.lead", "suggest", 0xabc);
+        assert_eq!(copy, ".shop.lead.suggest-000abc");
+        assert!(is_internal(&copy) && !is_lead(&copy));
+        let long = internal_copy(&"b".repeat(128), "haiku", 0x1234_5678);
+        assert_eq!(long.len(), 126);
+        assert!(long.ends_with(".haiku-345678"));
     }
 
     #[test]

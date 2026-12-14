@@ -3282,6 +3282,12 @@ fn glob_prefix(pattern: &str) -> &str {
 /// in name order after `after`.
 pub enum Closing<'a> {
     Names(&'a [String]),
+    /// One exact identity, still idle after this successful turn.
+    Completed {
+        name: &'a str,
+        id: i64,
+        turn: i64,
+    },
     Pattern {
         pattern: &'a str,
         no_turn_since_ms: Option<i64>,
@@ -8025,6 +8031,17 @@ impl Database {
         let mut rows: Vec<std::result::Result<Row, String>> = Vec::new();
         let mut next = None;
         match closing {
+            Closing::Completed { name, id, .. } => {
+                let row = self
+                    .conn
+                    .prepare_cached(
+                        "SELECT name,id,created_by_id,closed_ms,running_turn FROM bots
+                         WHERE name=? AND id=? AND status!='deleting'",
+                    )?
+                    .query_row(params![name, id], read)
+                    .optional()?;
+                rows.push(row.ok_or_else(|| (*name).to_owned()));
+            }
             Closing::Names(names) => {
                 if names.is_empty()
                     || names.len() > 256
@@ -8110,11 +8127,32 @@ impl Database {
             };
             // Itself only named alone, as a bot's own socket closes itself
             // today; a selector that happens to match it leaves it open.
-            let alone = matches!(closing, Closing::Names(names) if names.len() == 1);
+            let alone = matches!(closing, Closing::Completed { .. })
+                || matches!(closing, Closing::Names(names) if names.len() == 1);
             if by.is_some_and(|by| maker != Some(by) && (by != id || !alone)) {
                 refused.push(json!({"bot":name,"error":"not_permitted",
                     "message":format!("{name} was not made by this bot, so this bot may not close it")}));
                 continue;
+            }
+            // Check after permission and in the same writer job as the
+            // mark. A ready message can precede a running turn; neither
+            // it nor another message in line should be closed over.
+            if let Closing::Completed { turn, .. } = closing {
+                let idle: bool = self
+                    .conn
+                    .prepare_cached(
+                        "SELECT EXISTS(SELECT 1 FROM bots WHERE id=?1 AND last_turn=?2
+                       AND last_status='completed' AND running_turn IS NULL
+                       AND NOT EXISTS(SELECT 1 FROM messages WHERE bot=?3 AND status='queued')
+                       AND NOT EXISTS(SELECT 1 FROM messages WHERE bot=?3 AND status='ready'))",
+                    )?
+                    .query_row(params![id, turn, name], |r| r.get(0))?;
+                if !idle {
+                    return fail_with(
+                        "close_condition_failed",
+                        format!("{name} is not idle after a successful turn {turn}"),
+                    );
+                }
             }
             if before.is_none() {
                 mark.execute(params![at, name])?;

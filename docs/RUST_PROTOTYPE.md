@@ -3710,6 +3710,16 @@ exiting 1 when any was refused or its stop failed, and `close_agent` takes `name
 `no_turn_since_ms`, `after` and `limit` and answers the same; it closes
 what its agent made, as Codex's does, never the agent itself.
 
+Protocol 136 lets a client close one agent only if it is still idle after
+the turn it waited for:
+`{"op":"close","bot":"job","bot_id":7,"if_completed_turn":42}`. It needs
+`bot_id`, so an agent made again under the same name is `bot_not_found`.
+The agent closes only when turn 42 is still its latest and completed, no
+turn runs, and no message waits; otherwise the answer is
+`close_condition_failed` and nothing changes. Asking again after a lost
+answer keeps the first close time. This close never interrupts. Without
+`if_completed_turn`, close works as above.
+
 `shell` runs a noninteractive command with `/bin/bash -c` (`/bin/sh` where
 bash is not installed) in the bot workspace, or in `workdir` when the call
 names one, read against the workspace unless absolute, as Codex's
