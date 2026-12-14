@@ -177,17 +177,6 @@ picking the main window's own agent goes back to the conversation, the
 pane put aside for Ctrl+]. A side
 chat keeps to its agent, and `/new` is for the main window only.
 
-While the window goes to another agent, the screen you left stays until
-the other agent's conversation is read and drawn. Past half a second the
-line above the composer says `reading…`. Type meanwhile and that line
-names where the words will go, `reading shop.lead…`, its time after two
-seconds, and the words are in the composer, unsent. Enter there sends
-nothing and says `not sent yet: shop.lead is still being read`; once the
-other agent's window draws, the words are in its composer and Enter sends
-them. Esc goes back, the words kept for that agent.
-
-![Typing during a switch: the old conversation stays, the line above the composer says reading shop.lead… 3s, the words in the composer](../docs/sonny/switch-typing-dark-100.png)
-
 ![The pane after /switch tally.docs typed in it: its title docs ↗ with ← back, the docs task's conversation under it](../docs/sonny/pane-switch.png)
 
 ![shop.refunds clicked in shop.webhooks in the pane: refunds in its place, ‹ back to webhooks](../docs/sonny/pane-link-in-place.png)

@@ -33,8 +33,6 @@ pub const IDLE_AFTER_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 pub struct Project {
     /// Its lead, which `enter` goes to, by its own name.
     pub lead: String,
-    /// The agent this row meant when it was read, even after name reuse.
-    pub bot_id: Option<i64>,
     /// What it is called where it has no title: its project's name, or
     /// `shop lead billing` for another lead of the same folder.
     pub name: String,
