@@ -2179,14 +2179,8 @@ the failure (`✗ could not read usage: why`) that can take its place.
   opens, including while the first frame is drawn or retried. Enter on
   the words sends nothing and says so on that line, `not sent yet:
   shop.lead is still being read`. Once the destination draws, the words
-  are in its composer and a fresh Enter sends them there. A provisional
-  frame, even one that draws successfully, never marks a reply as seen.
-  In a narrow window shorten the explanation before the agent's name;
-  keep both ends of a name that must be shortened. A short window can
-  drop the band's padding to show the name and the cursor row.
-- Esc backs out. If the way back takes time, replace the whole draft
-  area, including any extra rows the previous draft needed. A read
-  that fails says why with the draft still there;
+  are in its composer and Enter sends them there.
+- Esc backs out. A read that fails says why with the draft still there;
   go back and choose the same agent to try again. A failed named lookup
   never types into the agent left behind: try the same name from there.
   Unsent drafts stay in this terminal. Only an upgrade replacing the

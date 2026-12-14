@@ -184,11 +184,7 @@ names where the words will go, `reading shop.lead…`, its time after two
 seconds, and the words are in the composer, unsent. Enter there sends
 nothing and says `not sent yet: shop.lead is still being read`; once the
 other agent's window draws, the words are in its composer and Enter sends
-them. Esc goes back, the words kept for that agent. If the way back
-takes time, the draft area switches back with you. A cancelled preview
-doesn't mark replies as read. In a narrow window the name can be
-shortened in the middle. Enlarge the window if the full name or draft
-doesn't fit.
+them. Esc goes back, the words kept for that agent.
 
 ![Typing during a switch: the old conversation stays, the line above the composer says reading shop.lead… 3s, the words in the composer](../docs/sonny/switch-typing-dark-100.png)
 

@@ -11001,11 +11001,11 @@ impl App {
                     continue;
                 }
                 if switch_draft::escape(&event) && cancelled.is_none() {
-                    let back = editing.back_to(source.clone());
-                    cancelled = Some(std::mem::replace(&mut editing, back));
-                } else {
-                    editing.edit(event);
+                    cancelled = Some(editing);
+                    editing = switch_draft::Opening::new(source.clone(), Default::default());
+                    continue;
                 }
+                editing.edit(event);
                 if editing.visible() {
                     frames::frame(|| editing.paint(terminal.backend_mut()))
                         .map_err(|e| e.to_string())?;
@@ -27330,7 +27330,6 @@ impl App {
             .lookup
             .take()
             .unwrap_or_else(|| self.drafts.named(self.recipient.as_ref(), &name));
-        lookup.bottom = self.bottom_at;
         // An entire paste or key burst may predate even the first
         // frame. No suffix of it may be dispatched back on the source.
         for event in std::mem::take(&mut self.typed_ahead) {
@@ -28346,9 +28345,7 @@ impl App {
         let result = self.paint_conversation(terminal, active, |app| {
             app.publish_status();
         });
-        // Even a successful preview may still be cancelled by the
-        // final key drain. The active redraw records the visit.
-        self.catchup.finish(active && result.is_ok());
+        self.catchup.finish(result.is_ok());
         result
     }
 

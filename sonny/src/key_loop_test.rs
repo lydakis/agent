@@ -1490,10 +1490,6 @@ async fn escape_in_the_first_draw_cancels_the_carry_and_first_message_authority(
             paced: None,
         });
         assert!(target.tab_status().is_some() && target.told.is_none());
-        target.kept.focused = Some(true);
-        target.catchup = catchup::Tracker::at(12);
-        target.commit_said(12, vec![Line::from("• Earlier.")]);
-        target.commit_said(22, vec![Line::from("• Still unread.")]);
         if first {
             source.first_to = Some(switch_draft::First {
                 who: target.recipient.clone().unwrap(),
@@ -1539,16 +1535,11 @@ async fn escape_in_the_first_draw_cancels_the_carry_and_first_message_authority(
         .unwrap();
         assert!(target.input.is_empty() && target.quotes.is_empty() && target.first_to.is_none());
         assert!(target.told.is_none(), "the preview published a tab status");
-        assert!(screen_now(&frames).contains("Still unread."));
-        assert_eq!(target.catchup.through(), 12, "Esc cancelled the preview");
         assert!(target.lane.is_none() && target.start_job.is_none());
         assert!(asked.lock().unwrap().is_empty());
         if !first {
             assert!(screen_now(&frames).contains("sourdraftce"));
         }
-        // Positive control: exactly this viewport counts once active.
-        target.draw_conversation(&mut terminal, true).unwrap();
-        assert_eq!(target.catchup.through(), 22);
         let mut drafts = target.drafts;
         let (_keep, receive) = tokio::sync::mpsc::unbounded_channel();
         let ((), mut arriving) = drafts
@@ -1878,84 +1869,6 @@ async fn capacity_refusal_still_intercepts_enter_and_approval_keys_until_escape(
         switch_draft::Drafts::leaving(&mut app, "other").queued_text(),
         "y"
     );
-}
-
-#[tokio::test]
-async fn a_named_lookup_and_both_escape_paths_cover_the_previous_draft_immediately() {
-    for settling in [true, false] {
-        let (client, _events, _tell, asked, socket) =
-            held_daemon(Duration::ZERO, kept("reply"), json!([])).await;
-        let mut source = window(client, socket);
-        source.bot = "alpha.lead".into();
-        source.recipient = switch_draft::Identity::new(source.client.identity(), Some(11));
-        source.input.set("mine\nsecond");
-        let frames = Arc::new(Mutex::new(Vec::new()));
-        let mut terminal = Terminal::new(Probe {
-            first_draw: None,
-            screen: ratatui::backend::TestBackend::new(60, 22),
-            frames: frames.clone(),
-        })
-        .unwrap();
-        source.draw(&mut terminal).unwrap();
-        source.begin_lookup("beta.lead".into());
-        assert_eq!(source.lookup.as_ref().unwrap().bottom, source.bottom_at);
-        assert!(source.bottom_at.is_some());
-        source
-            .key(Event::Paste(
-                "other1\nother2\nother3\nother4\nother5".into(),
-            ))
-            .await;
-        source.key(key(KeyCode::Enter)).await;
-        source.draw(&mut terminal).unwrap();
-        let before = screen_now(&frames);
-        assert!(
-            before.contains("other1") && before.contains("other5") && before.contains("beta.lead")
-        );
-        let (send, mut keys) = tokio::sync::mpsc::unbounded_channel();
-        if settling {
-            source.typed_ahead.push(key(KeyCode::Esc));
-            assert!(
-                !source
-                    .settle_switch("beta.lead".into(), &mut terminal, &mut keys)
-                    .await
-                    .unwrap()
-            );
-        } else {
-            source.next_id = Some(22);
-            let mut drafts = switch_draft::Drafts::leaving(&mut source, "beta.lead");
-            send.send(key(KeyCode::Esc)).unwrap();
-            let mut paint = |opening: &switch_draft::Opening| {
-                opening.paint(terminal.backend_mut()).unwrap();
-                Ok(())
-            };
-            assert!(
-                drafts
-                    .during(async { Ok(()) }, keys, &mut paint, || {})
-                    .await
-                    .unwrap()
-                    .is_none()
-            );
-            // First paint of the return trip, with no further input.
-            let (_keep, keys) = tokio::sync::mpsc::unbounded_channel();
-            let _ = drafts
-                .during(async { Ok(()) }, keys, paint, || {})
-                .await
-                .unwrap()
-                .unwrap();
-        }
-        let back = screen_now(&frames);
-        assert!(
-            back.contains("alpha.lead") && !back.contains("beta.lead") && !back.contains("other"),
-            "{back}"
-        );
-        if !settling {
-            assert!(back.contains("mine") && back.contains("second"), "{back}");
-        }
-        assert!(asked.lock().unwrap().iter().all(|(_, q)| !matches!(
-            q["op"].as_str(),
-            Some("submit" | "steer" | "approve" | "answer")
-        )));
-    }
 }
 
 /// Same backend and App drawing as a window on the PTY, including the
