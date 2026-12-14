@@ -2136,7 +2136,7 @@ struct Stepping {
     again: bool,
     /// A daemon step, by its call: its decision goes to the step
     /// coordinator, which runs it or answers.
-    daemon: Option<(i64, Box<str>)>,
+    daemon: Option<steps::Key>,
 }
 /// What a parked turn's claim found: it runs (with what it waited for,
 /// and whether a steer waits and lifts its call), waits again (until its

@@ -475,8 +475,8 @@ class DaemonStepTests(ModelFixture):
                               ({'call_id': 'nope'}, 'no_pending_call'), ({'bot': 'Other'}, 'turn_not_found'),
                               ({'call_id': ''}, 'invalid_call_id')]:
             self.assertEqual(client.request('run_step', **(ask | change))['error'], error, change)
-        # One daemon step of a call at a time.
-        request = self.ask(client, turn)
+        # A step's name is in flight once.
+        request = self.ask(client, turn, step='2')
         self.running(client)
         self.assertEqual(client.request('run_step', **(ask | {'step': '2'}))['error'], 'step_in_flight')
         self.answer(client, turn)
@@ -485,7 +485,34 @@ class DaemonStepTests(ModelFixture):
         self.assertEqual(client.request('run_step', **ask)['error'], 'stale_turn')
         self.assertEqual(client.request('stats')['result']['steps']['in_flight'], 0)
         # Nothing was recorded for a step refused at once.
-        self.assertEqual([d['call_id'] for d in self.events(client, turn, 'step_decided')], ['script-0/1'])
+        self.assertEqual([d['call_id'] for d in self.events(client, turn, 'step_decided')], ['script-0/2'])
+
+    def test_a_call_s_steps_run_at_once_and_past_its_bot_s_width_wait_their_turn(self):
+        client, turn = self.script(client=self.client('echo,shell', extra=('--max-processes', '0')))
+
+        def width(commands, waiting):
+            deadline = time.monotonic() + 5
+            while (steps := client.request('stats')['result']['steps'])['commands'] < commands \
+                    or steps['waiting'] < waiting:
+                self.assertLess(time.monotonic(), deadline, steps)
+                time.sleep(.01)
+            self.assertEqual((steps['commands'], steps['waiting']), (commands, waiting))
+        # Four commands of one call run together, a round's width; the
+        # fifth waits its turn and runs once one ends: two seconds, not five.
+        started = time.monotonic()
+        asked = [self.ask(client, turn, step=str(n), arguments={'command': 'sleep 1'}) for n in range(1, 6)]
+        width(4, 1)
+        for request in asked:
+            self.assertIn('result', self.reply(client, request, timeout=10))
+        self.assertLess(time.monotonic() - started, 3.5)
+        asked = [self.ask(client, turn, step=str(n)) for n in range(6, 11)]
+        width(4, 1)
+        # The call's answer stops every one of them, the waiting one too.
+        self.answer(client, turn)
+        for request in asked:
+            self.assertEqual(self.reply(client, request, timeout=10)['error'], 'step_stopped')
+        steps = client.request('stats')['result']['steps']
+        self.assertEqual((steps['in_flight'], steps['waiting']), (0, 0))
 
     def test_a_step_needs_a_tool_the_bot_may_call_and_a_call_that_takes_steps(self):
         client, turn = self.script(tools='echo')
