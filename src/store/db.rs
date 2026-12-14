@@ -21403,7 +21403,7 @@ impl Database {
     /// call's daemon steps are written as it ends: while it runs, a read
     /// finds its client steps only.
     /// `after` is the last step of the page before; a page holds up to
-    /// `limit` steps, fewer past ~768 KiB.
+    /// `limit` steps, fewer past [`STEP_PAGE_BYTES`].
     pub fn step_calls(
         &self,
         name: &str,
@@ -21415,6 +21415,60 @@ impl Database {
     ) -> Result<Value> {
         let snapshot = self.conn.unchecked_transaction()?;
         let bot = self.inspect(name)?;
+        let page = self.steps_page(&bot, at, call_id, names, after, limit, None)?;
+        snapshot.commit()?;
+        Ok(json!({"steps":page.steps,"next_after":page.next}))
+    }
+    /// The first page of the steps of each of `calls`, a node of the
+    /// bot's history and a call its item answers, as [`Database::step_calls`]
+    /// reads one, in one read: in the order asked, the pages and what names
+    /// them sharing one [`STEP_PAGE_BYTES`], as they are sent. A call with
+    /// steps the bound leaves no room for has none here and `next_after`
+    /// 0, which reads it from its first.
+    pub fn calls_steps(
+        &self,
+        name: &str,
+        calls: &[(i64, String)],
+        names: Option<&[String]>,
+        limit: usize,
+    ) -> Result<Value> {
+        if calls.is_empty() || calls.len() > 400 {
+            return fail_with("invalid_step_calls", "calls names 1 to 400 calls");
+        }
+        let snapshot = self.conn.unchecked_transaction()?;
+        let bot = self.inspect(name)?;
+        let mut room = STEP_PAGE_BYTES;
+        let mut pages = Vec::with_capacity(calls.len());
+        for (node, call_id) in calls {
+            // What names the call's page, as long as it can be.
+            let mut named = json!({"node":node,"call_id":call_id,"steps":[],"next_after":i64::MIN});
+            room = room.saturating_sub(crate::output::encoded_len(&named)? + 1);
+            let at = StepsOf::Node(*node);
+            let page = self.steps_page(&bot, at, call_id, names, None, limit, Some(room))?;
+            room -= page.bytes;
+            named["steps"] = json!(page.steps);
+            named["next_after"] = json!(page.next);
+            pages.push(named);
+        }
+        snapshot.commit()?;
+        Ok(json!({"calls":pages}))
+    }
+    /// A page of the steps call `call_id` ran, as [`Database::step_calls`]
+    /// says, of up to [`STEP_PAGE_BYTES`] as they are sent, at least one
+    /// step; or, one of several read together, of up to `room`, which may
+    /// hold none, `next_after` then where it starts. With no room left,
+    /// only whether there are steps is read.
+    #[allow(clippy::too_many_arguments)]
+    fn steps_page(
+        &self,
+        bot: &Bot,
+        at: StepsOf,
+        call_id: &str,
+        names: Option<&[String]>,
+        after: Option<i64>,
+        limit: usize,
+        room: Option<usize>,
+    ) -> Result<StepsPage> {
         let head = bot.head;
         let turn = match at {
             StepsOf::Node(node) => {
@@ -21430,104 +21484,140 @@ impl Database {
                 let own = self
                     .conn
                     .prepare_cached("SELECT 1 FROM turns WHERE id=? AND bot=?")?
-                    .exists(params![turn, name])?;
+                    .exists(params![turn, bot.name])?;
                 if !own {
                     return fail("turn_not_found");
                 }
                 Some(turn)
             }
         };
-        let mut steps = Vec::new();
-        let mut next = None;
-        if let Some(turn) = turn {
-            let (from, to) = steps_range(call_id);
-            let mut read = self.conn.prepare_cached(
-                "SELECT id,call_id,name,arguments,output,failed FROM step_calls
-                 WHERE turn=?1 AND call_id>=?2 AND call_id<?3 AND id>?4
-                    AND (?6 IS NULL OR name IN (SELECT value FROM json_each(?6)))
-                 ORDER BY id LIMIT ?5",
-            )?;
-            let names = names.map(|names| json!(names).to_string());
-            let rows = read.query_map(
-                params![
-                    turn,
-                    from,
-                    to,
-                    after.unwrap_or(0),
-                    limit.clamp(1, 1000) as i64 + 1,
-                    names
-                ],
-                |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                        r.get::<_, Option<String>>(4)?,
-                        r.get::<_, Option<bool>>(5)?,
-                    ))
-                },
-            )?;
-            // The page as its own bytes bound it, then what the history
-            // holds said of each of its steps, which counts too.
-            let mut bytes = 0;
-            let mut read: Vec<(Value, usize)> = Vec::new();
-            for row in rows {
-                let (id, step, tool, arguments, output, failed) = row?;
-                if read.len() >= limit.clamp(1, 1000) {
-                    next = read.last().map(|(step, _)| step["id"].clone());
-                    break;
-                }
-                let size = step.len()
-                    + tool.len()
-                    + arguments.len()
-                    + output.as_ref().map_or(0, String::len);
-                if !read.is_empty() && bytes + size > 768 * 1024 {
-                    next = read.last().map(|(step, _)| step["id"].clone());
-                    break;
-                }
-                bytes += size;
-                let mut kept = json!({"id":id,"call_id":step,"name":tool,"arguments":arguments});
-                if let Some(output) = output {
-                    kept["output"] = json!(output);
-                    kept["failed"] = json!(failed.unwrap_or(false));
-                }
-                read.push((kept, size));
-            }
-            let from = match at {
-                StepsOf::Node(node) => Some(node),
-                StepsOf::Turn(_) => head,
-            };
-            let named: Vec<&str> = (read.iter())
-                .filter_map(|(step, _)| step["call_id"].as_str())
-                .collect();
-            let mut related = match named.is_empty() {
-                true => HashMap::new(),
-                false => self.relations_on_steps(bot.bot_id, head, from, turn, call_id, &named)?,
-            };
-            let mut bytes = 0;
-            for (mut kept, size) in read {
-                let relations = kept["call_id"]
-                    .as_str()
-                    .and_then(|step| related.remove(step));
-                let size = size
-                    + match &relations {
-                        Some(relations) => serde_json::to_vec(relations)?.len(),
-                        None => 0,
-                    };
-                if !steps.is_empty() && bytes + size > 768 * 1024 {
-                    next = steps.last().map(|step: &Value| step["id"].clone());
-                    break;
-                }
-                bytes += size;
-                if let Some(relations) = relations {
-                    kept["relations"] = json!(relations);
-                }
-                steps.push(kept);
-            }
+        let mut page = StepsPage {
+            steps: Vec::new(),
+            next: None,
+            bytes: 0,
+        };
+        let Some(turn) = turn else {
+            return Ok(page);
+        };
+        // A page may hold nothing only when it is one of several.
+        let full = |bytes: usize, read: usize| match room {
+            Some(room) => bytes > room,
+            None => bytes > STEP_PAGE_BYTES && read > 0,
+        };
+        let (from, to) = steps_range(call_id);
+        let names = names.map(|names| json!(names).to_string());
+        if room == Some(0) {
+            let some = self
+                .conn
+                .prepare_cached(
+                    "SELECT 1 FROM step_calls WHERE turn=?1 AND call_id>=?2 AND call_id<?3
+                        AND (?4 IS NULL OR name IN (SELECT value FROM json_each(?4)))",
+                )?
+                .exists(params![turn, from, to, names])?;
+            page.next = some.then(|| json!(0));
+            return Ok(page);
         }
-        snapshot.commit()?;
-        Ok(json!({"steps":steps,"next_after":next}))
+        let mut read = self.conn.prepare_cached(
+            "SELECT id,call_id,name,arguments,output,failed FROM step_calls
+             WHERE turn=?1 AND call_id>=?2 AND call_id<?3 AND id>?4
+                AND (?6 IS NULL OR name IN (SELECT value FROM json_each(?6)))
+             ORDER BY id LIMIT ?5",
+        )?;
+        let rows = read.query_map(
+            params![
+                turn,
+                from,
+                to,
+                after.unwrap_or(0),
+                limit.clamp(1, 1000) as i64 + 1,
+                names
+            ],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, Option<bool>>(5)?,
+                ))
+            },
+        )?;
+        // Where the next page starts: past the last step this one holds.
+        let resume = |steps: &[(Value, usize)]| {
+            Some(
+                steps
+                    .last()
+                    .map_or(json!(after.unwrap_or(0)), |(step, _)| step["id"].clone()),
+            )
+        };
+        // The page as its own bytes bound it, then what the history
+        // holds said of each of its steps, which counts too.
+        let mut bytes = 0;
+        let mut read: Vec<(Value, usize)> = Vec::new();
+        for row in rows {
+            let (id, step, tool, arguments, output, failed) = row?;
+            if read.len() >= limit.clamp(1, 1000) {
+                page.next = resume(&read);
+                break;
+            }
+            // What it holds, as few bytes as it can take as sent: past
+            // the room, it is not built.
+            let least =
+                step.len() + tool.len() + arguments.len() + output.as_ref().map_or(0, String::len);
+            if full(bytes + least, read.len()) {
+                page.next = resume(&read);
+                break;
+            }
+            let mut kept = json!({"id":id,"call_id":step,"name":tool,"arguments":arguments});
+            if let Some(output) = output {
+                kept["output"] = json!(output);
+                kept["failed"] = json!(failed.unwrap_or(false));
+            }
+            let size = crate::output::encoded_len(&kept)? + 1;
+            if full(bytes + size, read.len()) {
+                page.next = resume(&read);
+                break;
+            }
+            bytes += size;
+            read.push((kept, size));
+        }
+        let from = match at {
+            StepsOf::Node(node) => Some(node),
+            StepsOf::Turn(_) => head,
+        };
+        let named: Vec<&str> = (read.iter())
+            .filter_map(|(step, _)| step["call_id"].as_str())
+            .collect();
+        let mut related = match named.is_empty() {
+            true => HashMap::new(),
+            false => self.relations_on_steps(bot.bot_id, head, from, turn, call_id, &named)?,
+        };
+        for (mut kept, size) in read {
+            let relations = kept["call_id"]
+                .as_str()
+                .and_then(|step| related.remove(step));
+            let size = size
+                + match &relations {
+                    Some(relations) => {
+                        crate::output::encoded_len(relations)? + r#","relations":"#.len()
+                    }
+                    None => 0,
+                };
+            if full(page.bytes + size, page.steps.len()) {
+                page.next = Some(match page.steps.last() {
+                    Some(step) => step["id"].clone(),
+                    None => json!(after.unwrap_or(0)),
+                });
+                break;
+            }
+            page.bytes += size;
+            if let Some(relations) = relations {
+                kept["relations"] = json!(relations);
+            }
+            page.steps.push(kept);
+        }
+        Ok(page)
     }
     /// Fetch a byte-bounded batch after one ancestry walk for all requested IDs.
     pub fn history_items(&self, name: &str, wanted: &[i64]) -> Result<Value> {
@@ -23078,6 +23168,15 @@ fn drop_step_outputs(
 pub enum StepsOf {
     Node(i64),
     Turn(i64),
+}
+/// The most bytes of steps one `step_calls` read answers with.
+const STEP_PAGE_BYTES: usize = 768 * 1024;
+/// A page of a call's steps ([`Database::steps_page`]), the bytes it
+/// holds, and where the next starts when there is more.
+struct StepsPage {
+    steps: Vec<Value>,
+    next: Option<Value>,
+    bytes: usize,
 }
 /// The keys of call `call_id`'s steps, `call_id/step`: from just past
 /// the slash to just before the character after it.

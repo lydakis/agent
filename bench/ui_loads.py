@@ -91,12 +91,14 @@ class Term(Screen):
     chunk read is fed to the screen and the awaited tests run on it, the
     moment being when the chunk arrived."""
 
-    def __init__(self, argv, env, cwd):
+    def __init__(self, argv, env, cwd, whole_frames=False):
         self.watches, self.stamp_lock = [], threading.Lock()
+        # Tests looked at only once a synchronized update (mode 2026) ends,
+        # never on a frame half written.
+        self.whole_frames, self.mid_frame = whole_frames, False
         super().__init__(argv, env, cwd, columns=COLUMNS, rows=ROWS)
 
     def drain(self):
-        import pyte
         while True:
             try:
                 chunk = os.read(self.fd, 1 << 16)
@@ -109,24 +111,36 @@ class Term(Screen):
                 os.write(self.fd, b'\x1b[?62;22c')
             if b'\x1b[6n' in chunk:
                 os.write(self.fd, b'\x1b[1;1R')
-            self.drawn += len(chunk)
-            self.last = (self.last + chunk)[-4096:]
-            with self.lock:
-                try:
-                    self.stream.feed(chunk)
-                except Exception:  # noqa: BLE001 - a sequence pyte cannot take
-                    self.stream = pyte.ByteStream(self.screen)
-                lines = list(self.screen.display)
-                buffer = self.screen.buffer
-                # The rows drawn in reverse video: where a list's pick is.
-                self.reversed = [lines[y] for y in range(self.screen.lines)
-                                 if any(buffer[y][x].reverse for x in range(self.screen.columns))]
-            with self.stamp_lock:
-                for watch in self.watches:
-                    for name, test in watch.tests.items():
-                        if name not in watch.seen and test(lines):
-                            watch.seen[name] = at
-                            watch.lines[name] = lines
+            self.take(chunk, at)
+
+    def take(self, chunk, at):
+        """A chunk the program wrote, at `at`: on the screen, and each
+        awaited test that holds now stamped."""
+        import pyte
+        self.drawn += len(chunk)
+        self.last = (self.last + chunk)[-4096:]
+        with self.lock:
+            try:
+                self.stream.feed(chunk)
+            except Exception:  # noqa: BLE001 - a sequence pyte cannot take
+                self.stream = pyte.ByteStream(self.screen)
+            lines = list(self.screen.display)
+            buffer = self.screen.buffer
+            # The rows drawn in reverse video: where a list's pick is.
+            self.reversed = [lines[y] for y in range(self.screen.lines)
+                             if any(buffer[y][x].reverse for x in range(self.screen.columns))]
+        if self.whole_frames:
+            begun, ended = self.last.rfind(b'\x1b[?2026h'), self.last.rfind(b'\x1b[?2026l')
+            if begun != -1 or ended != -1:
+                self.mid_frame = begun > ended
+            if self.mid_frame:
+                return
+        with self.stamp_lock:
+            for watch in self.watches:
+                for name, test in watch.tests.items():
+                    if name not in watch.seen and test(lines):
+                        watch.seen[name] = at
+                        watch.lines[name] = lines
 
     def expect(self, **tests):
         """Watch for each test (over the screen's lines) to hold, from now."""
@@ -136,7 +150,7 @@ class Term(Screen):
         # What already shows counts as shown now.
         lines = self.shown()
         for name, test in tests.items():
-            if test(lines):
+            if not self.mid_frame and test(lines):
                 watch.seen[name] = time.monotonic()
         return watch
 
@@ -351,9 +365,10 @@ class Fleet:
         self.held = held
         return held
 
-    def window(self, lead='p0.lead', project=0, sock=None):
+    def window(self, lead='p0.lead', project=0, sock=None, whole_frames=False):
         return Term([self.sonny, '--store', str(self.store), '--socket', str(sock or self.sock),
-                     '--agent', lead, '--no-sound', '--no-layout'], self.env, str(self.folders[project]))
+                     '--agent', lead, '--no-sound', '--no-layout'], self.env, str(self.folders[project]),
+                    whole_frames=whole_frames)
 
     def close(self):
         try:

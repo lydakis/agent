@@ -425,7 +425,7 @@ pub async fn scan_whole(
         };
         let mut before = Value::Null;
         loop {
-            let asked = json!({"bot": bot, "kinds": ASKED, "node": node, "before": before,
+            let asked = json!({"bot": bot, "kinds": ASKED, "nodes": [node], "before": before,
                 "limit": 256});
             let page = client.request("relations", asked).await.ok()?;
             for relation in page["relations"].as_array().into_iter().flatten() {
@@ -551,6 +551,37 @@ pub async fn scan_all(
         );
     }
     Some(Batch(by_bot))
+}
+
+/// For a stand-in daemon that reads one call's steps at a time: its
+/// answer to a read of many calls' (`step_calls` with `calls`), each
+/// call's first page as `answer` gives it to a read of that call alone;
+/// any other request answered as `answer` does.
+#[cfg(test)]
+pub fn steps_of_calls(asked: &Value, answer: &dyn Fn(&Value) -> Value) -> Value {
+    let Some(calls) = asked["calls"]
+        .as_array()
+        .filter(|_| asked["op"] == "step_calls")
+    else {
+        return answer(asked);
+    };
+    let mut pages = Vec::new();
+    for call in calls {
+        let mut one = asked.clone();
+        if let Some(one) = one.as_object_mut() {
+            one.remove("calls");
+            one.insert("node".into(), call["node"].clone());
+            one.insert("call_id".into(), call["call_id"].clone());
+        }
+        let mut page = answer(&one);
+        if page.get("error").is_some() {
+            return page;
+        }
+        page["node"] = call["node"].clone();
+        page["call_id"] = call["call_id"].clone();
+        pages.push(page);
+    }
+    json!({"calls": pages})
 }
 
 /// For a stand-in daemon that lists relations: its answer to a `flagged`
@@ -862,7 +893,7 @@ pub async fn together<F: std::future::Future>(
 /// reads them: who sent a prompt marked on it. The note the daemon leaves
 /// the model after a stopped turn is left out: the window already says
 /// the turn was interrupted. Whether the read came back short too, the
-/// daemon gone or the nodes pruned.
+/// daemon gone, the nodes pruned or a script's steps not all read.
 pub async fn items(client: &Client, bot: &str, nodes: &[i64]) -> (Vec<(i64, Value)>, bool) {
     read_items(client, bot, nodes, false).await
 }
@@ -876,6 +907,7 @@ pub async fn read_items(
     show_gaps: bool,
 ) -> (Vec<(i64, Value)>, bool) {
     let mut items = Vec::new();
+    let mut short = false;
     let mut rest = nodes;
     while !rest.is_empty() {
         // The daemon reads at most `HISTORY_NODES` nodes a call.
@@ -890,12 +922,18 @@ pub async fn read_items(
             return (items, true);
         };
         rest = &rest[entries.len().min(rest.len())..];
-        let shown = entries.iter().filter(|entry| entry["stop_note"] != true);
+        let shown: Vec<&Value> = (entries.iter())
+            .filter(|entry| entry["stop_note"] != true)
+            .collect();
+        // The steps the page's scripts ran, read together; a read that
+        // fails leaves the page short.
+        let (mut stepped, whole) = read_entries_steps(client, bot, shown.iter().copied()).await;
+        short |= !whole;
         for entry in shown {
             let node = entry["node"].as_i64().unwrap_or(0);
             // The steps a call's script ran come before its answer, each as
             // a call of its own and its output, as the model's own calls read.
-            for step in steps_before(client, bot, entry).await {
+            for step in stepped.remove(&node).unwrap_or_default() {
                 items.push((node, step));
             }
             let Some(raw) = entry.get("item") else {
@@ -955,7 +993,7 @@ pub async fn read_items(
             }
         }
     }
-    (items, false)
+    (items, short)
 }
 
 /// The tools whose calls change what the window shows of the agent past a
@@ -982,7 +1020,7 @@ pub const DRAWN_STEPS: [&str; 12] = [
 /// [`DRAWN_STEPS`] names, each step its call and, once it ended, its
 /// output, marked `step_of` its call: read from the daemon, which keeps
 /// them with the call. None for an entry answering no call that ran
-/// steps, or when a read fails.
+/// steps; as far as it read when a read fails.
 pub async fn steps_before(client: &Client, bot: &str, entry: &Value) -> Vec<Value> {
     let mut items = Vec::new();
     let _ = read_steps_before(client, bot, entry, &mut items).await;
@@ -996,16 +1034,58 @@ pub async fn read_steps_before(
     entry: &Value,
     items: &mut Vec<Value>,
 ) -> bool {
-    let (Some(node), Some(calls)) = (entry["node"].as_i64(), entry["stepped"].as_array()) else {
-        return true;
-    };
-    for call in calls.iter().filter_map(Value::as_str) {
-        let asked = json!({"bot": bot, "node": node, "call_id": call, "names": DRAWN_STEPS});
-        if read_steps(client, asked, call, items).await.is_err() {
-            return false;
+    let (mut read, whole) = read_entries_steps(client, bot, [entry]).await;
+    let node = entry["node"].as_i64().unwrap_or(0);
+    items.extend(read.remove(&node).unwrap_or_default());
+    whole
+}
+
+/// [`steps_before`] of each of `entries`, by node: the first page of
+/// every call's steps in one read (in reads of up to 400 calls), and the
+/// rest of a call with more after it; and whether every page was read.
+/// A read that fails leaves what the others read.
+pub async fn read_entries_steps<'a>(
+    client: &Client,
+    bot: &str,
+    entries: impl IntoIterator<Item = &'a Value>,
+) -> (HashMap<i64, Vec<Value>>, bool) {
+    let calls: Vec<(i64, &str)> = (entries.into_iter())
+        .filter_map(|entry| Some((entry["node"].as_i64()?, entry["stepped"].as_array()?)))
+        .flat_map(|(node, calls)| {
+            calls
+                .iter()
+                .filter_map(move |call| Some((node, call.as_str()?)))
+        })
+        .collect();
+    let mut steps: HashMap<i64, Vec<Value>> = HashMap::new();
+    let mut whole = true;
+    for asked in calls.chunks(400) {
+        let listed: Vec<Value> = (asked.iter())
+            .map(|(node, call)| json!({"node": node, "call_id": call}))
+            .collect();
+        let asked = json!({"bot": bot, "calls": listed, "names": DRAWN_STEPS});
+        let read = client.request("step_calls", asked).await;
+        let Some(pages) = read.as_ref().ok().and_then(|read| read["calls"].as_array()) else {
+            whole = false;
+            continue;
+        };
+        for page in pages {
+            let (Some(node), Some(call)) = (page["node"].as_i64(), page["call_id"].as_str()) else {
+                whole = false;
+                continue;
+            };
+            let items = steps.entry(node).or_default();
+            for step in page["steps"].as_array().into_iter().flatten() {
+                items.extend(step_items(step, call));
+            }
+            if let Some(after) = page["next_after"].as_i64() {
+                let rest = json!({"bot": bot, "node": node, "call_id": call,
+                    "names": DRAWN_STEPS, "after": after});
+                whole &= read_steps(client, rest, call, items).await.is_ok();
+            }
         }
     }
-    true
+    (steps, whole)
 }
 
 /// The items of the steps call `call` of `turn` ran, as [`steps_before`]
@@ -1850,6 +1930,80 @@ mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
 
+    /// A page's items are read with the rest of every entry's relations
+    /// in one read and every script's steps in one more, each step before
+    /// the answer of the call that ran it.
+    #[tokio::test]
+    async fn a_page_s_steps_and_relations_are_each_read_at_once() {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let output =
+            |call: &str| json!({"type": "function_call_output", "call_id": call, "output": "ok"});
+        let said = json!({"type": "message", "role": "assistant",
+            "content": [{"type": "output_text", "text": "done"}]});
+        let reaction = |id: i64, node: i64| {
+            json!({"id": id, "kind": crate::reactions::KIND,
+            "node": node, "at": node, "body": {"key": "+1"}})
+        };
+        let client = crate::tests::daemon_answering_as_asked(move |asked| {
+            seen.lock().unwrap().push(asked.clone());
+            match asked["op"].as_str() {
+                Some("history_items") => json!({"items": [
+                    {"node": 2, "item": output("a"), "stepped": ["a"]},
+                    {"node": 4, "item": output("b"), "stepped": ["b", "c"]},
+                    {"node": 5, "item": said, "relations": [reaction(1, 5)], "relations_more": true},
+                    {"node": 6, "item": said, "relations_more": true}]}),
+                Some("step_calls") => {
+                    let pages: Vec<Value> = (asked["calls"].as_array().unwrap().iter())
+                        .map(|call| {
+                            let id = call["call_id"].as_str().unwrap();
+                            json!({"node": call["node"], "call_id": id, "next_after": null,
+                                "steps": [{"id": 1, "call_id": format!("{id}/1"),
+                                    "name": crate::plan::TOOL, "arguments": "{}", "output": "ok"}]})
+                        })
+                        .collect();
+                    json!({"calls": pages})
+                }
+                Some("relations") => json!({"relations": [reaction(9, 6), reaction(8, 5), reaction(1, 5)],
+                    "next_before": null}),
+                _ => json!({"error": "unexpected"}),
+            }
+        })
+        .await;
+        let (items, short) = read_items(&client, "b", &[2, 4, 5, 6], true).await;
+        assert!(!short);
+        let asked = asked.lock().unwrap();
+        let ops: Vec<&str> = asked
+            .iter()
+            .map(|asked| asked["op"].as_str().unwrap())
+            .collect();
+        assert_eq!(ops, ["history_items", "relations", "step_calls"]);
+        assert_eq!(asked[1]["nodes"], json!([5, 6]));
+        assert_eq!(
+            asked[2]["calls"],
+            json!([{"node": 2, "call_id": "a"},
+            {"node": 4, "call_id": "b"}, {"node": 4, "call_id": "c"}])
+        );
+        let order: Vec<(i64, &str)> = (items.iter())
+            .map(|(node, item)| (*node, item["call_id"].as_str().unwrap_or("")))
+            .collect();
+        assert_eq!(
+            order,
+            [
+                (2, "a/1"),
+                (2, "a/1"),
+                (2, "a"),
+                (4, "b/1"),
+                (4, "b/1"),
+                (4, "c/1"),
+                (4, "c/1"),
+                (4, "b"),
+                (5, ""),
+                (6, "")
+            ]
+        );
+    }
+
     fn event(bot: &str, turn: i64, kind: &str, data: Value) -> Value {
         json!({"bot": bot, "turn": turn, "event": kind, "data": data})
     }
@@ -1974,7 +2128,7 @@ mod tests {
                     "next_after": null})
             }
             // `c1` answered, with no flag lowered; `c2` open; `c3` unread.
-            Some("relations") => match asked["node"].as_i64() {
+            Some("relations") => match asked["nodes"][0].as_i64() {
                 Some(3) => json!({"relations": [
                     {"id": 40, "kind": crate::asks::ANSWERED, "node": 3, "call_id": "c1",
                         "at": 9, "body": {"words": "Yes"}},

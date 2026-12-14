@@ -18278,6 +18278,90 @@ The listing itself, under load: `bench.held_reads --agents 5000 --busy 30
 | `take_call` p50 / p99, ms | 3.8 / 21.2 | 4.0 / 19.9 |
 | `tool_result` p50 / p99, ms | 3.3 / 21.2 | 3.4 / 18.4 |
 
+## A window reads its conversation in fewer trips (protocol 135), 2026-12-13
+
+`step_calls` takes `calls`, the first page of each of up to 400 calls in
+one read within one page's 768 KiB, counted as the steps are sent
+(escaped), and `relations` takes `nodes`, every entry's relations in one
+read: each entry asked once, a page cut at half a response, between
+relations. A session's read still waiting is dropped when its client has
+hung up (closed both ways): the session's output closes, and the read,
+waiting for a lane seat or for a store reader, ends without reading. Each
+lane read subscribes to its output's closed flag, one watch receiver; the
+session reader polls its socket once, at its end; the store checks the
+read's answer channel before it runs it.
+Release builds of main (10c6740) and this change on a 4-CPU cloud
+container. The four screens of the Perf workflow, two rounds alternating,
+compared by `bench.perf_gate` (medians):
+
+| Bench | Measure | Main | This change | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 48.4 | 50.1 | +3.7% |
+| admission | burst submit p99, ms | 5.15 | 6.34 | +23.1% |
+| completion | release to terminal p99, ms | 12.73 | 12.63 | -0.8% |
+| footprint | idle RSS, MiB | 23.6 | 25.5 | +8.0% |
+| footprint | per idle bot, KiB | 1.81 | 1.79 | -1.2% |
+| footprint | RSS after a turn each, MiB | 42.9 | 42.0 | -1.9% |
+| footprint | CPU per turn, ms | 1.02 | 1.06 | +4.2% |
+| footprint | written to disk per turn, KiB | 43.8 | 47.6 | +8.6% |
+| lifecycle | CPU, s | 0.790 | 0.775 | -1.9% |
+| lifecycle | p95 turn, ms | 579 | 581 | +0.3% |
+| lifecycle | peak RSS, MiB | 33.9 | 34.5 | +1.8% |
+
+Store work per turn is counted the same on both sides. None of these paths
+changed, and the two sides' ranges overlap (burst submit p99: main's runs
+4.0 to 6.0 ms, this change's 4.3 to 21.9; idle RSS: main 22.2 to 25.3 MiB,
+this change 25.3 to 26.0). The one warning, the quiet Sonny window's reads
+(1.86 to 3.07 KiB/s), is pushed `margin_ready` events alone, no requests,
+and over four rounds each was even: main 1.21, 2.51, 2.58, 2.57; this
+change 2.56, 3.58, 1.61, 2.49.
+
+What it is for: `bench.conversation_open`, a Sonny window (150x40)
+opened on a lead of 120 code-mode turns (each script six steps, every
+eighth turn an ask, the newest reply one short line) at 50 agents, in a
+folder of its own, with no scheduler reached (away off, nothing started
+at boot). Two rounds alternating; in each, two windows set up the fresh
+HOME and are not counted, one is cold (after setup; binaries and store
+advised out of the page cache, best effort: the daemon's and SQLite's
+caches stay), five are warm, and three switch to the lead from another
+lead's open window. A frame counts only when whole (between its
+synchronized-update marks), and "first" is the first whole frame showing
+both the newest reply and a known earlier reply on rows of the
+assistant's own, with the screen's top filled. Requests are counted in a
+fixed 3 s from the window's start through a proxy that stamps each
+reply. Medians, in ms from the window's start (from the key, for a
+switch):
+
+| Moment | Main | This change |
+| --- | ---: | ---: |
+| first frame, idle, warm / cold | 47.5 / 66.8 | 31.4 / 47.2 |
+| switch, idle | 37.3 | 24.5 |
+| first frame, 4 bot and 4 person sessions reading history without pause, warm / cold | 157.6 / 167.4 | 50.2 / 63.2 |
+| switch, the same load | 146.3 | 56.1 |
+| first frame, every reply 20 ms late, warm / cold | 572.9 / 590.5 | 110.7 / 118.8 |
+| requests in the first 3 s, warm | 203 | 164 |
+| of them `step_calls`, warm | 43 | 2 |
+
+Under load, the eight reading sessions kept the same pace with either
+side (about 1,400 to 1,850 reads a second each kind, p99 7 to 9 ms, none
+failed or stalled).
+
+A heavy seed (`--seed heavy`) adds 24 drawn plan steps of about 40 KiB
+each to the last four script turns, so a call's steps cross a page, and
+overflowing reactions on four replies. There both sides draw the first
+frame alike (warm 87.7 ms main, 87.6 this change; switch 84.2, 82.2):
+the time goes to drawing the steps, not reading them. `step_calls` fell
+from 46 requests to 9, the largest reply 752,635 bytes, under the 1 MiB
+frame; the largest `relations` reply 35,841 bytes.
+
+The settled screens are the same row for row on both sides, but one: the
+open question the composer starts on. A lead opening with several of its
+own questions open starts on the oldest one in the first page it reads;
+main's first page (200 nodes) reaches question 10 of 15, this change's
+(50 entries) only the newest, 15 of 15, the one on screen. Neither is a
+rule of its own (issue #1895). Of the requests, `relations` (61 on both)
+is the asks reader checking each open ask, beside the window.
+
 ## Release 0.12.12 against 0.12.11
 
 0.12.12 is a patch release. It holds every pull request merged since
