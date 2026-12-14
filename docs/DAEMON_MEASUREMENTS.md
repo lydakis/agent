@@ -18548,3 +18548,62 @@ from the store's jobs (`operations`, which the perf gate compares between
 runs and which background work would make differ): its writes, the
 writes and opens that failed, and the last failure. Layout 1's failures
 were retried every second without a trace.
+
+## Sandboxed commands start with posix_spawn, not fork, 2026-12-14
+
+With about 100 agents on a 64-core Linux machine, 0.12.12 took 0.4 to
+4.6 s for a shell call that does nothing; the daemon's run loop was busy
+35 of every 60 s and most of its CPU was kernel time. Each sandboxed
+command was started with a `pre_exec` hook that let its handed
+descriptors through in the child. Any such hook makes Rust's std fork
+rather than use posix_spawn, and a fork copies the daemon's page tables
+before the child can exec: on the run loop, and while it holds the
+daemon's memory map, so the store's threads wait on their page faults
+too. The cost grows with the daemon's memory. It is not new in 0.12.12:
+the hook came with #514 (2026-10-31).
+
+The descriptors now stay closed on exec until `Handed::spawn` opens them
+in the daemon, under a lock that no other such start shares, just
+before the start; with no hook, std uses posix_spawn
+(`clone3(CLONE_VM|CLONE_VFORK)` in strace, where it showed
+`clone(SIGCHLD)` before; musl's std the same). Detached commands
+(`setsid`) and the pty terminal still fork.
+
+A start alone, in C on a 4-CPU container, the parent having touched the
+memory shown:
+
+| Memory | fork and exec | posix_spawn |
+| ---: | ---: | ---: |
+| 0.1 GB | 2.7 ms | 1.0 ms |
+| 1 GB | 17 ms | 1.1 ms |
+| 4 GB | 86 ms | 1.0 ms |
+| 8 GB | 178 ms | 1.2 ms |
+
+While a 4 GB process forked, another of its threads writing 1 MB waited
+up to 68 ms on page faults; with posix_spawn, at most 4.4 ms.
+
+The daemon, release builds, 120 sandboxed (workspace-write) agents on
+the synthetic model each running a shell call that does nothing every
+15 ± 7 s (about 8 calls a second), 60 s, two rounds in alternating order,
+4-CPU container. A preloaded library holds the daemon at the memory
+shown, as a daemon that has run a long while does. "Probe" is a 10 ms
+request on a separate connection, made all along; "loop" is the run
+loop thread's share of one CPU.
+
+| Daemon | Build | Call p50 | Call p99 | Probe p99 | Loop | Calls/s |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 30 MB | main | 17.6, 17.8 ms | 60, 46 ms | 3.6, 3.5 ms | 8% | 8.2 |
+| 30 MB | this change | 15.3, 14.4 ms | 52, 185 ms | 2.9, 3.1 ms | 7%, 6% | 8.1, 8.2 |
+| 4 GB | main | 390, 388 ms | 925, 1,078 ms | 274, 263 ms | 32%, 31% | 7.0, 6.8 |
+| 4 GB | this change | 15.0, 16.2 ms | 54, 64 ms | 2.9, 3.6 ms | 7% | 8.1, 8.3 |
+
+0.12.11 and 0.12.12 measured as main. Earlier, on the same rig, 150
+agents with an 8 GB daemon: main's call p50 1.87 s, p99 17.9 s, probe p99
+1.28 s at 4.9 calls a second; the change's p50 16 ms, p99 107 ms, probe
+p99 4 ms at 10.2. The 185 ms p99 at 30 MB is one round; its probe stayed
+at 3.1 ms.
+
+`a_sandboxed_command_starts_without_copying_the_daemons_memory` writes
+64 MiB, runs a sandboxed shell command, and writes the pages again: a
+fork leaves every page write-protected and the second write takes 16,384
+faults; with posix_spawn it takes about none.

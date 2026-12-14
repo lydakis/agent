@@ -40,8 +40,9 @@ pub struct Project {
     pub title: String,
     /// The folder its lead works in, which nests it.
     pub folder: String,
-    /// Shown only from a fresh read, never the counts kept on disk.
-    #[serde(skip)]
+    /// Its lead's role as last read, kept with the page so it shows at
+    /// once; each read sets it again.
+    #[serde(default)]
     pub role: crate::project::LeadLabel,
     /// Its agents' counts, as `/status`'s head counts them.
     pub counts: Counts,
