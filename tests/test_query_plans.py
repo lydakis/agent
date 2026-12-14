@@ -155,6 +155,22 @@ class QueryPlanTests(unittest.TestCase):
             'SEARCH forks USING PRIMARY KEY (bot_id=?)',
         ], steps)
 
+    def test_workspace_probes_seek_the_live_path_indexes(self):
+        root = Path(__file__).resolve().parent.parent
+        db_source = (root / 'src/store/db.rs').read_text()
+        ddl = db_source.split('tx.execute_batch("', 1)[1].split('")?;', 1)[0]
+        source = (root / 'src/store/db/workspace.rs').read_text()
+        probes = [q for q in statements(source) if q.startswith('SELECT 1 FROM bots INDEXED BY workspace_owners')]
+        self.assertEqual(len(probes), 2)
+        with tempfile.TemporaryDirectory() as directory, connect(Path(directory) / 'store.sqlite') as conn:
+            conn.executescript(ddl)
+            for query in probes:
+                args = ('/owned/', '/owned0', 4) if '?3' in query else ('/owned', 4)
+                plan = [r[3] for r in conn.execute('EXPLAIN QUERY PLAN ' + query, args)]
+                for index in ('workspace_owners', 'workspace_messages', 'workspace_turns', 'workspace_paths'):
+                    self.assertTrue(any(step.startswith('SEARCH') and index in step for step in plan), plan)
+                self.assertFalse(any(step.startswith('SCAN ') or 'TEMP B-TREE' in step for step in plan), plan)
+
     def test_current_schema_passes_and_missing_indexes_fail(self):
         root = Path(__file__).resolve().parent.parent
         source = (root / 'src/store/db.rs').read_text()

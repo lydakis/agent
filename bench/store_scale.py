@@ -332,7 +332,10 @@ class Screen:
         self.call('shutdown')
         client.close()
         with sqlite3.connect(self.store) as db:
-            db.executescript("DROP INDEX bots_id; ALTER TABLE bots DROP COLUMN id; DROP TABLE bot_sequence;"
+            if db.execute("SELECT 1 FROM workspace_holds LIMIT 1").fetchone():
+                raise RuntimeError("migration fixture cannot own workspace holds")
+            db.executescript("DROP TABLE workspace_holds; DROP INDEX workspace_owners;"
+                             " DROP INDEX bots_id; ALTER TABLE bots DROP COLUMN id; DROP TABLE bot_sequence;"
                              " PRAGMA user_version=20;")
         out['migration_restart_ready_ms'] = self.connect()
         assert self.client.request('inspect', bot=self.heavy(0))['result']['bot_id'] > 0

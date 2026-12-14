@@ -1,4 +1,6 @@
 mod message_pairs;
+mod workspace;
+pub use workspace::WorkspaceClaim;
 
 use super::{artifact, audit};
 /// SQL for a node's item as it was written: a packed one (`packed` holds
@@ -3458,6 +3460,7 @@ fn glob_in<T: Copy + Ord + From<u8>>(pattern: &[T], name: &[T]) -> bool {
 }
 pub struct Database {
     conn: Connection,
+    workspaces: workspace::Holds,
     /// The background commands this open found lost, whose output the
     /// daemon looks for in their files once (`take_lost`).
     lost: Vec<LostRow>,
@@ -5046,7 +5049,7 @@ impl Database {
     /// before versioning, stores at versions 1 to 5 and stores from newer
     /// binaries are rejected; an older store from version 6 on is migrated
     /// forward, one version at a time, at open.
-    pub const SCHEMA: i32 = 129;
+    pub const SCHEMA: i32 = 130;
     /// The person's messages a compaction keeps verbatim, newest first:
     /// per-message text, and the total text plus `(ordinal, String)` entry
     /// metadata. Empty entries cost space too, so the retained list cannot
@@ -5090,6 +5093,7 @@ impl Database {
             outcomes: Vec::new(),
             deletions: Vec::new(),
             pending_stale: false,
+            workspaces: Default::default(),
             live: HashMap::new(),
             shared,
             reading: true,
@@ -5404,6 +5408,10 @@ impl Database {
                 family_start INTEGER, packed_node INTEGER, tool_choice TEXT, ending INTEGER,
                 context_tokens INTEGER, context_window INTEGER);
             CREATE UNIQUE INDEX IF NOT EXISTS bots_id ON bots(id);
+            CREATE INDEX IF NOT EXISTS workspace_owners ON bots(workspace,id) WHERE workspace IS NOT NULL;
+            CREATE TABLE IF NOT EXISTS workspace_holds(
+                generation INTEGER PRIMARY KEY AUTOINCREMENT,
+                bot_id INTEGER NOT NULL UNIQUE REFERENCES bots(id), root TEXT NOT NULL, request_id TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS texts(id INTEGER PRIMARY KEY, digest TEXT NOT NULL UNIQUE,
                 text TEXT NOT NULL, events INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS bot_instructions(id INTEGER PRIMARY KEY REFERENCES bots(id),
@@ -5559,6 +5567,28 @@ impl Database {
             CREATE TABLE IF NOT EXISTS processes(id INTEGER PRIMARY KEY AUTOINCREMENT, turn INTEGER NOT NULL REFERENCES turns(id),
                 call_id TEXT NOT NULL, status TEXT NOT NULL, result TEXT, delivered INTEGER, told INTEGER, bot TEXT,
                 call TEXT, kind TEXT, command TEXT, started_ms INTEGER, detached TEXT);
+            CREATE INDEX IF NOT EXISTS workspace_messages ON messages(workspace)
+                WHERE workspace IS NOT NULL AND status IN ('ready','queued','attached');
+            CREATE INDEX IF NOT EXISTS workspace_turns ON turns(workspace)
+                WHERE workspace IS NOT NULL AND finished_ms IS NULL;
+            CREATE TABLE IF NOT EXISTS workspace_processes(
+                process INTEGER PRIMARY KEY REFERENCES processes(id) ON DELETE CASCADE, workspace TEXT);
+            CREATE INDEX IF NOT EXISTS workspace_paths ON workspace_processes(workspace);
+            CREATE TRIGGER IF NOT EXISTS workspace_started AFTER INSERT ON processes
+            WHEN NEW.status='running' BEGIN
+                INSERT INTO workspace_processes(process,workspace)
+                SELECT NEW.id,COALESCE(t.workspace,
+                    CASE WHEN t.finished_ms IS NULL THEN b.workspace ELSE
+                        (SELECT w.workspace FROM processes p
+                         CROSS JOIN workspace_processes w ON w.process=p.id
+                         WHERE p.turn=t.id AND p.status='running' LIMIT 1)
+                    END)
+                FROM turns t JOIN bots b ON b.name=t.bot WHERE t.id=NEW.turn;
+            END;
+            CREATE TRIGGER IF NOT EXISTS workspace_ended AFTER UPDATE OF status ON processes
+            WHEN OLD.status='running' AND NEW.status<>'running' BEGIN
+                DELETE FROM workspace_processes WHERE process=NEW.id;
+            END;
             CREATE INDEX IF NOT EXISTS processes_turn ON processes(turn);
             CREATE INDEX IF NOT EXISTS processes_untold ON processes(bot,id)
                 WHERE told IS NULL AND delivered IS NULL AND status<>'running';
@@ -5592,6 +5622,9 @@ impl Database {
                 WHERE closed_ms IS NULL AND created_by_id IS NOT NULL;
             CREATE INDEX IF NOT EXISTS bots_expiring ON bots(expires_at) WHERE expires_at IS NOT NULL;")?;
         if version != Self::SCHEMA {
+            if (1..130).contains(&version) {
+                migrate_workspace_processes(&tx)?;
+            }
             tx.pragma_update(None, "user_version", Self::SCHEMA)?;
         }
         tx.commit()?;
@@ -5672,6 +5705,7 @@ impl Database {
             outcomes: Vec::new(),
             deletions: Vec::new(),
             pending_stale: false,
+            workspaces: Default::default(),
             live: HashMap::new(),
             shared: Arc::default(),
             reading: false,
@@ -5690,6 +5724,9 @@ impl Database {
             pins_undo: Vec::new(),
             lost,
         };
+        // Recovery itself can enqueue a note. Restore the reservations
+        // before anything can submit, move, or promote a message.
+        db.workspaces = workspace::Holds::load(&db.conn)?;
         // A switch a stop cut short is let go: what it wrote goes, and the
         // bot's turns go on in the family it is in.
         while let Some(bot_id) =
@@ -5729,12 +5766,13 @@ impl Database {
                 db.finish(turn, Some(&Error::new("process_interrupted")))?;
             }
         }
-        // Queued messages outlive a restart. The oldest one of each idle bot
-        // waits only for a slot; those behind a turn stay queued.
+        // Queued messages outlive a restart. Only promote the heads
+        // not waiting on a turn or an unavailable workspace.
         db.conn.execute(
             "UPDATE messages SET status='ready' WHERE id IN (
                 SELECT MIN(m.id) FROM messages m JOIN bots b ON b.name=m.bot
                 WHERE m.status='queued' AND b.running_turn IS NULL
+                  AND NOT EXISTS(SELECT 1 FROM workspace_holds h WHERE h.bot_id=b.id)
                   AND NOT EXISTS(SELECT 1 FROM messages r WHERE r.bot=m.bot AND r.status='ready')
                 GROUP BY m.bot)",
             [],
@@ -5752,7 +5790,7 @@ impl Database {
         for bot in untold {
             db.tell_finished(&bot)?;
         }
-        db.recount_pending()?;
+        db.count_pending()?;
         // Told of every change to an identity a bot's requests are held to,
         // whichever job makes it.
         let shared = db.shared.clone();
@@ -5776,10 +5814,16 @@ impl Database {
     pub fn shared(&self) -> Arc<Shared> {
         self.shared.clone()
     }
+    /// Restore writer state after a rollback, before another admission.
+    fn recount_pending(&mut self) -> Result<()> {
+        self.pending_stale = true;
+        self.workspaces = workspace::Holds::load(&self.conn)?;
+        self.count_pending()
+    }
     /// Count the waiting turns from their rows: one pass over the queued
     /// and ready rows, through their partial indexes. The announced calls
     /// are counted with them.
-    fn recount_pending(&mut self) -> Result<()> {
+    fn count_pending(&mut self) -> Result<()> {
         self.pending_stale = true;
         self.pending = (0, 0);
         self.approvals = self
@@ -7079,6 +7123,9 @@ impl Database {
         if from == to {
             return Ok(None);
         }
+        if self.workspaces.generation(id).is_some() {
+            return fail("workspace_held");
+        }
         if bot.running_turn.is_some() {
             return fail("bot_busy");
         }
@@ -8227,6 +8274,7 @@ impl Database {
             }
             return Ok((bot, None));
         }
+        self.workspaces.allow(workspace)?;
         binding.settings.validate()?;
         let (sets, memo) = (self.sets(), self.shared.clone());
         let tx = self.conn.savepoint()?;
@@ -11645,8 +11693,22 @@ impl Database {
             // Keep the submitted model unset. If it misses absorption, start()
             // must validate its own default rather than pinning this override.
         }
-        let busy = !attach && (bot.running_turn.is_some() || self.has_ready_turn(name)?);
+        let suspended = self.workspaces.generation(bot.bot_id);
+        if options.workspace.is_some() && options.workspace != bot.workspace {
+            if suspended.is_some() {
+                return fail("workspace_held");
+            }
+            self.workspaces.allow(options.workspace.as_deref())?;
+        }
+        let busy = !attach
+            && (suspended.is_some() || bot.running_turn.is_some() || self.has_ready_turn(name)?);
         if busy && reject {
+            if suspended.is_some() {
+                return fail_with(
+                    "workspace_held",
+                    "the workspace is not ready; queue or steer to wait for it",
+                );
+            }
             // What is in the way, as of this transaction, and the requests
             // that get past it, in this protocol's terms.
             let fork = "to ask without interrupting, fork this bot and submit to the fork";
@@ -11765,6 +11827,16 @@ impl Database {
                 tx.prepare_cached("UPDATE turns SET workspace=? WHERE id=? AND workspace IS NULL")?
                     .execute(params![bot.workspace, running])?;
             }
+            // A command can live past its turn. Pin that turn for future
+            // steps and lifts to the path captured when the process began,
+            // not to what the bot happens to own today.
+            tx.prepare_cached(
+                "UPDATE turns SET workspace=w.workspace FROM processes p
+                 CROSS JOIN workspace_processes w ON w.process=p.id
+                 WHERE p.bot=? AND p.status='running' AND turns.id=p.turn
+                   AND turns.workspace IS NULL AND w.workspace IS NOT NULL",
+            )?
+            .execute([name])?;
             tx.prepare_cached("UPDATE bots SET workspace=? WHERE name=?")?
                 .execute(params![workspace, name])?;
         }
@@ -11798,6 +11870,9 @@ impl Database {
             );
             (if attach { "attached" } else { "queued" }, data)
         };
+        if !attach && let Some(generation) = suspended {
+            data["workspace_needed"] = json!(generation);
+        }
         // Its event says what it relates to, as `submit` was given it.
         if let Some(to) = &options.relates_to {
             data["relates_to"] = to.echoed();
@@ -11960,7 +12035,7 @@ impl Database {
             return fail("stale_turn");
         }
         let bot = self.inspect(&name)?;
-        if bot.running_turn.is_some() {
+        if bot.running_turn.is_some() || self.workspaces.generation(bot.bot_id).is_some() {
             // Back in line behind the bot's work, so the dispatcher never
             // picks the same ready row twice.
             self.conn
@@ -12004,7 +12079,7 @@ impl Database {
             steers,
         )))
     }
-    /// An idle bot's line has exactly one ready head, including after recovery.
+    /// An idle bot's line, unless its workspace is held, has one ready head.
     /// Only inspect that head; running/parked bots are checked by the caller.
     pub fn has_ready_turn(&self, name: &str) -> Result<bool> {
         Ok(self
@@ -15010,15 +15085,23 @@ impl Database {
         let (workspace, model, effort, speed): Row = self
             .conn
             .prepare_cached(
-                "SELECT t.workspace,COALESCE(t.model,t.bot_model,?2),
+                "SELECT COALESCE(t.workspace,
+                    CASE WHEN t.finished_ms IS NOT NULL THEN
+                        (SELECT w.workspace FROM answers a JOIN workspace_processes w ON w.process=a.process
+                         WHERE a.turn=t.id AND a.call_id=?4)
+                    END),
+                    COALESCE(t.model,t.bot_model,?2),
                         COALESCE(t.reasoning,CASE WHEN t.bot_model IS NULL THEN ?3 ELSE t.bot_reasoning END),
                         t.speed
                  FROM turns t WHERE t.id=?1",
             )?
             .query_row(
-                params![turn, format!("{}/{}", bot.provider, bot.model), bot.effort],
+                params![turn, format!("{}/{}", bot.provider, bot.model), bot.effort, call_id],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, stored_speed(r.get(3)?))),
             )?;
+        if workspace.is_none() && bot.running_turn != Some(turn) {
+            return fail("workspace_unknown");
+        }
         let rules = Arc::new(Rules::new(bot.settings.rules.clone().unwrap_or_default()));
         Ok(Capture {
             workspace: workspace.or_else(|| bot.workspace.clone()),
@@ -18631,22 +18714,62 @@ impl Database {
         kind: ProcessKind,
         command: &str,
     ) -> Result<i64> {
+        self.register_process(turn, None, call_id, kind, command)
+    }
+    /// Registration can complete after the task that asked for it has
+    /// gone. A step needs its own still-live parent, not a process with
+    /// the same display name, or even another lift of the same turn.
+    pub fn step_process_start(
+        &mut self,
+        turn: i64,
+        parent: &str,
+        call_id: &str,
+        kind: ProcessKind,
+        command: &str,
+    ) -> Result<i64> {
+        if self
+            .live
+            .get(&turn)
+            .is_some_and(|live| live.answers.contains_key(parent) || live.taken.contains(parent))
+        {
+            return fail("call_already_answered");
+        }
+        self.register_process(turn, Some(parent), call_id, kind, command)
+    }
+    fn register_process(
+        &mut self,
+        turn: i64,
+        parent: Option<&str>,
+        call_id: &str,
+        kind: ProcessKind,
+        command: &str,
+    ) -> Result<i64> {
+        // The same writer statement proves the workspace is still
+        // protected and registers its successor. No finished turn can
+        // regain a path released to a workspace reservation in between.
         if self
             .conn
             .prepare_cached(
                 "INSERT INTO processes(turn,bot,call_id,status,kind,command,started_ms)
-                 SELECT id,bot,?2,'running',?3,?4,?5 FROM turns WHERE id=?1",
+                 SELECT t.id,t.bot,?2,'running',?3,?4,?5 FROM turns t JOIN bots b ON b.name=t.bot
+                 WHERE t.id=?1 AND
+                    ((?6 IS NULL AND b.running_turn=t.id)
+                     OR EXISTS(SELECT 1 FROM answers a
+                         LEFT JOIN workspace_processes w ON w.process=a.process
+                         WHERE a.turn=t.id AND a.call_id=?6 AND a.output IS NULL
+                           AND ((a.process IS NULL AND b.running_turn=t.id) OR w.workspace IS NOT NULL)))",
             )?
             .execute(params![
                 turn,
                 call_id,
                 kind.name(),
                 listed_command(command),
-                epoch_ms()
+                epoch_ms(),
+                parent,
             ])?
             != 1
         {
-            return fail("turn_not_found");
+            return fail(if parent.is_some() { "no_pending_call" } else { "stale_turn" });
         }
         Ok(self.conn.last_insert_rowid())
     }
@@ -19649,7 +19772,8 @@ impl Database {
             let context: Context = self
                 .conn
                 .prepare_cached(
-                    "SELECT t.workspace,COALESCE(t.model,t.bot_model,?3),
+                    "SELECT COALESCE(t.workspace,(SELECT workspace FROM workspace_processes WHERE process=?5)),
+                            COALESCE(t.model,t.bot_model,?3),
                             COALESCE(t.reasoning,CASE WHEN t.bot_model IS NULL THEN ?4 ELSE t.bot_reasoning END),
                             l.ruling,t.speed
                      FROM turns t LEFT JOIN tools l ON l.turn=t.id AND l.call_id=?1 WHERE t.id=?2",
@@ -19659,7 +19783,8 @@ impl Database {
                         call_id,
                         turn,
                         format!("{}/{}", bot.provider, bot.model),
-                        bot.effort
+                        bot.effort,
+                        process
                     ],
                     |r| {
                         Ok((
@@ -19673,7 +19798,29 @@ impl Database {
                 )?;
             let (workspace, model, effort, ruling, speed) = context;
             let speed = speed.or(bot.settings.speed);
-            let workspace = workspace.or_else(|| bot.workspace.clone());
+            // A lift owns the original path, never a later binding.
+            // End an unresolvable approval durably, like an expired one:
+            // a store error here would instead stop the service.
+            if workspace.is_none() {
+                let tx = self.conn.savepoint()?;
+                audit_call(
+                    &tx,
+                    &bot,
+                    turn,
+                    &call,
+                    false,
+                    request.approved(true),
+                    "denied",
+                )?;
+                tx.prepare_cached("DELETE FROM approvals WHERE id=?")?
+                    .execute([request.id])?;
+                let result = json!({"error":"workspace_unknown","detail":"the call's original folder is unknown"});
+                lifted_ended(&tx, process, &result, (true, false), "failed")?;
+                tx.commit()?;
+                self.approvals -= 1;
+                let ready = self.tell_finished(&bot.name)?;
+                return Ok(Lifted::Ended { result, ready });
+            }
             let ruled = ruling.as_deref().map(Ruling::read);
             // Where its row in the audit trail says it runs, as a turn
             // judges it for a call its gates allowed.
@@ -19971,6 +20118,7 @@ impl Database {
         let parent = self.inspect(source)?;
         // A fork starts where its source is unless told otherwise.
         let workspace = workspace.or(parent.workspace.as_deref());
+        self.workspaces.allow(workspace)?;
         let tools = gateable(&parent.tools, &parent.declared);
         if let Some(gate) = gate {
             not_in_tools(&gate.tools, &tools)?;
@@ -20492,7 +20640,9 @@ impl Database {
         for (turn, name) in due {
             if !bots.contains_key(&name) {
                 let bot = self.inspect(&name)?;
-                let busy = bot.running_turn.is_some() || self.has_ready_turn(&name)?;
+                let busy = self.workspaces.generation(bot.bot_id).is_some()
+                    || bot.running_turn.is_some()
+                    || self.has_ready_turn(&name)?;
                 bots.insert(name.clone(), (bot, busy));
             }
             let (_, busy) = bots.get_mut(&name).expect("inserted above");
@@ -20547,6 +20697,9 @@ impl Database {
             let mut data = json!({"request_id":request_id,"status":status,"delivery":"steer",
                 "lapsed":true,"workspace":workspace.or(bot.workspace.clone()),"model":model,
                 "effort":effort.or(bot.effort.clone()),"speed":turn_speed(None, bot)});
+            if let Some(generation) = self.workspaces.generation(bot.bot_id) {
+                data["workspace_needed"] = json!(generation);
+            }
             sender_fields(
                 &mut data,
                 from_bot.as_deref().zip(from_turn),
@@ -20626,6 +20779,9 @@ impl Database {
     pub fn start_delete_bot(&mut self, name: &str, piece: usize) -> Result<(i64, Value)> {
         let bot = self.inspect(name)?;
         let id = bot.bot_id;
+        if self.workspaces.generation(id).is_some() {
+            return fail("workspace_held");
+        }
         Ok((id, self.delete_bot_piece_for(name, bot, piece, false)?))
     }
     /// One bounded piece of a deletion. The first piece checks the bot is
@@ -20652,6 +20808,9 @@ impl Database {
         let bot = self.inspect(name)?;
         if bot.bot_id != expected_id {
             return fail("bot_not_found");
+        }
+        if self.workspaces.generation(bot.bot_id).is_some() {
+            return fail("workspace_held");
         }
         if bot.status != "deleting"
             && due_by.is_some_and(|now| bot.expires_at.is_none_or(|at| at > now))
@@ -24708,7 +24867,7 @@ fn store_size(bytes: u64) -> String {
 /// here by whoever writes it, as it is written; a step not named here is
 /// copied before, as every step was.
 const ADDS_ONLY: &[i32] = &[
-    110, 112, 115, 116, 117, 118, 119, 120, 121, 123, 124, 125, 126, 127, 128, 129,
+    110, 112, 115, 116, 117, 118, 119, 120, 121, 123, 124, 125, 126, 127, 128, 129, 130,
 ];
 
 /// Whether every step from `from` to [`Database::SCHEMA`] only adds.
@@ -26499,7 +26658,30 @@ fn migrate_since_73(conn: &Connection, from: i32) -> Result<()> {
     // release does neither, so it opens the store only once
     // release/store_down.py has taken it back and removed the index.
     // 128 -> 129 adds only the two open-bot indexes in the common DDL.
+    // 129 -> 130 adds workspace holds and live path indexes there.
+    // migrate_workspace_processes seeds the derived bindings after the DDL.
 
+    Ok(())
+}
+
+/// 129 -> 130. Moves formerly fixed only the current turn's folder.
+/// A command can outlive that turn; its bot's *current* path need not
+/// be the one it used. The accepted event names the folder even for a
+/// steer without an override. If it was pruned, keep the unknown path:
+/// new reservations, not ordinary work, must wait for that command.
+fn migrate_workspace_processes(conn: &Connection) -> Result<()> {
+    conn.execute(
+        "INSERT OR IGNORE INTO workspace_processes(process,workspace)
+         SELECT p.id,COALESCE(t.workspace,
+             CASE WHEN b.running_turn=t.id THEN b.workspace ELSE
+                 (SELECT json_extract(e.data,'$.workspace') FROM events e
+                  WHERE e.turn=t.id AND e.kind='accepted' LIMIT 1)
+             END)
+         FROM processes p INDEXED BY processes_running
+         CROSS JOIN turns t ON t.id=p.turn CROSS JOIN bots b ON b.name=t.bot
+         WHERE p.status='running'",
+        [],
+    )?;
     Ok(())
 }
 

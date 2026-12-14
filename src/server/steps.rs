@@ -906,7 +906,7 @@ impl Service {
         };
         let (registry, serial) = (self.registry.clone(), flight.serial);
         self.steps.jobs.spawn(async move {
-            let done = match run(registry, running, stopping).await {
+            let done = match run(registry, running, stopping, &key.1).await {
                 Ok(Ran::Parks { parks, deadline_ms }) => Done::Parks { parks, deadline_ms },
                 Ok(Ran::Ended(outcome)) => Done::Ran(Ok(outcome)),
                 Err(error) => Done::Ran(Err(error)),
@@ -1379,6 +1379,7 @@ async fn run(
     registry: agent_runtime::tools::Registry,
     running: Running,
     stopping: oneshot::Receiver<&'static str>,
+    parent: &str,
 ) -> Result<Ran> {
     let Running {
         capture,
@@ -1590,10 +1591,17 @@ async fn run(
                 // row running that nothing collects or stops. The step's
                 // cord goes with it, so a pause meanwhile keeps the command
                 // from starting and its row ends stopped by it.
+                let parent = parent.to_owned();
                 let registered = tokio::spawn(async move {
                     let process = store
                         .op("process_start", move |db| {
-                            db.process_start(turn, &started, ProcessKind::Background, &listed)
+                            db.step_process_start(
+                                turn,
+                                &parent,
+                                &started,
+                                ProcessKind::Background,
+                                &listed,
+                            )
                         })
                         .await?;
                     let spill = (outputs.clone()).map(|outputs| outputs.spill(turn, &named));
@@ -1638,11 +1646,12 @@ async fn run(
                     bot.name.clone(),
                     held.clone(),
                 );
+                let parent = parent.to_owned();
                 let started = tokio::spawn(async move {
                     let (started, kind) = (named.clone(), ProcessKind::Detached);
                     let process = store
                         .op("process_start", move |db| {
-                            db.process_start(turn, &started, kind, &listed)
+                            db.step_process_start(turn, &parent, &started, kind, &listed)
                         })
                         .await?;
                     let (sender, receiver) = oneshot::channel();
@@ -1703,11 +1712,12 @@ async fn run(
                         bot.name.clone(),
                         held.clone(),
                     );
+                    let parent = parent.to_owned();
                     tokio::spawn(async move {
                         let (started, kind) = (named.clone(), ProcessKind::Terminal);
                         let process = store
                             .op("process_start", move |db| {
-                                db.process_start(turn, &started, kind, &listed)
+                                db.step_process_start(turn, &parent, &started, kind, &listed)
                             })
                             .await?;
                         let (sender, receiver) = oneshot::channel();
