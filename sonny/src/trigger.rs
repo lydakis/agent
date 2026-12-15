@@ -3066,11 +3066,14 @@ pub struct Caller {
 /// id, and its folder, which a relative path the automation names and its
 /// gate go from. A shell's own, from its variables and working folder, or
 /// the one a call of Sonny's tool names.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct Shell {
     pub agent: Option<(String, i64)>,
     /// None for this process's working folder.
     pub dir: Option<PathBuf>,
+    /// The daemon connection the call came with, which an add asks
+    /// through; None to make one of its own.
+    pub client: Option<std::sync::Arc<Client>>,
 }
 
 impl Shell {
@@ -3085,7 +3088,10 @@ impl Shell {
             )),
             _ => None,
         };
-        Ok(Self { agent, dir: None })
+        Ok(Self {
+            agent,
+            ..Self::default()
+        })
     }
 }
 
@@ -3526,7 +3532,10 @@ fn add_as(
         .or_else(|| shell.as_ref().map(|s| s.0.clone()))
         .ok_or("invalid_automation: --agent NAME, or run it from an agent's shell")?;
     let ((bot, bot_id), store_id) = runtime()?.block_on(async {
-        let client = connect(&socket, &daemon).await?;
+        let client = match &from.client {
+            Some(client) => client.clone(),
+            None => connect(&socket, &daemon).await?,
+        };
         let resolved = async {
             // The shell's agent, which it is pinned to as its adder, and as
             // its agent when it names none, must still be that agent.
@@ -3551,7 +3560,9 @@ fn add_as(
             Ok::<_, String>((target, store_id))
         }
         .await;
-        client.close().await;
+        if from.client.is_none() {
+            client.close().await;
+        }
         resolved
     })?;
     let trigger = Trigger {
@@ -7737,8 +7748,8 @@ pub(crate) mod tests {
         // A file it names is the calling agent's folder's, not this
         // process's.
         let shell = Shell {
-            agent: None,
             dir: Some(PathBuf::from("/work/calc")),
+            ..Shell::default()
         };
         let named = |file: &str| add_args(&json!({"file": file, "message": "go"}), &shell);
         assert_eq!(named("notes.md")[..2], ["--file", "/work/calc/notes.md"]);

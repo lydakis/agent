@@ -642,14 +642,8 @@ fn counted(dir: &Path, agents: u64) {
 /// new thread takes one of the day's invites, so the day's allowance
 /// follows the agents there are now, even once the last count's ran out.
 /// Without the daemon the last count stands.
-pub async fn recount(home: &Path) {
-    let Ok((_, socket)) = crate::daemon_paths(None, None) else {
-        return;
-    };
-    let Ok((client, _events)) = agent_client::Client::connect(&socket).await else {
-        return;
-    };
-    if let Some(agents) = active(&client).await {
+pub async fn recount(client: &agent_client::Client, home: &Path) {
+    if let Some(agents) = active(client).await {
         counted(&dir(home), agents);
     }
 }
@@ -1403,6 +1397,7 @@ fn keep_addressed(home: &Path, file: &Path, line: &Value) -> bool {
 /// `said` answers for once, as `@NAME` asks: a `mentioned` event to it,
 /// through its [`to_me`] follow in `store`. The ones told.
 pub async fn mention(
+    client: &agent_client::Client,
     home: &Path,
     store: &Path,
     said: &Value,
@@ -1420,15 +1415,9 @@ pub async fn mention(
     let title = posts[0]["title"].as_str().unwrap_or_default();
     let text = post["text"].as_str().unwrap_or_default();
     let board = (said["work"]["board"].as_str()).or(said["board"].as_str());
-    let Ok((_, socket)) = crate::daemon_paths(None, None) else {
-        return Vec::new();
-    };
-    let Ok((client, _events)) = agent_client::Client::connect(&socket).await else {
-        return Vec::new();
-    };
     let mut told = Vec::new();
     for name in named {
-        let Some(record) = known(&client, name).await else {
+        let Some(record) = known(client, name).await else {
             continue;
         };
         let news = Addressed {
@@ -1571,13 +1560,13 @@ fn asked(
 /// own since it starts real work. What came of each:
 /// `{"thread", "asked": [names]}`, or `nobody_eligible` naming whom it is
 /// for when no live agent is.
-pub async fn ask_for(home: &Path, store: &Path, threads: &[String], author: &str) -> Vec<Value> {
-    let Ok((_, socket)) = crate::daemon_paths(None, None) else {
-        return Vec::new();
-    };
-    let Ok((client, _events)) = agent_client::Client::connect(&socket).await else {
-        return Vec::new();
-    };
+pub async fn ask_for(
+    client: &agent_client::Client,
+    home: &Path,
+    store: &Path,
+    threads: &[String],
+    author: &str,
+) -> Vec<Value> {
     let mut projects: HashMap<String, Vec<Value>> = HashMap::new();
     let mut said = Vec::new();
     for thread in threads {
@@ -1593,14 +1582,14 @@ pub async fn ask_for(home: &Path, store: &Path, threads: &[String], author: &str
         let board = work["board"].as_str().unwrap_or_default();
         let project = crate::board::project_of(board).to_owned();
         if !projects.contains_key(&project) {
-            let live = live_in(&client, &project).await;
+            let live = live_in(client, &project).await;
             projects.insert(project.clone(), live);
         }
         // Named like the project is not of it: shop.web.review is
         // shop.web's, by the lead its line leads to.
         let mut named = Vec::new();
         for (name, id) in eligible(&work, &projects[&project], author) {
-            if project_by_line(&client, &name).await == project {
+            if project_by_line(client, &name).await == project {
                 named.push((name, id));
             }
         }

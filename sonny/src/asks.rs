@@ -2212,11 +2212,12 @@ pub async fn standing_of_call(
 /// Sonny's answer to a `close_ask` call by `bot` ([`close`]), with the
 /// ask's deadline let go once it is settled: nothing to fire, nothing
 /// left on disk.
-pub async fn served_close(arguments: &Value, bot: &str) -> Result<String, String> {
-    let daemon = crate::trigger::Daemon::current()?;
-    let socket = daemon.socket()?;
-    let client = crate::trigger::connect(&socket, &daemon).await?;
-    let (settled, closed) = close(&client, arguments, bot).await;
+pub async fn served_close(
+    client: &agent_client::Client,
+    arguments: &Value,
+    bot: &str,
+) -> Result<String, String> {
+    let (settled, closed) = close(client, arguments, bot).await;
     if let Some((asker, asked)) = settled {
         let _ = tokio::task::spawn_blocking(move || let_deadline_go(&asker, &asked)).await;
     }
