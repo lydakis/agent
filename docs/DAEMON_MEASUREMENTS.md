@@ -18192,6 +18192,105 @@ failed on store startup: 6 to 14 `bots` requests, past 1.86 × 1.25.
 The aggregate cannot identify which calls varied. #1851 adds evidence
 for that boundary without changing the threshold.
 
+## Open-bot indexes, schema 129 (#1817, 2026-12-12)
+
+[Hosted Linux release screen](https://github.com/lydakis/agent/actions/runs/49032193486/job/150818565772):
+main `b96e3809` with the activity filter against `127574f8`, the pull
+request merge with the same tree as `fb7a9ed5`. Medians from two alternating
+base/head rounds on one runner: five admission and completion bursts each,
+two footprint runs and one 32-bot socket echo lifecycle per side per round.
+
+| Measure | Base | Open-bot indexes |
+| --- | ---: | ---: |
+| Admission lone submit CPU, ms | 44.301 | 44.425 |
+| Admission burst submit p99, ms | 5.218 | 5.366 |
+| Completion release to terminal p99, ms | 12.132 | 12.085 |
+| Footprint idle RSS, MiB | 21.301 | 21.309 |
+| Footprint per idle bot, KiB | 2.330 | 2.212 |
+| Footprint RSS after a turn each, MiB | 39.494 | 39.062 |
+| Footprint CPU per turn, ms | 1.084 | 1.081 |
+| Footprint written per turn, KiB | 44.984 | 43.828 |
+| Lifecycle CPU, s | 0.695 | 0.700 |
+| Lifecycle turn p95, ms | 577.803 | 577.145 |
+| Lifecycle peak RSS, MiB | 32.557 | 32.824 |
+
+The store-work gate passed. This is a regression screen, not an estimate
+of listing speed. It does not isolate sparse, dense or empty open ranges,
+the cost of creating and reopening bots, or the time and disk space needed
+to add both indexes to an existing store.
+
+The separate [counted growth check](https://github.com/lydakis/agent/actions/runs/49032193486/job/150818566083)
+on that tree failed because a known growth disappeared. With four times as
+many agents (extra agents closed), the Projects open-name query
+(`66206750`) took at most 1,061 SQLite VM steps per execution at both
+sizes. With four times as many projects, that query still grew from 1,061
+to 4,157. The lead suffix query (`6be63958`) still grew on both axes.
+Only the first exception was removed: growth there is now a failure.
+
+### At George's shape, 2026-12-15
+
+Linux container (4 cores), release builds of main `4b603c4a`, this branch
+`50099cb1`, and this branch without `bots_open_maker`, all from one cargo
+command. Objective: the open listing Sonny pages through (Projects, switch,
+the tool host) gets faster. Guardrails: creating, closing and reopening
+agents and opening an upgraded store cost no more. One seed made by main
+(schema 128): 300 projects, each a lead and the tasks it made, 22,000 agents,
+every lead and every 72nd task open (602 open), 61 MiB. Each side opens a
+copy, so its open time includes its upgrade. Three alternating rounds;
+listings are the median of 20 walks of 256-row pages, store time is the
+daemon's own `list` time per walk.
+
+| Measure | Main | Name index | Both indexes |
+| --- | ---: | ---: | ---: |
+| Every open agent (602), ms | 10.4-11.0 | 4.6-5.0 | 5.0-5.2 |
+| ... store time, ms | 7.5-8.2 | 2.0-2.3 | 2.1-2.2 |
+| Sparse open prefix (22 rows), ms | 0.49-0.79 | 0.28-0.33 | 0.29-0.35 |
+| Empty open prefix, ms | 0.13-0.14 | 0.12-0.15 | 0.13 |
+| Open `*.lead` suffix (Projects, 300), ms | 3.5-3.9 | 3.6-3.8 | 3.8-4.0 |
+| Open by an empty maker, ms | 0.13-0.20 | 0.14-0.15 | 0.13-0.15 |
+| Create 64, store ms | 20-24 | 17-24 | 23-25 |
+| Close 64, store ms | 11-14 | 11-15 | 14-61 |
+| Reopen turns, store ms per turn | 0.75-0.80 | 0.73-1.53 | 0.66-1.20 |
+| Open with upgrade, ms (rounds 1, 2, 3) | 24.5, 27.1, 28.0 | 38.1, 24.6, 24.6 | 41.2, 24.7, 26.7 |
+
+Then a heavy maker on the same shape: `p000.lead` made 5,000 more agents
+(18 of its 5,073 open). Five rounds each, medians:
+
+| Measure | Main | Name index | Both indexes |
+| --- | ---: | ---: | ---: |
+| Open agents by the heavy maker, ms | 0.80 | 0.88 | 0.29 |
+| ... store time, ms | 0.60 | 0.65 | 0.05 |
+| Create 64, store ms | 21 | 20 | 19 |
+| Close 64, store ms | 14 | 12 | 12 |
+
+Close 64 had outliers on every side (worst 121, 59 and 52 ms); the 52 and
+61 ms closes with both indexes in the first run did not repeat. The name
+index alone takes the open listing from about 11 ms to about 5 ms; the
+maker index costs nothing measurable on writes and cuts a heavy maker's
+open listing about three times, so both stay. Adding them is part of the
+upgrade (`ADDS_ONLY`, no store copy): they cover the `bots` rows only, so
+the time does not grow with a store's events. The first round's upgrade was
+about 15 ms slower on both branch builds (also in an earlier two-way run:
+20.2 against 44.6 ms), later rounds even; at most a few tens of
+milliseconds, once.
+
+[Hosted Linux release screen](https://github.com/lydakis/agent/actions/runs/49456260720/job/152241924750)
+on `50099cb1` (main `4b603c4a` merged in) against main, same runner, passed:
+
+| Measure | Base | Open-bot indexes |
+| --- | ---: | ---: |
+| Admission lone submit CPU, ms | 41.719 | 42.324 |
+| Admission burst submit p99, ms | 4.733 | 4.823 |
+| Completion release to terminal p99, ms | 11.624 | 10.413 |
+| Footprint idle RSS, MiB | 21.586 | 21.570 |
+| Footprint per idle bot, KiB | 2.182 | 2.182 |
+| Footprint RSS after a turn each, MiB | 39.633 | 39.633 |
+| Footprint CPU per turn, ms | 0.953 | 0.947 |
+| Footprint written per turn, KiB | 41.184 | 41.636 |
+| Lifecycle CPU, s | 0.615 | 0.605 |
+| Lifecycle turn p95, ms | 575.895 | 572.550 |
+| Lifecycle peak RSS, MiB | 32.600 | 32.029 |
+
 ## A daemon step outlives the session that asked for it (protocol 132), 2026-12-12
 
 Linux container (4 cores), release builds of main dd542b2 and this branch
@@ -18879,3 +18978,234 @@ The Perf workflow's benches (`bench.perf_gate`), base main (v0.12.14,
 Counted store work per turn was the same, and the screen warned on
 nothing. These benches make direct calls, not steps; the step path's own
 cost is the table above.
+
+## The tool host's startup walks the daemon's pages (#1809), 2026-12-15
+
+Linux container (4 cores), main's release daemon `4b603c4a` with release
+Sonny from main and from this branch (`e1f6a152`). Objective: the tool
+host's start holds one page of agents at a time instead of every agent.
+Guardrail: the time until its first configuration pass (when its tools are
+answered) gets no worse. `bench/tool_host_start.py` at 22,000 agents named
+over 300 projects, every 37th left open (595), each holding one of Sonny's
+tools; the host's peak is its `VmHWM`. Three cases: the first start after
+upgrade (every one-time migration runs), an ordinary restart (median of
+three), and a first start killed after 20 s then started again.
+
+| Case | Measure | Main | This change |
+| --- | --- | ---: | ---: |
+| First start | time to first pass, s | 37.1 | 44.3 |
+| | host peak, MiB | 465.8 | 60.8 |
+| | host CPU, s | 10.8 | 13.1 |
+| | daemon CPU, s | 31.3 | 38.6 |
+| Ordinary restart | time to first pass, s | 18.4 | 19.1 |
+| | host peak, MiB | 128.4 | 16.0 |
+| Killed at 20 s, started again | time to first pass, s | 25.2 | 24.8 |
+| | host peak, MiB | 242.0 | 17.7 |
+| | agents left to configure | 15,215 | 14,387 |
+| Restart after that | time to first pass, s | 19.6 | 16.8 |
+| | host peak, MiB | 242.0 | 17.4 |
+| All | daemon RSS, MiB | 28.1-28.7 | 28.1-28.4 |
+
+The host's peak memory falls by 87-93% in every case. The first start
+after upgrade is 7 s (19%) slower, once, because the walk asks the daemon
+for every page in turn; ordinary restarts are even (one round each, so
+within a few seconds' noise).
+
+## `usage` reads each turn once (2026-12-15)
+
+`usage` read the window's turns twice: once grouped by bot, bucket and
+origin in SQLite (a temporary B-tree to sort them), and once more for the
+clocks of finished turns. It now reads each turn once and adds it up in
+Rust, looking up a bot or origin it has seen without copying its name.
+With a name pattern or a list of names, the read keeps to those bots' turns
+by name, in name order, as the grouped read did: without the order, SQLite
+walked every bot's turns in the window instead (one project of 100, 13.5
+against 4.5 ms in plain SQLite).
+
+`Database::usage` on a synthetic store (bots copied from one made through
+the store, a turn per message, a third of them each origin, 1 in 7 not
+finished, 1 in 5 untimed), each read 15 times after one warm read, median
+of the 15, two rounds alternating main 4b603c4 and this change, release
+build, Linux x86_64:
+
+| Store | Read | Main, ms | Change, ms |
+| --- | --- | ---: | ---: |
+| 2,000 bots, 25,000 turns | every bot, whole store | 33.1 / 41.7 | 23.4 / 26.5 |
+| 2,000 bots, 25,000 turns | one project, minute buckets | 2.7 / 3.3 | 2.9 / 2.9 |
+| 5,000 bots, 100,000 turns | every bot, whole store | 252.1 / 252.8 | 103.2 / 99.7 |
+| 5,000 bots, 100,000 turns | one project, minute buckets | 14.8 / 14.5 | 13.5 / 12.1 |
+
+Nothing on the turn path changes, so the Perf workflow's screen is the
+check there.
+
+## Stats beside the loop, its telemetry, lazy transport shards, 2026-12-15
+
+`stats` read its counts on the storage worker and the loop waited for the
+answer. With another connection holding the store's write lock for 3 s,
+one `stats` on main 4b603c4 held the loop for 5 s, so even `tools`, which
+reads no store, went unanswered, and then failed with `storage_error`.
+Now it reads them from a reader, as of the worker's last commit, through
+the observation lane: 2 ms, with the loop answering throughout.
+
+Release builds, 3 alternating rounds of the Perf workflow's benches (7 for
+footprint), main 4b603c4 against this change, on a 4-CPU container:
+
+| Bench | Measure | Main | Change | Difference |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 34.649 | 32.675 | -5.7% |
+| admission | burst submit p99, ms | 3.942 | 4.180 | +6.0% |
+| completion | release to terminal p99, ms | 9.475 | 9.590 | +1.2% |
+| footprint | idle RSS, MiB | 21.559 | 21.754 | +0.9% |
+| footprint | per idle bot, KiB | 2.142 | 2.042 | -4.7% |
+| footprint | CPU per turn, ms (14 runs) | 0.821 | 0.855 | +4.2% |
+| lifecycle | CPU, s | 0.570 | 0.500 | -12.3% |
+| lifecycle | p95 turn, ms | 575.355 | 574.622 | -0.1% |
+| lifecycle | peak RSS, MiB | 32.629 | 32.680 | +0.2% |
+
+Footprint CPU per turn ranged 0.685 to 0.972 ms on main and 0.711 to 1.0
+on this change. Heap alone (smaps `Anonymous`), which file pages don't
+move: idle 4,568 KiB on main, 4,544 here; 1.06 KiB per idle agent on both.
+Lazy shards save no idle heap at the default `--max-active` (64 shards'
+clients cost about 2 KiB) and about 250 KiB at `--max-active 16384`
+(256 shards).
+
+## A spoken message carries its voice conversation (schema 130), 2026-12-15
+
+`submit` takes an optional `transcript` with a spoken message, at most
+4 KiB, stored in its own column and read back after the message's words.
+The turn path gains one nullable column on the message row and nothing
+else; a message without a transcript writes and reads as before.
+
+### Daemon performance screen
+
+The Perf workflow's benches (`bench.perf_gate`), base main 9e666f8
+against this change, on #1946's head 8178c07:
+
+| Bench | Measure | Base | Change | Difference |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 30.038 | 30.054 | +0.1% |
+| admission | burst submit p99, ms | 3.269 | 3.252 | -0.5% |
+| completion | release to terminal p99, ms | 7.505 | 7.031 | -6.3% |
+| footprint | idle RSS, MiB | 21.455 | 21.531 | +0.4% |
+| footprint | per idle bot, KiB | 2.444 | 2.434 | -0.4% |
+| footprint | RSS after a turn each, MiB | 47.699 | 44.801 | -6.1% |
+| footprint | CPU per turn, ms | 0.698 | 0.681 | -2.4% |
+| footprint | written to disk per turn, KiB | 51.388 | 47.858 | -6.9% |
+| lifecycle | CPU, s | 0.44 | 0.43 | -2.3% |
+| lifecycle | p95 turn, ms | 574.242 | 575.383 | +0.2% |
+| lifecycle | peak RSS, MiB | 31.881 | 32.662 | +2.4% |
+
+The screen warned on nothing. Sonny's low-end ends bench, with and
+without `--voice`, against main 9e666f8 on a 4-CPU container: key p50
+0.43 ms on both, turn p99 9.2 and 9.9 ms (within its spread), PSS the same
+or lower.
+
+## Only the model's output renews the stall bound, 2026-12-15
+
+[Hosted Perf screen](https://github.com/lydakis/agent/actions/runs/49461200571/job/152258413091)
+for #1948: Ubuntu 24.04 release builds, base `9e666f86` and head
+`0996efc2`. Two rounds, base then head each time. Medians across measured
+trials, excluding warmups:
+
+| Screen | Base | Head | Change |
+| --- | ---: | ---: | ---: |
+| Admission lone submit CPU, ms | 44.072 | 44.202 | +0.3% |
+| Admission burst submit p99, ms | 4.969 | 5.120 | +3.0% |
+| Completion release to terminal p99, ms | 12.142 | 12.338 | +1.6% |
+| Socket echo, 32 bots, lifecycle p95 turn, ms | 579.023 | 577.511 | -0.3% |
+| Lifecycle CPU, s | 0.695 | 0.710 | +2.2% |
+| Lifecycle peak RSS, MiB | 32.320 | 32.793 | +1.5% |
+| Footprint, empty daemon RSS, MiB | 21.562 | 21.580 | +0.1% |
+| Added RSS per idle bot, KiB | 2.252 | 2.314 | +2.8% |
+| RSS after one turn each, MiB | 37.533 | 39.779 | +6.0% |
+| Daemon CPU per turn, ms | 1.081 | 1.072 | -0.8% |
+| Written per turn, KiB | 41.472 | 40.670 | -1.9% |
+
+The screen passed with no warning. The change adds no allocation and no
+state: each event the parsers read now names whether it was the model's
+output, and an event that was not skips resetting the deadline, so a
+stream's per-event work only shrinks. The RSS after one turn moved within
+the overlap the gate allows. Sonny is untouched; its quiet-window CPU read
+0.77 then 0.98 ms/s, also inside the gate. The screens do not time a stall:
+the [runtime tests](https://github.com/lydakis/agent/actions/runs/49461200661/job/152258413758)
+check that status, metadata and unknown events end a call at the bound over
+HTTP and WebSocket, and that a tool call's arguments keep it going.
+
+## The log copied back soon after a long read, 2026-12-15
+
+`bench.pinned_log` (4 CPUs, 30 bots taking 16 KiB turns back to back, a
+2,000-node history read whole one read after another), main 4b603c4
+against this change, which carries #1957's policy (the writer makes no
+checkpoint of its own while the log is pinned, and the asks double up to
+4,000 pages) on top of each side's checkpoints judged against its own
+last. A reader outside the daemon holds one snapshot for 120 s, as a
+backup does, then lets go:
+
+| Agents | Measure | Main | Change |
+| ---: | --- | ---: | ---: |
+| 50 | first checkpoint that copies, after the release | 105 s | 1.8 s |
+| 50 | log starts over, after the release | 110 s | 3.1 s |
+| 50 | peak log | 2,026 MiB | 1,360 MiB |
+| 5,000 | first checkpoint that copies, after the release | 121 s | 2.0 s |
+| 5,000 | log starts over, after the release | 125 s | 3.2 s |
+| 5,000 | peak log | 2,025 MiB | 1,373 MiB |
+
+With nothing held the two run the same: readers' checkpoints 444 and 433
+a minute at 50 agents (main, change), 429 and 450 at 5,000; the writer's
+own 120 and 86, 130 and 103; commits p50 1 ms, p99 5 ms on both, p999
+10 ms on main and 25 ms on the change at 50 (one bucket), 10 ms on both
+at 5,000; a history read p50 355 and 363 ms, p99 917 and 835 ms at 50,
+p50 371 and 337 ms, p99 1,141 and 865 ms at 5,000. While the log is held
+the writer tries 9 times in 2 minutes on main and none on the change.
+Reads are slower while a checkpoint copies, whenever it comes, so the
+reads after the release compare at the same phase, not over the whole
+time.
+
+An earlier cut of this change kept the writer's tries, doubling with the
+asks up to 64,000 pages: the log started over 24 s (50 agents) and 6.7 s
+(5,000) after the release. An ask that finds the log still pinned copies
+nothing and writes nothing, so asking every 4,000 pages costs nothing
+while held and copies back soon after.
+
+`agent start --replace` while the daemon it replaces copies a 16 GiB log
+back as it closes (60 turns held mid-stream, so its last commits copy the
+log): the old daemon took 54 s to exit, its socket silent throughout. On
+main the replacing start failed at 30 s (`daemon_shutdown_timeout`) and its
+new daemon gave up waiting at 40 s, leaving no daemon running. On the
+change it waited the 54 s and its daemon answered; a second `start
+--replace` begun 1 s later and a plain `start` begun 3 s later waited for
+it too and connected to the new daemon. With nothing held, the same log
+is copied back by the new daemon while it says it starts, which clients
+already wait for.
+
+## The writer makes no checkpoint of its own while a reader pins the log (2026-12-15)
+
+While a reader's snapshot pins the log, no checkpoint can copy past it. The
+writer used to keep trying its own (at 4,000, 6,000, 10,000 pages and on,
+doubling), and past 64,000 pages to wait for a reader's checkpoint first,
+though each could only copy nothing; the asks to the readers doubled with
+no bound. Now the writer makes no tries of its own while the log is pinned,
+and the asks double only up to 4,000 pages, so one comes at most 4,000
+pages after the reader lets go.
+
+A scratch test beside `a_log_a_reader_pins_is_checkpointed_ever_less_often_until_it_lets_go`
+(release build, Linux x86_64): a reader holds a snapshot while the writer
+commits 10 rows of 4,000 bytes at a time (about 12.6 pages a commit); it
+lets go, and the writer goes on until a checkpoint has copied the whole log
+back. Two rounds alternating main 4b603c4 and this change:
+
+| Reader pins the log for | Measure | Main | Change |
+| --- | --- | ---: | ---: |
+| 700 commits (~8,800 pages) | commit p99, ms | 1.95 / 2.23 | 1.36 / 0.93 |
+| | slowest commit, ms | 3.3 / 4.7 | 1.8 / 2.3 |
+| | writer's own checkpoints | 2 | 0 |
+| | commits after it lets go until the log is copied back | 40 | 192 |
+| 6,000 commits (~75,000 pages) | commit p99, ms | 1.95 / 1.58 | 1.53 / 1.99 |
+| | slowest commit, ms | 33.8 / 19.3 | 6.4 / 11.0 |
+| | writer's own checkpoints | 6 | 0 |
+| | commits after it lets go until the log is copied back | 3,441 / 3,443 | 205 / 202 |
+
+After a short pin the log grows about 2,000 pages (8 MiB) more before it is
+copied back; after a long one, about 40,000 pages (160 MiB) less, as the
+doubled tries of main came that far apart. The slowest commits under a long
+pin, the writer waiting on a checkpoint that could not copy, are gone.

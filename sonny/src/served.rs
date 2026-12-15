@@ -1665,20 +1665,7 @@ impl Server {
     /// the call is taken again and the script runs on from its journal,
     /// rejoining the step its daemon kept.
     pub fn disconnected(&self) {
-        self.serving
-            .lock()
-            .unwrap()
-            .jobs
-            .retain(|key, job| match job {
-                Job::Running {
-                    job, again: true, ..
-                } => {
-                    job.abort();
-                    crate::exec::unask(key);
-                    false
-                }
-                _ => true,
-            });
+        self.serving.lock().unwrap().let_go_scripts();
         hold(&self.serving, true, UNSEEN);
         {
             let mut calls = self.serving.lock().unwrap();
@@ -1955,6 +1942,22 @@ impl Calls {
         }
     }
 
+    /// Let go of every script running, unanswered, as at a restart: the
+    /// next listing takes each again, and the script runs on from its
+    /// journal, rejoining the step its daemon kept.
+    fn let_go_scripts(&mut self) {
+        self.jobs.retain(|key, job| match job {
+            Job::Running {
+                job, again: true, ..
+            } => {
+                job.abort();
+                crate::exec::unask(key);
+                false
+            }
+            _ => true,
+        });
+    }
+
     /// Drop the job running `key`, for a later listing to take it again.
     fn leave(&mut self, key: &(i64, String)) {
         if matches!(self.jobs.get(key), Some(Job::Running { .. })) {
@@ -2059,43 +2062,67 @@ async fn serve(store: PathBuf, socket: PathBuf, nudge: Arc<Notify>, serving: Ser
     // This machine lent to those it links to, from these same servers.
     tokio::spawn(crate::link::keep(hub.clone()));
     loop {
-        if let Ok((client, _events)) = Client::connect(&socket).await {
-            serving.lock().unwrap().full_sweep = true;
-            let mut recovery = Instant::now() + SWEEP;
-            loop {
-                let host = Arc::new(Host {
-                    client: client.clone(),
-                    me: me.clone(),
-                    store: store.clone(),
-                    socket: socket.clone(),
-                    hub: hub.clone(),
-                });
-                let run = move |call: Value, place: Place| {
-                    let host = Arc::clone(&host);
-                    async move { run_call(&host, call, place).await }
-                };
-                let Ok(unsent) = look(&client, &serving, &nudge, admit, run).await else {
-                    break;
-                };
-                if next_look(&serving, &nudge, &mut recovery, unsent).await {
-                    let hub = hub.clone();
-                    tokio::spawn(async move { hub.reap(crate::mcp::IDLE).await });
-                }
-            }
+        if let Ok((client, mut events)) = Client::connect(&socket).await {
+            let host = Arc::new(Host {
+                client: client.clone(),
+                me: me.clone(),
+                store: store.clone(),
+                socket: socket.clone(),
+                hub: hub.clone(),
+            });
+            let run = move |call: Value, place: Place| {
+                let host = Arc::clone(&host);
+                async move { run_call(&host, call, place).await }
+            };
+            let reap = || {
+                let hub = hub.clone();
+                tokio::spawn(async move { hub.reap(crate::mcp::IDLE).await });
+            };
+            answer_over(&client, &mut events, &serving, &nudge, run, reap).await;
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
 }
 
-/// Wait for work and say whether periodic cleanup is due. Direct
-/// dispatch never pushes recovery back, even if a nudge wins the race
-/// with the timer. Each look also retries any unsent results.
+/// Answer the calls that wait on Sonny over `client`, calling `reap` at
+/// each periodic cleanup, until its connection is gone or the calls could
+/// not be listed. The scripts it answered are then let go unanswered: each
+/// asks its daemon over this connection alone, so the next connection
+/// takes each again, and the script runs on from its journal.
+async fn answer_over<Run, Ran>(
+    client: &Arc<Client>,
+    events: &mut agent_client::Events,
+    serving: &Serving,
+    nudge: &Arc<Notify>,
+    run: Run,
+    reap: impl Fn(),
+) where
+    Run: Fn(Value, Place) -> Ran,
+    Ran: std::future::Future<Output = Result<Value, (&'static str, String)>> + Send + 'static,
+{
+    serving.lock().unwrap().full_sweep = true;
+    let mut recovery = Instant::now() + SWEEP;
+    while let Ok(unsent) = look(client, serving, nudge, admit, &run).await {
+        match next_look(serving, nudge, events, &mut recovery, unsent).await {
+            Some(true) => reap(),
+            Some(false) => {}
+            None => break,
+        }
+    }
+    serving.lock().unwrap().let_go_scripts();
+}
+
+/// Wait for work and say whether periodic cleanup is due; none once the
+/// connection whose `events` these are is gone. Direct dispatch never
+/// pushes recovery back, even if a nudge wins the race with the timer.
+/// Each look also retries any unsent results.
 async fn next_look(
     serving: &Serving,
     nudge: &Notify,
+    events: &mut agent_client::Events,
     recovery: &mut Instant,
     unsent: bool,
-) -> bool {
+) -> Option<bool> {
     let deadline = if unsent {
         (*recovery).min(Instant::now() + RESEND)
     } else {
@@ -2108,14 +2135,19 @@ async fn next_look(
             serving.lock().unwrap().full_sweep = true;
         }
         _ = tokio::time::sleep_until(deadline) => {}
-    }
+        // This connection follows nothing, so only its end counts here: a
+        // pause every session hears is for the host's events to act on.
+        event = events.recv() => {
+            event?;
+        }
+    };
     let now = Instant::now();
     if now < deadline {
-        return false;
+        return Some(false);
     }
     serving.lock().unwrap().full_sweep = true;
     *recovery = now + SWEEP;
-    true
+    Some(true)
 }
 
 /// What the tool host answers calls with: its connection to the daemon,
@@ -4932,6 +4964,109 @@ mod tests {
         assert!(server.serving.lock().unwrap().jobs.is_empty());
     }
 
+    /// A stand-in daemon that answers its one connection with `answer`
+    /// until `cut` is notified, then drops it, as a daemon gone or one
+    /// that closed the connection does.
+    async fn cut_off(
+        answer: impl Fn(&Value) -> Value + Send + 'static,
+        cut: Arc<Notify>,
+    ) -> (Arc<Client>, agent_client::Events) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let dir = std::env::temp_dir().join(crate::unique("sonny-cut-off"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("agent.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let ready = json!({"event": "ready", "protocol": agent_client::PROTOCOL});
+            write
+                .write_all(format!("{ready}\n").as_bytes())
+                .await
+                .unwrap();
+            let mut lines = BufReader::new(read).lines();
+            loop {
+                let line = tokio::select! {
+                    line = lines.next_line() => line,
+                    () = cut.notified() => return,
+                };
+                let Ok(Some(line)) = line else { return };
+                let asked: Value = serde_json::from_str(&line).unwrap();
+                let answered = json!({"id": asked["id"], "result": answer(&asked)});
+                let _ = write.write_all(format!("{answered}\n").as_bytes()).await;
+            }
+        });
+        Client::connect(&socket).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_script_whose_connection_is_lost_is_taken_again_on_the_next() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        // A script whose step waits on the connection it was answered
+        // over, as one kept in a journal does once that is gone.
+        let (runs, stopped) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let started = Arc::new(Notify::new());
+        let run = {
+            let (runs, stopped, started) = (runs.clone(), stopped.clone(), started.clone());
+            move |_call: Value, _: Place| {
+                runs.fetch_add(1, Ordering::SeqCst);
+                started.notify_one();
+                let stop = Stopped(stopped.clone());
+                async move {
+                    let _stop = stop;
+                    std::future::pending().await
+                }
+            }
+        };
+        let listing = |asked: &Value| match asked["op"].as_str() {
+            Some("tool_calls") => json!({
+                "calls": [{"bot": "b", "turn": 1, "call_id": "c1", "name": EXEC}],
+                "next_after": null}),
+            _ => json!({}),
+        };
+        let serving: Serving = Arc::new(Mutex::new(Calls {
+            journals: Some(PathBuf::from("/nonexistent")),
+            ..Default::default()
+        }));
+        let nudge = Arc::new(Notify::new());
+        // The host's connection drops while the script runs; its events'
+        // connection, which says nothing, stays.
+        let cut = Arc::new(Notify::new());
+        let (client, mut events) = cut_off(listing, cut.clone()).await;
+        let answering = tokio::spawn({
+            let (serving, nudge, run) = (serving.clone(), nudge.clone(), run.clone());
+            async move { answer_over(&client, &mut events, &serving, &nudge, run, || {}).await }
+        });
+        started.notified().await;
+        cut.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), answering)
+            .await
+            .expect("the lost connection is noticed at once")
+            .unwrap();
+        // The script was stopped and let go, unanswered.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(stopped.load(Ordering::SeqCst), 1);
+        assert!(serving.lock().unwrap().jobs.is_empty());
+        // The next connection takes it again.
+        let (client, mut events) = cut_off(listing, Arc::new(Notify::new())).await;
+        tokio::spawn({
+            let serving = serving.clone();
+            async move { answer_over(&client, &mut events, &serving, &nudge, run, || {}).await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), started.notified())
+            .await
+            .expect("the script is taken again");
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+    }
+
+    /// Counts a script stopped, as its run is dropped.
+    struct Stopped(Arc<std::sync::atomic::AtomicUsize>);
+    impl Drop for Stopped {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
     #[tokio::test]
     async fn losing_the_events_stops_what_calls_run_until_a_greeting_says_go_on() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -5762,17 +5897,20 @@ mod tests {
     async fn live_nudges_cannot_postpone_recovery() {
         let serving = Serving::default();
         let nudge = Notify::new();
+        let (_client, mut events) = cut_off(|_| json!({}), Arc::new(Notify::new())).await;
         let original = Instant::now() + SWEEP;
         let mut recovery = original;
         for unsent in [false, true, false] {
             nudge.notify_one();
-            assert!(!next_look(&serving, &nudge, &mut recovery, unsent).await);
+            let look = next_look(&serving, &nudge, &mut events, &mut recovery, unsent).await;
+            assert_eq!(look, Some(false));
             assert_eq!(recovery, original);
             assert!(!serving.lock().unwrap().full_sweep);
         }
         recovery = Instant::now();
         nudge.notify_one();
-        assert!(next_look(&serving, &nudge, &mut recovery, true).await);
+        let look = next_look(&serving, &nudge, &mut events, &mut recovery, true).await;
+        assert_eq!(look, Some(true));
         assert!(serving.lock().unwrap().full_sweep);
         assert!(recovery >= original);
     }

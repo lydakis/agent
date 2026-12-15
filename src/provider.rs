@@ -303,10 +303,11 @@ pub(crate) fn encoded_len(text: &str) -> usize {
 /// turns one reset connection takes with it.
 pub const STREAMS_PER_CONNECTION: usize = 64;
 
-/// Default bound on time between content frames of an established stream.
-/// Keepalives do not count: a provider that only pings is stalled once this
-/// passes. A stream that sends no bytes at all, pings included, fails sooner,
-/// on the transport's read bound (`IDLE_READ`). Ten minutes is about where
+/// Default bound on time between pieces of the model's output on an
+/// established stream: text, thinking, or a tool call's arguments.
+/// Keepalives, status and metadata do not count: a provider that sends only
+/// those is stalled once this passes. A stream that sends no bytes at all
+/// fails sooner, on the transport's read bound (`IDLE_READ`). Ten minutes is about where
 /// Claude Code ends a stream of pings alone (its 5-minute event watchdog plus
 /// up to 7.5 more on pings); Anthropic and Bedrock document no gap bound and
 /// say thinking streams can pause, and Claude at high effort on long context
@@ -541,9 +542,14 @@ pub(crate) fn tls_config(alpn: &[&[u8]]) -> Result<rustls::ClientConfig> {
 /// HTTP connections and the startup-admission budget shared by every
 /// provider. Each shard is its own client, so its own pooled HTTP/2
 /// connection per host; a request takes the least-loaded shard and holds it
-/// for the life of its stream.
+/// for the life of its stream. Shards are built as load needs them: one at
+/// start, and another only once every built one carries
+/// [`STREAMS_PER_CONNECTION`] requests, up to `connections`.
 pub struct Transport {
-    shards: Vec<Shard>,
+    /// Built shards first; a shard is never dropped once built.
+    shards: Box<[OnceLock<Shard>]>,
+    /// The TLS setup each new shard's client shares.
+    tls: rustls::ClientConfig,
     starting: Semaphore,
     /// Bytes of model listings kept across every provider on it.
     listed: AtomicUsize,
@@ -562,39 +568,40 @@ impl Drop for Lease<'_> {
         self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
+/// A shard's client. No total deadline: long generations are legitimate.
+/// Idle reads are bounded so a stalled stream cannot hold a turn.
+fn client(tls: &rustls::ClientConfig) -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .user_agent(concat!("agent-runtime/", env!("CARGO_PKG_VERSION")))
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(10))
+        // reqwest's own TCP keepalive (15 s) stays on, as Anthropic advises
+        // for networks that drop idle ones.
+        .read_timeout(IDLE_READ)
+        .pool_idle_timeout(Duration::from_secs(60))
+        .pool_max_idle_per_host(1024)
+        .use_preconfigured_tls(tls.clone())
+        .build()
+        .map_err(|_| Error::new("http_client_init"))
+}
 impl Transport {
     /// `max_connecting` bounds requests awaiting response headers; zero means
-    /// no bound beyond the operating system. `connections` is the number of
-    /// shards, at least one.
+    /// no bound beyond the operating system. `connections` is the most
+    /// shards it builds, at least one.
     pub fn new(max_connecting: usize, connections: usize) -> Result<Arc<Self>> {
         // One TLS setup for every shard: building each client's own loaded
         // the system's root certificates once per shard.
         let tls = tls_config(&[b"h2", b"http/1.1"])?;
-        let shards = (0..connections.max(1))
-            .map(|_| {
-                // No total deadline: long generations are legitimate. Idle
-                // reads are bounded so a stalled stream cannot hold a turn.
-                let client = reqwest::Client::builder()
-                    .user_agent(concat!("agent-runtime/", env!("CARGO_PKG_VERSION")))
-                    .no_proxy()
-                    .redirect(reqwest::redirect::Policy::none())
-                    .connect_timeout(Duration::from_secs(10))
-                    // reqwest's own TCP keepalive (15 s) stays on, as
-                    // Anthropic advises for networks that drop idle ones.
-                    .read_timeout(IDLE_READ)
-                    .pool_idle_timeout(Duration::from_secs(60))
-                    .pool_max_idle_per_host(1024)
-                    .use_preconfigured_tls(tls.clone())
-                    .build()
-                    .map_err(|_| Error::new("http_client_init"))?;
-                Ok(Shard {
-                    client,
-                    in_flight: AtomicUsize::new(0),
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let shards: Box<[OnceLock<Shard>]> =
+            (0..connections.max(1)).map(|_| OnceLock::new()).collect();
+        let _ = shards[0].set(Shard {
+            client: client(&tls)?,
+            in_flight: AtomicUsize::new(0),
+        });
         Ok(Arc::new(Self {
             shards,
+            tls,
             listed: AtomicUsize::new(0),
             wake: OnceLock::new(),
             starting: Semaphore::new(if max_connecting == 0 {
@@ -611,21 +618,34 @@ impl Transport {
     pub fn set_wake(&self, wake: pace::Wake) {
         let _ = self.wake.set(wake);
     }
-    /// The least-loaded shard. The counts are advisory: a concurrent lease
-    /// may pick the same shard, which only costs balance, never correctness.
+    fn built(&self) -> impl Iterator<Item = &Shard> {
+        self.shards.iter().map_while(OnceLock::get)
+    }
+    /// The least-loaded shard, or a new one when that one is full and the
+    /// cap allows. The counts are advisory: a concurrent lease may pick the
+    /// same shard, which only costs balance, never correctness. Two leases
+    /// that both build a shard keep the first, and drop the other's client.
     fn lease(&self) -> (&reqwest::Client, Lease<'_>) {
-        let shard = self
-            .shards
-            .iter()
-            .min_by_key(|shard| shard.in_flight.load(Ordering::Relaxed))
-            .expect("at least one shard");
+        let load = |shard: &Shard| shard.in_flight.load(Ordering::Relaxed);
+        let mut shard = self
+            .built()
+            .min_by_key(|s| load(s))
+            .expect("one shard is built at start");
+        if load(shard) >= STREAMS_PER_CONNECTION
+            && let Some(next) = self.shards.get(self.built().count())
+            && let Ok(client) = client(&self.tls)
+        {
+            shard = next.get_or_init(|| Shard {
+                client,
+                in_flight: AtomicUsize::new(0),
+            });
+        }
         shard.in_flight.fetch_add(1, Ordering::Relaxed);
         (&shard.client, Lease(&shard.in_flight))
     }
-    /// In-flight requests per shared client shard across all providers, for `stats`.
+    /// In-flight requests per built shard across all providers, for `stats`.
     pub fn loads(&self) -> Vec<usize> {
-        self.shards
-            .iter()
+        self.built()
             .map(|shard| shard.in_flight.load(Ordering::Relaxed))
             .collect()
     }
@@ -820,15 +840,17 @@ pub enum Delta {
     Text(usize, String),
     Thinking(usize, String),
 }
-/// What one decoded SSE frame carried.
+/// What one decoded event carried. Only the model's own output, `Delta` or
+/// `Output`, renews the stall bound.
 #[derive(Debug)]
 enum Frame {
     /// Text or thinking to publish as it streams.
     Delta(Delta),
-    /// Progress with nothing to publish.
+    /// Output with nothing to publish, such as a tool call's arguments.
+    Output,
+    /// Anything else: status, metadata, keepalives and events of a type
+    /// the parser does not know.
     Quiet,
-    /// Only holds the connection open, so it does not renew the stall bound.
-    Keepalive,
 }
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Usage {
@@ -1101,7 +1123,7 @@ where
 {
     let mut stream = std::pin::pin!(stream);
     let mut decoder = Decoder::default();
-    // Only a content frame renews the stall deadline. The client's read
+    // Only the model's output renews the stall deadline. The client's read
     // timeout restarts on any byte, so pings alone never trip it.
     let stall = tokio::time::sleep(stall_timeout);
     tokio::pin!(stall);
@@ -1131,9 +1153,9 @@ where
                 continue;
             }
             match parser.frame(&frame)? {
-                Frame::Keepalive => continue,
                 Frame::Delta(part) => delta(part).await?,
-                Frame::Quiet => {}
+                Frame::Output => {}
+                Frame::Quiet => continue,
             }
             progressed = true;
         }
@@ -1587,8 +1609,8 @@ impl Provider {
         Ok(self)
     }
 
-    /// Bound the time an established stream may go without a content frame:
-    /// more than zero, at most a day.
+    /// Bound the time an established stream may go without the model's
+    /// output: more than zero, at most a day.
     pub fn with_stall_timeout(mut self, bound: Duration) -> Result<Self> {
         if bound.is_zero() || bound > Duration::from_secs(86_400) {
             return Err(Error::with(
@@ -3487,30 +3509,7 @@ mod tests {
     }
 
     #[test]
-    fn shards_share_one_tls_setup() {
-        // On Linux, loading the root certificates from disk is most of
-        // what a client costs to build; shared, 64 shards cost little more
-        // than one. Built apart, each loaded them again and 64 took about
-        // 64 times as long. macOS's verifier reads its roots from the
-        // system when it first checks a certificate, so building clients
-        // costs no load there either way.
-        #[cfg(target_os = "linux")]
-        let build = |shards| {
-            (0..3)
-                .map(|_| {
-                    let start = std::time::Instant::now();
-                    Transport::new(0, shards).unwrap();
-                    start.elapsed()
-                })
-                .min()
-                .unwrap()
-        };
-        #[cfg(target_os = "linux")]
-        {
-            let (one, many) = (build(1), build(64));
-            assert!(many < one * 16, "1 shard {one:?}, 64 shards {many:?}");
-        }
-        Transport::new(0, 64).unwrap();
+    fn connections_offer_h2_then_http1() {
         let tls = tls_config(&[b"h2", b"http/1.1"]).unwrap();
         assert_eq!(tls.alpn_protocols, [b"h2".to_vec(), b"http/1.1".to_vec()]);
     }
@@ -4601,20 +4600,28 @@ mod tests {
     }
 
     #[test]
-    fn leases_take_the_least_loaded_connection_and_release_on_drop() {
-        let transport = Transport::new(64, 3).unwrap();
-        assert_eq!(transport.connections(), 3);
+    fn leases_take_the_least_loaded_shard_and_build_one_only_when_all_are_full() {
+        let transport = Transport::new(64, 2).unwrap();
+        assert_eq!(transport.connections(), 2);
+        let full: Vec<_> = (0..STREAMS_PER_CONNECTION)
+            .map(|_| transport.lease().1)
+            .collect();
+        assert_eq!(transport.loads(), [STREAMS_PER_CONNECTION]);
         let a = transport.lease().1;
         let b = transport.lease().1;
+        assert_eq!(transport.loads(), [STREAMS_PER_CONNECTION, 2]);
+        drop(full);
         let c = transport.lease().1;
-        assert_eq!(transport.loads(), vec![1, 1, 1]);
-        drop(b);
-        let d = transport.lease().1;
-        assert_eq!(transport.loads(), vec![1, 1, 1]);
-        drop(a);
-        drop(c);
-        drop(d);
-        assert_eq!(transport.loads(), vec![0, 0, 0]);
+        assert_eq!(transport.loads(), [1, 2]);
+        drop((a, b, c));
+        assert_eq!(transport.loads(), [0, 0]);
+
+        // At the cap, a full shard takes more.
+        let one = Transport::new(64, 1).unwrap();
+        let over: Vec<_> = (0..=STREAMS_PER_CONNECTION)
+            .map(|_| one.lease().1)
+            .collect();
+        assert_eq!(one.loads(), [over.len()]);
         assert_eq!(Transport::new(0, 0).unwrap().connections(), 1);
     }
 
@@ -4712,6 +4719,167 @@ mod tests {
         let stalled = started.elapsed();
         assert!(stalled >= gap * 5 + bound, "{stalled:?}");
         assert!(stalled < gap * 5 + bound + gap / 4, "{stalled:?}");
+    }
+
+    /// A tool call in each wire family: its opening events, one piece of its
+    /// arguments, and its last event.
+    fn tool_call(family: Family) -> [&'static str; 4] {
+        match family {
+            Family::Responses => [
+                r#"{"type":"response.created","response":{"id":"r"}}"#,
+                r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"c","name":"f","arguments":""}}"#,
+                r#"{"type":"response.function_call_arguments.delta","output_index":0,"delta":" "}"#,
+                r#"{"type":"response.completed","response":{"id":"r","status":"completed","output":[{"type":"function_call","call_id":"c","name":"f","arguments":"{}"}],"usage":{"input_tokens":1,"output_tokens":1}}}"#,
+            ],
+            Family::Anthropic => [
+                r#"{"type":"message_start","message":{"usage":{"input_tokens":1}}}"#,
+                r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t","name":"f","input":{}}}"#,
+                r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":" "}}"#,
+                r#"{"type":"message_stop"}"#,
+            ],
+        }
+    }
+
+    /// `call`'s opening events, then `beat` every `gap`, `beats` times or
+    /// forever, then its last event.
+    fn beating(
+        call: [&'static str; 4],
+        beat: &'static str,
+        beats: Option<usize>,
+        gap: Duration,
+    ) -> impl Stream<Item = &'static str> + Send + 'static {
+        let beat = stream::unfold(0, move |n| async move {
+            if beats == Some(n) {
+                return None;
+            }
+            tokio::time::sleep(gap).await;
+            Some((beat, n + 1))
+        });
+        stream::iter([call[0], call[1]])
+            .chain(beat)
+            .chain(stream::iter([call[3]]))
+    }
+
+    /// Only the model's own output renews the bound, in both wire families:
+    /// status, metadata and events of unknown types sent forever stall, while
+    /// a tool call's arguments streaming for longer than the bound read whole.
+    #[tokio::test(start_paused = true)]
+    async fn only_the_models_output_renews_the_stall_bound() {
+        let gap = Duration::from_millis(100);
+        let bound = Duration::from_millis(300);
+        let quiet = [
+            (
+                Family::Responses,
+                r#"{"type":"response.in_progress","response":{"id":"r"}}"#,
+            ),
+            (Family::Responses, r#"{"type":"response.unknown"}"#),
+            (
+                Family::Anthropic,
+                r#"{"type":"message_delta","delta":{},"usage":{"output_tokens":1}}"#,
+            ),
+            (Family::Anthropic, r#"{"type":"unknown"}"#),
+        ]
+        .map(|(family, event)| (family, event, None));
+        let arguments = [Family::Responses, Family::Anthropic]
+            .map(|family| (family, tool_call(family)[2], Some(10)));
+        for (family, beat, beats) in quiet.into_iter().chain(arguments) {
+            let call = tool_call(family);
+            let body = beating(call, beat, beats, gap).map(|event| {
+                Ok::<_, std::convert::Infallible>(Bytes::from(format!("data: {event}\n\n")))
+            });
+            let mut parser = match family {
+                Family::Responses => Parser::Responses(Box::default()),
+                Family::Anthropic => Parser::Anthropic(Box::new(anthropic::State::new(false))),
+            };
+            let (mut frames, mut preview) = (0, Vec::new());
+            let started = tokio::time::Instant::now();
+            let mut delta = |_| async { Ok(()) };
+            let read = read_body(
+                body,
+                bound,
+                &mut parser,
+                &mut delta,
+                false,
+                &mut frames,
+                &mut preview,
+            );
+            let read = tokio::time::timeout(bound * 10, read)
+                .await
+                .expect("the stall guard ends the read");
+            match beats {
+                Some(_) => read.unwrap(),
+                None => {
+                    assert_eq!(read.unwrap_err().code, "provider_stream_stalled", "{beat}");
+                    assert_eq!(started.elapsed(), bound, "{beat}");
+                }
+            }
+        }
+    }
+
+    /// The same over a WebSocket: status sent forever ends the call as
+    /// stalled, and a tool call's arguments keep it going past the bound.
+    #[tokio::test]
+    async fn a_socket_call_stalls_on_anything_but_the_models_output() {
+        use futures_util::SinkExt;
+        use tokio_tungstenite::tungstenite::Message;
+        let call = tool_call(Family::Responses);
+        let status = r#"{"type":"response.in_progress","response":{"id":"r"}}"#;
+        for (beat, beats) in [(status, None), (call[2], Some(10))] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let Some(Ok(Message::Text(_))) = socket.next().await else {
+                    return;
+                };
+                let mut events =
+                    std::pin::pin!(beating(call, beat, beats, Duration::from_millis(50)));
+                while let Some(event) = events.next().await {
+                    if socket.send(Message::text(event)).await.is_err() {
+                        return;
+                    }
+                }
+                while socket.next().await.is_some() {}
+            });
+            let provider =
+                Provider::new(Transport::new(0, 1).unwrap(), Family::Responses, &url, None)
+                    .unwrap()
+                    .with_socket()
+                    .unwrap()
+                    .with_stall_timeout(Duration::from_millis(200))
+                    .unwrap();
+            let tools = none();
+            let request = Request {
+                model: "m",
+                instructions: "",
+                reasoning: None,
+                tools: &tools,
+                allow_tool_calls: true,
+                output_schema: None,
+                web_search: false,
+                fallback_credit: None,
+                effort_marks: false,
+                asker: Asker::Waits,
+                cache_key: None,
+                items: Items::empty(),
+                chain: Some(Chain {
+                    bot: "b",
+                    window: None,
+                    tail: Box::new(|_| Items::empty()),
+                }),
+                route: None,
+                sent: None,
+            };
+            let call = provider.complete(request, |_| async { Ok(()) });
+            let result = tokio::time::timeout(Duration::from_secs(10), call)
+                .await
+                .expect("the stall guard ends the call");
+            match beats {
+                Some(_) => drop(result.unwrap()),
+                None => assert_eq!(result.unwrap_err().code, "provider_stream_stalled"),
+            }
+        }
     }
 
     /// A whole response has no bound, as in Codex and Pi: a stream longer

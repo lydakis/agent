@@ -176,60 +176,55 @@ pub async fn listed(client: &Client, bot: &str) -> Result<Vec<Value>, String> {
 /// kept in files before they were relations are written as relations.
 pub const RELATED: &str = "reaction-relations";
 
-/// The person's reactions the windows kept in files under `home`, one
-/// per bot of `store` (its canonical path), written as relations about
-/// the replies they are on, each once: whether every bot's were.
-pub async fn backfill(client: &Client, home: &Path, store: &Path) -> bool {
-    let (bots, mut whole) = crate::lookout::listed(client).await;
-    for bot in bots {
-        let (Some(name), Some(id)) = (bot["name"].as_str(), bot["bot_id"].as_i64()) else {
-            continue;
-        };
-        let file = home.join(format!(".agent/sonny/reactions/{}.json", key(store, id)));
-        let kept = match std::fs::read(&file) {
-            Ok(kept) => kept,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            // Read again on the next start.
-            Err(error) => {
-                crate::lookout::say(json!({"event": "reaction_import_failed", "bot": name,
-                    "file": file, "error": error.to_string()}));
-                whole = false;
-                continue;
-            }
-        };
-        // A file that does not parse never will: said once, not read again.
-        let kept: BTreeMap<i64, Vec<String>> = match serde_json::from_slice(&kept) {
-            Ok(kept) => kept,
-            Err(error) => {
-                crate::lookout::say(json!({"event": "reaction_import_failed", "bot": name,
-                    "file": file, "error": error.to_string()}));
-                continue;
-            }
-        };
-        for (node, on) in kept {
-            for emoji in on {
-                // FNV-1a of the emoji: its request ID says what it puts on.
-                let hash = (emoji.bytes()).fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
-                    (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
-                });
-                let request = relate(
-                    name,
-                    node,
-                    &emoji,
-                    true,
-                    format!("backfill.{KIND}.{node}.{hash:016x}"),
-                );
-                match client.request("relate", request).await {
-                    Ok(_) => {}
-                    // A reply the history no longer holds, or an agent
-                    // deleted since: nothing to put it on.
-                    Err(error)
-                        if matches!(
-                            error.code.as_str(),
-                            "item_not_in_bot_history" | "invalid_relation" | "unknown_bot"
-                        ) => {}
-                    Err(_) => whole = false,
-                }
+/// One listed agent's saved reactions, keyed by incarnation and store.
+pub(crate) async fn backfill_bot(client: &Client, home: &Path, store: &Path, bot: &Value) -> bool {
+    let (Some(name), Some(id)) = (bot["name"].as_str(), bot["bot_id"].as_i64()) else {
+        return false;
+    };
+    let mut whole = true;
+    let file = home.join(format!(".agent/sonny/reactions/{}.json", key(store, id)));
+    let kept = match tokio::fs::read(&file).await {
+        Ok(kept) => kept,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
+        // Read again on the next start.
+        Err(error) => {
+            crate::lookout::say(json!({"event": "reaction_import_failed", "bot": name,
+                "file": file, "error": error.to_string()}));
+            return false;
+        }
+    };
+    // A file that does not parse never will: said once, not read again.
+    let kept: BTreeMap<i64, Vec<String>> = match serde_json::from_slice(&kept) {
+        Ok(kept) => kept,
+        Err(error) => {
+            crate::lookout::say(json!({"event": "reaction_import_failed", "bot": name,
+                "file": file, "error": error.to_string()}));
+            return true;
+        }
+    };
+    for (node, on) in kept {
+        for emoji in on {
+            // FNV-1a of the emoji: its request ID says what it puts on.
+            let hash = (emoji.bytes()).fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+                (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+            });
+            let request = relate(
+                name,
+                node,
+                &emoji,
+                true,
+                format!("backfill.{KIND}.{node}.{hash:016x}"),
+            );
+            match client.request("relate", request).await {
+                Ok(_) => {}
+                // A reply the history no longer holds, or an agent
+                // deleted since: nothing to put it on.
+                Err(error)
+                    if matches!(
+                        error.code.as_str(),
+                        "item_not_in_bot_history" | "invalid_relation" | "unknown_bot"
+                    ) => {}
+                Err(_) => whole = false,
             }
         }
     }
@@ -849,14 +844,12 @@ mod tests {
         let related = Arc::new(Mutex::new(Vec::new()));
         let seen = related.clone();
         let client = crate::tests::daemon_answering(move |asked| match asked["op"].as_str() {
-            Some("bots") => json!({"bots": [{"name": "shop.lead", "bot_id": 3},
-                {"name": "shop.fix", "bot_id": 4}], "next_after": null}),
             Some("relate") => {
                 seen.lock().unwrap().push(asked.clone());
                 match asked["at"].as_i64() {
                     // Undone since: the history no longer holds it.
                     Some(9) => {
-                        json!({"error": {"code": "item_not_in_bot_history", "message": "no"}})
+                        json!({"error": "item_not_in_bot_history", "detail": "no"})
                     }
                     _ => json!({"relation": {}}),
                 }
@@ -864,7 +857,10 @@ mod tests {
             _ => json!({}),
         })
         .await;
-        assert!(backfill(&client, &home, store).await);
+        let lead = json!({"name": "shop.lead", "bot_id": 3});
+        let task = json!({"name": "shop.fix", "bot_id": 4});
+        assert!(backfill_bot(&client, &home, store, &lead).await);
+        assert!(backfill_bot(&client, &home, store, &task).await);
         // The requests, without the number each went under.
         let taken = || -> Vec<Value> {
             let mut taken = std::mem::take(&mut *related.lock().unwrap());
@@ -894,16 +890,16 @@ mod tests {
         assert_eq!(first[0]["target"], json!({"node": 4}));
         assert_eq!(first[0]["kind"], KIND);
         // Run again, the same requests: the daemon writes nothing new.
-        assert!(backfill(&client, &home, store).await);
+        assert!(backfill_bot(&client, &home, store, &lead).await);
         assert_eq!(taken(), first);
         // A file that cannot be read is read again on the next start; one
         // that does not parse is said once and counted done.
         let file = dir.join(format!("{}.json", key(store, 4)));
         std::fs::create_dir(&file).unwrap();
-        assert!(!backfill(&client, &home, store).await);
+        assert!(!backfill_bot(&client, &home, store, &task).await);
         std::fs::remove_dir(&file).unwrap();
         std::fs::write(&file, "{").unwrap();
-        assert!(backfill(&client, &home, store).await);
+        assert!(backfill_bot(&client, &home, store, &task).await);
         std::fs::remove_dir_all(&home).unwrap();
     }
 

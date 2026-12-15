@@ -13,6 +13,12 @@ use std::time::{Duration, Instant};
 use crate::lookout::{beside, hold, identity, replace};
 use crate::served::Server;
 
+mod startup;
+pub(crate) use startup::Pages;
+use startup::{Pending, histories, refresh};
+#[cfg(test)]
+mod startup_tests;
+
 /// What the daemon and this companion call it.
 pub const NAME: &str = "tool-host";
 
@@ -24,10 +30,13 @@ const GONE_AFTER: Duration = Duration::from_secs(30);
 
 /// The events that tell the host a call waits, that a turn whose calls
 /// it runs ended, that a script it runs is asked to yield, that a turn
-/// started, whose task's worktree it makes again if it was removed, or
-/// that an agent was closed, whose open questions it withdraws. The calls
-/// themselves it reads from the daemon.
-const KINDS: [&str; 7] = [
+/// started, whose task's worktree it makes again if it was removed, that
+/// an agent was closed, whose open questions it withdraws, or that an
+/// agent made another, whose maker it has follow it. The calls themselves
+/// it reads from the daemon.
+const KINDS: [&str; 9] = [
+    "created",
+    "forked",
     "accepted",
     "tool_started",
     "turn_finished",
@@ -139,6 +148,13 @@ async fn serve(store: PathBuf, socket: PathBuf) -> Result<(), String> {
                                         crate::asks::withdraw_closed(&client, &bot).await
                                     });
                                 }
+                                if let Some(maker) = maker(&event) {
+                                    let store = store.clone();
+                                    tokio::task::spawn_blocking(move || {
+                                        let sub = crate::lookout::subs::Sub::maker(&maker);
+                                        crate::lookout::subs::ensure(&store, &maker, sub)
+                                    });
+                                }
                                 if let Some(at) = event["cursor"].as_i64()
                                     && at > cursor
                                 {
@@ -169,31 +185,68 @@ async fn serve(store: PathBuf, socket: PathBuf) -> Result<(), String> {
     }
 }
 
-/// The store's asks, at each connect: what its histories said of them
-/// written once as relations, then the asks they hold open flagged so,
-/// once; then those left open on closed agents withdrawn, every time, for
-/// a close this host missed or whose withdrawal was cut short.
-async fn settle_asks(client: Arc<Client>, record: PathBuf) {
-    let related = crate::upgrade::done(&record, crate::asks::RELATED);
-    let started = Instant::now();
-    if !related {
-        if !crate::asks::backfill(&client).await {
-            return;
+/// The agent that made the bot an event says was made, to follow it as
+/// a lead follows its tasks: none for a side chat, which is no one's task,
+/// or a workflow's worker, whose run tells its caller once.
+fn maker(event: &Value) -> Option<String> {
+    let (Some("created" | "forked"), Some(bot)) = (event["event"].as_str(), event["bot"].as_str())
+    else {
+        return None;
+    };
+    made_by(bot, &event["data"])
+}
+
+/// Who made `bot`, by the event that made it or the daemon's row of it,
+/// for [`maker`].
+fn made_by(bot: &str, record: &Value) -> Option<String> {
+    let maker = record["created_by"].as_str()?;
+    (record["expire_ms"].is_null() && !crate::workflow::is_worker(bot)).then(|| maker.to_owned())
+}
+
+/// The one-time step that has each agent that made another before this
+/// build follow what it made ([`follow_made`]), once a store.
+pub const MAKERS_FOLLOW: &str = "maker-follows";
+
+/// Has every agent the daemon lists as another's maker follow it, as the
+/// host has each new maker since, reading the list a page at a time.
+/// Whether every page came and every follow was written.
+async fn follow_made(client: &Client, store: PathBuf) -> bool {
+    use crate::lookout::subs::{Sub, ensure};
+    let mut makers = std::collections::BTreeSet::new();
+    let mut pages = Pages::default();
+    loop {
+        match pages.next(client, None).await {
+            Ok(Some(rows)) => {
+                makers.extend((rows.iter()).filter_map(|bot| made_by(bot["name"].as_str()?, bot)))
+            }
+            Ok(None) => break,
+            Err(()) => return false,
         }
-        crate::upgrade::add(&record, &[crate::asks::RELATED.to_owned()]);
-        say(json!({"event": "asks_related",
-            "ms": started.elapsed().as_millis() as u64}));
     }
+    let written = tokio::task::spawn_blocking(move || {
+        (makers.iter()).all(|maker| ensure(&store, maker, Sub::maker(maker)).is_ok())
+    });
+    matches!(written.await, Ok(true))
+}
+
+/// Flag questions after importing their relations. A closed agent's
+/// unanswered questions still need withdrawing on every reconnect.
+async fn settle_asks(client: &Client, record: &Path, imported: bool) {
     let started = Instant::now();
-    if !related || !crate::upgrade::done(&record, crate::asks::FLAGGED) {
-        if !crate::asks::raise_open(&client).await {
+    if imported || !crate::upgrade::done(record, crate::asks::FLAGGED) {
+        if !crate::asks::raise_open(client).await {
             return;
         }
-        crate::upgrade::add(&record, &[crate::asks::FLAGGED.to_owned()]);
+        if let Err(error) =
+            crate::upgrade::record_steps(record, vec![crate::asks::FLAGGED.to_owned()]).await
+        {
+            say(json!({"event":"migration_unwritten","error":error}));
+            return;
+        }
         say(json!({"event": "asks_flagged",
             "ms": started.elapsed().as_millis() as u64}));
     }
-    crate::asks::withdraw_all_closed(&client).await;
+    crate::asks::withdraw_all_closed(client).await;
 }
 
 /// Where the host's stream starts again: after the last event it saw, or,
@@ -228,18 +281,17 @@ fn save(store: &Path, cursor: i64) {
     }
 }
 
-/// What the daemon says of `bot`, as listed; none when it says nothing.
-async fn inspect(client: &Client, bot: &Value) -> Option<Value> {
+/// Read the incarnation listed, never a later agent of the same name.
+async fn inspect(client: &Client, bot: &Value) -> agent_client::Result<Value> {
     let mut record = client
         .request(
             "inspect",
             json!({"bot": bot["name"], "bot_id": bot["bot_id"]}),
         )
-        .await
-        .ok()?;
+        .await?;
     record["name"] = bot["name"].clone();
     record["bot_id"] = bot["bot_id"].clone();
-    Some(record)
+    Ok(record)
 }
 
 /// What came of bringing one agent up to what the config gives it.
@@ -256,6 +308,8 @@ enum Done {
 /// What a pass over the agents did, for its line in the log.
 #[derive(Default)]
 struct Tally {
+    bots: usize,
+    incomplete: bool,
     read: usize,
     configured: usize,
     busy: usize,
@@ -293,6 +347,42 @@ const CONFIG_EVERY: Duration = Duration::from_secs(5);
 /// agents Sonny declared on before this build are moved onto them, once a
 /// store ([`crate::declared::move_onto`]).
 async fn follow_config(client: Arc<Client>, store: PathBuf) {
+    let sets = crate::declared::sets();
+    let declared = publish(&client, &sets).await;
+    let record = beside(&store, ".sonny-migrated");
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    if !crate::upgrade::done(&record, crate::QUESTION_READS_GONE)
+        && crate::forget_question_reads(&store)
+        && let Err(error) =
+            crate::upgrade::record_steps(&record, vec![crate::QUESTION_READS_GONE.to_owned()]).await
+    {
+        say(json!({"event":"migration_unwritten","error":error}));
+    }
+    let store = std::fs::canonicalize(&store).unwrap_or(store);
+    // Disconnect cancels both. History imports and flag reconciliation
+    // must neither delay current rules nor run beside a later connection.
+    tokio::join!(
+        histories(&client, &record, home.as_deref(), &store),
+        watch(&client, &record, sets, declared),
+        // The agents that made others before this build follow them, once.
+        async {
+            if !crate::upgrade::done(&record, MAKERS_FOLLOW)
+                && follow_made(&client, store.clone()).await
+                && let Err(error) =
+                    crate::upgrade::record_steps(&record, vec![MAKERS_FOLLOW.to_owned()]).await
+            {
+                say(json!({"event":"migration_unwritten","error":error}));
+            }
+        },
+    );
+}
+
+async fn watch(
+    client: &Client,
+    record: &Path,
+    mut sets: Vec<crate::declared::Set>,
+    mut declared: bool,
+) {
     let stamp = |path: Option<PathBuf>| {
         let found = path.and_then(|path| std::fs::metadata(path).ok());
         found.map(|found| (found.len(), found.modified().ok()))
@@ -301,43 +391,7 @@ async fn follow_config(client: Arc<Client>, store: PathBuf) {
     // config's too: its thresholds go to every agent.
     let mut sheet: Option<PathBuf> = None;
     let mut seen = None;
-    let mut waiting: Vec<Value> = Vec::new();
-    let mut live = std::collections::HashSet::new();
-    let mut sets = crate::declared::sets();
-    let mut declared = publish(&client, &sets).await;
-    let record = beside(&store, ".sonny-migrated");
-    tokio::spawn(settle_asks(client.clone(), record.clone()));
-    // What each agent's history did to its margin, likewise.
-    if !crate::upgrade::done(&record, crate::margin::BACKFILLED) {
-        let (client, record) = (client.clone(), record.clone());
-        tokio::spawn(async move {
-            let started = Instant::now();
-            if crate::margin::backfill(&client).await {
-                crate::upgrade::add(&record, &[crate::margin::BACKFILLED.to_owned()]);
-                say(json!({"event": "margin_related",
-                    "ms": started.elapsed().as_millis() as u64}));
-            }
-        });
-    }
-    // The person's reactions the windows kept in files, likewise.
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    if let Some(home) = home.filter(|_| !crate::upgrade::done(&record, crate::reactions::RELATED)) {
-        let (client, record) = (client.clone(), record.clone());
-        let store = std::fs::canonicalize(&store).unwrap_or_else(|_| store.clone());
-        tokio::spawn(async move {
-            let started = Instant::now();
-            if crate::reactions::backfill(&client, &home, &store).await {
-                crate::upgrade::add(&record, &[crate::reactions::RELATED.to_owned()]);
-                say(json!({"event": "reactions_related",
-                    "ms": started.elapsed().as_millis() as u64}));
-            }
-        });
-    }
-    // The questions windows kept read beside the store, read from its
-    // relations now: taken away, once a store.
-    crate::upgrade::once(&record, crate::QUESTION_READS_GONE, || {
-        crate::forget_question_reads(&store)
-    });
+    let mut pending = Pending::default();
     let mut moved = false;
     let mut read = inputs();
     loop {
@@ -351,17 +405,21 @@ async fn follow_config(client: Arc<Client>, store: PathBuf) {
             }
         }
         if !declared {
-            declared = publish(&client, &sets).await;
+            declared = publish(client, &sets).await;
         }
         if declared && !moved {
             let started = Instant::now();
-            moved = crate::upgrade::done(&record, crate::declared::ONTO_SETS)
-                || (crate::declared::move_onto(&client, &sets).await && {
-                    crate::upgrade::add(&record, &[crate::declared::ONTO_SETS.to_owned()]);
+            moved = crate::upgrade::done(record, crate::declared::ONTO_SETS)
+                || (crate::declared::move_onto(client, &sets, record).await && {
                     say(json!({"event": "moved_onto_sets",
                         "ms": started.elapsed().as_millis() as u64}));
                     true
                 });
+        }
+        // Never configure a prefix from incomplete declaration facts.
+        if !moved {
+            tokio::time::sleep(CONFIG_EVERY).await;
+            continue;
         }
         let rules = crate::rules::given();
         let now = (
@@ -373,14 +431,10 @@ async fn follow_config(client: Arc<Client>, store: PathBuf) {
             seen = Some(now);
         }
         let started = Instant::now();
-        if changed {
-            waiting = crate::lookout::all_bots(&client).await;
-            live = (waiting.iter())
-                .filter_map(|bot| bot["bot_id"].as_i64())
-                .collect();
-        }
-        let bots = waiting.len();
-        if !waiting.is_empty() {
+        if changed || pending.rescan || !pending.busy.is_empty() {
+            if changed {
+                pending = Pending::default();
+            }
             let config = agent_client::config::load();
             // Its next change is read again.
             if let Err(error) = &config {
@@ -397,22 +451,35 @@ async fn follow_config(client: Arc<Client>, store: PathBuf) {
             if let Some((stamps, _)) = &mut seen {
                 stamps[1] = stamp(sheet.clone());
             }
-            let given = config.as_ref().ok().map(|config| Given {
-                config,
-                prices: prices.as_deref(),
-                rules: rules.as_ref(),
-                live: &live,
-            });
-            let mut tally = Tally::default();
-            waiting = match &given {
-                None => Vec::new(),
-                Some(given) => apply_config(&client, given, waiting, &mut tally).await,
-            };
-            if changed {
-                say(json!({"event": "pass", "config": changed, "bots": bots,
-                    "read": tally.read, "configured": tally.configured,
-                    "busy": tally.busy, "failed": tally.failed,
-                    "ms": started.elapsed().as_millis() as u64}));
+            if let Ok(config) = &config {
+                let mut tally = Tally::default();
+                let sweep = changed || pending.rescan;
+                refresh(
+                    client,
+                    config,
+                    prices.as_deref(),
+                    rules.as_ref(),
+                    &mut pending,
+                    &mut tally,
+                )
+                .await;
+                if sweep {
+                    let event = if tally.incomplete {
+                        "pass_incomplete"
+                    } else {
+                        "pass"
+                    };
+                    say(
+                        json!({"event": event, "config": changed, "bots": tally.bots,
+                        "read": tally.read, "configured": tally.configured,
+                        "busy": tally.busy, "failed": tally.failed,
+                        "ms": started.elapsed().as_millis() as u64}),
+                    );
+                }
+            } else {
+                // Do not spin on an invalid file. Its next stamp starts
+                // the next full pass.
+                pending = Pending::default();
             }
         }
         tokio::time::sleep(CONFIG_EVERY).await;
@@ -500,22 +567,21 @@ struct Given<'a> {
     /// so each agent keeps the thresholds it has.
     prices: Option<&'a [(String, agent_client::config::Prices)]>,
     rules: Option<&'a agent_client::rules::Policy>,
-    /// The bots there are, by id: one whose creator is among them goes by
-    /// that creator's rules.
+    /// Identities known present for this page, including its makers.
     live: &'a std::collections::HashSet<i64>,
 }
 
 /// Read each of `bots` once, and configure each that `given` would make
-/// otherwise; those at work, to ask again, are returned. What came of
-/// each goes in `tally`. The next agent is read while this one's
+/// otherwise; keep busy identities to ask again. What came of each
+/// goes in `tally`. The next agent is read while this one's
 /// `configure` is out.
 async fn apply_config(
     client: &Client,
     given: &Given<'_>,
     bots: Vec<Value>,
     tally: &mut Tally,
-) -> Vec<Value> {
-    let mut busy = Vec::new();
+    pending: &mut Pending,
+) {
     let mut bots = bots.into_iter();
     let mut read = match bots.next() {
         Some(bot) => {
@@ -529,25 +595,24 @@ async fn apply_config(
         let (applied, after) = tokio::join!(
             async {
                 match &record {
-                    Some(record) => apply(client, given, &bot, record).await,
-                    None => Done::Had,
+                    Ok(record) => apply(client, given, &bot, record).await,
+                    Err(error) if error.code == "bot_not_found" => Done::Had,
+                    Err(_) => Done::Failed,
                 }
             },
             async {
-                match &next {
-                    Some(next) => inspect(client, next).await,
-                    None => None,
-                }
+                let next = next?;
+                let read = inspect(client, &next).await;
+                Some((next, read))
             },
         );
-        tally.read += usize::from(record.is_some());
+        tally.read += usize::from(record.is_ok());
         tally.add(applied, |tally| &mut tally.configured);
-        read = next.map(|next| (next, after));
-        if applied == Done::Busy {
-            busy.push(bot);
+        read = after;
+        if applied == Done::Busy || applied == Done::Failed && record.is_err() {
+            pending.retry(&bot);
         }
     }
-    busy
 }
 
 /// Configure the agent `record` describes, listed as `bot`, to what
@@ -719,6 +784,45 @@ mod tests {
     use std::collections::HashSet;
     use std::sync::LazyLock;
 
+    #[test]
+    fn an_agent_that_makes_another_follows_it_but_a_side_chat_s_or_a_worker_s_maker() {
+        let made = |kind: &str, bot: &str, data: Value| {
+            maker(&json!({"event": kind, "bot": bot, "data": data}))
+        };
+        let by = json!({"created_by": "shop.fix"});
+        assert_eq!(
+            made("created", "shop.reader", by.clone()).as_deref(),
+            Some("shop.fix")
+        );
+        assert_eq!(
+            made("forked", "shop.fix-2", by.clone()).as_deref(),
+            Some("shop.fix")
+        );
+        assert_eq!(
+            made("created", "shop.wf-18097bfc-8dc30c0d0fb6", by.clone()),
+            None
+        );
+        assert_eq!(
+            made(
+                "forked",
+                "shop.side",
+                json!({"created_by": "shop.fix", "expire_ms": 60_000})
+            ),
+            None
+        );
+        assert_eq!(made("created", "shop.lead", json!({})), None);
+        assert_eq!(made("closed", "shop.reader", by), None);
+        // A lead's is its own `tasks` follow; anyone else's hears only what
+        // it made.
+        let fix = crate::lookout::subs::Sub::maker("shop.fix");
+        assert_eq!(
+            (fix.tasks_of, fix.agents, fix.outlives_close),
+            (vec!["shop.fix".to_owned()], vec![], true)
+        );
+        let lead = crate::lookout::subs::Sub::lead("shop.lead", "shop");
+        assert_eq!(crate::lookout::subs::Sub::maker("shop.lead"), lead);
+    }
+
     /// A close whose withdrawal was cut short, its event long past, is
     /// withdrawn at the next connect, the store's steps done before: once,
     /// its flag lowered, and a connect after writes nothing more.
@@ -757,14 +861,14 @@ mod tests {
             crate::asks::FLAGGED.to_owned(),
         ];
         crate::upgrade::add(&record, &steps);
-        settle_asks(client.clone(), record.clone()).await;
+        settle_asks(&client, &record, false).await;
         {
             let relates = relates.lock().unwrap();
             assert_eq!(relates.len(), 1, "{relates:?}");
             assert_eq!(relates[0]["target"]["call_id"], "c1");
             assert_eq!(relates[0]["lower"], crate::asks::FLAG);
         }
-        settle_asks(client, record).await;
+        settle_asks(&client, &record, false).await;
         assert_eq!(relates.lock().unwrap().len(), 1, "nothing more");
         let _ = std::fs::remove_dir_all(dir);
     }

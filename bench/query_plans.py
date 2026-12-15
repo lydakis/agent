@@ -37,9 +37,10 @@ OPTIONAL = {'{glob}': ('', " AND t.bot GLOB :pattern AND t.bot >= :prefix AND t.
             '{from}': ('name > ?1', "name >= max(?1 || char(1), ?5) AND name < ?5 || CAST(x'ff' AS TEXT) AND name GLOB ?3",
                        'name > ?1 AND name IN (SELECT value FROM json_each(?6))'),
             '{maker}': ('', ' AND created_by_id = ?4'),
-            '{running}': ('', ' AND running_turn IS NOT NULL'),
-            '{open}': ('', ' AND closed_ms IS NULL'),
+            '{activity}': ('', ' AND closed_ms IS NULL', ' AND running_turn IS NOT NULL',
+                           ' AND running_turn IS NOT NULL AND +closed_ms IS NULL'),
             '{ran}': ('', ' AND (running_turn IS NOT NULL OR COALESCE(last_finished_ms,last_started_ms) >= ?7)'),
+            '{by_bot}': ('', ' ORDER BY t.bot'),
             '{record}': ('', ',settings,fallback,compaction_model'),
             '{order}': ('ASC', 'DESC'),
             '{line}': ('', "AND m.id IN (SELECT id FROM messages WHERE {pick} AND status='queued' "
@@ -99,7 +100,8 @@ def statements(source):
                 variant = variant.replace('{finished}', "AND status!='running'" if table == 'processes' else '')
             variants = [variant]
             for placeholder, values in OPTIONAL.items():
-                variants = [v.replace(placeholder, value) for v in variants for value in values]
+                if any(placeholder in v for v in variants):
+                    variants = [v.replace(placeholder, value) for v in variants for value in values]
             for variant in dict.fromkeys(variants):
                 yield re.sub(r'\s+', ' ', variant).strip()
 

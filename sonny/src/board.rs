@@ -254,11 +254,10 @@ pub fn mentioned(arguments: &Value, caller: &str) -> Vec<String> {
     named
 }
 
-/// What the post at `n` of a thread on a board did there, as the board's
+/// What `post`, at `n` of a thread on a board, did there, as the board's
 /// follow hears it: one of [`EVENTS`], or `waiting` (work posted that
 /// waits on its needs), `set` (fields changed) or `reply` (talk).
-pub fn event_of(posts: &[Value], n: usize, thread: &str) -> &'static str {
-    let post = &posts[n];
+pub fn event_of(post: &Value, n: usize, thread: &str) -> &'static str {
     let opens = (post["opened"].as_array().into_iter().flatten()).any(|t| t == thread);
     match post["do"].as_str() {
         None if n == 0 => "posted",
@@ -319,105 +318,112 @@ pub fn valid_title(title: &str) -> Result<(), String> {
 /// paused work, when, and what its pause post said ([`PAUSED`]), and `title` is the short one a
 /// reply opening a thread already there gave it.
 pub fn standing(posts: &[Value]) -> Option<Value> {
-    let mut item: Option<Value> = None;
-    for post in posts {
-        let Some(action) = post["do"].as_str() else {
-            continue;
-        };
-        let made = match (&item, action) {
-            (None, "open") => {
-                let mut made = json!({"board": post["board"], "state": "open", "by": post["by"],
-                    "at": post["at"], "labels": {}, "needs": []});
-                if post["by_id"].is_i64() {
-                    made["by_id"] = post["by_id"].clone();
-                }
-                // A reply opening a thread gives its short title.
-                if post["title"].is_string() && !std::ptr::eq(post, &posts[0]) {
-                    made["title"] = post["title"].clone();
-                }
-                item = Some(made);
-                true
-            }
-            (None, _) => continue,
-            (Some(_), _) => false,
-        };
-        let Some(it) = item.as_mut().and_then(Value::as_object_mut) else {
-            continue;
-        };
-        let mut set = |key: &str, value: Value| _ = it.insert(key.to_owned(), value);
-        match action {
-            "open" if !made => {
-                set("state", json!("open"));
-                set("holder", Value::Null);
-                set("holder_id", Value::Null);
-                set("result", Value::Null);
-            }
-            "take" => {
-                set("state", json!("taken"));
-                set("holder", post["by"].clone());
-                set("holder_id", post["by_id"].clone());
-                set("result", Value::Null);
-            }
-            "drop" => {
-                set("state", json!("open"));
-                set("holder", Value::Null);
-                set("holder_id", Value::Null);
-            }
-            "done" => {
-                set("state", json!("done"));
-                set("result", post["text"].clone());
-            }
-            "pause" => {
-                set("state", json!("paused"));
-                set("paused_by", post["by"].clone());
-                set("paused_at", post["at"].clone());
-                set("paused_why", post["text"].clone());
-            }
-            // Work that won't be done, with why: one state, whoever fails it.
-            "fail" => {
-                set("state", json!("canceled"));
-                set("result", post["text"].clone());
-            }
-            _ => {}
-        }
-        // Work no longer paused waits on nothing its pause said.
-        if it.get("state").and_then(Value::as_str) != Some("paused") {
-            for key in PAUSED {
-                it.remove(key);
-            }
-        }
-        // What a done post recorded of its author's checkout.
-        if action == "done" {
-            for key in MADE.into_iter().filter(|key| !post[*key].is_null()) {
-                it.insert(key.to_owned(), post[key].clone());
-            }
-        }
-        // Fields any marked post carries change the work as of it.
-        if let Some(labels) = post["labels"].as_object() {
-            let held = it.entry("labels").or_insert_with(|| json!({}));
-            for (key, value) in labels {
-                match value {
-                    Value::Null => _ = held.as_object_mut().map(|l| l.remove(key)),
-                    value => held[key] = value.clone(),
-                }
-            }
-        }
-        if post["needs"].is_array() {
-            it.insert("needs".into(), post["needs"].clone());
-        }
-        if let Some(named) = post["for"].as_array() {
-            it.insert(
-                "for".into(),
-                match named.is_empty() {
-                    true => Value::Null,
-                    false => json!(named),
-                },
-            );
-        }
-        it.insert("at".into(), post["at"].clone());
-        it.retain(|_, value| !value.is_null());
+    let mut item = None;
+    for (n, post) in posts.iter().enumerate() {
+        step(&mut item, post, n == 0);
     }
     item
+}
+
+/// `item`, where work stood before `post`, as `post` leaves it: the
+/// [`standing`] of a thread's posts one at a time, `first` for its
+/// opening post.
+pub fn step(item: &mut Option<Value>, post: &Value, first: bool) {
+    let Some(action) = post["do"].as_str() else {
+        return;
+    };
+    let made = match (&*item, action) {
+        (None, "open") => {
+            let mut made = json!({"board": post["board"], "state": "open", "by": post["by"],
+                "at": post["at"], "labels": {}, "needs": []});
+            if post["by_id"].is_i64() {
+                made["by_id"] = post["by_id"].clone();
+            }
+            // A reply opening a thread gives its short title.
+            if post["title"].is_string() && !first {
+                made["title"] = post["title"].clone();
+            }
+            *item = Some(made);
+            true
+        }
+        (None, _) => return,
+        (Some(_), _) => false,
+    };
+    let Some(it) = item.as_mut().and_then(Value::as_object_mut) else {
+        return;
+    };
+    let mut set = |key: &str, value: Value| _ = it.insert(key.to_owned(), value);
+    match action {
+        "open" if !made => {
+            set("state", json!("open"));
+            set("holder", Value::Null);
+            set("holder_id", Value::Null);
+            set("result", Value::Null);
+        }
+        "take" => {
+            set("state", json!("taken"));
+            set("holder", post["by"].clone());
+            set("holder_id", post["by_id"].clone());
+            set("result", Value::Null);
+        }
+        "drop" => {
+            set("state", json!("open"));
+            set("holder", Value::Null);
+            set("holder_id", Value::Null);
+        }
+        "done" => {
+            set("state", json!("done"));
+            set("result", post["text"].clone());
+        }
+        "pause" => {
+            set("state", json!("paused"));
+            set("paused_by", post["by"].clone());
+            set("paused_at", post["at"].clone());
+            set("paused_why", post["text"].clone());
+        }
+        // Work that won't be done, with why: one state, whoever fails it.
+        "fail" => {
+            set("state", json!("canceled"));
+            set("result", post["text"].clone());
+        }
+        _ => {}
+    }
+    // Work no longer paused waits on nothing its pause said.
+    if it.get("state").and_then(Value::as_str) != Some("paused") {
+        for key in PAUSED {
+            it.remove(key);
+        }
+    }
+    // What a done post recorded of its author's checkout.
+    if action == "done" {
+        for key in MADE.into_iter().filter(|key| !post[*key].is_null()) {
+            it.insert(key.to_owned(), post[key].clone());
+        }
+    }
+    // Fields any marked post carries change the work as of it.
+    if let Some(labels) = post["labels"].as_object() {
+        let held = it.entry("labels").or_insert_with(|| json!({}));
+        for (key, value) in labels {
+            match value {
+                Value::Null => _ = held.as_object_mut().map(|l| l.remove(key)),
+                value => held[key] = value.clone(),
+            }
+        }
+    }
+    if post["needs"].is_array() {
+        it.insert("needs".into(), post["needs"].clone());
+    }
+    if let Some(named) = post["for"].as_array() {
+        it.insert(
+            "for".into(),
+            match named.is_empty() {
+                true => Value::Null,
+                false => json!(named),
+            },
+        );
+    }
+    it.insert("at".into(), post["at"].clone());
+    it.retain(|_, value| !value.is_null());
 }
 
 /// Whether `item` waits: open, with a need that `done` says is not done.
@@ -800,8 +806,8 @@ pub fn reply(
         .flatten()
         .map(checkout);
     let _lock = commons::lock(dir)?;
-    let posts = commons::posts(&dir.join(format!("{thread}.jsonl")))?;
-    let current = standing(&posts);
+    let head = commons::Log::open(&dir.join(format!("{thread}.jsonl")))?.head;
+    let current = head.work.clone();
     let ours = |board: &str| caller.project == Some(project_of(board));
     let items = items(dir);
     // A board and a title go with opening a thread that is no work yet.
@@ -827,7 +833,7 @@ pub fn reply(
                 return Err(not_ours(board, "open work"));
             }
             let title = match text("title").trim() {
-                "" => posts[0]["title"].as_str().unwrap_or_default(),
+                "" => head.title().as_str().unwrap_or_default(),
                 given => given,
             };
             valid_title(title)
@@ -920,8 +926,7 @@ pub fn reply(
                             "work_not_maker: only {thread}'s maker or the project's lead opens it once paused"
                         ));
                     }
-                    let title =
-                        title_of(&json!({"work": it, "title": posts[0]["title"]})).to_owned();
+                    let title = title_of(&json!({"work": it, "title": head.title()})).to_owned();
                     if let Some(same) = same_title(&items, board, &title, thread) {
                         return Err(format!(
                             "work_exists: {same} on {board} is \"{}\" already",
@@ -1094,9 +1099,9 @@ pub fn reply(
     let mut ask_for = opened.clone();
     let reserves = (post["for"].as_array()).is_some_and(|named| !named.is_empty());
     let updated = || {
-        let mut after = posts.clone();
-        after.push(post.clone());
-        standing(&after)
+        let mut after = current.clone();
+        step(&mut after, &post, false);
+        after
     };
     if reserves
         && !ask_for.iter().any(|t| t == thread)
@@ -1117,13 +1122,10 @@ pub fn reply(
         }
         _ => None,
     };
-    // A full thread still takes what moves its work, so talk in it never
-    // leaves the work stuck where it stands.
-    let moves = action.is_some();
-    let mut said = commons::add_locked(dir, thread, &post, caller.reader, !moves)?;
-    let mut after = posts;
-    after.push(post);
-    let work = standing(&after).unwrap_or_default();
+    let mut said = commons::add_locked(dir, thread, &post, caller.reader)?;
+    let mut work = current;
+    step(&mut work, &post, false);
+    let work = work.unwrap_or_default();
     // What the work it needed made, so its taker starts from it.
     if answer_needs {
         let made: Vec<Value> = (work["needs"].as_array().into_iter().flatten())
@@ -1158,10 +1160,8 @@ pub fn reply(
 /// Whether the work `need` is done.
 fn need_done(dir: &Path, need: &str) -> bool {
     commons::valid_name(need).is_ok()
-        && commons::posts(&dir.join(format!("{need}.jsonl")))
-            .ok()
-            .and_then(|posts| standing(&posts))
-            .is_some_and(|item| item["state"] == "done")
+        && commons::Log::open(&dir.join(format!("{need}.jsonl")))
+            .is_ok_and(|log| log.head.work.is_some_and(|item| item["state"] == "done"))
 }
 
 /// The work on `board` that `thread`, done now, opens: open work that
@@ -1958,25 +1958,6 @@ mod tests {
     }
 
     #[test]
-    fn a_full_thread_still_takes_what_moves_its_work() {
-        let home = home("full");
-        let lead = |args| send(&home, "shop.lead", "shop", None, false, args);
-        lead(work("store", "Type the store errors", json!({}))).unwrap();
-        lead(act("store", "take")).unwrap();
-        let talk = json!({"by": "x.y", "at": 1, "text": "more"}).to_string() + "\n";
-        let path = commons::dir(&home).join("store.jsonl");
-        let mut file = std::fs::OpenOptions::new()
-            .append(true)
-            .open(&path)
-            .unwrap();
-        std::io::Write::write_all(&mut file, talk.repeat(commons::POSTS).as_bytes()).unwrap();
-        let refused = lead(set("store", json!({"labels": {"area": "db"}}))).unwrap_err();
-        assert!(refused.starts_with("commons_full"), "{refused}");
-        let done = lead(act("store", "done")).unwrap();
-        assert_eq!(done["work"]["state"], "done");
-    }
-
-    #[test]
     fn canceled_work_opens_again_only_while_no_other_holds_its_title() {
         let home = home("reopen-title");
         let lead = |args| send(&home, "shop.lead", "shop", None, false, args);
@@ -2270,7 +2251,7 @@ mod tests {
         assert_eq!(work["state"], "canceled");
         assert_eq!(work["result"], "The API refuses it.");
         assert_eq!(work["holder"], "shop.w1");
-        assert_eq!(event_of(&posts, 2, "fix"), "canceled");
+        assert_eq!(event_of(&posts[2], 2, "fix"), "canceled");
         assert!(!EVENTS.contains(&"failed"));
     }
 
@@ -2625,8 +2606,8 @@ mod tests {
         // A board with paused work left is not emptied.
         let posts = commons::posts(&commons::dir(&home).join("store.jsonl")).unwrap();
         assert!(posts.last().unwrap()["emptied"].is_null());
-        assert_eq!(event_of(&posts, 0, "store"), "opened");
-        assert_eq!(event_of(&posts, 1, "store"), "paused");
+        assert_eq!(event_of(&posts[0], 0, "store"), "opened");
+        assert_eq!(event_of(&posts[1], 1, "store"), "paused");
         let opened = lead(act("api", "open")).unwrap();
         assert_eq!(opened["work"]["state"], "open", "{opened}");
         // Taken work is its holder's to drop, never paused.
