@@ -19067,3 +19067,50 @@ the overlap the gate allows. Sonny is untouched; its quiet-window CPU read
 the [runtime tests](https://github.com/lydakis/agent/actions/runs/49461200661/job/152258413758)
 check that status, metadata and unknown events end a call at the bound over
 HTTP and WebSocket, and that a tool call's arguments keep it going.
+
+## The log copied back soon after a long read, 2026-12-15
+
+`bench.pinned_log` (4 CPUs, 30 bots taking 16 KiB turns back to back, a
+2,000-node history read whole one read after another), main 4b603c4
+against this change, which carries #1957's policy (the writer makes no
+checkpoint of its own while the log is pinned, and the asks double up to
+4,000 pages) on top of each side's checkpoints judged against its own
+last. A reader outside the daemon holds one snapshot for 120 s, as a
+backup does, then lets go:
+
+| Agents | Measure | Main | Change |
+| ---: | --- | ---: | ---: |
+| 50 | first checkpoint that copies, after the release | 105 s | 1.8 s |
+| 50 | log starts over, after the release | 110 s | 3.1 s |
+| 50 | peak log | 2,026 MiB | 1,360 MiB |
+| 5,000 | first checkpoint that copies, after the release | 121 s | 2.0 s |
+| 5,000 | log starts over, after the release | 125 s | 3.2 s |
+| 5,000 | peak log | 2,025 MiB | 1,373 MiB |
+
+With nothing held the two run the same: readers' checkpoints 444 and 433
+a minute at 50 agents (main, change), 429 and 450 at 5,000; the writer's
+own 120 and 86, 130 and 103; commits p50 1 ms, p99 5 ms on both, p999
+10 ms on main and 25 ms on the change at 50 (one bucket), 10 ms on both
+at 5,000; a history read p50 355 and 363 ms, p99 917 and 835 ms at 50,
+p50 371 and 337 ms, p99 1,141 and 865 ms at 5,000. While the log is held
+the writer tries 9 times in 2 minutes on main and none on the change.
+Reads are slower while a checkpoint copies, whenever it comes, so the
+reads after the release compare at the same phase, not over the whole
+time.
+
+An earlier cut of this change kept the writer's tries, doubling with the
+asks up to 64,000 pages: the log started over 24 s (50 agents) and 6.7 s
+(5,000) after the release. An ask that finds the log still pinned copies
+nothing and writes nothing, so asking every 4,000 pages costs nothing
+while held and copies back soon after.
+
+`agent start --replace` while the daemon it replaces copies a 16 GiB log
+back as it closes (60 turns held mid-stream, so its last commits copy the
+log): the old daemon took 54 s to exit, its socket silent throughout. On
+main the replacing start failed at 30 s (`daemon_shutdown_timeout`) and its
+new daemon gave up waiting at 40 s, leaving no daemon running. On the
+change it waited the 54 s and its daemon answered; a second `start
+--replace` begun 1 s later and a plain `start` begun 3 s later waited for
+it too and connected to the new daemon. With nothing held, the same log
+is copied back by the new daemon while it says it starts, which clients
+already wait for.
