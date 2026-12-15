@@ -179,7 +179,7 @@ impl State {
                     _ => return fail("unsupported_content"),
                 };
                 self.blocks.push(started);
-                Ok(Frame::Quiet)
+                Ok(Frame::Output)
             }
             Some("content_block_delta") => {
                 let delta = &event["delta"];
@@ -203,7 +203,7 @@ impl State {
                         return match self.block(&event["index"])? {
                             Block::Text { citations, .. } => {
                                 citations.push(citation);
-                                Ok(Frame::Quiet)
+                                Ok(Frame::Output)
                             }
                             _ => fail("invalid_content"),
                         };
@@ -223,14 +223,14 @@ impl State {
                     }
                     ("signature_delta", Block::Thinking { signature, .. }) => {
                         signature.push_str(&part);
-                        Ok(Frame::Quiet)
+                        Ok(Frame::Output)
                     }
                     (
                         "input_json_delta",
                         Block::ToolUse { input, .. } | Block::ServerTool { input, .. },
                     ) => {
                         input.push_str(&part);
-                        Ok(Frame::Quiet)
+                        Ok(Frame::Output)
                     }
                     _ => fail("invalid_content"),
                 }
@@ -300,9 +300,8 @@ impl State {
                     None => fail(code),
                 }
             }
-            // Sent to hold an idle stream open; it is not progress.
-            Some("ping") => Ok(Frame::Keepalive),
-            _ => Ok(Frame::Quiet), // content_block_stop, unknown metadata
+            // Pings, content_block_stop, and events of unknown types.
+            _ => Ok(Frame::Quiet),
         }
     }
     /// Per-attempt usage after a server-side fallback, or on a turn a

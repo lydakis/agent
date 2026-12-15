@@ -195,16 +195,6 @@ send something there.
 
 </details>
 
-### An agent’s page
-
-On an agent in `/status` or in the pane’s list of the project’s agents, press **i** to inspect it; **Enter** on the list still goes to the agent. In Projects, **i** shows the picked project’s lead, or the pinned agent, in the pane, with Projects still beside it. Not while finding, and not in one-column Projects, where there is no pane.
-
-The page opens with the title, the name, who made it and its state, as its row has them. Under those, **now** is the step of its plan in progress, **was on** the step in progress when its last turn ended, and **holds** each piece of board work it holds; a field with nothing found is left out. Then its agents: **Tasks** on a lead’s page, **Helpers** on a task’s. Past half a second the first missing row says `reading…`.
-
-- **↑** and **↓** pick a name, work or row. **Enter** or a click goes to the agent or opens the work’s thread. The window’s own agent is plain text.
-- **i** on another agent inspects it one page deeper. **←** or **‹** goes back one page; **Esc** closes. In Projects either at the first page gives the keys back to Projects, its pick where it was.
-- The page reads when it opens and when the agent’s row moves, at most once every two seconds: one page of the agent’s newest history and the board threads it follows as their holder. Drawing and moving the pick read nothing.
-
 ### Projects
 
 Press `/projects` (or `←` on an empty composer) to browse all projects in place, with the side pane previewing the selected project's agents:

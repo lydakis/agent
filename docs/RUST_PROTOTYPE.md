@@ -412,7 +412,21 @@ job with the `bot` its request named, when it named one, and the request's
 and a commit, name neither) and, kept apart so a stalled store's never push
 them out, the last 100 holds of the loop of a second or more on a request
 or a chore (`loop`, with the request's `program` and `label`), together,
-newest first, each with `at_ms` (when it ended), `op` and `ms`. A store
+newest first, each with `at_ms` (when it ended), `op` and `ms`. Where a
+stall is now: `store.writer_queued` and `store.readers_queued` count the
+jobs waiting now for the storage worker and for a reader, with the most
+seen since start as `writer_queued_peak` and `readers_queued_peak`;
+`store.commit_fsync` and `store.wal_hook_checkpoint` split each group
+commit's time between its sync and a checkpoint the writer ran itself;
+`loop_stall` is how long the loop waited to run after it was woken;
+`turns` times a turn from its start to its model request sent
+(`begin_to_call`) and from its reply's end to its end published
+(`reply_to_finished`); `ready_lag` is how long a ready message waited to
+start; `hub.subscribers`, `hub.publisher_lag` (events committed and not yet
+published) and `hub.fan_out` (time to hand an event to its followers); and
+`process` adds context switches (`ru_nvcsw`, `ru_nivcsw`), blocks read and
+written (`ru_inblock`, `ru_oublock`) and major faults (`ru_majflt`). Each
+time is a histogram over the same `buckets_us` as `operations`. A store
 job carries who asked from its request's dispatch, and from the tasks that
 answer the request (a read beside the loop, a recorded write, a deletion,
 prune or trim, a follow's replay, a `wait`'s stored results, a model
@@ -710,7 +724,7 @@ keeps what it started with; the next start takes a change.
 | `--max-readers` | Most store reader connections, each on its own thread and opened as reads wait for one, for the reads clients ask for that decide nothing ([observation reads](#observation-reads)), whose bots' reads take all but one, and for turns' own reads; a person's reads may open one more. At least 1. | one per logical CPU |
 | `--max-load` | The 1-minute load average at which new foreground and background commands wait while one of the daemon's is running, as make's `-l`: never while none is, so a loaded machine slows the fleet and never stops it, and `--max-processes` stays the bound behind it. One thread reads the load each second; waiters hold no slot, go in the order they came, and take a freed slot only if the gate still admits them. A call that would be refused (forbidden, asked about with no gate, an escape no gate allows) is answered at once, never held; a gated one waits for its verdict instead, so a denial comes back as soon as it is given, and one allowed starts then. A round's calls that run together are let in or held whole. A foreground command held past 1.5 s parks its turn before the call (or the batch it starts with) starts: one commit, `turn_waiting` with `{call_id, load: true, deadline_ms}` (also its view's `waiting_on`), no task, no active slot, and it survives restart. The gate's next admitting reading wakes every parked turn once the load falls, or the oldest alone on a loaded machine where none of the daemon's commands runs; a turn whose round has a later gated call is woken at that call's lapse too. A fraction is kept. Zero is no gate. Reported in `ready` as `limits.load`, `null` for none (protocol 44). | none (the agent CLI passes `cpus * 2`) |
 | `--max-connecting` | Provider requests awaiting response headers, a Bedrock Runtime call's body digest included. Established streams are not capped. Both providers hold headers until the first token, so a permit is held for the whole time to first token; a bound of N caps throughput at N calls per first-token latency. | none |
-| `--stall-timeout` | How long an established provider stream may go without a content frame before the attempt fails as `provider_stream_stalled` and is retried. Keepalives do not count; a connection that sends no bytes at all, keepalives included, fails sooner, after 2 minutes. Whole seconds, `1s` to `24h`. `[daemon] stall_timeout` in `~/.agent/config.toml` sets it, as a duration such as `"15m"`. | `10m` |
+| `--stall-timeout` | How long an established provider stream may go without the model's output (text, thinking or a tool call's arguments) before the attempt fails as `provider_stream_stalled` and is retried. Keepalives, status and metadata do not count; a connection that sends no bytes at all, keepalives included, fails sooner, after 2 minutes. Whole seconds, `1s` to `24h`. `[daemon] stall_timeout` in `~/.agent/config.toml` sets it, as a duration such as `"15m"`. | `10m` |
 | `--max-depth` | How many generations below the bot that starts its line `create` and `fork` may make a bot (Codex's `agents.max_depth`). A bot made with no creator, or with `starts_line`, is at 0; one another bot creates is one below its creator; a fork its source makes stands where its source does, and one another bot makes is one below that bot. Each bot keeps its `depth`, so the check reads only its creator's row. Past the bound, `depth_limit`, with `depth` and `max_depth`, and nothing made; a resend of a keyed creation still answers with the bot it made. Zero is unbounded. Reported in `ready` as `limits.depth`, `null` for none (protocol 52). | none (the agent CLI passes `[daemon] depth`, 2 by default) |
 | `--restarts` | How many times in a row the daemon's process may end unplanned while a turn runs, with nothing recorded for it between, before the next start ends that turn `process_interrupted` rather than continuing it, for a bot that sets no `max_restarts` of its own ([Durable state and recovery](#durable-state-and-recovery)); Pi Durable's `restartLimit`. Zero continues it always. `[daemon] restarts` sets it. Reported in `ready` as `limits.restarts`, `null` for none. | 5 |
 | `--durability` | How far each commit is on the disk when it is answered: `full` syncs it first, `normal` syncs at checkpoints, faster on a busy disk, and a crash of the machine or its power can lose the last commits ([Durable state and recovery](#durable-state-and-recovery)). `[daemon] durability` sets it. Reported in `ready` as `durability`. | `full` |
@@ -1374,10 +1388,12 @@ durable `usage` event per model call. HTTP requests have a 10 second connect
 timeout and a 120 second idle read timeout, and no total deadline. The read
 timeout restarts on any byte, so a provider that sends only keepalives (Anthropic
 `ping` events or SSE comments) would hold a turn indefinitely. An established
-stream therefore also fails with `provider_stream_stalled` when no content frame
-arrives within `--stall-timeout` (10 minutes by default); keepalives never renew
-that bound, and time spent publishing deltas to followers does not count against it. Provider error
-bodies are reduced to a bounded `detail` string; codes never contain URLs or keys.
+stream therefore also fails with `provider_stream_stalled` when none of the
+model's output (text, thinking or a tool call's arguments) arrives within
+`--stall-timeout` (10 minutes by default), over HTTP and WebSocket alike;
+keepalives, status, metadata and events of unknown types never renew that
+bound, and time spent publishing deltas to followers does not count against
+it. Provider error bodies are reduced to a bounded `detail` string; codes never contain URLs or keys.
 Tests exercise provider behavior through synthetic endpoints; the live runs
 are listed in [EVIDENCE.md](EVIDENCE.md).
 
@@ -1928,7 +1944,8 @@ does not, and each is one op:
   over it, `null` with no gate), turns queued or ready to
   start (`queued_turns`) with their prompt and quoted bytes (`pending_bytes`) and the
   bounds on both (`pending_limit`, `pending_bytes_limit`), daemon-wide in-flight
-  requests per shared HTTP client shard (`transport.in_flight_by_shard`),
+  requests per shared HTTP client shard built so far (`transport.in_flight_by_shard`;
+  shards are built as load needs them, up to `transport.max_shards`),
   and every provider's model pools with their learned allowance and current
   level (`providers.NAME.pools`). Shard loads count requests, not physical
   connections, and appear once even when multiple providers share transport.
@@ -2098,14 +2115,17 @@ keeps the bots the bot with that id made, read from a partial index by maker
 and name (`bots_maker`), so a client watching its own children reads only
 them however many other bots the store holds; it combines with `name` and
 `active`. An id, not a name, so a maker that reuses an earlier one's name
-sees none of that one's. Filtered pages page and bound like any
+sees none of that one's. With `open: true`, schema 129 adds partial
+indexes on just open names and on open names by maker (`bots_open`,
+`bots_open_maker`). Active pages keep their running or maker index and
+check openness on the rows it finds. Filtered pages page and bound like any
 other. `bots` and `turns` run on the store's reader connections, beside the
 service loop ([observation reads](#observation-reads)), so a listing never
 waits behind, or holds up, the writer or another client.
 Protocol 133 adds `turn_since_ms` (Unix ms, 0 or more), which keeps the bots
 with a turn running or whose last turn ended (or, ending, started) at or
-after it, closed or not: a filter on the rows the name's range reads, as
-`open` is (an index of turn times would have each page rebuild the whole
+after it, closed or not unless `open` was also requested. It filters the rows
+the range reads (an index of turn times would have each page rebuild the whole
 set of recent names, quadratic across a listing). It is
 `close`'s `no_turn_since_ms` turned around. Sonny's Projects reads open
 agents and those with a turn in the last seven days, so a project whose
@@ -2668,6 +2688,10 @@ running turn does not touch the line behind it. `delete` refuses a bot with
 queued work as `bot_busy`. `stats` reports queued and ready turns together
 as `queued_turns`, a count the storage worker keeps at each transition
 and recounts at open, so admission and `stats` cost the store nothing.
+`stats` reads it, and the worker's other counts, as of the worker's last
+commit from a reader, and answers beside the loop: it never waits on the
+worker, the loop or another session's requests, so it still answers while
+the worker is stuck.
 `agent run --delivery MODE` sets the field, defaulting
 to `AGENT_DELIVERY` in the client's environment, then `steer` (`queue`
 with `--workspace` or `--turn-budget-tokens`); with

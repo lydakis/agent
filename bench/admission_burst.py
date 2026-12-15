@@ -69,8 +69,9 @@ def store_work(after, before):
 def phase(client, process, model, send, turns=0):
     """Run one timed phase and report replies, daemon CPU, and store work.
 
-    `stats` runs a job on the storage worker and counts it before answering,
-    so the snapshot that ends a phase includes its own job. Two snapshots
+    `stats` runs its counts (a read now, a job on the storage worker before)
+    and counts them before answering, so the snapshot that ends a phase
+    includes its own. Two snapshots
     back to back first measure one idle request's share, which is subtracted.
     CPU and store work both end once the phase's turns reach the model: a
     build may start its turns before its last reply or after it, and either
@@ -89,8 +90,10 @@ def phase(client, process, model, send, turns=0):
     for reply, _ in replies:
         assert 'result' in reply, reply
     (own_operations, own_groups), (operations, groups) = store_work(before, base), store_work(after, before)
-    assert own_operations == {**dict.fromkeys(LABELS, 0), 'counts': 1, 'commit': 1}, own_operations
-    assert own_groups == {'count': 1, 'jobs': 1}, own_groups
+    assert own_operations['counts'] == 1, own_operations
+    assert all(own_operations[label] == 0 for label in LABELS if label != 'commit'), own_operations
+    assert own_operations['commit'] in (0, 1), own_operations
+    assert own_groups == {'count': own_operations['commit'], 'jobs': own_operations['commit']}, own_groups
     operations = {label: count - own_operations[label]
                   for label, count in operations.items() if label != 'counts'}
     groups = {key: value - own_groups[key] for key, value in groups.items()}
