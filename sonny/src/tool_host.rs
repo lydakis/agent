@@ -56,6 +56,13 @@ pub fn run(args: &[String]) -> Result<(), String> {
         }
     }
     let (store, socket) = crate::daemon_paths(store, socket)?;
+    // Sonny's tools it answers in its own process find their daemon as an
+    // agent's shell does, which is this one's.
+    // SAFETY: the host is still one thread, before its runtime starts.
+    unsafe {
+        std::env::set_var("AGENT_STORE", &store);
+        std::env::set_var("AGENT_SOCKET", &socket);
+    }
     let lock = beside(&store, &format!(".{NAME}.lock"));
     let held = match hold(&lock)? {
         Some(held) => Some(held),

@@ -3012,7 +3012,7 @@ pub fn tool(arguments: &Value, caller: &Caller, shell: &Shell) -> Result<Value, 
     let reviewed = Reviewed::of(arguments);
     let reviewed = reviewed.as_ref();
     if let Some(asked) = arguments.get("add") {
-        return add_as(&places, &add_args(asked), true, reviewed, shell);
+        return add_as(&places, &add_args(asked, shell), true, reviewed, shell);
     }
     if let Some(name) = named("remove") {
         return remove_as(&places, name, reviewed).map(|()| json!({"removed": name}));
@@ -3063,11 +3063,14 @@ pub struct Caller {
 }
 
 /// The agent's shell an automation is added from: its agent, by name and
-/// id. A shell's own, from its variables, or the one a call of Sonny's
-/// tool names.
+/// id, and its folder, which a relative path the automation names and its
+/// gate go from. A shell's own, from its variables and working folder, or
+/// the one a call of Sonny's tool names.
 #[derive(Debug, Clone, Default)]
 pub struct Shell {
     pub agent: Option<(String, i64)>,
+    /// None for this process's working folder.
+    pub dir: Option<PathBuf>,
 }
 
 impl Shell {
@@ -3082,7 +3085,7 @@ impl Shell {
             )),
             _ => None,
         };
-        Ok(Self { agent })
+        Ok(Self { agent, dir: None })
     }
 }
 
@@ -3337,8 +3340,9 @@ pub fn indexed(listed: &mut Value, from: usize) {
 /// The most of a problem an automation's line says: `read` says the rest.
 const PROBLEM_CHARS: usize = 160;
 
-/// The `add` arguments a `triggers` call's `add` names.
-fn add_args(asked: &Value) -> Vec<String> {
+/// The `add` arguments a `triggers` call's `add` names, a relative file
+/// or repository named from `shell`'s folder.
+fn add_args(asked: &Value, shell: &Shell) -> Vec<String> {
     let mut args = Vec::new();
     for (key, flag) in [
         ("name", "--name"),
@@ -3354,7 +3358,13 @@ fn add_args(asked: &Value) -> Vec<String> {
         ("until", "--until"),
     ] {
         if let Some(value) = asked[key].as_str() {
-            args.extend([flag.to_owned(), value.to_owned()]);
+            let value = match (&shell.dir, key) {
+                (Some(dir), "file" | "commit") if !value.is_empty() => {
+                    dir.join(value).display().to_string()
+                }
+                _ => value.to_owned(),
+            };
+            args.extend([flag.to_owned(), value]);
         }
     }
     if let Some(count) = asked["runs"].as_u64() {
@@ -3566,12 +3576,11 @@ fn add_as(
             .then(|| asked.when.watch.clone())
             .flatten(),
         commit: asked.commit,
-        dir: asked
-            .gate
-            .is_some()
-            .then(std::env::current_dir)
-            .transpose()
-            .map_err(|e| e.to_string())?,
+        dir: match (&asked.gate, &from.dir) {
+            (None, _) => None,
+            (Some(_), Some(dir)) => Some(dir.clone()),
+            (Some(_), None) => Some(std::env::current_dir().map_err(|e| e.to_string())?),
+        },
         gate: asked.gate,
         gate_by,
         gate_timeout: asked.gate_timeout,
@@ -7702,7 +7711,7 @@ pub(crate) mod tests {
         let now = clock(2026, 9, 28, 23, 52);
         let asked = json!({"name": "pr", "cron": "0 9 * * 1", "agent": "p.r", "if": "test -e x",
             "runs": 3, "replace": true, "message": "-- check the PR --"});
-        let add = parse_add(&add_args(&asked), now).unwrap();
+        let add = parse_add(&add_args(&asked, &Shell::default()), now).unwrap();
         assert_eq!(add.name.as_deref(), Some("pr"));
         assert_eq!(add.when.text, "cron 0 9 * * 1");
         assert_eq!(add.bot.as_deref(), Some("p.r"));
@@ -7712,17 +7721,38 @@ pub(crate) mod tests {
         );
         // The message is the message, flags and all.
         assert_eq!(add.message, "-- check the PR --");
-        let mine = parse_add(&add_args(&json!({"every": "30m", "message": "go"})), now).unwrap();
+        let mine = parse_add(
+            &add_args(&json!({"every": "30m", "message": "go"}), &Shell::default()),
+            now,
+        )
+        .unwrap();
         assert_eq!((mine.bot, mine.when.text.as_str()), (None, "every 30m"));
-        assert!(parse_add(&add_args(&json!({"every": "7m", "message": "go"})), now).is_err());
+        assert!(
+            parse_add(
+                &add_args(&json!({"every": "7m", "message": "go"}), &Shell::default()),
+                now
+            )
+            .is_err()
+        );
+        // A file it names is the calling agent's folder's, not this
+        // process's.
+        let shell = Shell {
+            agent: None,
+            dir: Some(PathBuf::from("/work/calc")),
+        };
+        let named = |file: &str| add_args(&json!({"file": file, "message": "go"}), &shell);
+        assert_eq!(named("notes.md")[..2], ["--file", "/work/calc/notes.md"]);
+        assert_eq!(named("/etc/hosts")[..2], ["--file", "/etc/hosts"]);
         // `until` is a time to come, as a subscription's is.
         let until = json!({"every": "30m", "until": "2026-10-01 09:00", "message": "go"});
         assert_eq!(
-            parse_add(&add_args(&until), now).unwrap().until,
+            parse_add(&add_args(&until, &Shell::default()), now)
+                .unwrap()
+                .until,
             moment("2026-10-01 09:00").ok()
         );
         let past = json!({"every": "30m", "until": "2026-09-28 09:00", "message": "go"});
-        let refused = parse_add(&add_args(&past), now).unwrap_err();
+        let refused = parse_add(&add_args(&past, &Shell::default()), now).unwrap_err();
         assert!(
             refused.contains("--until 2026-09-28 09:00 has passed"),
             "{refused}"
@@ -7825,7 +7855,9 @@ pub(crate) mod tests {
         // The tool's add names it as the CLI does.
         let tool = json!({"every": "15m", "if": "true", "if_timeout": "90s", "message": "go"});
         assert_eq!(
-            parse_add(&add_args(&tool), now).unwrap().gate_timeout,
+            parse_add(&add_args(&tool, &Shell::default()), now)
+                .unwrap()
+                .gate_timeout,
             Some(90)
         );
         // Only an `--if` has one, and it is a span of more than none.
