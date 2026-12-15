@@ -98,7 +98,7 @@ impl State {
                 self.items
                     .push(Bytes::copy_from_slice(item.get().as_bytes()));
                 self.open = None;
-                Ok(Frame::Quiet)
+                Ok(Frame::Output)
             }
             // An item begins: a few bytes before its content streams.
             "response.output_item.added" => {
@@ -108,15 +108,17 @@ impl State {
                 self.open = event
                     .item
                     .map(|item| (Bytes::copy_from_slice(item.get().as_bytes()), String::new()));
-                Ok(Frame::Quiet)
+                Ok(Frame::Output)
             }
             // A call's arguments, or a custom tool's input, as they stream.
             "response.function_call_arguments.delta" | "response.custom_tool_call_input.delta" => {
                 if let (Some((_, written)), Some(part)) = (&mut self.open, event.delta) {
                     written.push_str(&part);
                 }
-                Ok(Frame::Quiet)
+                Ok(Frame::Output)
             }
+            // Raw reasoning as it streams, kept by its item once done.
+            "response.reasoning_text.delta" => Ok(Frame::Output),
             "response.completed" => {
                 // Output that came only with the response came at its end.
                 self.first_output
@@ -136,8 +138,8 @@ impl State {
                 let value: Value = serde_json::from_slice(frame).unwrap_or(Value::Null);
                 self.failed(event.kind, value)
             }
-            // Metadata and tool argument deltas are represented by the
-            // validated terminal output. Unknown final item kinds fail.
+            // Status, metadata and events of unknown types. Unknown final
+            // item kinds fail with the terminal output.
             _ => Ok(Frame::Quiet),
         }
     }
