@@ -3324,6 +3324,29 @@ const PRELUDE: &str = r#"(() => {
   globalThis.__ended = (e) => e === EXIT ? null : (e instanceof Error ? `${e}${e.stack ? "\n" + e.stack.trimEnd() : ""}` : show(e));
 })();"#;
 
+/// The prelude, compiled once a process and loaded into each script's
+/// context as bytecode: parsing it anew took about 170 µs of every
+/// script's start, loading it about 30.
+static PRELUDE_CODE: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| {
+    let runtime = Runtime::new().expect("a runtime for the prelude");
+    let context = Context::full(&runtime).expect("a context for the prelude");
+    context.with(|ctx| {
+        let module =
+            rquickjs::Module::declare(ctx, "prelude", PRELUDE).expect("the prelude compiles");
+        module
+            .write(rquickjs::module::WriteOptions::default())
+            .expect("the prelude is written")
+    })
+});
+
+/// Run the prelude in `ctx`, whose globals hold the host's functions.
+fn prelude(ctx: &rquickjs::Ctx<'_>) -> rquickjs::Result<()> {
+    // SAFETY: the bytecode is the prelude's, written above by this
+    // process's own QuickJS.
+    let module = unsafe { rquickjs::Module::load(ctx.clone(), &PRELUDE_CODE) }?;
+    module.eval()?.1.finish()
+}
+
 /// What a script that was run again after the host restarted says when it
 /// took another path than the first time.
 fn diverged(at: &str) -> Ended {
@@ -3405,7 +3428,7 @@ impl Run {
     async fn drive(&self, context: &Context, code: &str) -> Ended {
         let begun = context.with(|ctx| {
             self.globals(&ctx)
-                .and_then(|()| ctx.eval::<(), _>(PRELUDE))
+                .and_then(|()| prelude(&ctx))
                 .map_err(|error| caught(&ctx, error))?;
             // The script on the wrapper's first line, so its line numbers
             // hold.
