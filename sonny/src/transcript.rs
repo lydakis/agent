@@ -2167,10 +2167,7 @@ pub fn markdown_at(
     (first, rest): (Line<'static>, Line<'static>),
     lines: usize,
 ) -> (Vec<Line<'static>>, Vec<Line<'static>>) {
-    let width = width.min(crate::measure());
-    let wide = first.width().max(rest.width());
-    let inner = (width + 2).saturating_sub(wide).max(10);
-    let rows = crate::markdown::rows(markdown, text, inner);
+    let rows = crate::markdown::rows(markdown, text, inner(width, (&first, &rest)));
     let before = rows.partition_point(|(line, _)| *line < lines);
     let mut out = Vec::with_capacity(rows.len());
     for (at, (_, row)) in rows.into_iter().enumerate() {
@@ -2179,6 +2176,25 @@ pub fn markdown_at(
     }
     let after = out.split_off(before);
     (out, after)
+}
+
+/// The line of `text` each row of [`markdown`] is drawn from, row by row.
+pub fn markdown_lines(
+    markdown: &Markdown,
+    text: &str,
+    width: usize,
+    (first, rest): (&Line, &Line),
+) -> Vec<usize> {
+    let rows = crate::markdown::rows(markdown, text, inner(width, (first, rest)));
+    rows.into_iter().map(|(line, _)| line).collect()
+}
+
+/// The columns Markdown's words take in `width` past the wider of `leads`.
+fn inner(width: usize, (first, rest): (&Line, &Line)) -> usize {
+    let width = width.min(crate::measure());
+    (width + 2)
+        .saturating_sub(first.width().max(rest.width()))
+        .max(10)
 }
 
 /// `row` with its first two columns, the lead Markdown draws, swapped

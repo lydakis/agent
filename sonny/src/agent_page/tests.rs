@@ -650,6 +650,36 @@ async fn item_7_ordinary_pane_keeps_normal_focus_transfer_and_composition() {
 }
 
 #[tokio::test]
+async fn item_4_a_new_turn_does_not_inherit_the_step_the_agent_was_on() {
+    let (mut app, _) = held().await;
+    let watch = app.watch.as_mut().unwrap();
+    watch.rows[0].running = false;
+    watch.rows[0].state = status::IDLE.into();
+    watch.rows[0].group = status::Group::Idle;
+    let idle = watch.rows[0].clone();
+    app.inspect_agent(From::Status, idle);
+    ready(&mut app);
+    let page = &mut app.agent_page.as_mut().unwrap().page;
+    page.job = None;
+    page.requested = Some(Instant::now() - crate::STATUS_AGAIN);
+    let watch = app.watch.as_mut().unwrap();
+    watch.rows.extend_from_slice(&page.children);
+    assert!(text(&frame(&mut app, 60, 16), 7).contains("was on  Port examples"));
+
+    let watch = app.watch.as_mut().unwrap();
+    watch.rows[0] = task();
+    watch.rows[0].head = Some(80);
+    watch.read += Duration::from_secs(1);
+    app.page_tick();
+    assert!(app.agent_page.as_ref().unwrap().page.job.is_some());
+    let screen = frame(&mut app, 60, 16);
+    assert!(text(&screen, 5).contains("working"));
+    assert_eq!(text(&screen, 7), " holds   Round half cents · tally/docs");
+    assert_eq!(text(&screen, 9), " Helpers · 2");
+    assert!(text(&screen, 10).contains("readme.1"));
+}
+
+#[tokio::test]
 async fn items_6_9_a_moved_row_reads_again_over_what_the_page_shows() {
     let (mut app, _) = held().await;
     app.key(inspect()).await;
