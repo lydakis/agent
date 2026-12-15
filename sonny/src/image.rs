@@ -57,16 +57,29 @@ const FALLBACK: &[u8] = include_bytes!("../vendor/inter.otf");
 /// standing in for each generic family the system has no face for: a
 /// family an SVG names that is not here falls back to serif, as usvg
 /// does, which then still draws.
-fn fonts() -> Arc<usvg::fontdb::Database> {
-    static FONTS: OnceLock<Arc<usvg::fontdb::Database>> = OnceLock::new();
-    FONTS
-        .get_or_init(|| {
+fn fonts() -> &'static usvg::FontdbResolver {
+    static FONTS: OnceLock<usvg::FontdbResolver> = OnceLock::new();
+    FONTS.get_or_init(|| {
+        usvg::FontdbResolver::new(|| {
             let mut db = usvg::fontdb::Database::new();
             db.load_system_fonts();
             with_fallback(&mut db);
-            Arc::new(db)
+            db
         })
-        .clone()
+    })
+}
+
+/// `svg` parsed, its text in [`fonts`], Helvetica where it names none.
+fn tree(svg: &str) -> Result<usvg::Tree, String> {
+    let options = usvg::Options {
+        font_family: "Helvetica".into(),
+        ..usvg::Options::default()
+    };
+    let resolvers = usvg::Resolvers {
+        font: fonts(),
+        ..usvg::Resolvers::default()
+    };
+    usvg::Tree::from_str(svg, &options, &resolvers).map_err(|e| e.to_string())
 }
 
 /// [`FALLBACK`] in `db`, for each generic family `db` has no face for.
@@ -427,12 +440,7 @@ pub fn render(text: &str, width: usize) -> Result<Drawn, String> {
 /// and `width` let it be, as a drawing is shown on its own in the pane.
 pub fn render_in(text: &str, width: usize, most_rows: u32, grow: bool) -> Result<Drawn, String> {
     let width = now(width);
-    let mut options = usvg::Options {
-        fontdb: fonts(),
-        ..usvg::Options::default()
-    };
-    options.font_family = "Helvetica".into();
-    let tree = usvg::Tree::from_str(text, &options).map_err(|e| e.to_string())?;
+    let tree = tree(text)?;
     let size = tree.size();
     let (cell_w, cell_h) = crate::term::cell();
     let (cols, rows) = fit_in(
@@ -610,12 +618,7 @@ fn background() -> (u8, u8, u8) {
 /// `svg` as a PNG whose long side is [`BIG`], a margin around it, on
 /// `background`.
 fn large(svg: &str, (r, g, b): (u8, u8, u8)) -> Result<Vec<u8>, String> {
-    let mut options = usvg::Options {
-        fontdb: fonts(),
-        ..usvg::Options::default()
-    };
-    options.font_family = "Helvetica".into();
-    let tree = usvg::Tree::from_str(svg, &options).map_err(|e| e.to_string())?;
+    let tree = tree(svg)?;
     let size = tree.size();
     let scale = BIG / size.width().max(size.height());
     let margin = BIG / 40.0;
@@ -641,11 +644,14 @@ mod tests {
             <text x="10" y="30" font-family="trebuchet ms" font-size="20">Hello</text></svg>"#;
         let inked = |db: usvg::fontdb::Database| {
             let options = usvg::Options {
-                fontdb: Arc::new(db),
                 font_family: "Helvetica".into(),
                 ..usvg::Options::default()
             };
-            let tree = usvg::Tree::from_str(svg, &options).unwrap();
+            let resolvers = usvg::Resolvers {
+                font: &usvg::FontdbResolver::new(move || db),
+                ..usvg::Resolvers::default()
+            };
+            let tree = usvg::Tree::from_str(svg, &options, &resolvers).unwrap();
             let mut pixmap = tiny_skia::Pixmap::new(200, 40).unwrap();
             resvg::render(&tree, tiny_skia::Transform::default(), &mut pixmap.as_mut());
             pixmap.pixels().iter().filter(|p| p.alpha() > 0).count()
