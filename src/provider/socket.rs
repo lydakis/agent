@@ -75,6 +75,9 @@ pub(super) struct Plan {
 
 pub struct Sockets {
     by_bot: Mutex<HashMap<Box<str>, Session>>,
+    /// The most idle connections kept: a quarter of the open-file limit, so
+    /// a large fleet's idle ones leave room for everything else.
+    max_idle: usize,
     live: Arc<AtomicUsize>,
     tls: Arc<rustls::ClientConfig>,
 }
@@ -83,10 +86,16 @@ impl Sockets {
     /// Idle and aged connections are closed by a task that holds only a weak
     /// reference, so it ends with the provider.
     pub fn new() -> Result<Arc<Self>> {
+        let limit = crate::open_files::limit().unwrap_or(1024);
+        Self::keeping((limit / 4).max(1) as usize)
+    }
+
+    fn keeping(max_idle: usize) -> Result<Arc<Self>> {
         // The upgrade is an HTTP/1.1 request; HTTP/2 would refuse it.
         let tls = super::tls_config(&[b"http/1.1"])?;
         let sockets = Arc::new(Self {
             by_bot: Mutex::new(HashMap::new()),
+            max_idle,
             live: Arc::new(AtomicUsize::new(0)),
             tls: Arc::new(tls),
         });
@@ -145,7 +154,17 @@ impl Sockets {
 
     pub(super) fn put(&self, bot: &str, mut session: Session) {
         session.used = Instant::now();
-        self.by_bot.lock().unwrap().insert(bot.into(), session);
+        let mut by_bot = self.by_bot.lock().unwrap();
+        let mut closed = by_bot.insert(bot.into(), session);
+        // Past the most kept, the one idle longest closes, after the lock.
+        if by_bot.len() > self.max_idle {
+            let oldest = (by_bot.iter())
+                .min_by_key(|(_, session)| session.used)
+                .map(|(bot, _)| bot.clone());
+            closed = oldest.and_then(|bot| by_bot.remove(&bot));
+        }
+        drop(by_bot);
+        drop(closed);
     }
 
     /// The caller recorded the last response's items as these window ids, so
@@ -653,5 +672,45 @@ mod tests {
         assert_eq!(overloaded.error.code, "provider_http_529");
         super::super::limit(&pace, &overloaded, false);
         assert!(pace.snapshot().4);
+    }
+
+    #[tokio::test]
+    async fn past_the_most_kept_the_one_idle_longest_closes() {
+        let sockets = Sockets::keeping(2).unwrap();
+        let session = || {
+            let live = sockets.live.clone();
+            async move {
+                let (client, _server) = tokio::io::duplex(64);
+                let socket = WebSocketStream::from_raw_socket(
+                    Box::pin(client) as Pin<Box<dyn Io>>,
+                    tungstenite::protocol::Role::Client,
+                    None,
+                )
+                .await;
+                live.fetch_add(1, Ordering::Relaxed);
+                let now = Instant::now();
+                Session {
+                    socket,
+                    opened: now,
+                    used: now,
+                    last: None,
+                    live,
+                    auth: 0,
+                }
+            }
+        };
+        // One in a call is never closed for room.
+        let calling = session().await;
+        sockets.put("a", session().await);
+        sockets.put("b", session().await);
+        let a = sockets.take("a").unwrap();
+        sockets.put("a", a);
+        sockets.put("c", session().await);
+        assert_eq!(sockets.open(), 3);
+        assert!(sockets.take("b").is_none());
+        drop((sockets.take("a").unwrap(), sockets.take("c").unwrap()));
+        assert_eq!(sockets.open(), 1);
+        drop(calling);
+        assert_eq!(sockets.open(), 0);
     }
 }
