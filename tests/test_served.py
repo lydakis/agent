@@ -1044,6 +1044,21 @@ class ServedToolTests(ServedFixture):
         self.assertTrue(waited.get('steered'), waited)
         self.assertTrue(waited.get('pending'), waited)
 
+    def test_a_note_after_one_of_two_yielded_scripts_ended_leaves_the_wait_to_its_end(self):
+        # What the wait still waits on is a yielded script alone, so only
+        # the person's input would end it, as Codex's.
+        code = ('// @exec: {"yield_time_ms": 300}\ntext("started");\n'
+                'const r = await tools.shell({command: "sleep $((1+3*CALL)); echo ran CALL"});\n'
+                'text(JSON.parse(r.content[0].text).stdout.trim());')
+        results, status = self.steered_script('', code=code, calls=2, steer_after=2.5,
+                                              sender={'origin': 'lookout'})
+        self.assertEqual(status, 'completed')
+        waited = json.loads(results[2][1])
+        self.assertFalse(waited.get('steered'), waited)
+        self.assertFalse(waited.get('pending'), waited)
+        self.assertEqual(sorted(r['answer'].rsplit('\n', 1)[-1] for r in waited['results'].values()),
+                         ['ran 0', 'ran 1'])
+
     def test_a_message_during_two_scripts_of_one_round_leaves_both_running(self):
         code = ('const r = await tools.shell({command: "sleep 2; echo CALL >> made; echo ran CALL"});\n'
                 'text(JSON.parse(r.content[0].text).stdout.trim());')

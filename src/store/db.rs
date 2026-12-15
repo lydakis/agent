@@ -6164,14 +6164,18 @@ impl Database {
             .query_row([name], |r| r.get(0))?)
     }
 
-    /// Whether `handles` are calls their client yielded, scripts say
-    /// ([`Database::yield_call`]), and nothing else: a `wait` on them ends
-    /// early only for a person's steer ([`Database::person_steer`]), as
-    /// Codex's `wait` on a running cell yields only to user input.
+    /// Whether what `handles` still run are calls their client yielded,
+    /// scripts say ([`Database::yield_call`]), and nothing else: a `wait`
+    /// on them ends early only for a person's steer
+    /// ([`Database::person_steer`]), as Codex's `wait` on a running cell
+    /// yields only to user input. A handle that already ended waits on
+    /// nothing, so it says neither way.
     pub fn yielded_calls(&self, handles: &[String]) -> Result<bool> {
-        let mut yielded = self
-            .conn
-            .prepare_cached("SELECT EXISTS(SELECT 1 FROM answers WHERE process=? AND yielded)")?;
+        let mut read = self.conn.prepare_cached(
+            "SELECT status<>'running',EXISTS(SELECT 1 FROM answers WHERE process=p.id AND yielded)
+             FROM processes p WHERE id=?",
+        )?;
+        let mut yielded = false;
         for handle in handles {
             let Some(id) = handle
                 .strip_prefix("proc:")
@@ -6179,11 +6183,16 @@ impl Database {
             else {
                 return Ok(false);
             };
-            if !yielded.query_row([id], |r| r.get::<_, bool>(0))? {
-                return Ok(false);
+            match read
+                .query_row([id], |r| Ok((r.get::<_, bool>(0)?, r.get::<_, bool>(1)?)))
+                .optional()?
+            {
+                Some((true, _)) => {}
+                Some((false, true)) => yielded = true,
+                _ => return Ok(false),
             }
         }
-        Ok(!handles.is_empty())
+        Ok(yielded)
     }
 
     /// The bot's turn parked on a wait of its own while a steer waits for
