@@ -9664,6 +9664,18 @@ impl Service {
                 "a transcript is the conversation spoken words came out of, so it needs spoken",
             );
         }
+        if transcript
+            .as_ref()
+            .is_some_and(|talk| talk.len() > agent_client::TRANSCRIPT_BYTES)
+        {
+            return fail_with(
+                "invalid_transcript",
+                format!(
+                    "a transcript may be up to {} bytes, the newest of the talk",
+                    agent_client::TRANSCRIPT_BYTES
+                ),
+            );
+        }
         let quotes = quotes.unwrap_or_default();
         if quotes.len() > MAX_QUOTES {
             return fail_with(

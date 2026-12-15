@@ -133,7 +133,7 @@ pub struct Session {
     sent: bool,
     /// What the person and the voice said since the voice last sent, as
     /// Codex's `transcript_delta` has it: the next send carries it.
-    said: Vec<String>,
+    said: crate::frames::Talk,
     /// The window was asked for its agent's conversation as it stands, for
     /// the next connection, and has not yet answered.
     background_due: bool,
@@ -209,7 +209,7 @@ impl Session {
             talk: VecDeque::new(),
             talk_bytes: 0,
             sent: false,
-            said: Vec::new(),
+            said: Default::default(),
             background_due: false,
             background_stale: false,
             unsent: VecDeque::new(),
@@ -304,7 +304,7 @@ impl Session {
             && name == "send"
         {
             self.sent = true;
-            *talk = crate::frames::talk(&std::mem::take(&mut self.said));
+            *talk = self.said.take();
         }
         self.tell(tool);
     }
@@ -1011,7 +1011,7 @@ impl Session {
                         if !text.is_empty() {
                             self.hushed = false;
                             self.remember("USER", text);
-                            self.said.push(format!("user: {text}"));
+                            self.said.push("user", &text);
                             self.tell(ToWindow::Heard {
                                 text: text.to_owned(),
                             });
@@ -1020,7 +1020,7 @@ impl Session {
                     }
                     ("ASSISTANT", "TEXT", true) if !text.is_empty() => {
                         self.remember("ASSISTANT", text);
-                        self.said.push(format!("assistant: {text}"));
+                        self.said.push("assistant", &text);
                         self.last_said = Instant::now();
                         self.tell(ToWindow::Said {
                             text: text.to_owned(),

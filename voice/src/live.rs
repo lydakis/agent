@@ -211,7 +211,7 @@ pub struct Live {
     saying: String,
     /// What the person and the voice said since the last delegation, as
     /// Codex's `transcript_delta` has it: the next one carries it.
-    said: Vec<String>,
+    said: crate::frames::Talk,
     /// The delegation the window's words answer: the latest.
     delegation: Option<String>,
     /// Text from the window before the session started.
@@ -252,7 +252,7 @@ impl Live {
             events: 0,
             words: VecDeque::new(),
             saying: String::new(),
-            said: Vec::new(),
+            said: Default::default(),
             delegation: None,
             queued: Vec::new(),
             opening: VecDeque::new(),
@@ -590,7 +590,7 @@ impl Live {
         let said = said.trim();
         if !said.is_empty() {
             self.person_said(u64::MAX);
-            self.said.push(format!("assistant: {said}"));
+            self.said.push("assistant", said);
             self.tell(ToWindow::Said {
                 text: said.to_owned(),
             });
@@ -608,7 +608,7 @@ impl Live {
         }
         let text = text.trim();
         if !text.is_empty() {
-            self.said.push(format!("user: {text}"));
+            self.said.push("user", text);
         }
     }
 
@@ -686,7 +686,7 @@ impl Live {
                     });
                 }
                 self.delegation = Some(id.to_owned());
-                let talk = crate::frames::talk(&std::mem::take(&mut self.said));
+                let talk = self.said.take();
                 self.tell(ToWindow::Tool {
                     id: id.to_owned(),
                     name: "send".into(),

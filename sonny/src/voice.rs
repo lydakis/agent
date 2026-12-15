@@ -28,8 +28,9 @@ use tokio::sync::mpsc;
 /// The helper's program, found beside Sonny's own, else on `PATH`.
 pub const HELPER: &str = "sonny-voice";
 
-/// The interface's version, which the helper checks.
-pub const PROTOCOL: u64 = 3;
+/// The interface's version, which the helper checks: 4 since a call to
+/// send carries the talk that led to it.
+pub const PROTOCOL: u64 = 4;
 
 /// The largest frame either side sends.
 const MOST: usize = 1 << 20;
