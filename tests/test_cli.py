@@ -2073,10 +2073,15 @@ class CliTests(ModelFixture):
                 owner.close()
 
     def test_cli_handshake_deadline_covers_silent_and_trickling_listeners(self):
-        def check(command, trickle):
+        def check(command, trickle, dated_ahead=False):
             with tempfile.TemporaryDirectory(dir='/tmp') as directory:
                 path = Path(directory)/'daemon.sock'
                 store = Path(directory)/'state.db'
+                if dated_ahead:
+                    # A store an hour ahead, as a clock set back leaves it,
+                    # and not written meanwhile: no daemon works on it.
+                    store.touch()
+                    os.utime(store, (time.time() + 3600,) * 2)
                 stop = threading.Event()
                 with socket.socket(socket.AF_UNIX) as listener:
                     listener.bind(str(path))
@@ -2104,7 +2109,8 @@ class CliTests(ModelFixture):
                                 self.assertNotEqual(process.returncode, 0)
                                 self.assertIn(b'daemon_start_timeout', stderr)
                                 self.assertGreaterEqual(time.monotonic()-start, 9)
-                                self.assertFalse(store.exists())
+                                self.assertLess(time.monotonic()-start, 25)
+                                self.assertEqual(store.exists(), dated_ahead)
                                 self.assertFalse(Path(str(store)+'.log').exists())
                             finally:
                                 stop.set()
@@ -2114,8 +2120,9 @@ class CliTests(ModelFixture):
                         self.stop_process(process)
         # Cover automatic startup and a command that only connects. Trickled
         # bytes must not reset the overall deadline like an idle timeout would.
-        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-            list(pool.map(lambda args: check(*args), [('run', False), ('ls', True)]))
+        # One that finds the store dated ahead still gives up at the deadline.
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+            list(pool.map(lambda args: check(*args), [('run', False), ('ls', True), ('run', False, True)]))
 
     def test_cli_refuses_a_daemon_of_another_protocol(self):
         # `start` and `run` would otherwise start a daemon of their own

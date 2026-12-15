@@ -1769,6 +1769,9 @@ pub struct TurnOptions {
     /// The words came from speech, as the submitting client transcribed
     /// them, not typing.
     pub spoken: bool,
+    /// With `spoken`: the voice conversation the words came out of, as the
+    /// client wrote it, which the model reads after them.
+    pub transcript: Option<String>,
     /// Turns whose words the store copies after this prompt's, each with
     /// who wrote them.
     pub quotes: Vec<QuoteRef>,
@@ -2782,14 +2785,20 @@ pub struct WindowStart {
 pub enum NextReady {
     /// No ready message is due.
     None,
-    /// Started `(bot, turn)`, with whether steers already wait for it.
+    /// Started `(bot, turn)`, with whether steers already wait for it and
+    /// how long it waited ready before starting.
     Started {
         bot: String,
         turn: i64,
         steers: bool,
+        ready_lag: std::time::Duration,
     },
     /// `(bot, turn)` has a pending `configure` the service must take first.
-    Configure { bot: String, turn: i64 },
+    Configure {
+        bot: String,
+        turn: i64,
+        ready_lag: std::time::Duration,
+    },
     /// `(bot, turn)` could not start for a non-storage cause.
     Failed {
         bot: String,
@@ -3182,44 +3191,69 @@ pub const CHECKPOINT_HELD: std::os::raw::c_int = 4 * CHECKPOINT_PAGES;
 /// keeps every frame after it in the log, however long the log grows.
 pub const CHECKPOINT_PRESSED: std::os::raw::c_int = 64 * CHECKPOINT_PAGES;
 /// What the log's checkpoints found, the writer's and the readers':
-/// the frames in the log and those copied back at the last one, and how
-/// many copied nothing new while frames were left, because a reader still
-/// reads a snapshot they come after.
+/// the frames in the log and those copied back at the last one, how many
+/// copied nothing new while frames were left, because a reader still reads
+/// a snapshot they come after, and when one last copied back the whole log.
 #[derive(Default)]
 pub struct LogState {
     log: std::sync::atomic::AtomicI64,
     copied: std::sync::atomic::AtomicI64,
+    /// What the readers' last checkpoint copied back, and the writer's
+    /// own. Each is measured against its own side's last: the two run
+    /// about a second apart, and one slow read across both would make the
+    /// second look pinned.
+    readers_copied: std::sync::atomic::AtomicI64,
+    writer_copied: std::sync::atomic::AtomicI64,
     pinned: std::sync::atomic::AtomicBool,
     pinned_count: std::sync::atomic::AtomicU64,
+    whole_at_ms: std::sync::atomic::AtomicI64,
 }
 impl LogState {
-    /// Note what a checkpoint found, answering whether it moved: copied
-    /// frames it had not, finished the log, or found it started over.
+    /// Note what one of the readers' checkpoints found, answering whether
+    /// it moved: copied frames the readers' last had not, finished the
+    /// log, or found it started over.
     pub fn note(&self, log: i64, copied: i64) -> bool {
+        self.noted(&self.readers_copied, log, copied)
+    }
+    /// The same for one of the writer's own checkpoints.
+    fn note_own(&self, log: i64, copied: i64) -> bool {
+        self.noted(&self.writer_copied, log, copied)
+    }
+    fn noted(&self, side: &std::sync::atomic::AtomicI64, log: i64, copied: i64) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
         let was_log = self.log.swap(log, Relaxed);
-        let was_copied = self.copied.swap(copied, Relaxed);
-        let moved = copied >= log || copied > was_copied || log < was_log;
+        self.copied.store(copied, Relaxed);
+        let was_copied = side.swap(copied, Relaxed);
+        let whole = copied >= log;
+        let moved = whole || copied > was_copied || log < was_log;
         self.pinned.store(!moved, Relaxed);
         if !moved {
             self.pinned_count.fetch_add(1, Relaxed);
         }
+        if whole {
+            self.whole_at_ms.store(epoch_ms(), Relaxed);
+        }
         moved
     }
-    /// The log started over: nothing is pinned in it.
+    /// The log started over: nothing is pinned in it, and nothing of it
+    /// copied back yet.
     fn started_over(&self) {
-        self.pinned
-            .store(false, std::sync::atomic::Ordering::Relaxed);
+        use std::sync::atomic::Ordering::Relaxed;
+        self.pinned.store(false, Relaxed);
+        self.readers_copied.store(0, Relaxed);
+        self.writer_copied.store(0, Relaxed);
     }
     /// The last checkpoint copied nothing new while frames were left.
     pub fn pinned(&self) -> bool {
         self.pinned.load(std::sync::atomic::Ordering::Relaxed)
     }
-    /// For `stats`.
+    /// For `stats`: `whole_at_ms` is when a checkpoint last copied back the
+    /// whole log, so the next commit could start it over; 0 if none has
+    /// since the daemon started.
     pub fn json(&self) -> Value {
         use std::sync::atomic::Ordering::Relaxed;
         json!({"log_frames": self.log.load(Relaxed), "copied_frames": self.copied.load(Relaxed),
-            "pinned": self.pinned_count.load(Relaxed)})
+            "pinned": self.pinned_count.load(Relaxed), "whole_at_ms": self.whole_at_ms.load(Relaxed)})
     }
 }
 /// How far a commit is on the disk when the writer answers it: the
@@ -3543,6 +3577,10 @@ pub struct Database {
     /// The daemon steps of calls still running, as they were asked and
     /// how they ended, written to `step_calls` with their call's end.
     held_steps: HeldSteps,
+    /// Monotonic timestamps for messages that became `ready` in this process,
+    /// capped to bound memory; used to measure `ready_lag` without a schema
+    /// change.
+    ready_since: HashMap<i64, std::time::Instant>,
 }
 /// A savepoint whose statements are kept prepared, for the writes every
 /// daemon step makes: one rusqlite opens parses its SQL each time. Rolled
@@ -3831,6 +3869,15 @@ pub struct Shared {
     resolved: std::sync::Mutex<HashMap<Box<str>, ToolList>>,
     /// A turn of a bot with packed items ended: packing unpacks them.
     woken: tokio::sync::Notify,
+    /// Committed writer counts mirrored lock-free for `stats` reads on the
+    /// reader pool (`pending` turns/bytes, announced `approvals`, `held_steps`,
+    /// and the latest committed event `watermark`).
+    pending_turns: std::sync::atomic::AtomicI64,
+    pending_bytes: std::sync::atomic::AtomicI64,
+    approvals: std::sync::atomic::AtomicI64,
+    held_steps: std::sync::atomic::AtomicUsize,
+    held_step_bytes: std::sync::atomic::AtomicUsize,
+    watermark: std::sync::atomic::AtomicI64,
 }
 /// One running turn's verdicts and answers the worker holds, as `Live`
 /// keeps them.
@@ -3972,6 +4019,40 @@ impl Shared {
     /// since this was last awaited).
     pub async fn woken(&self) {
         self.woken.notified().await
+    }
+    fn publish_counts(&self, pending: (i64, i64), approvals: i64, held: (usize, usize)) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.pending_turns.store(pending.0, Relaxed);
+        self.pending_bytes.store(pending.1, Relaxed);
+        self.approvals.store(approvals, Relaxed);
+        self.held_steps.store(held.0, Relaxed);
+        self.held_step_bytes.store(held.1, Relaxed);
+    }
+    fn pending(&self) -> (i64, i64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        (
+            self.pending_turns.load(Relaxed),
+            self.pending_bytes.load(Relaxed),
+        )
+    }
+    fn approvals(&self) -> i64 {
+        self.approvals.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    fn held_steps(&self) -> (usize, usize) {
+        use std::sync::atomic::Ordering::Relaxed;
+        (
+            self.held_steps.load(Relaxed),
+            self.held_step_bytes.load(Relaxed),
+        )
+    }
+    /// Record the latest committed event cursor seen by the writer.
+    pub fn set_watermark(&self, cursor: i64) {
+        self.watermark
+            .store(cursor, std::sync::atomic::Ordering::Relaxed);
+    }
+    /// The latest committed event cursor seen by the writer, for `hub.publisher_lag`.
+    pub fn watermark(&self) -> i64 {
+        self.watermark.load(std::sync::atomic::Ordering::Relaxed)
     }
     /// The verdicts held as of the last commit.
     fn held(&self) -> Arc<HashMap<i64, Held>> {
@@ -5056,7 +5137,7 @@ impl Database {
     /// before versioning, stores at versions 1 to 5 and stores from newer
     /// binaries are rejected; an older store from version 6 on is migrated
     /// forward, one version at a time, at open.
-    pub const SCHEMA: i32 = 130;
+    pub const SCHEMA: i32 = 131;
     /// The person's messages a compaction keeps verbatim, newest first:
     /// per-message text, and the total text plus `(ordinal, String)` entry
     /// metadata. Empty entries cost space too, so the retained list cannot
@@ -5116,6 +5197,7 @@ impl Database {
             sets_changed: None,
             pins: HashMap::new(),
             pins_undo: Vec::new(),
+            ready_since: HashMap::new(),
         })
     }
 
@@ -5170,13 +5252,16 @@ impl Database {
     ///
     /// Every checkpoint is noted in `log`. One that copied nothing new
     /// while frames were left found the log pinned by a reader, and no
-    /// checkpoint gets further until that reader moves on: the asks and
-    /// the writer's own tries then wait for twice the growth each time,
-    /// and go back to every [`CHECKPOINT_PAGES`] once one moves.
+    /// checkpoint gets further until that reader moves on. Until one
+    /// moves, the writer makes no tries of its own, which could only wait
+    /// on the readers' checkpoints and copy nothing, and the asks wait for
+    /// twice the growth each time, up to [`CHECKPOINT_HELD`]; they go back
+    /// to every [`CHECKPOINT_PAGES`] once one moves.
     pub fn checkpoint_aside(
         &mut self,
         running: Arc<std::sync::Mutex<()>>,
         log: Arc<LogState>,
+        wal_hook_ns: Arc<std::sync::atomic::AtomicU64>,
         mut ask: impl FnMut() + Send + 'static,
         mut own: impl FnMut(std::time::Instant, bool) + Send + 'static,
     ) -> Result<()> {
@@ -5194,7 +5279,8 @@ impl Database {
                     log.started_over();
                 }
                 last = pages;
-                if pages >= own_at {
+                if !log.pinned() && pages >= own_at {
+                    let hook_started = std::time::Instant::now();
                     let _running = (pages >= CHECKPOINT_PRESSED)
                         .then(|| running.lock().unwrap_or_else(|e| e.into_inner()));
                     let started = std::time::Instant::now();
@@ -5202,7 +5288,7 @@ impl Database {
                     match wal.checkpoint_v2(rusqlite::wal::CheckpointMode::PASSIVE) {
                         Ok((frames, copied)) => {
                             own(started, false);
-                            own_step = if log.note(frames.into(), copied.into()) {
+                            own_step = if log.note_own(frames.into(), copied.into()) {
                                 CHECKPOINT_PAGES
                             } else {
                                 own_step.saturating_mul(2)
@@ -5226,9 +5312,13 @@ impl Database {
                             own_at = pages.saturating_add(own_step);
                         }
                     }
+                    wal_hook_ns.fetch_add(
+                        hook_started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
                 } else if pages >= asked.saturating_add(ask_step) {
                     ask_step = if log.pinned() {
-                        ask_step.saturating_mul(2)
+                        ask_step.saturating_mul(2).min(CHECKPOINT_HELD)
                     } else {
                         CHECKPOINT_PAGES
                     };
@@ -5484,7 +5574,7 @@ impl Database {
                 origin TEXT, person TEXT, expected_turn INTEGER,
                 workspace TEXT, model TEXT, reasoning TEXT, budget_tokens INTEGER, budget_counts TEXT,
                 output_schema TEXT, wait_ms INTEGER, due_ms INTEGER, held TEXT,
-                sent_ms INTEGER, taken_ms INTEGER, speed TEXT, spoken INTEGER,
+                sent_ms INTEGER, taken_ms INTEGER, speed TEXT, spoken INTEGER, transcript TEXT,
                 UNIQUE(bot,request_id));
             CREATE INDEX IF NOT EXISTS messages_bot_id ON messages(bot,id);
             CREATE INDEX IF NOT EXISTS messages_turn ON messages(turn) WHERE turn IS NOT NULL;
@@ -5699,6 +5789,7 @@ impl Database {
             sets_changed: None,
             pins: HashMap::new(),
             pins_undo: Vec::new(),
+            ready_since: HashMap::new(),
             lost,
         };
         // A switch a stop cut short is let go: what it wrote goes, and the
@@ -5787,6 +5878,31 @@ impl Database {
     pub fn shared(&self) -> Arc<Shared> {
         self.shared.clone()
     }
+    fn publish_counts(&self) {
+        self.shared.publish_counts(
+            self.pending,
+            self.approvals,
+            (self.held_steps.steps, self.held_steps.bytes),
+        );
+    }
+    fn note_ready(&mut self, id: i64) {
+        if self.ready_since.len() < 8192 {
+            self.ready_since.insert(id, std::time::Instant::now());
+        }
+    }
+    fn take_ready_lag(
+        &mut self,
+        id: i64,
+        due_ms: Option<i64>,
+        sent_ms: Option<i64>,
+    ) -> std::time::Duration {
+        if let Some(at) = self.ready_since.remove(&id) {
+            return at.elapsed();
+        }
+        let now = epoch_ms();
+        let since = due_ms.or(sent_ms).unwrap_or(now);
+        std::time::Duration::from_millis((now - since).max(0) as u64)
+    }
     /// Count the waiting turns from their rows: one pass over the queued
     /// and ready rows, through their partial indexes. The announced calls
     /// are counted with them.
@@ -5808,6 +5924,7 @@ impl Database {
             self.pending.1 += bytes;
         }
         self.pending_stale = false;
+        self.publish_counts();
         Ok(())
     }
     /// Open the transaction a group of jobs shares. Each job's own
@@ -5911,6 +6028,7 @@ impl Database {
             self.shared.sets_changed(sets);
         }
         self.shared.forget_changed();
+        self.publish_counts();
         self.live_before.clear();
         self.steps_gone.clear();
         self.held_steps.undo.clear();
@@ -6042,6 +6160,7 @@ impl Database {
             while let Some(row) = rows.next()? {
                 let (cursor, event) = stored_entry(&self.conn, row)?;
                 *watermark = cursor;
+                self.shared.set_watermark(cursor);
                 delivered += 1;
                 if !sink(Publication::Event(event)) {
                     self.outcomes.clear();
@@ -6062,6 +6181,7 @@ impl Database {
             .unwrap_or(0);
         if assigned > *watermark {
             *watermark = assigned;
+            self.shared.set_watermark(assigned);
             if !sink(Publication::Through(assigned)) {
                 self.outcomes.clear();
                 self.served.clear();
@@ -6889,9 +7009,11 @@ impl Database {
         let held = tx
             .prepare_cached("DELETE FROM translating WHERE bot_id=?")?
             .execute([id])?;
-        if held > 0 && !has_ready(&tx, name)? {
-            promote(&tx, name)?;
-        }
+        let promoted = if held > 0 && !has_ready(&tx, name)? {
+            promote(&tx, name)?
+        } else {
+            None
+        };
         let head = bot.head;
         let root = span.as_ref().and_then(|span| span.root);
         let state = match (&back, head) {
@@ -7060,6 +7182,9 @@ impl Database {
             epoch_ms()
         ])?;
         tx.commit()?;
+        if let Some(id) = promoted {
+            self.note_ready(id);
+        }
         // A summarizer or fallback of the family it left goes; the way back
         // brings it back.
         let changed: Vec<&str> = [
@@ -11397,6 +11522,9 @@ impl Database {
     /// Queued and ready turns and their bytes: their prompts and the words
     /// they quote, which wait with them until they start.
     pub fn pending(&self) -> Result<(i64, i64)> {
+        if self.reading {
+            return Ok(self.shared.pending());
+        }
         Ok(self.pending)
     }
     fn pending_left(&mut self, prompt_bytes: usize) {
@@ -11483,7 +11611,7 @@ impl Database {
                 "SELECT m.id,m.text,COALESCE(t.status,m.status),m.workspace,m.model,m.delivery,m.expected_turn,
                     m.node,m.from_bot,m.from_turn,m.origin,m.reasoning,m.budget_tokens,m.images,
                     m.person,m.quotes,m.wait_ms,m.budget_counts,m.output_schema,t.id IS NOT NULL,m.speed,
-                    m.spoken IS NOT NULL
+                    m.spoken IS NOT NULL,m.transcript
                  FROM messages m LEFT JOIN turns t ON t.id=m.id WHERE m.bot=? AND m.request_id=?",
             )?
             .query_row(
@@ -11512,6 +11640,7 @@ impl Database {
                             origin: r.get(10)?,
                             person: r.get(14)?,
                             spoken: r.get(21)?,
+                            transcript: r.get(22)?,
                             quotes: match r.get::<_, Option<String>>(15)? {
                                 // Kept with who wrote each and its words,
                                 // and those they brought; a retry names the
@@ -11585,6 +11714,7 @@ impl Database {
                 origin,
                 person,
                 spoken,
+                transcript,
                 quotes,
                 // As `from` and `quotes` were admitted.
                 kept: _,
@@ -11611,6 +11741,7 @@ impl Database {
                 ("origin", *origin != same.origin),
                 ("person", *person != same.person),
                 ("spoken", *spoken != same.spoken),
+                ("transcript", *transcript != same.transcript),
                 ("quotes", *quotes != same.quotes),
                 ("budget_tokens", *budget_tokens != same.budget_tokens),
                 ("budget_counts", *budget_counts != same.budget_counts),
@@ -11812,9 +11943,9 @@ impl Database {
         // range of numbers (`first_sent`), as the audit trail's are.
         tx.prepare_cached(
             "INSERT INTO messages(id,bot,request_id,text,status,workspace,model,delivery,expected_turn,from_bot,from_turn,from_id,origin,reasoning,budget_tokens,images,person,quotes,
-                wait_ms,due_ms,budget_counts,output_schema,sent_ms,turn,taken_ms,speed,spoken)
+                wait_ms,due_ms,budget_counts,output_schema,sent_ms,turn,taken_ms,speed,spoken,transcript)
              VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,
-                MAX(?23,COALESCE((SELECT sent_ms FROM messages WHERE id=(SELECT MAX(id) FROM messages)),?23)),?,?,?,?)",
+                MAX(?23,COALESCE((SELECT sent_ms FROM messages WHERE id=(SELECT MAX(id) FROM messages)),?23)),?,?,?,?,?)",
         )?.execute(
             // Queued work keeps the folder it was sent to even if the bot
             // moves before it starts; a steer without one joins any turn.
@@ -11830,7 +11961,8 @@ impl Database {
                 options.wait_ms.map(|n| now.saturating_add(n as i64)),
                 options.budget_counts.stored(), options.output_schema, now,
                 (status == "running").then_some(turn), (status == "running").then_some(now),
-                options.speed.map(crate::provider::Speed::name), options.spoken.then_some(1)],
+                options.speed.map(crate::provider::Speed::name), options.spoken.then_some(1),
+                options.transcript],
         )?;
         if let Some(to) = &options.relates_to {
             relations::keep(&tx, bot.bot_id, turn, to)?;
@@ -11938,6 +12070,9 @@ impl Database {
             self.pending.0 += 1;
             self.pending.1 += waiting as i64;
         }
+        if status == "ready" {
+            self.note_ready(turn);
+        }
         let joins = options.delivery == Delivery::Steer
             && status == "queued"
             && self.joining_steer(name)?;
@@ -12027,22 +12162,43 @@ impl Database {
         let Some(turn) = self.next_ready_id()? else {
             return Ok(NextReady::None);
         };
-        let Some(queued) = self
+        let Some((queued, due_ms, sent_ms)) = self
             .conn
             .prepare_cached(
                 "SELECT bot,request_id,text,status,workspace,model,expected_turn IS NOT NULL,reasoning,
-                    length(CAST(text AS BLOB))+COALESCE(length(CAST(quotes AS BLOB)),0),speed
+                    length(CAST(text AS BLOB))+COALESCE(length(CAST(quotes AS BLOB)),0),speed,due_ms,sent_ms
                  FROM messages WHERE id=?",
             )?
-            .query_row([turn], |r| QueuedStart::from_row(r, 0))
+            .query_row([turn], |r| {
+                Ok((
+                    QueuedStart::from_row(r, 0)?,
+                    r.get::<_, Option<i64>>(10)?,
+                    r.get::<_, Option<i64>>(11)?,
+                ))
+            })
             .optional()?
         else {
             return Ok(NextReady::None);
         };
         let bot = queued.name.clone();
         match self.start_loaded(turn, queued, true, validate) {
-            Ok(Some((_, steers))) => Ok(NextReady::Started { bot, turn, steers }),
-            Ok(None) => Ok(NextReady::Configure { bot, turn }),
+            Ok(Some((_, steers))) => {
+                let ready_lag = self.take_ready_lag(turn, due_ms, sent_ms);
+                Ok(NextReady::Started {
+                    bot,
+                    turn,
+                    steers,
+                    ready_lag,
+                })
+            }
+            Ok(None) => {
+                let ready_lag = self.take_ready_lag(turn, due_ms, sent_ms);
+                Ok(NextReady::Configure {
+                    bot,
+                    turn,
+                    ready_lag,
+                })
+            }
             Err(error) if error.code == "storage_error" => Err(error),
             Err(error) => Ok(NextReady::Failed { bot, turn, error }),
         }
@@ -12189,6 +12345,7 @@ impl Database {
         let cursor = message_event(&tx, &name, None, Some(turn), "held", data.clone())?;
         let next = next_held(&tx, now as i64)?;
         tx.commit()?;
+        self.ready_since.remove(&turn);
         Ok(Some((
             vec![message_entry(cursor, &name, None, turn, "held", data)],
             next,
@@ -12346,13 +12503,19 @@ impl Database {
                 AND (status!='held' OR ?2)",
         )?
         .execute(params![&name, status == "ready"])?;
-        if status == "ready" {
-            promote(&tx, &name)?;
-        }
+        let promoted = if status == "ready" {
+            promote(&tx, &name)?
+        } else {
+            None
+        };
         let mut data = json!({"status":ended,"error":error.code,"detail":error.detail});
         with_facts(&mut data, Some(error));
         let cursor = message_event(&tx, &name, None, Some(turn), "message_ended", data.clone())?;
         tx.commit()?;
+        self.ready_since.remove(&turn);
+        if let Some(id) = promoted {
+            self.note_ready(id);
+        }
         if status != "attached" {
             self.pending_left(prompt_bytes as usize);
         }
@@ -12578,7 +12741,7 @@ impl Database {
                 let (images, (after, quotes)) = self
                     .conn
                     .prepare_cached(
-                        "SELECT images,from_bot,from_turn,origin,person,quotes,sent_ms,spoken FROM messages WHERE id=?",
+                        "SELECT images,from_bot,from_turn,origin,person,quotes,sent_ms,spoken,transcript FROM messages WHERE id=?",
                     )?
                     .query_row([id], |r| {
                         Ok((
@@ -17121,10 +17284,16 @@ impl Database {
     /// The daemon steps held for their calls' ends, and their bytes, for
     /// `stats`.
     pub fn held_steps(&self) -> (usize, usize) {
+        if self.reading {
+            return self.shared.held_steps();
+        }
         (self.held_steps.steps, self.held_steps.bytes)
     }
     /// Planned calls announced and not yet started or denied, for `stats`.
     pub fn approval_requests(&self) -> i64 {
+        if self.reading {
+            return self.shared.approvals();
+        }
         self.approvals
     }
     /// The workspace and model reference a running turn must use.
@@ -17579,7 +17748,7 @@ impl Database {
         if packed.is_some() {
             self.shared.woken.notify_one();
         }
-        promote(&tx, &bot.name)?;
+        let promoted = promote(&tx, &bot.name)?;
         if status == "completed" {
             tx.prepare_cached("INSERT INTO checkpoints VALUES (?,?)")?
                 .execute(params![bot.name, head])?;
@@ -17619,6 +17788,9 @@ impl Database {
             unpin(&tx, turn, sets.0.values().map(|set| set.tools.digest()))?;
         }
         tx.commit()?;
+        if let Some(id) = promoted {
+            self.note_ready(id);
+        }
         self.forget_files(outputs_gone);
         // Its answered calls end with it, but a lifted one's.
         for call in &calls {
@@ -17745,12 +17917,13 @@ impl Database {
             Option<String>,
             Option<crate::provider::Speed>,
             bool,
+            Option<String>,
         );
-        let (effort, from, from_turn, from_id, origin, person, quotes, speed, spoken): Row = self
+        let (effort, from, from_turn, from_id, origin, person, quotes, speed, spoken, transcript): Row = self
             .conn
             .prepare_cached(
                 "SELECT reasoning,from_bot,from_turn,from_id,origin,person,quotes,speed,
-                    spoken IS NOT NULL FROM messages WHERE id=?",
+                    spoken IS NOT NULL,transcript FROM messages WHERE id=?",
             )?
             .query_row([steer], |r| {
                 Ok((
@@ -17763,6 +17936,7 @@ impl Database {
                     r.get(6)?,
                     stored_speed(r.get(7)?),
                     r.get(8)?,
+                    r.get(9)?,
                 ))
             })?;
         // The messages it quoted, as a retry names them, with the words it
@@ -17794,6 +17968,7 @@ impl Database {
                 origin,
                 person,
                 spoken,
+                transcript,
                 quotes,
                 kept: Some(Kept {
                     from_id,
@@ -24432,13 +24607,15 @@ fn quote_author(quote: &Value) -> String {
     }
 }
 /// What a prompt's item carries after its words, read from a message's
-/// `from_bot`, `from_turn`, `origin`, `person`, `quotes`, `sent_ms` and
-/// `spoken` at `at`: a line naming the message by its number, `message`
-/// of `to`, and who sent it when another bot's turn, a named client or a
-/// named person did, so the model can quote it and does not take
-/// another's words for its own person's, and whether the words were
-/// spoken, so it reads them as a transcript; then each quote's words,
-/// after a line saying whose they are.
+/// `from_bot`, `from_turn`, `origin`, `person`, `quotes`, `sent_ms`,
+/// `spoken` and `transcript` at `at`: a line naming the message by its
+/// number, `message` of `to`, and who sent it when another bot's turn, a
+/// named client or a named person did, so the model can quote it and does
+/// not take another's words for its own person's, and whether the words
+/// were spoken, so it reads them as a transcript; then the voice
+/// conversation they came out of, as Codex gives its agent each spoken
+/// request's `transcript_delta`; then each quote's words, after a line
+/// saying whose they are.
 /// `hide` leaves both kinds of line out. Also the quotes as the message
 /// keeps them once its item holds their words: where in the item each
 /// is, in place of its text.
@@ -24456,6 +24633,7 @@ fn after_words(
     let quotes: Option<String> = r.get(at + 4)?;
     let sent_ms: Option<i64> = r.get(at + 5)?;
     let spoken = r.get::<_, Option<bool>>(at + 6)?.unwrap_or(false);
+    let transcript: Option<String> = r.get(at + 7)?;
     let sender = trailer.contains(&Trailer::Sender);
     let time = sent_ms.filter(|_| trailer.contains(&Trailer::Time));
     let mut parts = Vec::new();
@@ -24496,6 +24674,13 @@ fn after_words(
         }
         line.push(']');
         parts.push(line);
+    }
+    if let Some(transcript) = transcript {
+        let escaped = transcript
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;");
+        parts.push(format!("<transcript_delta>{escaped}</transcript_delta>"));
     }
     let Some(quotes) = quotes else {
         return Ok((parts, None));
@@ -24604,14 +24789,14 @@ fn start_locked(
 ) -> Result<Option<i64>> {
     let (images, (after, quotes), effort) = tx
         .prepare_cached(
-            "SELECT images,from_bot,from_turn,origin,person,quotes,sent_ms,spoken,reasoning
+            "SELECT images,from_bot,from_turn,origin,person,quotes,sent_ms,spoken,transcript,reasoning
              FROM messages WHERE id=?",
         )?
         .query_row([turn], |r| {
             Ok((
                 r.get::<_, Option<String>>(0)?,
                 after_words(r, 1, bot.settings.trailer(), &bot.name, turn)?,
-                r.get::<_, Option<String>>(8)?,
+                r.get::<_, Option<String>>(9)?,
             ))
         })?;
     let pictures = images_from(images.as_deref())?;
@@ -24790,17 +24975,16 @@ THEN CASE WHEN json_extract(CAST(item AS TEXT),'$.role')='user' AND json_type(CA
         FROM json_each(CAST(item AS TEXT),'$.output') AS p))) AS BLOB)
     ELSE item END
 ELSE item END";
-/// The bot's oldest queued turn now waits only for a slot. True when that
-/// turn was a steer, for the queued-steer count.
-fn promote(tx: &Connection, bot: &str) -> Result<bool> {
-    let delivery: Option<String> = tx
+/// The bot's oldest queued turn now waits only for a slot. Returns the
+/// promoted message id, if any, for `ready_lag` tracking.
+fn promote(tx: &Connection, bot: &str) -> Result<Option<i64>> {
+    Ok(tx
         .prepare_cached(
             "UPDATE messages SET status='ready' WHERE id=(
-                SELECT MIN(id) FROM messages WHERE bot=? AND status='queued') RETURNING delivery",
+                SELECT MIN(id) FROM messages WHERE bot=? AND status='queued') RETURNING id",
         )?
         .query_row([bot], |r| r.get(0))
-        .optional()?;
-    Ok(delivery.as_deref() == Some("steer"))
+        .optional()?)
 }
 fn turn_status_name(status: &str) -> &'static str {
     match status {
@@ -24980,7 +25164,7 @@ fn store_size(bytes: u64) -> String {
 /// here by whoever writes it, as it is written; a step not named here is
 /// copied before, as every step was.
 const ADDS_ONLY: &[i32] = &[
-    110, 112, 115, 116, 117, 118, 119, 120, 121, 123, 124, 125, 126, 127, 128, 129, 130,
+    110, 112, 115, 116, 117, 118, 119, 120, 121, 123, 124, 125, 126, 127, 128, 129, 130, 131,
 ];
 
 /// Whether every step from `from` to [`Database::SCHEMA`] only adds.
@@ -26771,11 +26955,25 @@ fn migrate_since_73(conn: &Connection, from: i32) -> Result<()> {
     // release does neither, so it opens the store only once
     // release/store_down.py has taken it back and removed the index.
     // 128 -> 129 adds only the two open-bot indexes in the common DDL.
-    // 129 -> 130: the ready messages not held get an index of their own,
+    // 129 -> 130: a spoken message may carry the voice conversation it
+    // came out of. None did before. release/store_down.py takes it back.
+    // An earlier step that made the table made it as it is now.
+    if from < 130 {
+        let has: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name='transcript')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has {
+            conn.execute_batch("ALTER TABLE messages ADD COLUMN transcript TEXT;")?;
+        }
+    }
+
+    // 130 -> 131: the ready messages not held get an index of their own,
     // and `events_kind_bot_cursor` (kind, id, bot) takes the place of
     // `events_kind_cursor` (kind, id), so a kind's events of some bots are
     // picked inside the index. Both new ones are in the common DDL.
-    if from < 130 {
+    if from < 131 {
         conn.execute_batch("DROP INDEX IF EXISTS events_kind_cursor")?;
     }
 
@@ -28904,6 +29102,29 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_checkpoint_counts_as_pinned_only_against_its_own_side_s_last() {
+        let log = LogState::default();
+        // The readers' checkpoint copies back to frame 500, where a slow
+        // read stands; the writer's own, a moment later, finds it there
+        // still. It copied nothing new, but its side had copied nothing
+        // before: the log moved since the writer last looked.
+        assert!(log.note(3000, 500));
+        assert!(log.note_own(3100, 500));
+        assert!(!log.pinned());
+        // Each side's next that gets no further finds it pinned.
+        assert!(!log.note(3200, 500));
+        assert!(!log.note_own(3300, 500));
+        assert!(log.pinned());
+        // Once the log starts over, neither side has copied any of it.
+        log.started_over();
+        assert!(log.note_own(40, 10));
+        assert_eq!(log.json()["whole_at_ms"], 0);
+        assert!(log.note(40, 40));
+        assert!(log.json()["whole_at_ms"].as_i64().unwrap() > 0);
+        assert_eq!(log.json()["pinned"], 2);
+    }
 
     #[test]
     fn a_gate_holds_the_tools_it_names_and_those_of_the_sets_it_names_and_the_bot_follows() {

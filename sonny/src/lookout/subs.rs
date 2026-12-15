@@ -89,6 +89,16 @@ impl Sub {
         }
     }
 
+    /// What Sonny subscribes an agent that made another to: as a lead, all
+    /// it or what it made made, so it hears its helpers as a lead hears its
+    /// tasks (George, 12-15). A lead's own is [`Sub::lead`].
+    pub fn maker(maker: &str) -> Sub {
+        Sub::lead(
+            maker,
+            crate::project::lead_project(maker).unwrap_or_default(),
+        )
+    }
+
     /// What posting in a commons thread subscribes an agent to: the
     /// thread's new posts, as the commons source tells them, for the bot
     /// of that ID, which hears them while it is closed too.

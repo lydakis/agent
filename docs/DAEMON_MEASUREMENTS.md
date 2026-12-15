@@ -19006,9 +19006,181 @@ build, Linux x86_64:
 Nothing on the turn path changes, so the Perf workflow's screen is the
 check there.
 
-## A kind's events of some bots, and the ready pick past held turns (schema 130)
+## Stats beside the loop, its telemetry, lazy transport shards, 2026-12-15
 
-Schema 130 replaces `events_kind_cursor(kind, id)` with
+`stats` read its counts on the storage worker and the loop waited for the
+answer. With another connection holding the store's write lock for 3 s,
+one `stats` on main 4b603c4 held the loop for 5 s, so even `tools`, which
+reads no store, went unanswered, and then failed with `storage_error`.
+Now it reads them from a reader, as of the worker's last commit, through
+the observation lane: 2 ms, with the loop answering throughout.
+
+Release builds, 3 alternating rounds of the Perf workflow's benches (7 for
+footprint), main 4b603c4 against this change, on a 4-CPU container:
+
+| Bench | Measure | Main | Change | Difference |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 34.649 | 32.675 | -5.7% |
+| admission | burst submit p99, ms | 3.942 | 4.180 | +6.0% |
+| completion | release to terminal p99, ms | 9.475 | 9.590 | +1.2% |
+| footprint | idle RSS, MiB | 21.559 | 21.754 | +0.9% |
+| footprint | per idle bot, KiB | 2.142 | 2.042 | -4.7% |
+| footprint | CPU per turn, ms (14 runs) | 0.821 | 0.855 | +4.2% |
+| lifecycle | CPU, s | 0.570 | 0.500 | -12.3% |
+| lifecycle | p95 turn, ms | 575.355 | 574.622 | -0.1% |
+| lifecycle | peak RSS, MiB | 32.629 | 32.680 | +0.2% |
+
+Footprint CPU per turn ranged 0.685 to 0.972 ms on main and 0.711 to 1.0
+on this change. Heap alone (smaps `Anonymous`), which file pages don't
+move: idle 4,568 KiB on main, 4,544 here; 1.06 KiB per idle agent on both.
+Lazy shards save no idle heap at the default `--max-active` (64 shards'
+clients cost about 2 KiB) and about 250 KiB at `--max-active 16384`
+(256 shards).
+
+## A spoken message carries its voice conversation (schema 130), 2026-12-15
+
+`submit` takes an optional `transcript` with a spoken message, at most
+4 KiB, stored in its own column and read back after the message's words.
+The turn path gains one nullable column on the message row and nothing
+else; a message without a transcript writes and reads as before.
+
+### Daemon performance screen
+
+The Perf workflow's benches (`bench.perf_gate`), base main 9e666f8
+against this change, on #1946's head 8178c07:
+
+| Bench | Measure | Base | Change | Difference |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 30.038 | 30.054 | +0.1% |
+| admission | burst submit p99, ms | 3.269 | 3.252 | -0.5% |
+| completion | release to terminal p99, ms | 7.505 | 7.031 | -6.3% |
+| footprint | idle RSS, MiB | 21.455 | 21.531 | +0.4% |
+| footprint | per idle bot, KiB | 2.444 | 2.434 | -0.4% |
+| footprint | RSS after a turn each, MiB | 47.699 | 44.801 | -6.1% |
+| footprint | CPU per turn, ms | 0.698 | 0.681 | -2.4% |
+| footprint | written to disk per turn, KiB | 51.388 | 47.858 | -6.9% |
+| lifecycle | CPU, s | 0.44 | 0.43 | -2.3% |
+| lifecycle | p95 turn, ms | 574.242 | 575.383 | +0.2% |
+| lifecycle | peak RSS, MiB | 31.881 | 32.662 | +2.4% |
+
+The screen warned on nothing. Sonny's low-end ends bench, with and
+without `--voice`, against main 9e666f8 on a 4-CPU container: key p50
+0.43 ms on both, turn p99 9.2 and 9.9 ms (within its spread), PSS the same
+or lower.
+
+## Only the model's output renews the stall bound, 2026-12-15
+
+[Hosted Perf screen](https://github.com/lydakis/agent/actions/runs/49461200571/job/152258413091)
+for #1948: Ubuntu 24.04 release builds, base `9e666f86` and head
+`0996efc2`. Two rounds, base then head each time. Medians across measured
+trials, excluding warmups:
+
+| Screen | Base | Head | Change |
+| --- | ---: | ---: | ---: |
+| Admission lone submit CPU, ms | 44.072 | 44.202 | +0.3% |
+| Admission burst submit p99, ms | 4.969 | 5.120 | +3.0% |
+| Completion release to terminal p99, ms | 12.142 | 12.338 | +1.6% |
+| Socket echo, 32 bots, lifecycle p95 turn, ms | 579.023 | 577.511 | -0.3% |
+| Lifecycle CPU, s | 0.695 | 0.710 | +2.2% |
+| Lifecycle peak RSS, MiB | 32.320 | 32.793 | +1.5% |
+| Footprint, empty daemon RSS, MiB | 21.562 | 21.580 | +0.1% |
+| Added RSS per idle bot, KiB | 2.252 | 2.314 | +2.8% |
+| RSS after one turn each, MiB | 37.533 | 39.779 | +6.0% |
+| Daemon CPU per turn, ms | 1.081 | 1.072 | -0.8% |
+| Written per turn, KiB | 41.472 | 40.670 | -1.9% |
+
+The screen passed with no warning. The change adds no allocation and no
+state: each event the parsers read now names whether it was the model's
+output, and an event that was not skips resetting the deadline, so a
+stream's per-event work only shrinks. The RSS after one turn moved within
+the overlap the gate allows. Sonny is untouched; its quiet-window CPU read
+0.77 then 0.98 ms/s, also inside the gate. The screens do not time a stall:
+the [runtime tests](https://github.com/lydakis/agent/actions/runs/49461200661/job/152258413758)
+check that status, metadata and unknown events end a call at the bound over
+HTTP and WebSocket, and that a tool call's arguments keep it going.
+
+## The log copied back soon after a long read, 2026-12-15
+
+`bench.pinned_log` (4 CPUs, 30 bots taking 16 KiB turns back to back, a
+2,000-node history read whole one read after another), main 4b603c4
+against this change, which carries #1957's policy (the writer makes no
+checkpoint of its own while the log is pinned, and the asks double up to
+4,000 pages) on top of each side's checkpoints judged against its own
+last. A reader outside the daemon holds one snapshot for 120 s, as a
+backup does, then lets go:
+
+| Agents | Measure | Main | Change |
+| ---: | --- | ---: | ---: |
+| 50 | first checkpoint that copies, after the release | 105 s | 1.8 s |
+| 50 | log starts over, after the release | 110 s | 3.1 s |
+| 50 | peak log | 2,026 MiB | 1,360 MiB |
+| 5,000 | first checkpoint that copies, after the release | 121 s | 2.0 s |
+| 5,000 | log starts over, after the release | 125 s | 3.2 s |
+| 5,000 | peak log | 2,025 MiB | 1,373 MiB |
+
+With nothing held the two run the same: readers' checkpoints 444 and 433
+a minute at 50 agents (main, change), 429 and 450 at 5,000; the writer's
+own 120 and 86, 130 and 103; commits p50 1 ms, p99 5 ms on both, p999
+10 ms on main and 25 ms on the change at 50 (one bucket), 10 ms on both
+at 5,000; a history read p50 355 and 363 ms, p99 917 and 835 ms at 50,
+p50 371 and 337 ms, p99 1,141 and 865 ms at 5,000. While the log is held
+the writer tries 9 times in 2 minutes on main and none on the change.
+Reads are slower while a checkpoint copies, whenever it comes, so the
+reads after the release compare at the same phase, not over the whole
+time.
+
+An earlier cut of this change kept the writer's tries, doubling with the
+asks up to 64,000 pages: the log started over 24 s (50 agents) and 6.7 s
+(5,000) after the release. An ask that finds the log still pinned copies
+nothing and writes nothing, so asking every 4,000 pages costs nothing
+while held and copies back soon after.
+
+`agent start --replace` while the daemon it replaces copies a 16 GiB log
+back as it closes (60 turns held mid-stream, so its last commits copy the
+log): the old daemon took 54 s to exit, its socket silent throughout. On
+main the replacing start failed at 30 s (`daemon_shutdown_timeout`) and its
+new daemon gave up waiting at 40 s, leaving no daemon running. On the
+change it waited the 54 s and its daemon answered; a second `start
+--replace` begun 1 s later and a plain `start` begun 3 s later waited for
+it too and connected to the new daemon. With nothing held, the same log
+is copied back by the new daemon while it says it starts, which clients
+already wait for.
+
+## The writer makes no checkpoint of its own while a reader pins the log (2026-12-15)
+
+While a reader's snapshot pins the log, no checkpoint can copy past it. The
+writer used to keep trying its own (at 4,000, 6,000, 10,000 pages and on,
+doubling), and past 64,000 pages to wait for a reader's checkpoint first,
+though each could only copy nothing; the asks to the readers doubled with
+no bound. Now the writer makes no tries of its own while the log is pinned,
+and the asks double only up to 4,000 pages, so one comes at most 4,000
+pages after the reader lets go.
+
+A scratch test beside `a_log_a_reader_pins_is_checkpointed_ever_less_often_until_it_lets_go`
+(release build, Linux x86_64): a reader holds a snapshot while the writer
+commits 10 rows of 4,000 bytes at a time (about 12.6 pages a commit); it
+lets go, and the writer goes on until a checkpoint has copied the whole log
+back. Two rounds alternating main 4b603c4 and this change:
+
+| Reader pins the log for | Measure | Main | Change |
+| --- | --- | ---: | ---: |
+| 700 commits (~8,800 pages) | commit p99, ms | 1.95 / 2.23 | 1.36 / 0.93 |
+| | slowest commit, ms | 3.3 / 4.7 | 1.8 / 2.3 |
+| | writer's own checkpoints | 2 | 0 |
+| | commits after it lets go until the log is copied back | 40 | 192 |
+| 6,000 commits (~75,000 pages) | commit p99, ms | 1.95 / 1.58 | 1.53 / 1.99 |
+| | slowest commit, ms | 33.8 / 19.3 | 6.4 / 11.0 |
+| | writer's own checkpoints | 6 | 0 |
+| | commits after it lets go until the log is copied back | 3,441 / 3,443 | 205 / 202 |
+
+After a short pin the log grows about 2,000 pages (8 MiB) more before it is
+copied back; after a long one, about 40,000 pages (160 MiB) less, as the
+doubled tries of main came that far apart. The slowest commits under a long
+pin, the writer waiting on a checkpoint that could not copy, are gone.
+
+## A kind's events of some bots, and the ready pick past held turns (schema 131)
+
+Schema 131 replaces `events_kind_cursor(kind, id)` with
 `events_kind_bot_cursor(kind, id, bot)`, so a follow of some bots' events
 of a kind (`bot GLOB` with `kinds`) tests each event's bot inside the index
 instead of reading its row; and adds `messages_unheld_ready`, so the next

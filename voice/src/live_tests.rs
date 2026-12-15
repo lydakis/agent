@@ -205,14 +205,23 @@ struct Run {
     seen: mpsc::UnboundedReceiver<ToWindow>,
     audio: AudioEnd,
     done: tokio::task::JoinHandle<Outcome>,
+    /// The window's names the helper said it took ([`ToWindow::Named`]),
+    /// which [`Run::seen`] passes over.
+    named: usize,
 }
 
 impl Run {
     async fn seen(&mut self) -> ToWindow {
-        tokio::time::timeout(Duration::from_secs(5), self.seen.recv())
-            .await
-            .expect("a frame in time")
-            .expect("the session still running")
+        loop {
+            let frame = tokio::time::timeout(Duration::from_secs(5), self.seen.recv())
+                .await
+                .expect("a frame in time")
+                .expect("the session still running");
+            match frame {
+                ToWindow::Named => self.named += 1,
+                frame => return frame,
+            }
+        }
     }
 
     async fn heard_by_audio(&mut self) -> ToAudio {
@@ -268,6 +277,7 @@ fn run_gated(port: u16, gate: Option<Arc<Gate>>) -> Run {
         seen,
         audio,
         done,
+        named: 0,
     }
 }
 
@@ -370,6 +380,7 @@ async fn a_delegation_is_a_send_told_after_the_words_before_it_and_answers_go_to
             id: "del_1".into(),
             name: "send".into(),
             input: json!({}),
+            talk: "user: Run the tests.".into(),
         }
     );
     // The call's result is context, not said; the agent's reply is said,
@@ -427,16 +438,20 @@ async fn a_delegation_is_a_send_told_after_the_words_before_it_and_answers_go_to
     let said = session.next_not_audio().await;
     assert_eq!(said["type"], "session.commentary.append");
     assert_eq!(said["delegation_id"], Value::Null);
-    // The words after the delegation wait for the next one, in the same
-    // session.
+    // The words after the delegation, said to the agent before, are not
+    // sent to this one (George, 12-15): the next delegation, in the same
+    // session, comes with none.
     session.say(
         json!({"type": "session.delegation.created", "offset_ms": 3000,
         "delegation": {"id": "del_2", "target": "client"}}),
     );
     assert_eq!(
         run.seen().await,
-        ToWindow::Heard {
-            text: "Thanks".into()
+        ToWindow::Tool {
+            id: "del_2".into(),
+            name: "send".into(),
+            input: json!({}),
+            talk: String::new(),
         }
     );
 }
@@ -1167,4 +1182,184 @@ async fn synthetic_live_latency() {
     let _ = window.send(FromWindow::Stop);
     session.say(json!({"type": "session.closed"}));
     let _ = done.await;
+}
+
+/// A delegation carries both sides said since the last, in order, as
+/// Codex's `transcript_delta`: GPT-Live writes no request of its own.
+#[tokio::test]
+async fn a_delegation_carries_the_talk_since_the_last_one() {
+    let (port, mut taken) = mock(None).await;
+    let mut run = run(port);
+    let (mut session, _) = started(&mut run, &mut taken).await;
+    session.say(
+        json!({"type": "session.input_transcript.delta", "delta": "Add the branch",
+        "start_ms": 1000, "end_ms": 1500}),
+    );
+    let speech: Vec<u8> = std::iter::repeat_n(7i16.to_le_bytes(), 4800)
+        .flatten()
+        .collect();
+    session.say(json!({"type": "session.output_transcript.delta", "delta": "And the PR number?"}));
+    session.say(json!({"type": "session.output_audio.delta", "delta": B64.encode(&speech)}));
+    while !matches!(run.seen().await, ToWindow::Said { .. }) {}
+    session.say(
+        json!({"type": "session.input_transcript.delta", "delta": " yes, send it",
+        "start_ms": 3000, "end_ms": 3500}),
+    );
+    session.say(
+        json!({"type": "session.delegation.created", "offset_ms": 4000,
+        "delegation": {"id": "del_1", "target": "client"}}),
+    );
+    let mut heard = None;
+    let talk = loop {
+        match run.seen().await {
+            ToWindow::Heard { text } => heard = Some(text),
+            ToWindow::Tool { talk, .. } => break talk,
+            _ => {}
+        }
+    };
+    assert_eq!(heard.as_deref(), Some("Add the branch yes, send it"));
+    assert_eq!(
+        talk,
+        "user: Add the branch\nassistant: And the PR number?\nuser: yes, send it"
+    );
+    // Said to this agent and not sent, then the window goes to another:
+    // sent to neither, as only a delegation carries words (George, 12-15).
+    session.say(
+        json!({"type": "session.input_transcript.delta", "delta": "Keep the old store private.",
+        "start_ms": 5000, "end_ms": 5500}),
+    );
+    // Heard before the window goes.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    run.window
+        .send(FromWindow::Name {
+            name: "reviewer".into(),
+            context: String::new(),
+        })
+        .unwrap();
+    assert_eq!(
+        session.next_not_audio().await["type"],
+        "session.instructions.append"
+    );
+    session.say(
+        json!({"type": "session.input_transcript.delta", "delta": "Rename the flag.",
+        "start_ms": 7000, "end_ms": 7500}),
+    );
+    session.say(
+        json!({"type": "session.delegation.created", "offset_ms": 8000,
+        "delegation": {"id": "del_2", "target": "client"}}),
+    );
+    let mut heard = None;
+    let talk = loop {
+        match run.seen().await {
+            ToWindow::Heard { text } => heard = Some(text),
+            ToWindow::Tool { talk, .. } => break talk,
+            _ => {}
+        }
+    };
+    assert_eq!(heard.as_deref(), Some("Rename the flag."));
+    assert_eq!(talk, "user: Rename the flag.");
+}
+
+/// What the voice says to the agent before, still playing as the window
+/// goes to another, is not the next agent's talk: told, the helper said
+/// it took the name, and only what is said after goes with the next send.
+#[tokio::test]
+async fn a_switch_while_the_voice_speaks_leaves_its_words_with_the_agent_before() {
+    let (port, mut taken) = mock(None).await;
+    let mut run = run(port);
+    let (mut session, _) = started(&mut run, &mut taken).await;
+    // Two seconds of speech: still playing as the window goes.
+    let speech: Vec<u8> = std::iter::repeat_n(7i16.to_le_bytes(), 48000)
+        .flatten()
+        .collect();
+    session
+        .say(json!({"type": "session.output_transcript.delta", "delta": "The old store stays."}));
+    session.say(json!({"type": "session.output_audio.delta", "delta": B64.encode(&speech)}));
+    while run.seen().await
+        != (ToWindow::State {
+            state: State::Speaking,
+        })
+    {}
+    run.window
+        .send(FromWindow::Name {
+            name: "reviewer".into(),
+            context: String::new(),
+        })
+        .unwrap();
+    assert_eq!(
+        session.next_not_audio().await["type"],
+        "session.instructions.append"
+    );
+    // Played out, after the window went.
+    while run.seen().await
+        != (ToWindow::State {
+            state: State::Listening,
+        })
+    {}
+    session.say(
+        json!({"type": "session.input_transcript.delta", "delta": "Rename the flag.",
+        "start_ms": 7000, "end_ms": 7500}),
+    );
+    session.say(
+        json!({"type": "session.delegation.created", "offset_ms": 8000,
+        "delegation": {"id": "del_1", "target": "client"}}),
+    );
+    let talk = loop {
+        if let ToWindow::Tool { talk, .. } = run.seen().await {
+            break talk;
+        }
+    };
+    assert_eq!(run.named, 1);
+    assert_eq!(talk, "user: Rename the flag.");
+}
+
+/// What the voice says as it delegates, still playing, goes with that
+/// delegation, as Codex's talk takes the voice's words as they come, and
+/// not again with the next once it has played.
+#[tokio::test]
+async fn what_the_voice_says_as_it_delegates_goes_with_that_delegation() {
+    let (port, mut taken) = mock(None).await;
+    let mut run = run(port);
+    let (session, _) = started(&mut run, &mut taken).await;
+    session.say(
+        json!({"type": "session.input_transcript.delta", "delta": "Put the branch in the footer.",
+        "start_ms": 1000, "end_ms": 1500}),
+    );
+    // A second of speech: still playing as the delegation comes.
+    let speech: Vec<u8> = std::iter::repeat_n(7i16.to_le_bytes(), 24000)
+        .flatten()
+        .collect();
+    session.say(
+        json!({"type": "session.output_transcript.delta", "delta": "With the PR number, sending."}),
+    );
+    session.say(json!({"type": "session.output_audio.delta", "delta": B64.encode(&speech)}));
+    session.say(
+        json!({"type": "session.delegation.created", "offset_ms": 2000,
+        "delegation": {"id": "del_1", "target": "client"}}),
+    );
+    let talk = loop {
+        if let ToWindow::Tool { talk, .. } = run.seen().await {
+            break talk;
+        }
+    };
+    assert_eq!(
+        talk,
+        "user: Put the branch in the footer.\nassistant: With the PR number, sending."
+    );
+    // Played out; the next delegation carries only what came after.
+    while !matches!(run.seen().await, ToWindow::Said { .. }) {}
+    session.say(
+        json!({"type": "session.input_transcript.delta", "delta": "And the docs.",
+        "start_ms": 5000, "end_ms": 5500}),
+    );
+    session.say(
+        json!({"type": "session.delegation.created", "offset_ms": 6000,
+        "delegation": {"id": "del_2", "target": "client"}}),
+    );
+    let talk = loop {
+        if let ToWindow::Tool { talk, .. } = run.seen().await {
+            break talk;
+        }
+    };
+    assert_eq!(talk, "user: And the docs.");
 }
