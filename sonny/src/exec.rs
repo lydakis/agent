@@ -957,6 +957,15 @@ fn not_approved(called: &str, reply: &Value, began: Instant) -> String {
     )
 }
 
+/// Whether a step of `tool` runs beside the call's other steps: a command
+/// or a read, as Codex runs its commands together and every other tool
+/// alone, and as the daemon runs a round's commands and reads together.
+/// The rest, a change to files among them, wait for the call's steps in
+/// flight to end, and those asked after wait for them.
+fn overlaps(tool: &str) -> bool {
+    matches!(tool, "shell" | "read")
+}
+
 /// Calls answered in this process, so two answerings of one call differ.
 static ANSWERINGS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -969,8 +978,9 @@ pub struct Steps {
     /// one, which the agent's judge would take as reviewed already.
     run: String,
     next: std::sync::atomic::AtomicU64,
-    /// The one step of the call the daemon runs at a time.
-    one: tokio::sync::Mutex<()>,
+    /// The call's steps in flight: those that overlap share it, any other
+    /// holds it alone ([`overlaps`]).
+    flying: tokio::sync::RwLock<()>,
     /// A call a command made, through `sonny mcp exec`: its script is
     /// shown the MCP tools alone and is never handed back.
     commanded: bool,
@@ -1085,7 +1095,7 @@ impl Steps {
                 ANSWERINGS.fetch_add(1, Ordering::Relaxed)
             ),
             next: Default::default(),
-            one: Default::default(),
+            flying: Default::default(),
             commanded: false,
             own: None,
             journal: None,
@@ -1163,8 +1173,9 @@ impl Steps {
 
     /// Run the agent's own tool `name` as a step of this call: its daemon
     /// decides it as the same call from the model, runs it and records it,
-    /// and the result comes back as an MCP `CallToolResult`. Steps of one
-    /// call go one at a time, as the daemon takes them. The journal keeps
+    /// and the result comes back as an MCP `CallToolResult`. Commands and
+    /// reads run beside the call's others; any other step runs alone, in
+    /// the order the script asked ([`overlaps`]). The journal keeps
     /// the step's id as the script's call `n` before it is sent, so a host
     /// that runs the script again can rejoin it ([`Steps::rejoin`]).
     pub async fn run(
@@ -1182,7 +1193,11 @@ impl Steps {
         else {
             return Err(format!("tools.{name} runs only on this machine"));
         };
-        let _one = self.one.lock().await;
+        let (_beside, _alone);
+        match overlaps(name) {
+            true => _beside = self.flying.read().await,
+            false => _alone = self.flying.write().await,
+        }
         let step = format!(
             "{}.{}",
             self.run,
@@ -1241,7 +1256,11 @@ impl Steps {
         else {
             return Err(format!("tools.{name} runs only on this machine"));
         };
-        let _one = self.one.lock().await;
+        let (_beside, _alone);
+        match overlaps(name) {
+            true => _beside = self.flying.read().await,
+            false => _alone = self.flying.write().await,
+        }
         let asked = json!({"bot": bot, "turn": turn, "call_id": call_id, "step": step});
         let began = Instant::now();
         let reply = match self.answer("rejoin_step", client, asked).await {
@@ -3763,7 +3782,7 @@ impl Caller {
             return self.sonny(id, arguments, counted, place).await;
         }
         // The agent's own tool: its daemon decides, runs and records it as
-        // a step of this call, one at a time.
+        // a step of this call.
         if nested.runs == Runs::Daemon {
             let steps = self
                 .steps
@@ -4610,6 +4629,86 @@ mod tests {
         });
         let (client, _events) = Client::connect(&socket).await.unwrap();
         (client, steps)
+    }
+
+    /// A daemon that answers each `run_step` once the test lets one through
+    /// `go`, with each request sent on as it comes.
+    async fn held_steps(
+        dir: &Path,
+        go: Arc<tokio::sync::Semaphore>,
+    ) -> (Arc<Client>, tokio::sync::mpsc::UnboundedReceiver<Value>) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let socket = dir.join("held.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let (asked, steps) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, write) = stream.into_split();
+            let write = Arc::new(tokio::sync::Mutex::new(write));
+            let ready = json!({"event": "ready", "protocol": agent_client::PROTOCOL});
+            let ready = format!("{ready}\n");
+            write
+                .lock()
+                .await
+                .write_all(ready.as_bytes())
+                .await
+                .unwrap();
+            let mut lines = tokio::io::BufReader::new(read).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let request: Value = serde_json::from_str(&line).unwrap();
+                asked.send(request.clone()).unwrap();
+                let (write, go) = (Arc::clone(&write), Arc::clone(&go));
+                tokio::spawn(async move {
+                    go.acquire().await.unwrap().forget();
+                    let result = json!({"failed": false, "output": request["name"]});
+                    let reply = format!("{}\n", json!({"id": request["id"], "result": result}));
+                    write
+                        .lock()
+                        .await
+                        .write_all(reply.as_bytes())
+                        .await
+                        .unwrap();
+                });
+            }
+        });
+        let (client, _events) = Client::connect(&socket).await.unwrap();
+        (client, steps)
+    }
+
+    /// A script's commands and reads go to the daemon together; any other
+    /// step waits for those in flight, and those asked after it wait for
+    /// it, as Codex runs its commands together and a patch alone.
+    #[tokio::test]
+    async fn a_call_s_commands_and_reads_run_together_and_a_change_to_files_alone() {
+        let dir = scratch("together");
+        let go = Arc::new(tokio::sync::Semaphore::new(0));
+        let (client, mut asked) = held_steps(&dir, Arc::clone(&go)).await;
+        let steps = Arc::new(Steps::new(client, "Lead".into(), 1, "c".into()));
+        let mut names = Vec::new();
+        for name in ["shell", "read", "write", "shell"] {
+            let steps = Arc::clone(&steps);
+            tokio::spawn(async move { steps.run(0, name, json!({})).await });
+            // Each is asked for in the order the script made it.
+            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let quiet = |asked: &mut tokio::sync::mpsc::UnboundedReceiver<Value>| {
+            let mut names = Vec::new();
+            while let Ok(request) = asked.try_recv() {
+                names.push(request["name"].as_str().unwrap().to_owned());
+            }
+            names
+        };
+        names.extend(quiet(&mut asked));
+        assert_eq!(names, ["shell", "read"]);
+        // Both answered, the change to files goes, alone.
+        go.add_permits(2);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(quiet(&mut asked), ["write"]);
+        go.add_permits(1);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(quiet(&mut asked), ["shell"]);
+        go.add_permits(1);
     }
 
     /// A yield time too far off for an instant to hold, as a model may

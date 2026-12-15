@@ -731,12 +731,14 @@ of the person's automations, as Codex runs its memory consolidation itself.
 run`: at 03:30 by default (`--cron` moves it), when `changed` says there is
 work (which Sonny answers true also when the person wrote to any agent since
 the last finished cleanup started), it starts a new agent,
-`memory-cleanup-N`, in `~/.agents/memory` on the model given, as `start_task`
+`.memory-cleanup-N`, in `~/.agents/memory` on the model given, as `start_task`
 makes one, sends it "Clean up memory as the memory-cleanup skill says.",
-waits for its turn to end, and deletes the night before's agent. So a night
-after nothing was saved or removed and nothing said costs no turn, and no
-night reads another's conversation; one night's is there to read until the
-next ends. No token budget caps its turn. What its nights did, and the agent
+waits for its turn to end, and closes the agent when that turn completed and
+nothing came for it since (`if_completed_turn`). Its name is one of Sonny's
+own, with a leading dot, so the sky, `/switch` and Projects leave it out;
+one that failed stays open. So a night after nothing was saved or removed
+and nothing said costs no turn, and no night reads another's conversation;
+each night's stays there to read. No token budget caps its turn. What its nights did, and the agent
 under way, is `~/.agent/sonny/memory-cleanup.json`, written before each step,
 so a night cut short is carried on by the next, under the same request ids,
 which the daemon takes once. A memory tool call in a night's turn, and a
@@ -2151,26 +2153,36 @@ nothing, so at normal speed the sign is rare (George, 28 Nov). No spinner. One f
 the failure (`✗ could not read usage: why`) that can take its place.
 
 - Opening a chat or switching agents (`/switch NAME`, Projects, alt+arrows,
-  alt+n, ctrl+g, ctrl+6) draws the destination as soon as its name is known.
-  Its composer is editable, its name stays in the footer as you type, and a
-  slow read says `reading…` in the status row. No separate loading screen,
-  and no previous conversation left up while the new one loads.
+  alt+n, ctrl+g, ctrl+6) draws the whole window as soon as the agent's name
+  is known: its composer, and its footer with the folder where it is known,
+  the model, counts and context left out until read. The conversation is
+  empty for half a second, then says `reading…` on its last row, above
+  anything sent meanwhile, never on the row above the composer. No
+  separate loading screen, and no previous conversation left up while the
+  new one loads.
 - While `/switch NAME` asks which agent it names, the
   window stays on and live, drawing what comes as it would, and Esc there
   stays on this one. What is typed meanwhile is typed in the
   new window, in order; after Esc it is dropped, and where `/switch NAME`
   finds no such agent it is typed here. In a pane the agent opens in the
   window the pane is drawn in, and what was typed meanwhile is dropped.
-- Once the destination is known, typing and pasting edit its draft.
-  Enter pressed before its first page is shown never sends, approves or
-  runs a command. Press Enter again when ready. Esc during a switch's read
-  returns to the previous chat, with only the original draft if the switch
-  carried one. It does not recall an explicit first message sent by `/new`.
+- The composer works from the first frame: typing, editing, history and
+  Enter. Enter sends: the message shows under the conversation at once, as
+  any sent message does, and is written to the agent the moment its record
+  (`inspect`) is read, so no turn starts before the window has set the
+  agent's sandbox and approvals as the record says. The record is read
+  after the newest page, so a turn of the page it does not say runs has
+  ended. Esc while a switch's destination is read returns to the previous
+  chat, with only the original draft if the switch carried one, until
+  something is sent there.
 - After the first draw the window follows the agent, then reads its record
   and newest page together. The most recent messages appear first, with
   older pages added above as they come. Messages still waiting, approvals,
   the last turn's end, companions and notes are read beside the loop. Live
-  events wait for those reads so nothing is lost or drawn twice.
+  events wait for those reads so nothing is lost or drawn twice; a turn
+  the page drew ended is not streamed again. The reads are asked as the
+  window is made, before its first frame, and the conversation draws the
+  moment they land, not at the next frame the cap allows.
 - `/verbose` and a theme draw the cleared window with `reading…` on its first
   row, and read the conversation beside the loop.
 - Read back to the first row while older rows are read, a blank row above

@@ -177,11 +177,15 @@ picking the main window's own agent goes back to the conversation, the
 pane put aside for Ctrl+]. A side
 chat keeps to its agent, and `/new` is for the main window only.
 
-When you open or switch chats, you can type or paste as soon as the
-destination appears. Messages fill in above your draft, newest page first.
-If you pressed Enter while the chat was loading, nothing was sent. Press
-Enter again when ready. Esc while reading the new chat cancels a switch
-without taking your new edits back to the previous agent.
+When you open or switch chats, the whole window appears at once: its
+composer, and its footer with the folder (the model and the counts join
+it once read). Type, paste, use history and press Enter as soon as it
+appears: the message shows under the conversation at once like any sent
+message, and goes to the agent as soon as its settings are read. Past half a second the conversation's
+last row says `reading…`, then its time, and the newest messages draw in
+its place, older pages above them. Esc while the new chat is read goes
+back to the previous agent, with only the draft you brought, until you
+send something there.
 
 ![The pane after /switch tally.docs typed in it: its title docs ↗ with ← back, the docs task's conversation under it](../docs/sonny/pane-switch.png)
 

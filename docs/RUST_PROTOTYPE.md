@@ -1800,17 +1800,9 @@ freed node's ID is never another's, so an indexed row stays true. A store
 brought forward is indexed in the background while its searches walk;
 release/store_down.py removes the index on the way back and when it puts a
 copy back, and the daemon builds it again. An index whose header SQLite
-rejects, or a WAL or shared memory left without its index, is moved as the
-store opens into a folder made for it alone, `STORE-index.damaged-N`, kept
-as it was, and a fresh index is built in the background while searches
-walk. While the parts move, `STORE-index.aside` records the store (device
-and inode) and the folder, written whole in that new folder and then
-linked to its free name, so a stop leaves a whole record or none; each step reaches the disk, folders
-included, before the next; one found as the store opens is finished first,
-so a set is never split. A record that isn't plainly this store's, a part
-that is not a regular file of the store's owner (a healthy index's too), a
-destination taken, a look or a move that fails leaves everything in place,
-modes included, and the index unopened: readers walk, and nothing new is made beside what is left. If SQLite rejects one only at attach time, the reader leaves
+rejects is moved aside as the store opens, kept with its WAL as
+`STORE-index.damaged-MS`, and a fresh one is built in the background while
+searches walk. A move that fails leaves it in place. If SQLite rejects one only at attach time, the reader leaves
 it alone and walks the primary store instead. Errors reading the primary
 still fail the open. A pattern's search still walks.
 
@@ -3710,6 +3702,16 @@ exiting 1 when any was refused or its stop failed, and `close_agent` takes `name
 `no_turn_since_ms`, `after` and `limit` and answers the same; it closes
 what its agent made, as Codex's does, never the agent itself.
 
+Protocol 136 lets a client close one agent only if it is still idle after
+the turn it waited for:
+`{"op":"close","bot":"job","bot_id":7,"if_completed_turn":42}`. It needs
+`bot_id`, so an agent made again under the same name is `bot_not_found`.
+The agent closes only when turn 42 is still its latest and completed, no
+turn runs, and no message waits; otherwise the answer is
+`close_condition_failed` and nothing changes. Asking again after a lost
+answer keeps the first close time. This close never interrupts. Without
+`if_completed_turn`, close works as above.
+
 `shell` runs a noninteractive command with `/bin/bash -c` (`/bin/sh` where
 bash is not installed) in the bot workspace, or in `workdir` when the call
 names one, read against the workspace unless absolute, as Codex's
@@ -4728,9 +4730,15 @@ apply, and its own audit row. Output past the preview is an artifact under
 `CALL/STEP`, read with `artifact` while the call waits, and dropped when the
 call ends.
 
-A step waits for its decision, and then, when it takes a process slot,
-for its place, in daemon-wide lines, first come first served, holding its
-request and no task or timer. One that takes none (`echo`, `read`,
+A call may have several steps in flight, each by its own name, so a
+script's independent commands run at the same time; its client orders
+the steps that depend on one another by awaiting the earlier one's
+answer. A bot's steps in flight, across its calls, are at most one
+round's width (4, or half the process budget, at least one), as a round
+of its calls runs at most that many at once: the rest wait their turn,
+first come first served. A step waits for that, for its decision, and
+then, when it takes a process slot, for its place, in daemon-wide lines,
+first come first served, holding its request and no task or timer. One that takes none (`echo`, `read`,
 `web_fetch`, an unconfined change to files, a background, detached or
 terminal command, `write_stdin`) starts once allowed, never
 behind a command waiting for a slot. At most 64 steps' store jobs are under way at once, so a fleet's
@@ -4740,16 +4748,15 @@ turns' commands share before its task exists; while none is free, one
 waiter for the whole line stands in that semaphore's fair line, and a
 command also waits for the load gate. A step stopped in line is passed
 over where it stands, so a bulk stop costs one pass. Refused at once: while the daemon is held (`daemon_paused`,
-`daemon_draining`), a second step of a call while one is in flight
-(`step_in_flight`), a bot's steps past the width of one round
-(`steps_full`), and the line past 65,536 steps or 64 MiB (`step_line_full`).
+`daemon_draining`), a step whose name is in flight already
+(`step_in_flight`), and the line past 65,536 steps or 64 MiB (`step_line_full`).
 A reply its session has no room for waits in the coordinator, its bytes
 counted. A step is stopped, and answered `step_stopped` with why, when its
 call is answered, runs out of time or is interrupted with its turn, when a
 lifted call's handle stops (a lifted call keeps its steps past its turn),
 and when the daemon is paused or stops (until protocol 132, also when the
-session that asked closed). `stats` reports `steps`: `in_flight`, `asked`, `in_line`, `commands`,
-`bytes`, `ran`, `refused` (`asked` waits for its decision, `in_line` for its place). Schema 102 adds `steps`, a row per daemon step
+session that asked closed). `stats` reports `steps`: `in_flight`, `waiting`, `asked`, `in_line`, `commands`,
+`bytes`, `ran`, `refused` (`waiting` waits for its bot's turn, `asked` for its decision, `in_line` for its place). Schema 102 adds `steps`, a row per daemon step
 until its call ends; a step the daemon was running when it stopped is
 closed at the next open as `tool_outcome_unknown`. A bot's own socket may
 not ask for steps.
@@ -4770,8 +4777,8 @@ call keeps it, a command's stream kept apart null and named
 started that step, as for one sent as the daemon stopped, so the client may
 run it now; `tool_outcome_unknown` says it started and its end was lost, as
 for one a crashed daemon was running. It is admitted as
-`run_step` is (`step_in_flight` while another step of the call is in
-flight). A foreground command step the daemon's stop ends now ends as a
+`run_step` is (`step_in_flight` while a step of that name and another
+bot is in flight), but never waits for its bot's turn: it runs nothing. A foreground command step the daemon's stop ends now ends as a
 direct call's does, with what it wrote and `daemon_shutdown`, so a script
 run again after the daemon restarted reads the command's output so far.
 

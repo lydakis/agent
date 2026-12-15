@@ -18607,3 +18607,275 @@ at 3.1 ms.
 64 MiB, runs a sandboxed shell command, and writes the pages again: a
 fork leaves every page write-protected and the second write takes 16,384
 faults; with posix_spawn it takes about none.
+
+### Daemon performance screen
+
+The Perf workflow's benches (`bench.perf_gate`), base main against this change, on #1903's head 6175e84:
+
+| Bench | Measure | Base | Change | Difference |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 32.555 | 32.545 | -0.0% |
+| admission | burst submit p99, ms | 3.113 | 3.626 | +16.5% |
+| completion | release to terminal p99, ms | 7.886 | 7.694 | -2.4% |
+| footprint | idle RSS, MiB | 21.979 | 21.893 | -0.4% |
+| footprint | per idle bot, KiB | 2.206 | 2.208 | +0.1% |
+| footprint | RSS after a turn each, MiB | 53.277 | 45.574 | -14.5% |
+| footprint | CPU per turn, ms | 0.715 | 0.666 | -6.9% |
+| footprint | written to disk per turn, KiB | 53.29 | 46.228 | -13.3% |
+| lifecycle | CPU, s | 0.44 | 0.435 | -1.1% |
+| lifecycle | p95 turn, ms | 576.095 | 575.713 | -0.1% |
+| lifecycle | peak RSS, MiB | 32.922 | 32.838 | -0.3% |
+
+Counted store work per turn was the same, and the screen warned on nothing. None of these benches starts a process; the burst p99's half millisecond is within its spread between runs.
+
+## Release 0.12.13 against 0.12.12
+
+0.12.13 is a patch release. It holds every pull request merged since
+0.12.12 up to #1907, the release commit, and reverts #1875 and #1878 (the
+lead switch is as in 0.12.12). The protocol moves from 133 to 135; the
+schema stays 128.
+
+This measures v0.12.12 (1f8384b) against the v0.12.13 commit (e4ae7bb),
+with the same setup as "Release 0.12.12 against 0.12.11": each side built
+with one `cargo build --release -p agent-runtime -p sonny` in its own
+worktree and target folder, each side its own daemon and Sonny with its own
+10,000-agent seed, base and head alternated, binaries copied fresh and the
+page cache dropped before each run. A 4-CPU Linux cloud container.
+
+### Low end
+
+`bench.ends --end low`, four rounds a side.
+
+| Measure | 0.12.12 | 0.12.13 |
+| --- | ---: | ---: |
+| window start, s | 0.032 / 0.03 / 0.032 / 0.031 | 0.036 / 0.03 / 0.033 / 0.038 |
+| key p99, ms | 1.02 / 1.18 / 1.25 / 2.45 | 1.69 / 1.34 / 1.45 / 1.26 |
+| turn p50, ms | 2.67 / 2.81 / 2.91 / 2.84 | 2.87 / 2.72 / 2.97 / 3.06 |
+| turn p99, ms | 9.84 / 10.54 / 11.54 / 12.02 | 12.07 / 10.38 / 10.95 / 11.05 |
+| idle daemon PSS, MiB | 21.8 / 22.5 / 21.8 / 22.3 | 21.9 / 23.0 / 22.5 / 22.7 |
+| idle window PSS, MiB | 17.1 / 17.2 / 16.9 / 17.0 | 17.2 / 16.9 / 17.4 / 16.6 |
+| idle window wakeups, /s | 5.6 / 5.6 / 5.5 / 5.6 | 5.6 / 5.5 / 5.5 / 5.6 |
+
+- Even. Turn p50 is 2.83 and 2.92 ms, turn p99 11.0 and 11.0 ms, key p99
+  1.21 and 1.40 ms, window start 30 ms on both at the median. The idle
+  daemon's PSS is 22.1 and 22.6 MiB, an idle window's 17.05 MiB on both.
+  The candidate before #1907 (6e92da5), twelve rounds a side, read the
+  same (turn p50 2.83 ms on both, idle daemon 22 MiB on both).
+
+### High end
+
+`bench.ends --end high --windows 32 --layout spread`, four rounds a side.
+
+| Measure | 0.12.12 | 0.12.13 |
+| --- | ---: | ---: |
+| turns finished | 9505 / 9732 / 9618 / 9738 | 9489 / 9553 / 9489 / 9696 |
+| scripts finished | 2202 / 2314 / 2225 / 2271 | 2196 / 2262 / 2133 / 2305 |
+| windows CPU, % | 3.65 / 3.6 / 3.75 / 3.72 | 3.76 / 3.78 / 4.11 / 3.81 |
+| windows PSS, MiB | 157.7 / 157.6 / 157.6 / 157.5 | 159.3 / 159.3 / 159.5 / 159.3 |
+| daemon CPU, % | 186.03 / 190.9 / 192.31 / 188.62 | 187.75 / 190.21 / 187.3 / 192.18 |
+| daemon PSS, MiB | 43.2 / 43.4 / 42.7 / 43.7 | 43.8 / 44.1 / 43.8 / 43.5 |
+| key p50, ms | 1.66 / 1.6 / 1.98 / 1.79 | 1.68 / 1.54 / 2.12 / 1.81 |
+| key p99, ms | 12.79 / 10.33 / 13.06 / 10.31 | 10.75 / 10.01 / 12.82 / 11.84 |
+| window start p50, ms | 18.76 / 19.52 / 19.13 / 17.26 | 11.05 / 12.23 / 11.11 / 11.2 |
+| window start p99, ms | 48.08 / 47.48 / 54.96 / 48.08 | 52.49 / 49.93 / 48.83 / 49.81 |
+
+- Even for speed. Agents finish 9,675 and 9,521 turns at the median, the
+  rounds overlapping; daemon CPU is 189.8 and 189.0%. Keys are even (p50
+  1.73 and 1.75 ms, p99 11.6 and 11.3 ms). A window's first frame comes in
+  11.2 ms against 19.0 at p50, since #1907 draws the destination before
+  its history is read.
+- Windows PSS over 32 windows is 157.6 and 159.3 MiB, 1.7 MiB or about
+  50 KB a window more. Every round reads the same, so it is not the page
+  cache. The window's main loop has larger stack frames after #1907
+  (`App::run`'s future from 48 to 52 KB, and `sonny::run`'s now 32 KB;
+  frames read from `objdump`), and stack probes touch every page of a
+  frame. On 6e92da5, before #1907, windows were 157.6 MiB on both sides.
+  Daemon PSS is 43.3 and 43.8 MiB.
+- 0.12.13's first candidate, main with #1875 (a "reading" screen on a
+  lead switch), read 174 MiB here: `sonny::run`'s future took a 475 KB
+  frame, and each window's main-thread stack grew from 172 KB to 704 KB.
+  #1900 reverted #1875 and #1878 (issue #1898).
+
+### Opening a busy lead's conversation
+
+`bench.conversation_open`, a lead of 120 script turns, two rounds a side,
+milliseconds to the first frame of the conversation (warm) and requests in
+the window's first 3 s:
+
+| Load | 0.12.12 | 0.12.13 | Requests |
+| --- | ---: | ---: | ---: |
+| idle | 40.15 | 25.05 | 203 / 164 |
+| `--busy 4 --busy-people 4` | 117.1 | 50.3 | 203 / 164 |
+| `--delay-ms 20` | 556.2 | 107.85 | 203 / 164 |
+
+- 1.6 times faster idle, 2.3 times while eight sessions read history, and
+  5.1 times when every reply is 20 ms late (#1883: a screenful first, and
+  a page's steps and relations in two requests).
+- The final screens differ on one line: a lead with several of its own
+  questions open starts the composer on its newest question (question 112,
+  15 of 15) where 0.12.12 started on the oldest in its first 200 entries
+  (question 72, 10 of 15). That is intended (#1895).
+
+### Lead switch
+
+`bench.lead_switch`, two rounds at 50, 5,000 and 10,000 agents.
+Milliseconds until the conversation shows, mean of two rounds:
+
+| Agents | Step | 0.12.12 | 0.12.13 |
+| ---: | --- | ---: | ---: |
+| 50 | lead_new | 34.2 | 16.5 |
+| 50 | asks_new | 39.8 | 19.4 |
+| 50 | asks_again | 38.4 | 19.6 |
+| 50 | busy_lead_new | 33.8 | 14.5 |
+| 50 | busy_asks_new | 41.6 | 20.5 |
+| 5,000 | lead_new | 38.1 | 17.9 |
+| 5,000 | asks_new | 47.2 | 22.1 |
+| 5,000 | asks_again | 42.3 | 23.1 |
+| 5,000 | busy_lead_new | 35.1 | 19.9 |
+| 5,000 | busy_asks_new | 41.5 | 22.4 |
+| 10,000 | lead_new | 38.9 | 22.0 |
+| 10,000 | asks_new | 47.1 | 25.1 |
+| 10,000 | asks_again | 43.2 | 25.6 |
+| 10,000 | busy_lead_new | 38.2 | 20.9 |
+| 10,000 | busy_asks_new | 51.5 | 26.5 |
+
+- About half as long at every size: 14.5 to 20.5 ms against 33.8 to 41.6
+  at 50 agents, 17.9 to 23.1 against 35.1 to 47.2 at 5,000, and 20.9 to
+  26.5 against 38.2 to 51.5 at 10,000.
+
+## Release 0.12.14 against 0.12.13
+
+0.12.14 is a patch release cut the night after 0.12.13. It holds every
+pull request merged since 0.12.13 up to #1921, the release commit. The
+protocol moves from 135 to 136 (#1924, the guarded close); the schema
+stays 128.
+
+This measures v0.12.13 (e4ae7bb) against the v0.12.14 commit (163b04e),
+with the same setup as "Release 0.12.13 against 0.12.12". A 4-CPU Linux
+cloud container.
+
+### Low end
+
+`bench.ends --end low`, four rounds a side.
+
+| Measure | 0.12.13 | 0.12.14 |
+| --- | ---: | ---: |
+| window start, s | 0.034 / 0.035 / 0.046 / 0.036 | 0.036 / 0.032 / 0.04 / 0.034 |
+| key p99, ms | 1.31 / 1.25 / 1.27 / 2.24 | 1.4 / 1.69 / 1.24 / 1.66 |
+| turn p50, ms | 2.79 / 2.92 / 2.96 / 2.94 | 2.8 / 2.9 / 2.94 / 2.8 |
+| turn p99, ms | 10.51 / 13.52 / 11.05 / 12.75 | 10.61 / 12.0 / 10.26 / 12.55 |
+| idle daemon PSS, MiB | 22.3 / 21.8 / 22.5 / 21.7 | 22.5 / 22.5 / 22.3 / 21.7 |
+| idle window PSS, MiB | 16.8 / 16.8 / 16.9 / 16.8 | 17.2 / 17.3 / 17.2 / 17.1 |
+| idle window wakeups, /s | 5.6 / 5.6 / 5.5 / 5.6 | 5.5 / 5.5 / 5.6 / 5.5 |
+
+- Even. Turn p50 is 2.93 and 2.85 ms, turn p99 11.9 and 11.3 ms, key p99
+  1.29 and 1.53 ms, window start 40 ms on both at the median. Idle daemon
+  PSS is 22.1 and 22.4 MiB, an idle window's 16.8 and 17.2 MiB.
+
+### High end
+
+`bench.ends --end high --windows 32 --layout spread`, four rounds a side.
+
+| Measure | 0.12.13 | 0.12.14 |
+| --- | ---: | ---: |
+| turns finished | 9645 / 9643 / 9358 / 9607 | 9680 / 9636 / 9550 / 9525 |
+| scripts finished | 2325 / 2227 / 2060 / 2244 | 2317 / 2253 / 2170 / 2211 |
+| windows CPU, % | 3.78 / 4.04 / 4.37 / 3.53 | 3.64 / 3.66 / 3.82 / 3.89 |
+| windows PSS, MiB | 159.0 / 158.8 / 158.6 / 159.1 | 159.0 / 159.1 / 158.7 / 159.0 |
+| daemon CPU, % | 190.59 / 191.09 / 185.11 / 190.23 | 191.84 / 189.18 / 188.25 / 189.34 |
+| daemon PSS, MiB | 42.9 / 43.4 / 43.0 / 43.2 | 44.0 / 42.8 / 44.2 / 43.8 |
+| key p50, ms | 1.77 / 1.56 / 2.24 / 1.97 | 1.5 / 1.66 / 1.84 / 1.78 |
+| key p99, ms | 9.22 / 12.75 / 12.55 / 12.47 | 9.2 / 11.63 / 14.3 / 11.23 |
+| window start p50, ms | 9.76 / 11.5 / 10.45 / 10.54 | 10.85 / 11.51 / 11.92 / 12.72 |
+| window start p99, ms | 49.39 / 50.75 / 49.54 / 50.02 | 38.65 / 48.11 / 37.18 / 51.23 |
+
+- Even. Agents finish 9,625 and 9,593 turns at the median, daemon CPU is
+  190.4 and 189.3%. Keys: p50 1.87 and 1.72 ms, p99 12.5 and 11.4 ms.
+  Windows PSS over 32 windows is 158.9 and 159.0 MiB, daemon PSS 43.1 and
+  43.9 MiB.
+
+### Opening a busy lead's conversation
+
+`bench.conversation_open`, a lead of 120 script turns, two rounds a side,
+milliseconds to the conversation's first frame (warm), five laps a round:
+
+| Load | 0.12.13 | 0.12.14 | Requests |
+| --- | ---: | ---: | ---: |
+| idle | 26.4 | 26.95 | 164 / 164 |
+| `--busy 4 --busy-people 4` | 47.85 | 48.6 | 164 / 164 |
+| `--delay-ms 20` | 108.4 | 129.55 | 164 / 164 |
+
+- Even idle and while eight sessions read history.
+- With every reply 20 ms late, the conversation's first frame comes one
+  round trip later on every lap (0.12.13 105 to 109 ms, 0.12.14 127 to 137
+  ms), for the same 164 requests: after #1921 one of the start's reads waits
+  for another where it ran beside it. The window, its composer and footer
+  are drawn from the first frame either way, and Enter sends.
+
+### Lead switch
+
+`bench.lead_switch`, two rounds at 50, 5,000 and 10,000 agents.
+Milliseconds until the conversation shows, mean of two rounds:
+
+| Agents | Step | 0.12.13 | 0.12.14 |
+| ---: | --- | ---: | ---: |
+| 50 | lead_new | 16.4 | 16.1 |
+| 50 | asks_new | 21.2 | 23.5 |
+| 50 | asks_again | 19.4 | 20.7 |
+| 50 | busy_lead_new | 17.1 | 17.8 |
+| 50 | busy_asks_new | 22.1 | 21.3 |
+| 5,000 | lead_new | 18.1 | 18.4 |
+| 5,000 | asks_new | 23.5 | 22.7 |
+| 5,000 | asks_again | 20.8 | 24.4 |
+| 5,000 | busy_lead_new | 18.3 | 17.6 |
+| 5,000 | busy_asks_new | 24.3 | 20.9 |
+| 10,000 | lead_new | 21.0 | 23.8 |
+| 10,000 | asks_new | 26.5 | 28.0 |
+| 10,000 | asks_again | 26.1 | 28.8 |
+| 10,000 | busy_lead_new | 21.9 | 21.0 |
+| 10,000 | busy_asks_new | 28.7 | 27.1 |
+
+- Even at every size: 16 to 24 ms at 50 and 5,000 agents on both, 20 to 29
+  against 21 to 37 ms at 10,000.
+
+## A script's steps run at the same time (protocol 137), 2026-12-14
+
+A code-mode call may have several steps in flight; a bot runs at most
+one round's width of them at once (`registry.wide(4)`), and the rest wait
+their turn. Release builds, end to end through the daemon and Sonny's
+tool host, main 9a7c2cc against this change, on a 4-CPU container:
+
+| Script | Main | This change |
+| --- | ---: | ---: |
+| `Promise.all` of 4 × `sleep 0.5` | 2,095 ms | 597 ms |
+| `Promise.all` of 8 × `sleep 0.5` (two waves of 4) | 4,105 ms | 1,100 ms |
+| 4 × `sleep 0.5`, awaited one by one | 2,082 ms | 2,099 ms |
+| `Promise.all` of 20 reads | 147 to 151 ms | 134 to 136 ms |
+| `Promise.all` of 20 tiny echos | 126 to 127 ms | 134 to 137 ms |
+
+`bench.code_mode_vs_direct` with `MODE=steps STEPS_ONLY=1`, daemon CPU
+per turn (median): 4.48 against 4.55 at 400 agents, 4.85 against 4.67 at
+2,000; even within its spread.
+
+### Daemon performance screen
+
+The Perf workflow's benches (`bench.perf_gate`), base main (v0.12.14,
+163b04e) against this change, on #1935's head 3c61418:
+
+| Bench | Measure | Base | Change | Difference |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 29.471 | 29.966 | +1.7% |
+| admission | burst submit p99, ms | 3.246 | 3.332 | +2.7% |
+| completion | release to terminal p99, ms | 7.221 | 7.045 | -2.4% |
+| footprint | idle RSS, MiB | 21.887 | 21.828 | -0.3% |
+| footprint | per idle bot, KiB | 2.384 | 2.188 | -8.2% |
+| footprint | RSS after a turn each, MiB | 45.068 | 44.373 | -1.5% |
+| footprint | CPU per turn, ms | 0.663 | 0.655 | -1.3% |
+| footprint | written to disk per turn, KiB | 44.58 | 44.274 | -0.7% |
+| lifecycle | CPU, s | 0.42 | 0.43 | +2.4% |
+| lifecycle | p95 turn, ms | 574.274 | 574.554 | +0.0% |
+| lifecycle | peak RSS, MiB | 33.453 | 32.795 | -2.0% |
+
+Counted store work per turn was the same, and the screen warned on
+nothing. These benches make direct calls, not steps; the step path's own
+cost is the table above.

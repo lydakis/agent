@@ -896,8 +896,8 @@ impl From<rusqlite::Error> for Error {
                 "storage_error",
                 format!(
                     "sqlite_primary={} sqlite_extended={}",
-                    code.extended_code & 255,
-                    code.extended_code
+                    code.extended_code.get() & 255,
+                    code.extended_code.get()
                 ),
             ),
             _ => Self::new("storage_error"),
@@ -1079,13 +1079,10 @@ impl Store {
                     // thread of its own; its file is made here, the
                     // store's user's alone, before any reader attaches it.
                     // One SQLite can't read is kept aside and built anew.
-                    let indexing = if history_index::set_aside_if_damaged(&path) {
-                        owner_only(&history_index::path(&path))?;
-                        history_index::Running::start(path.clone(), worker_counters.clone())?
-                    } else {
-                        db.shared().leave_index_unopened();
-                        history_index::Running::none()
-                    };
+                    history_index::set_aside_if_damaged(&path);
+                    owner_only(&history_index::path(&path))?;
+                    let indexing =
+                        history_index::Running::start(path.clone(), worker_counters.clone())?;
                     checkpoints(&mut db, worker_pool, worker_counters.clone())?;
                     Ok((db, lock, path, indexing))
                 })();
