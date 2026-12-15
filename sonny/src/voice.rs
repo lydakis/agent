@@ -2,8 +2,9 @@
 //! person talk with its agent. A voice model (Nova Sonic, or OpenAI's
 //! GPT-Live) listens and talks with the person. When the person asks for
 //! something, it calls `send` (GPT-Live delegates, which the helper tells
-//! as `send`), which gives the agent the person's own words, as heard,
-//! the same as typing them would. The agent's replies, questions and
+//! as `send`), which gives the agent the request, the same as typing it
+//! would, and the talk that led to it, as Codex gives its agent each
+//! spoken request. The agent's replies, questions and
 //! waiting approvals go to the voice model as text, and it says the gist.
 //!
 //! The audio, echo cancellation and the model's stream live in a helper,
@@ -27,8 +28,9 @@ use tokio::sync::mpsc;
 /// The helper's program, found beside Sonny's own, else on `PATH`.
 pub const HELPER: &str = "sonny-voice";
 
-/// The interface's version, which the helper checks.
-pub const PROTOCOL: u64 = 3;
+/// The interface's version, which the helper checks: 4 since a call to
+/// send carries the talk that led to it.
+pub const PROTOCOL: u64 = 4;
 
 /// The largest frame either side sends.
 const MOST: usize = 1 << 20;
@@ -197,8 +199,8 @@ fn install_in(home: &Path, name: &str, text: &str) -> Option<()> {
 /// The voice model's tools: Nova Sonic's two, Codex's own
 /// (codex-rs/codex-api/src/endpoint/realtime_websocket/methods_v2.rs) in
 /// its words, and none for GPT-Live, which takes no tools and delegates
-/// instead, as Codex runs it. `send` takes no words: the window gives
-/// the agent the person's own, as heard since the last call. There is no
+/// instead, as Codex runs it. `send` takes the request, as Codex's
+/// `prompt`; the agent gets it with the talk that led to it. There is no
 /// stop: Esc still stops a turn.
 pub fn tools(config: &agent_client::config::Voice) -> Value {
     if config.live() {
@@ -207,8 +209,13 @@ pub fn tools(config: &agent_client::config::Voice) -> Value {
     json!([
         {
             "name": SEND,
-            "description": "Send a user request to the agent. Use this as the default action. It passes along the user's own words, as heard since your last call. If the agent is idle, this starts a new task and returns the final result to the user. If the agent is already working on a task, this sends the request as guidance to steer that previous task. If the user asks to do something next, later, after this, or once current work finishes, call this tool so the work is actually queued instead of merely promising to do it later.",
-            "input_schema": {"type": "object", "properties": {}, "additionalProperties": false},
+            "description": "Send a user request to the agent. Use this as the default action. Do not rephrase the user's ask or rewrite it in your own words; pass along the user's own words. If the agent is idle, this starts a new task and returns the final result to the user. If the agent is already working on a task, this sends the request as guidance to steer that previous task. If the user asks to do something next, later, after this, or once current work finishes, call this tool so the work is actually queued instead of merely promising to do it later.",
+            "input_schema": {
+                "type": "object",
+                "properties": {"prompt": {"type": "string", "description": "The user request to delegate to the agent."}},
+                "required": ["prompt"],
+                "additionalProperties": false,
+            },
         },
         {
             "name": SILENT,
@@ -220,6 +227,16 @@ pub fn tools(config: &agent_client::config::Voice) -> Value {
 
 pub const SEND: &str = "send";
 pub const SILENT: &str = "stay_silent";
+
+/// What a call to send gives the agent, as Codex gives its agent a spoken
+/// request: the request's words, and the talk that led to it, both sides
+/// since the last send (Codex's `transcript_delta`), which the agent reads
+/// after them and the window doesn't draw.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Request {
+    pub words: String,
+    pub talk: String,
+}
 
 /// What the helper says its voice is doing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -411,13 +428,20 @@ pub enum Came {
     Heard(String),
     /// What the voice said, final: not drawn.
     Said,
+    /// A call of the voice model's: a call to send with the talk that led
+    /// to it.
     Tool {
         id: String,
         name: String,
+        input: Value,
+        talk: String,
     },
     /// Nova Sonic's next connection is opening to continue the talk: it
     /// wants the agent's conversation as it stands.
     Background,
+    /// The helper took [`Voice::name`]: what it tells after is for the
+    /// agent named.
+    Named,
     Error {
         code: String,
         detail: String,
@@ -445,8 +469,11 @@ fn came(frame: &Value) -> Option<Came> {
         "tool" => Came::Tool {
             id: field("id"),
             name: field("name"),
+            input: frame["input"].clone(),
+            talk: field("talk"),
         },
         "background" => Came::Background,
+        "named" => Came::Named,
         "error" => Came::Error {
             code: field("code"),
             detail: field("detail"),
@@ -697,10 +724,6 @@ pub struct Voice {
     pub called: bool,
     /// The calls that sent something not yet known to have gone.
     waiting: Vec<String>,
-    /// The calls to send what was heard, made while the window was going
-    /// to another agent, each with what it is to send: kept, as what is
-    /// typed meanwhile is, for the agent the window lands on.
-    held: Vec<(String, String)>,
     /// The turn the person's latest message went to, when they said it
     /// rather than typed it: the only turn whose answer is told.
     pub speaks: Option<i64>,
@@ -710,6 +733,10 @@ pub struct Voice {
     /// The conversation is being read for the helper's next connection,
     /// which asked for it as it stands.
     pub renewing: bool,
+    /// Come from another window's agent, and the helper has yet to take
+    /// this one's name: what it tells meanwhile was said to the agent
+    /// before, so it is sent to neither (George, 12-15).
+    pub arriving: bool,
     /// The `start` frame, until the window's conversation is read for it
     /// ([`Voice::begin`]), and the frames written meanwhile, which go
     /// after it.
@@ -847,10 +874,10 @@ impl Voice {
             reply: None,
             called: false,
             waiting: Vec::new(),
-            held: Vec::new(),
             speaks: None,
             spoken: None,
             renewing: false,
+            arriving: false,
             starting: None,
         }
     }
@@ -888,8 +915,11 @@ impl Voice {
 
     /// The window went to `name`'s agent, voice still on: the voice model
     /// is told who it talks with now, with `context`, that agent's
-    /// conversation as background, the talk going on.
+    /// conversation as background, the talk going on. What was said to
+    /// the agent before and not sent is not sent to this one, here or in
+    /// the helper: only a send carries words to an agent (George, 12-15).
     pub fn name(&mut self, name: &str, context: String) {
+        self.heard.clear();
         self.write(json!({"type": "name", "name": name, "context": context}));
     }
 
@@ -932,33 +962,6 @@ impl Voice {
     /// The answer to the voice model's call `id`.
     pub fn result(&mut self, id: &str, content: &str) {
         self.write(json!({"type": "tool_result", "id": id, "content": content}));
-    }
-
-    /// Call `id` to send what was heard, kept with what it is to send
-    /// until the window lands on an agent: the next call is about what
-    /// the person says after.
-    pub fn hold(&mut self, id: &str) {
-        let said = self.take_heard();
-        self.held.push((id.to_owned(), said));
-    }
-
-    /// Whether a call to send waits for the window to land on an agent.
-    pub fn holds(&self) -> bool {
-        !self.held.is_empty()
-    }
-
-    /// The calls kept by [`Voice::hold`], each with what it sends, taken.
-    pub fn take_held(&mut self) -> Vec<(String, String)> {
-        std::mem::take(&mut self.held)
-    }
-
-    /// The calls kept by [`Voice::hold`] told they sent nothing, `why`,
-    /// and what they were to send let go: as what was typed meanwhile is
-    /// when going to another agent is stopped.
-    pub fn drop_held(&mut self, why: &str) {
-        for (call, _) in std::mem::take(&mut self.held) {
-            self.result(&call, &format!("not sent: {why}"));
-        }
     }
 
     /// Call `id` sent something: told how it went once that is known.
@@ -1012,10 +1015,22 @@ impl Voice {
         }
     }
 
-    /// What the person said since the voice model's last call, each line
-    /// as heard, taken: the next call is about what they say after.
+    /// What the person said since the voice model's last call to send,
+    /// each line as heard, taken: the next is about what they say after.
     pub fn take_heard(&mut self) -> String {
         std::mem::take(&mut self.heard).join(" ")
+    }
+
+    /// What a call to send with `input` gives the agent, with `talk`: the
+    /// request as the voice model wrote it, Codex's `prompt`, else (as
+    /// GPT-Live writes none) what the person said since the last send.
+    pub fn request(&mut self, input: &Value, talk: String) -> Request {
+        let heard = self.take_heard();
+        let words = match input["prompt"].as_str().map(str::trim) {
+            Some(prompt) if !prompt.is_empty() => prompt.to_owned(),
+            _ => heard,
+        };
+        Request { words, talk }
     }
 
     /// The text that tells the voice model of question `ask` in `bot`'s
@@ -1040,10 +1055,10 @@ impl Voice {
     }
 }
 
-/// What a call to send held while the window was to go to another agent
-/// is told when it did not go after all.
-pub const STAYED: &str =
-    "not sent: the window did not go to another agent; the words are in the composer";
+/// What a call to send is told when the window was going to another
+/// agent as it came: what was said to the agent before is not sent to the
+/// next (George, 12-15).
+pub const SWITCHING: &str = "not sent: the window was going to another agent";
 
 /// What a call that sent something is told when the window went to
 /// another agent before the daemon said whether it went.

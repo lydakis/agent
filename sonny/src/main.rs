@@ -1205,9 +1205,6 @@ impl App {
     /// there, it comes back. Asked of the daemon beside the window first,
     /// so one removed since is said and the window stays.
     fn go_back(&mut self) {
-        if self.voice_return_landed() {
-            return;
-        }
         let Some(before) = (self.options.before.clone()).filter(|before| *before != self.bot)
         else {
             self.notice = Some("no agent before this one".into());
@@ -4818,8 +4815,7 @@ async fn run() -> Result<bool, String> {
         app.client.hang_up();
         let command = app.cancelled_switch(&args());
         *ARGS.lock().unwrap_or_else(|e| e.into_inner()) = command;
-        if let Some(mut voice) = voice::Voice::left() {
-            voice.drop_held("going to another agent was stopped");
+        if let Some(voice) = voice::Voice::left() {
             voice.leave();
         }
         return Ok(true);
@@ -5587,19 +5583,6 @@ struct MarginReading {
     again: bool,
     /// Which read it is, counted from the window's first.
     started: u64,
-}
-
-/// Speech held across a switch belongs to this window alone. A
-/// question outside its first page may not have come into focus yet.
-struct VoiceLanding {
-    calls: Vec<(String, String)>,
-    target: VoiceTarget,
-}
-
-enum VoiceTarget {
-    Unclear,
-    Message,
-    Answer(String),
 }
 
 /// [`App::asks_bring`]'s read of the window's own questions.
@@ -8480,9 +8463,6 @@ struct App {
     /// The conversation being read for the voice model, beside the
     /// window, as voice starts here or comes here ([`App::voice_seeded`]).
     voice_seed: Option<tokio::task::JoinHandle<Vec<Value>>>,
-    /// The voice model's calls to send, each with its words, held while
-    /// the window before went here: sent to this window's agent.
-    voice_landed: Option<VoiceLanding>,
     /// The running turn, or the newest, was started by something other
     /// than the person: another agent, a task's news, the lookout.
     elsewhere: bool,
@@ -10655,7 +10635,6 @@ impl App {
             zen: None,
             voice: None,
             voice_seed: None,
-            voice_landed: None,
             elsewhere: false,
             colors: false,
             pinned: BTreeMap::new(),
@@ -10985,14 +10964,6 @@ impl App {
                 heard = Instant::now();
                 self.key_typed_ahead().await;
                 continue;
-            }
-            // What was said to send while the window before came here,
-            // sent here; said while going nowhere after all, given back.
-            if self.voice_landed.is_some() {
-                changed |= self.voice_send_landed();
-            }
-            if self.switching_to.is_none() && self.voice.as_ref().is_some_and(voice::Voice::holds) {
-                self.voice_give_back_held();
             }
             if let Some(at) = reading::next_change() {
                 sign_due = Some(sign_due.map_or(at, |due| due.min(at)));
@@ -16052,15 +16023,6 @@ impl App {
     /// Its own questions as the store's relations say: the cards it drew
     /// of those `settled` settled where they stand, the open ones pinned.
     fn take_asks(&mut self, read: needs::Read, settled: needs::Settled) {
-        if let Some(landing) = &mut self.voice_landed {
-            landing.target = match read.asks.as_slice() {
-                [] if settled.is_empty() => VoiceTarget::Message,
-                [ask] if !read.in_line.iter().flatten().any(|a| a.answers(ask)) => {
-                    VoiceTarget::Answer(ask.id.clone())
-                }
-                _ => VoiceTarget::Unclear,
-            };
-        }
         let mut changed = false;
         for (node, call, state) in settled {
             if let Some(id) = self.own_ask(node, &call) {
@@ -16140,11 +16102,6 @@ impl App {
             return false;
         };
         let read = (&mut reading.job).await.ok().flatten();
-        // A replacement retries the cards, not speech. Give the words
-        // back on failure or cancellation even when another read is due.
-        if read.is_none() {
-            self.voice_return_landed();
-        }
         // An event can settle an off-page question before this
         // window has a card to match it to. Never pin the older result.
         if reading.again {
@@ -22182,9 +22139,6 @@ impl App {
                     self.switching_to = None;
                     self.switch_reading = None;
                     self.typed_ahead.clear();
-                    if let Some(voice) = &mut self.voice {
-                        voice.drop_held("going to another agent was stopped");
-                    }
                 }
                 Event::Key(_) | Event::Paste(_) => self.typed_ahead.push(event),
                 _ => {}
@@ -23956,7 +23910,7 @@ impl App {
         prompt: &str,
         pictures: &[attach::Picture],
         back: Option<(String, Vec<Option<attach::Picture>>, Vec<Quote>)>,
-        voice: Option<String>,
+        voice: Option<(String, String)>,
     ) {
         let Some(task) = ask.task.clone() else {
             self.notice = Some("that question is not a task's".into());
@@ -23964,6 +23918,15 @@ impl App {
         };
         let mut submitted = json!({"bot": task.bot, "prompt": prompt,
             "delivery": "steer", "images": attach::submitted(pictures)});
+        // Said, by voice call `call`: spoken, with the talk behind it, as
+        // a message to the window's own agent goes.
+        let voice = voice.map(|(call, talk)| {
+            submitted["spoken"] = json!(true);
+            if !talk.is_empty() {
+                submitted["transcript"] = json!(talk);
+            }
+            call
+        });
         let held = self.held_open(ask);
         let (client, ask, mut prompt) = (self.client.clone(), ask.clone(), prompt.to_owned());
         self.write(async move {
@@ -24694,7 +24657,6 @@ impl App {
         if let Some(job) = self.voice_seed.take() {
             job.abort();
         }
-        self.voice_return_landed();
         if self.voice.take().is_some() {
             self.notice = Some("voice off".into());
             return;
@@ -24787,17 +24749,8 @@ impl App {
             voice.speaks = None;
             voice.spoken = None;
             voice.renewing = false;
-            if voice.holds() {
-                self.voice_landed = Some(VoiceLanding {
-                    calls: voice.take_held(),
-                    // Side chats deliberately skip the question read.
-                    target: if self.options.side.is_some() {
-                        VoiceTarget::Message
-                    } else {
-                        VoiceTarget::Unclear
-                    },
-                });
-            }
+            // A voice yet to begin begins here, with nothing said before.
+            voice.arriving = voice.begun();
             self.voice = Some(voice);
             self.voice_seed();
         }
@@ -24868,11 +24821,18 @@ impl App {
                 }
             }
             voice::Came::Heard(text) => {
-                if let Some(voice) = &mut self.voice {
+                if let Some(voice) = &mut self.voice
+                    && !voice.arriving
+                {
                     voice.heard(text);
                 }
             }
             voice::Came::Said => {}
+            voice::Came::Named => {
+                if let Some(voice) = &mut self.voice {
+                    voice.arriving = false;
+                }
+            }
             // A read already under way, for a start or a switch here,
             // gives the helper the conversation as it stands.
             voice::Came::Background => {
@@ -24883,19 +24843,28 @@ impl App {
                     self.voice_seed();
                 }
             }
-            // Going to another agent, what was heard goes where typing
-            // goes: to the agent the window lands on.
+            // Going to another agent, or come from one and the helper not
+            // yet told: what was said to the agent before is sent to
+            // neither (George, 12-15), as only what was sent travels.
             voice::Came::Tool { id, name, .. }
-                if name == voice::SEND && self.switching_to.is_some() =>
+                if name == voice::SEND
+                    && (self.switching_to.is_some()
+                        || self.voice.as_ref().is_some_and(|voice| voice.arriving)) =>
             {
                 if let Some(voice) = &mut self.voice {
-                    voice.hold(&id);
+                    voice.take_heard();
+                    voice.result(&id, voice::SWITCHING);
                 }
             }
-            voice::Came::Tool { id, name, .. } => {
+            voice::Came::Tool {
+                id,
+                name,
+                input,
+                talk,
+            } => {
                 // A call that sends is told how it went once the daemon
                 // says ([`App::sent`]); any other is told now.
-                if let Some(content) = self.voice_tool(&id, &name)
+                if let Some(content) = self.voice_tool(&id, &name, &input, talk)
                     && let Some(voice) = &mut self.voice
                 {
                     voice.result(&id, &content);
@@ -24925,107 +24894,25 @@ impl App {
 
     /// The voice model's call `id` to `name`, done: what it is told back,
     /// or none when what it sent is yet to go.
-    fn voice_tool(&mut self, id: &str, name: &str) -> Option<String> {
+    fn voice_tool(&mut self, id: &str, name: &str, input: &Value, talk: String) -> Option<String> {
         let voice = self.voice.as_mut()?;
-        // Each call is about what the person said since the last one.
-        let said = voice.take_heard();
-        if name == voice::SEND
-            && let Some(landing) = &mut self.voice_landed
-        {
-            // Another send heard here must not pass the held one.
-            landing.calls.push((id.to_owned(), said));
-            return None;
-        }
         let told = match name {
-            voice::SEND => return self.voice_send(id, said),
+            voice::SEND => {
+                let request = voice.request(input, talk);
+                return self.voice_send(id, request);
+            }
             voice::SILENT => "ok".into(),
             _ => format!("there is no tool {name}"),
         };
         Some(told)
     }
 
-    /// Let the window's own read (and any newer read) finish beside
-    /// the loop. Only its result, not elapsed time, decides where the
-    /// words go.
-    fn voice_send_landed(&mut self) -> bool {
-        let Some(landing) = &self.voice_landed else {
-            return false;
-        };
-        if self.voice.is_none() || self.down.is_some() || self.client.is_closed() {
-            return self.voice_return_landed();
-        }
-        if self.asks_reading.is_some()
-            || self.own_asks_unread
-            || self.opened.is_some()
-            || self.switching_to.is_some()
-        {
-            return false;
-        }
-        // Neither a task that happened to pin first nor a different
-        // question the person picked meanwhile gets these words. A
-        // single question can't choose among several held replies.
-        let sure = match (&landing.target, self.asking()) {
-            (VoiceTarget::Message, None) => self.options.land_ask.is_none(),
-            (VoiceTarget::Answer(id), Some(ask)) => {
-                ask.task.is_none()
-                    && ask.id == *id
-                    && self.options.land_ask.as_ref().is_none_or(|key| key == id)
-                    && landing.calls.len() == 1
-            }
-            _ => false,
-        };
-        if !sure || self.writing() {
-            return self.voice_return_landed();
-        }
-        for (id, said) in self.voice_landed.take().unwrap().calls {
-            if let Some(content) = self.voice_send(&id, said)
-                && let Some(voice) = &mut self.voice
-            {
-                voice.result(&id, &content);
-            }
-        }
-        true
-    }
-
-    /// A second switch, a failed read or an uncertain target: give
-    /// the person their words to send, not an answer on their behalf.
-    fn voice_return_landed(&mut self) -> bool {
-        let Some(landing) = self.voice_landed.take() else {
-            return false;
-        };
-        self.voice_give_back(landing.calls, "not sent: the words are in the composer");
-        self.notice = Some("voice not sent · words in the composer".into());
-        true
-    }
-
-    /// The calls to send made while the window was to go to another
-    /// agent and did not after all (it could not, or a list came to pick
-    /// from): sent to none, as the words were for another, and given back
-    /// in the composer as the person's own.
-    fn voice_give_back_held(&mut self) {
-        let Some(held) = self.voice.as_mut().map(voice::Voice::take_held) else {
-            return;
-        };
-        self.voice_give_back(held, voice::STAYED);
-    }
-
-    fn voice_give_back(&mut self, held: Vec<(String, String)>, why: &str) {
-        for (id, said) in held {
-            if !said.is_empty() {
-                self.give_back(&said, Vec::new());
-                self.own_words();
-            }
-            if let Some(voice) = &mut self.voice {
-                voice.result(&id, why);
-            }
-        }
-    }
-
-    /// The voice model's call `id` to send `said`, the person's own
-    /// words, as Enter sends what is typed: a steer of the running turn,
-    /// or a turn of its own, answering the question in focus as typed
-    /// words do. Told how it went once it went.
-    fn voice_send(&mut self, id: &str, said: String) -> Option<String> {
+    /// The voice model's call `id` to send `request`'s words, as Enter
+    /// sends what is typed: a steer of the running turn, or a turn of its
+    /// own, answering the question in focus as typed words do, with the
+    /// talk that led to them for the agent. Told how it went once it went.
+    fn voice_send(&mut self, id: &str, request: voice::Request) -> Option<String> {
+        let voice::Request { words: said, talk } = request;
         if said.is_empty() {
             return Some("nothing new was heard to send".into());
         }
@@ -25035,17 +24922,20 @@ impl App {
             Some(ask) => asks::answer(ask, &said),
             None => said.clone(),
         };
-        let call = Some(self.voice_waits(id));
+        let call = self.voice_waits(id);
         // An answer to a task's question goes to the task, alone; the
         // words back in the composer should it not go.
         if let Some(ask) = answering.clone().filter(|ask| ask.task.is_some()) {
             let back = Some((said, Vec::new(), Vec::new()));
-            self.answer_task(&ask, &prompt, &[], back, call);
+            self.answer_task(&ask, &prompt, &[], back, Some((call, talk)));
             return None;
         }
         let then = Then::Spoken { said, answering };
         let mut sent = self.message(prompt, None, (false, false), &[], then);
-        sent.voice = call;
+        if !talk.is_empty() {
+            sent.submitted["transcript"] = json!(talk);
+        }
+        sent.voice = Some(call);
         self.send_all(vec![sent]);
         None
     }
@@ -26896,9 +26786,6 @@ impl App {
     /// and place picked over the composer and its first message written in
     /// it; NAME, else that message, names it.
     fn new_command(&mut self, name: &str) {
-        if self.voice_return_landed() {
-            return;
-        }
         if self.options.side.is_some() || self.options.embedded {
             self.notice = Some("/new is for the main window; this one is beside it".into());
             return;
@@ -27097,9 +26984,6 @@ impl App {
     /// conversation picked, and a name found in none lists those it
     /// narrows to.
     fn switch_command(&mut self, name: &str) {
-        if self.voice_return_landed() {
-            return;
-        }
         if self.options.side.is_some() {
             self.notice = Some("a side chat keeps to its agent; /switch from its window".into());
             return;
@@ -27463,10 +27347,6 @@ impl App {
     /// if opened on it; one drawn in a pane asks the Sonny it is drawn
     /// in to show `bot` there instead, leaving the main window as it is.
     fn switch_window(&mut self, bot: String) {
-        if self.voice_return_landed() {
-            self.carry_draft = false;
-            return;
-        }
         // The person looks at it now: back, for it, if it was told they
         // were away. A main window tells it as it goes, waiting for it.
         if self.options.embedded {
@@ -27476,9 +27356,6 @@ impl App {
             // The window it opens in is another program's, the one this is
             // drawn in: what was typed meanwhile reaches neither agent.
             self.typed_ahead.clear();
-            if let Some(voice) = &mut self.voice {
-                voice.drop_held("the agent opened in the window this is drawn in");
-            }
             return;
         }
         // What was typed while it went is the next window's first keys.
@@ -49940,6 +49817,57 @@ mod tests {
         history_read(&history, asked)
     }
 
+    /// Said to a task's question in its lead's window: the answer goes
+    /// to the task spoken, with the talk behind it, as a spoken message
+    /// to the window's own agent does.
+    #[tokio::test]
+    async fn a_spoken_answer_to_a_tasks_question_carries_its_talk_to_the_task() {
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = sent.clone();
+        let history = asked_history(false, false);
+        let client = daemon_answering(move |asked| {
+            if asked["op"] == "submit" {
+                seen.lock().unwrap().push(asked.clone());
+                return json!({"message": 9, "turn": 9, "status": "accepted"});
+            }
+            match asked["bot"] == "calc.ask" {
+                true => history_read(&history, asked).unwrap_or_else(|| json!({})),
+                false => json!({}),
+            }
+        })
+        .await;
+        let mut app = app(client);
+        app.bot = "calc.lead".into();
+        let mut ask = asks::call("ask:4/c1", &ship_it()).unwrap();
+        ask.task = Some(asks::Asker {
+            bot: "calc.ask".into(),
+            name: "calc.ask".into(),
+        });
+        app.asks = vec![ask.clone()];
+        app.focus = Some(ask.key());
+        let (voice, _hears, mut says) = mock_voice();
+        app.voice = Some(voice);
+        helper_says(
+            &mut app,
+            &mut says,
+            &[
+                json!({"type": "heard", "text": "Now."}),
+                json!({"type": "tool", "id": "t1", "name": "send", "input": {"prompt": "Now."},
+                    "talk": "assistant: Ship it now or later?\nuser: Now."}),
+            ],
+        )
+        .await;
+        app.beside_done().await;
+        let sent = sent.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0]["bot"], "calc.ask");
+        assert_eq!(sent[0]["spoken"], true);
+        assert_eq!(
+            sent[0]["transcript"],
+            "assistant: Ship it now or later?\nuser: Now."
+        );
+    }
+
     /// Words for a card answered already come back as the person's own:
     /// the next open card, now first, takes no focus, so the next Enter
     /// sends them to the lead as a message and that card stays open; a
@@ -57601,29 +57529,9 @@ mod tests {
             .to_owned();
         assert!(content.starts_with("not sent: "), "{content}");
         assert!(content.contains("shop.lead is closing"), "{content}");
-        // Said while the window goes, then Esc: let go, as what was typed
-        // meanwhile is.
-        app.switching_to = Some(("shop.fix".into(), Instant::now()));
-        helper_says(
-            &mut app,
-            &mut says,
-            &[
-                json!({"type": "heard", "text": "Ship it."}),
-                json!({"type": "tool", "id": "t3", "name": "send", "input": {}}),
-            ],
-        )
-        .await;
-        app.key(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)))
-            .await;
-        assert_eq!(
-            told(&mut hears).await,
-            json!({"type": "tool_result", "id": "t3",
-                "content": "not sent: going to another agent was stopped"})
-        );
-        assert!(!app.voice.as_ref().unwrap().holds());
-        // Said while the window was to go, which then went nowhere (the
-        // read failed, or a list came to pick from): sent to no agent, the
-        // words given back in the composer.
+        // Called while the window goes to another agent: sent to neither,
+        // and nothing given back, as only what was sent travels (George,
+        // 12-15).
         app.switching_to = Some(("shop.fix".into(), Instant::now()));
         helper_says(
             &mut app,
@@ -57634,14 +57542,16 @@ mod tests {
             ],
         )
         .await;
-        app.switching_to = None;
-        app.voice_give_back_held();
         assert_eq!(
             told(&mut hears).await,
-            json!({"type": "tool_result", "id": "t4", "content": voice::STAYED})
+            json!({"type": "tool_result", "id": "t4", "content": voice::SWITCHING})
         );
-        // After the refused send's words, given back too.
-        assert_eq!(app.input.trim(), "Ship it.\nRename the flag.");
+        // Going after all stopped (Esc): what it was to send is not sent
+        // with the next either.
+        app.switching_to = None;
+        assert_eq!(app.voice.as_mut().unwrap().take_heard(), "");
+        // The refused send's words, given back.
+        assert_eq!(app.input.trim(), "Ship it.");
         // Gone to another agent before the daemon said: told it is not
         // known, as the answer never comes to this window.
         helper_says(
@@ -57659,6 +57569,75 @@ mod tests {
             json!({"type": "tool_result", "id": "t2", "content": voice::LEFT_UNKNOWN})
         );
         drop(voice::Voice::left());
+    }
+
+    /// As Codex gives its agent a spoken request: the words the voice
+    /// model wrote for it (its `prompt`), else the person's since the last
+    /// send, and the talk that led to them, which the window doesn't draw.
+    /// Only a send ends what the next is about: staying silent keeps it.
+    #[tokio::test]
+    async fn a_voice_send_gives_the_agent_its_request_and_the_talk_that_led_to_it() {
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let client = daemon_answering(move |request| {
+            seen.lock().unwrap().push(request.clone());
+            match request["op"].as_str().unwrap_or_default() {
+                "submit" => json!({"message": 5, "turn": 5, "status": "accepted"}),
+                _ => json!({}),
+            }
+        })
+        .await;
+        let mut app = app(client);
+        let (voice, mut hears, mut says) = mock_voice();
+        app.voice = Some(voice);
+        let talk =
+            "user: the branch in the footer\nassistant: And the PR number?\nuser: yes, send it";
+        helper_says(
+            &mut app,
+            &mut says,
+            &[
+                json!({"type": "heard", "text": "the branch in the footer"}),
+                json!({"type": "tool", "id": "t1", "name": "stay_silent", "input": {}}),
+                json!({"type": "heard", "text": "yes, send it"}),
+                json!({"type": "tool", "id": "t2", "name": "send",
+                    "input": {"prompt": "Show the branch and PR number in the footer."}, "talk": talk}),
+            ],
+        )
+        .await;
+        app.beside_done().await;
+        assert_eq!(
+            told(&mut hears).await,
+            json!({"type": "tool_result", "id": "t1", "content": "ok"})
+        );
+        assert_eq!(
+            told(&mut hears).await,
+            json!({"type": "tool_result", "id": "t2", "content": "sent"})
+        );
+        // GPT-Live writes no request: the person's words since the send
+        // before, a silent call between them or not.
+        helper_says(
+            &mut app,
+            &mut says,
+            &[
+                json!({"type": "heard", "text": "Color it."}),
+                json!({"type": "tool", "id": "t3", "name": "stay_silent", "input": {}}),
+                json!({"type": "tool", "id": "t4", "name": "send", "input": {},
+                    "talk": "user: Color it.\nassistant: Sure."}),
+            ],
+        )
+        .await;
+        app.beside_done().await;
+        let sent: Vec<Value> = (asked.lock().unwrap().iter())
+            .filter(|request| request["op"] == "submit")
+            .map(|request| json!([request["prompt"], request["spoken"], request["transcript"]]))
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                json!(["Show the branch and PR number in the footer.", true, talk]),
+                json!(["Color it.", true, "user: Color it.\nassistant: Sure."]),
+            ]
+        );
     }
 
     #[tokio::test]
@@ -57809,35 +57788,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn what_the_person_said_before_stay_silent_never_goes_to_the_agent() {
-        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let seen = asked.clone();
-        let client = daemon_answering(move |request| {
-            seen.lock().unwrap().push(request.clone());
-            json!({"message": 6, "turn": 6})
-        })
-        .await;
-        let mut app = app(client);
-        let (voice, mut hears, mut says) = mock_voice();
-        app.voice = Some(voice);
-        helper_says(
-            &mut app,
-            &mut says,
-            &[
-                json!({"type": "heard", "text": "Hold on, I'm on a call."}),
-                json!({"type": "tool", "id": "t1", "name": "stay_silent", "input": {}}),
-                json!({"type": "heard", "text": "Ship it."}),
-                json!({"type": "tool", "id": "t2", "name": "send", "input": {}}),
-            ],
-        )
-        .await;
-        app.beside_done().await;
-        assert_eq!(told(&mut hears).await["content"], "ok");
-        assert_eq!(told(&mut hears).await["content"], "sent");
-        assert_eq!(submits(&asked)[0].0, "Ship it.");
-    }
-
-    #[tokio::test]
     async fn voice_is_told_each_question_once_and_words_said_answer_it_as_typed_ones_do() {
         let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen = asked.clone();
@@ -57877,13 +57827,16 @@ mod tests {
             &mut says,
             &[
                 json!({"type": "heard", "text": "Postgres, please."}),
-                json!({"type": "tool", "id": "t1", "name": "send", "input": {}}),
+                json!({"type": "tool", "id": "t1", "name": "send",
+                    "input": {"prompt": "Postgres, please."},
+                    "talk": "assistant: Which store?\nuser: Postgres, please."}),
             ],
         )
         .await;
         app.beside_done().await;
-        // The question in focus is answered by what was said, as typed
-        // words answer it, and closed once the answer lands.
+        // The question in focus is answered by the request, as typed
+        // words answer it, with the talk behind it, and closed once the
+        // answer lands.
         let sent: Vec<Value> = (asked.lock().unwrap().iter())
             .filter(|asked| asked["op"] == "submit")
             .cloned()
@@ -57893,6 +57846,10 @@ mod tests {
             "You asked (ask:4/c1): Which store?\n\nPostgres, please."
         );
         assert_eq!(sent[0]["spoken"], true);
+        assert_eq!(
+            sent[0]["transcript"],
+            "assistant: Which store?\nuser: Postgres, please."
+        );
         assert!(app.asks.is_empty());
         // Told once: the next frame is how the send went, not the
         // question again.
@@ -58584,226 +58541,6 @@ mod tests {
         );
     }
 
-    // The page has no card yet. The full read was already started
-    // beside the window, and can finish before or after a send.
-    fn delayed_voice(
-        app: &mut App,
-    ) -> tokio::sync::oneshot::Sender<Option<(needs::Read, needs::Settled)>> {
-        app.bot = "shop.fix".into();
-        let (go, delay) = tokio::sync::oneshot::channel();
-        app.asks_reading = Some(AsksReading {
-            job: tokio::spawn(async move { delay.await.unwrap() }),
-            again: false,
-        });
-        app.voice_landed = Some(VoiceLanding {
-            calls: vec![("t1".into(), "Wait until Friday.".into())],
-            target: VoiceTarget::Unclear,
-        });
-        go
-    }
-
-    #[tokio::test]
-    async fn switched_speech_waits_for_the_destination_and_goes_once() {
-        for question in [true, false] {
-            let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
-            let seen = requests.clone();
-            let history = asked_history(false, false);
-            let mut app = app(daemon_answering(move |q| {
-                if q["op"] == "submit" {
-                    seen.lock().unwrap().push(q.clone());
-                    return json!({"message": 9, "status": "queued"});
-                }
-                history_read(&history, q).unwrap_or_default()
-            })
-            .await);
-            let (voice, mut hear, _say) = mock_voice();
-            app.voice = Some(voice);
-            let go = delayed_voice(&mut app);
-            assert!(!app.voice_send_landed());
-            assert!(app.staged.is_empty());
-            let mut read = needs::Read::default();
-            if question {
-                let mut ask = asks::call("ask:4/c1", &ship_it()).unwrap();
-                ask.node = Some(16);
-                read.seen.asks.push(ask);
-            }
-            go.send(Some((read, vec![]))).unwrap();
-            asks_read(&mut app).await;
-            assert!(app.voice_send_landed());
-            assert!(!app.voice_send_landed());
-            app.beside_done().await;
-            assert_eq!(told(&mut hear).await["id"], "t1");
-            let sent = requests.lock().unwrap();
-            assert_eq!(sent.len(), 1);
-            assert_eq!(sent[0]["bot"], "shop.fix");
-            assert_eq!(sent[0]["spoken"], true);
-            if question {
-                assert_eq!(
-                    sent[0]["relates_to"]["target"],
-                    json!({"node":16,"call_id":"c1"})
-                );
-                assert!(app.asking().is_none());
-            } else {
-                assert_eq!(sent[0]["prompt"], "Wait until Friday.");
-                assert!(sent[0]["relates_to"].is_null());
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn switched_speech_comes_back_when_the_read_cannot_decide() {
-        for why in [
-            "failed",
-            "canceled",
-            "disconnected",
-            "switched",
-            "answered",
-            "ambiguous",
-            "closed",
-            "again",
-        ] {
-            let mut app = app(daemon_answering(|_| json!({})).await);
-            let (voice, mut hear, _say) = mock_voice();
-            app.voice = Some(voice);
-            let go = delayed_voice(&mut app);
-            let ask = two_way(4, "c1", "Ship it?");
-            let mut read = needs::Read::default();
-            read.seen.asks.push(ask.clone());
-            let mut settled = vec![];
-            match why {
-                "canceled" => app.asks_reading.as_ref().unwrap().job.abort(),
-                "disconnected" => {
-                    app.input.set("New words");
-                    app.dropped();
-                    assert!(app.voice_send_landed());
-                }
-                "switched" => {
-                    app.switch_window("shop.next".into());
-                    assert!(!app.quit && app.switch_to.is_none());
-                }
-                "again" => {
-                    app.switch_command("shop.next");
-                    assert!(app.switch_reading.is_none());
-                }
-                "ambiguous" => read.seen.asks.push(two_way(5, "c2", "Tag it?")),
-                "closed" => {
-                    read.seen.asks.clear();
-                    settled.push((16, "c1".into(), asks::State::Withdrawn("closed".into())));
-                }
-                _ => {}
-            }
-            if why != "canceled" {
-                go.send((why != "failed").then_some((read, settled)))
-                    .unwrap();
-            }
-            asks_read(&mut app).await;
-            if why == "answered" {
-                app.settle(&ask.id, asks::State::Answered("Now".into()));
-                app.settle_asks();
-            }
-            app.reread_own_asks();
-            app.voice_send_landed();
-            assert!(!app.voice_send_landed());
-            assert_eq!(
-                app.input.trim(),
-                if why == "disconnected" {
-                    "Wait until Friday.\nNew words"
-                } else {
-                    "Wait until Friday."
-                }
-            );
-            assert!(app.asking().is_none());
-            assert!(app.staged.is_empty());
-            let result = told(&mut hear).await;
-            assert_eq!(result["id"], "t1");
-            assert!(result["content"].as_str().unwrap().starts_with("not sent"));
-        }
-    }
-
-    #[tokio::test]
-    async fn switched_speech_returns_before_a_queued_reread_can_send_it() {
-        for canceled in [false, true] {
-            let mut app = app(daemon_answering(|_| json!({"relations": []})).await);
-            let (voice, mut hear, _say) = mock_voice();
-            app.voice = Some(voice);
-            let go = delayed_voice(&mut app);
-            app.asks_bring(false);
-            assert!(app.asks_reading.as_ref().unwrap().again);
-            if canceled {
-                app.asks_reading.as_ref().unwrap().job.abort();
-            } else {
-                go.send(None).unwrap();
-            }
-            while !app.asks_in().await {
-                tokio::task::yield_now().await;
-            }
-            // The replacement is running before the window next checks
-            // for unread cards. The words must already be back.
-            assert!(app.asks_reading.is_some());
-            assert_eq!(app.input.trim(), "Wait until Friday.");
-            let result = told(&mut hear).await;
-            assert_eq!(result["id"], "t1");
-            assert!(result["content"].as_str().unwrap().starts_with("not sent"));
-            app.reread_own_asks();
-            asks_read(&mut app).await;
-            assert!(!app.own_asks_unread);
-            assert!(!app.voice_send_landed());
-            assert!(app.staged.is_empty());
-            assert_eq!(app.input.trim(), "Wait until Friday.");
-        }
-    }
-
-    #[tokio::test]
-    async fn another_send_cannot_pass_switched_speech() {
-        let mut app = app(daemon_answering(|_| json!({})).await);
-        let (voice, mut hear, mut say) = mock_voice();
-        app.voice = Some(voice);
-        let go = delayed_voice(&mut app);
-        helper_says(
-            &mut app,
-            &mut say,
-            &[
-                json!({"type":"heard", "text":"One more thing."}),
-                json!({"type":"tool", "id":"t2", "name":"send","input":{}}),
-            ],
-        )
-        .await;
-        let read = Seen {
-            asks: vec![two_way(4, "c1", "Ship it?")],
-        };
-        go.send(Some((read.into(), vec![]))).unwrap();
-        asks_read(&mut app).await;
-        assert!(app.voice_send_landed());
-        assert_eq!(app.input.trim(), "Wait until Friday.\nOne more thing.");
-        assert_eq!(told(&mut hear).await["id"], "t1");
-        assert_eq!(told(&mut hear).await["id"], "t2");
-        assert!(app.staged.is_empty());
-    }
-
-    #[tokio::test]
-    async fn a_new_read_overtaking_switched_speech_is_the_one_that_counts() {
-        let history = asked_history(false, false);
-        let mut app = app(daemon_answering(move |q| match q["op"].as_str() {
-            Some("submit") => json!({"message":9,"turn":9}),
-            Some("relations") => json!({"relations":[opened("shop.fix",16,"c1",4)]}),
-            _ => history_read(&history, q).unwrap_or_default(),
-        })
-        .await);
-        let (voice, mut hear, _say) = mock_voice();
-        app.voice = Some(voice);
-        let go = delayed_voice(&mut app);
-        // A newer read replaced the empty one. The empty result must
-        // never give the held speech permission to go as a message.
-        go.send(Some((needs::Read::default(), vec![]))).unwrap();
-        app.asks_bring(true);
-        assert!(!app.voice_send_landed());
-        asks_read(&mut app).await;
-        assert_eq!(app.asking().unwrap().id, "ask:4/c1");
-        assert!(app.voice_send_landed());
-        app.beside_done().await;
-        assert_eq!(told(&mut hear).await["content"], "answered");
-    }
-
     #[tokio::test]
     async fn a_voice_carried_to_the_next_agent_starts_with_its_conversation() {
         let _left = VOICE_LEFT.lock().await;
@@ -58874,23 +58611,32 @@ mod tests {
                 .unwrap()
                 .starts_with("[ask] #1 ")
         );
-        // Said while the window goes: kept, as what is typed meanwhile
-        // is, for the agent it lands on.
+        // Said to this agent, unsent as the window goes: sent to neither,
+        // a send then told so (George, 12-15: only what was sent travels).
+        helper_says(
+            &mut left,
+            &mut says,
+            &[
+                json!({"type": "heard", "text": "Keep the old store private."}),
+                json!({"type": "tool", "id": "t8", "name": "stay_silent", "input": {}}),
+            ],
+        )
+        .await;
+        assert_eq!(told(&mut hears).await["content"], "ok");
         left.switching_to = Some(("shop.fix".into(), Instant::now()));
         helper_says(
             &mut left,
             &mut says,
             &[
                 json!({"type": "heard", "text": "Rename the flag."}),
-                json!({"type": "tool", "id": "t9", "name": "send", "input": {}}),
-                // Not for the agent: it goes with no send, the held one's
-                // words kept apart from it.
-                json!({"type": "heard", "text": "Hold on, the door."}),
-                json!({"type": "tool", "id": "t10", "name": "stay_silent", "input": {}}),
+                json!({"type": "tool", "id": "t9", "name": "send", "input": {"prompt": "Rename the flag."}}),
             ],
         )
         .await;
-        assert_eq!(told(&mut hears).await["content"], "ok");
+        assert_eq!(
+            told(&mut hears).await,
+            json!({"type": "tool_result", "id": "t9", "content": voice::SWITCHING})
+        );
         left.beside_done().await;
         assert!(
             asked
@@ -58908,6 +58654,21 @@ mod tests {
         next.voice_comes();
         assert!(next.voice.is_some());
         assert!(next.footer_line(80).to_string().starts_with("voice "));
+        // What the helper told before it took this agent's name was said
+        // to the agent before, whichever window reads it: sent to neither.
+        helper_says(
+            &mut next,
+            &mut says,
+            &[
+                json!({"type": "heard", "text": "Ship the old store."}),
+                json!({"type": "tool", "id": "t11", "name": "send", "input": {}}),
+            ],
+        )
+        .await;
+        assert_eq!(
+            told(&mut hears).await,
+            json!({"type": "tool_result", "id": "t11", "content": voice::SWITCHING})
+        );
         // The voice model is told who it talks with now, once this
         // agent's conversation is read for it.
         while !next.voice_seed.as_ref().unwrap().is_finished() {
@@ -58918,9 +58679,25 @@ mod tests {
             told(&mut hears).await,
             json!({"type": "name", "name": spoken("shop.fix"), "context": ""})
         );
+        // Told before the helper took it, too.
+        helper_says(
+            &mut next,
+            &mut says,
+            &[
+                json!({"type": "heard", "text": "Ship it."}),
+                json!({"type": "tool", "id": "t12", "name": "send", "input": {}}),
+                json!({"type": "named"}),
+            ],
+        )
+        .await;
+        assert_eq!(
+            told(&mut hears).await,
+            json!({"type": "tool_result", "id": "t12", "content": voice::SWITCHING})
+        );
         // A fork keeps its source's question IDs and takes its own
-        // answers: its question is told anew, and the words held for it
-        // answer it, as words typed here would.
+        // answers: its question is told anew, and what is said here
+        // answers it, as words typed here would, with nothing said to the
+        // agent before.
         next.take_asks(Seen { asks: vec![ask] }.into(), Vec::new());
         next.voice_tell();
         assert!(
@@ -58929,7 +58706,15 @@ mod tests {
                 .unwrap()
                 .starts_with("[ask] #2 ")
         );
-        next.voice_send_landed();
+        helper_says(
+            &mut next,
+            &mut says,
+            &[
+                json!({"type": "heard", "text": "Rename the flag."}),
+                json!({"type": "tool", "id": "t10", "name": "send", "input": {}}),
+            ],
+        )
+        .await;
         next.beside_done().await;
         let sent: Vec<Value> = (asked.lock().unwrap().iter())
             .filter(|asked| asked["op"] == "submit")

@@ -803,6 +803,9 @@ enum Command {
         /// not typing. The model reads this on the message. Not verified.
         #[serde(default)]
         spoken: bool,
+        /// With `spoken`: the voice conversation the words came out of,
+        /// as the client wrote it. The model reads it after the words.
+        transcript: Option<String>,
         /// A client's message sent in the person's place, such as their
         /// scheduled automation: it cuts a running script short as the
         /// person's own message does, as Codex's scheduled input does.
@@ -9806,6 +9809,7 @@ impl Service {
             origin,
             person,
             spoken,
+            transcript,
             as_person,
             quotes,
             budget_tokens,
@@ -9854,6 +9858,24 @@ impl Service {
             return fail_with(
                 "invalid_spoken",
                 "a bot's turn writes its words, so from and spoken are mutually exclusive",
+            );
+        }
+        if transcript.is_some() && !spoken {
+            return fail_with(
+                "invalid_transcript",
+                "a transcript is the conversation spoken words came out of, so it needs spoken",
+            );
+        }
+        if transcript
+            .as_ref()
+            .is_some_and(|talk| talk.len() > agent_client::TRANSCRIPT_BYTES)
+        {
+            return fail_with(
+                "invalid_transcript",
+                format!(
+                    "a transcript may be up to {} bytes, the newest of the talk",
+                    agent_client::TRANSCRIPT_BYTES
+                ),
             );
         }
         if as_person && from.is_some() {
@@ -9992,6 +10014,7 @@ impl Service {
             origin,
             person,
             spoken,
+            transcript,
             as_person,
             quotes,
             kept: None,
@@ -11789,6 +11812,7 @@ mod tests {
             origin: None,
             person: None,
             spoken: false,
+            transcript: None,
             as_person: false,
             quotes: None,
             budget_tokens: None,
