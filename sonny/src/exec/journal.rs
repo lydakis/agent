@@ -33,7 +33,8 @@ use std::io::{BufRead, Write};
 use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 /// The version of everything that turns a journal into what a script
 /// sees: the prelude, its globals, how results are handed over. Bump it
@@ -388,51 +389,64 @@ pub fn forget(path: &Path) {
     let _ = std::fs::remove_file(path);
 }
 
-/// Held while the folder is swept, and while a script's journal begins
-/// and records the tools it is shown, so a sweep never takes a journal
-/// just made or the tools a new one names.
-static SWEEPING: Mutex<()> = Mutex::new(());
+/// Held, shared, while a script's journal begins and records the tools it
+/// is shown, so scripts begin side by side; held alone by a sweep only to
+/// remove what it removes, so it never takes a journal just made or the
+/// tools a new one names.
+static SWEEPING: RwLock<()> = RwLock::new(());
 
-pub fn sweeping() -> std::sync::MutexGuard<'static, ()> {
-    SWEEPING
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+pub fn sweeping() -> RwLockReadGuard<'static, ()> {
+    SWEEPING.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn sweeping_alone() -> RwLockWriteGuard<'static, ()> {
+    SWEEPING.write().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Remove from `folder` the journals of calls no longer waiting, those
 /// `waiting` does not hold, that no host has open; and the tools no
 /// journal left names.
 pub fn sweep(folder: &Path, waiting: &HashSet<(i64, String)>) {
-    // No script begins, nor keeps its tools, while the folder is swept.
-    let _sweeping = sweeping();
-    let Ok(entries) = std::fs::read_dir(folder) else {
-        return;
-    };
+    // The folder is read while scripts begin.
     let mut named = HashSet::new();
-    let mut tools = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with("tools-") {
-            tools.push((name, path));
-            continue;
-        }
+    let mut started = HashSet::new();
+    for (name, path) in listed(folder) {
         let Some(call) = call_of(&name) else {
             continue;
         };
-        let Ok(file) = std::fs::OpenOptions::new().read(true).open(&path) else {
-            continue;
+        let file = if waiting.contains(&call) {
+            std::fs::File::open(&path)
+        } else {
+            let _alone = sweeping_alone();
+            let file = std::fs::File::open(&path);
+            if let Ok(file) = &file
+                && lock(file)
+            {
+                let _ = std::fs::remove_file(&path);
+                continue;
+            }
+            file
         };
-        if !waiting.contains(&call) && lock(&file) {
-            let _ = std::fs::remove_file(&path);
-            continue;
-        }
-        let mut first = String::new();
-        if std::io::BufReader::new(&file).read_line(&mut first).is_ok()
-            && let Ok(start) = serde_json::from_str::<Value>(&first)
-            && let Some(hash) = start["tools"].as_str()
+        if let Ok(file) = file
+            && let Some(start) = start_of(&file)
         {
-            named.insert(format!("tools-{hash}.json"));
+            named.extend(tools_named(&start));
+            started.insert(name);
+        }
+    }
+    // A journal begun meanwhile, or not yet started when read, may name
+    // tools too: read once more with no script beginning.
+    let _alone = sweeping_alone();
+    let mut tools = Vec::new();
+    for (name, path) in listed(folder) {
+        if name.starts_with("tools-") {
+            tools.push((name, path));
+        } else if call_of(&name).is_some()
+            && !started.contains(&name)
+            && let Ok(file) = std::fs::File::open(&path)
+            && let Some(start) = start_of(&file)
+        {
+            named.extend(tools_named(&start));
         }
     }
     for (name, path) in tools {
@@ -440,6 +454,34 @@ pub fn sweep(folder: &Path, waiting: &HashSet<(i64, String)>) {
             let _ = std::fs::remove_file(path);
         }
     }
+}
+
+/// What is in `folder`, by name.
+fn listed(folder: &Path) -> Vec<(String, PathBuf)> {
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .map(|entry| {
+            (
+                entry.file_name().to_string_lossy().into_owned(),
+                entry.path(),
+            )
+        })
+        .collect()
+}
+
+/// A journal's `start`, once it is written.
+fn start_of(file: &std::fs::File) -> Option<Value> {
+    let mut first = String::new();
+    std::io::BufReader::new(file).read_line(&mut first).ok()?;
+    serde_json::from_str(&first).ok()
+}
+
+/// The file of the tools a `start` names.
+fn tools_named(start: &Value) -> Option<String> {
+    Some(format!("tools-{}.json", start["tools"].as_str()?))
 }
 
 /// Keep the tools a script was shown under their hash, unless kept
@@ -450,7 +492,14 @@ pub fn keep_tools(folder: &Path, hash: &str, tools: &str) -> bool {
     if path.exists() {
         return true;
     }
-    let partial = folder.join(format!(".tools-{hash}-{}", std::process::id()));
+    // Scripts begin side by side, some shown the same tools: each writes
+    // its own.
+    static PARTIAL: AtomicU64 = AtomicU64::new(0);
+    let partial = folder.join(format!(
+        ".tools-{hash}-{}-{}",
+        std::process::id(),
+        PARTIAL.fetch_add(1, Ordering::Relaxed)
+    ));
     let written = std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -479,6 +528,8 @@ pub fn kept_tools(folder: &Path, hash: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
 
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("journal-{name}-{}", std::process::id()));
@@ -615,5 +666,56 @@ mod tests {
         assert!(waiting.exists() && !gone.exists() && open.path().exists());
         assert!(kept_tools(&dir, "aa").is_some() && kept_tools(&dir, "cc").is_some());
         assert!(kept_tools(&dir, "bb").is_none());
+    }
+
+    #[test]
+    fn scripts_that_begin_while_a_sweep_reads_keep_their_journals_and_tools() {
+        let dir = scratch("sweep-meanwhile");
+        for turn in 0..64 {
+            let at = path(&dir, turn, "gone");
+            std::fs::write(&at, format!("{{\"t\":\"start\",\"tools\":\"{turn}\"}}\n")).unwrap();
+            assert!(keep_tools(&dir, &turn.to_string(), "[]"));
+        }
+        let done = Arc::new(AtomicBool::new(false));
+        let sweeps: Vec<_> = (0..2)
+            .map(|_| {
+                let (dir, done) = (dir.clone(), Arc::clone(&done));
+                std::thread::spawn(move || {
+                    while !done.load(Ordering::Relaxed) {
+                        sweep(&dir, &HashSet::new());
+                    }
+                })
+            })
+            .collect();
+        let scripts: Vec<_> = (0..8)
+            .map(|script| {
+                let dir = dir.clone();
+                std::thread::spawn(move || {
+                    let open: Vec<_> = (0..25)
+                        .map(|n| {
+                            let journal =
+                                Journal::begin(path(&dir, 1000 + script * 100 + n, "c")).unwrap();
+                            let hash = format!("shared-{}", n % 4);
+                            let _sweeping = sweeping();
+                            assert!(keep_tools(&dir, &hash, "[]"));
+                            journal.start(json!({"t": "start", "v": VERSION, "tools": hash}));
+                            (journal, hash)
+                        })
+                        .collect();
+                    for (journal, hash) in &open {
+                        assert!(journal.path().exists() && kept_tools(&dir, hash).is_some());
+                    }
+                })
+            })
+            .collect();
+        for script in scripts {
+            script.join().unwrap();
+        }
+        done.store(true, Ordering::Relaxed);
+        for sweep in sweeps {
+            sweep.join().unwrap();
+        }
+        sweep(&dir, &HashSet::new());
+        assert_eq!(listed(&dir), []);
     }
 }
