@@ -78,7 +78,7 @@ fn another_protocol_is_refused_with_its_code() {
 #[test]
 fn the_model_s_provider_picks_the_voice_model_and_gpt_live_needs_an_openai_key() {
     let with = |model: &str| {
-        let mut start = start(1, json!("us-east-1"));
+        let mut start = start(2, json!("us-east-1"));
         start["model"] = json!(model);
         start
     };
@@ -97,12 +97,12 @@ fn the_model_s_provider_picks_the_voice_model_and_gpt_live_needs_an_openai_key()
 
 #[test]
 fn a_region_sonic_is_not_in_is_refused_by_name_whether_named_or_the_chain_s() {
-    let (said, _) = session(&[start(1, json!("eu-west-1"))], &[]);
+    let (said, _) = session(&[start(2, json!("eu-west-1"))], &[]);
     assert_eq!(
         said[0],
         json!({"type": "error", "code": "region_unsupported", "detail": "eu-west-1"})
     );
-    let (said, _) = session(&[start(1, Value::Null)], &[("AWS_REGION", "ap-south-1")]);
+    let (said, _) = session(&[start(2, Value::Null)], &[("AWS_REGION", "ap-south-1")]);
     assert_eq!(
         said[0],
         json!({"type": "error", "code": "region_unsupported", "detail": "ap-south-1"})
@@ -129,7 +129,7 @@ fn a_first_frame_that_is_not_start_is_refused_and_a_window_gone_ends_it_quietly(
 #[test]
 fn a_session_skips_bad_json_and_ends_on_an_unread_oversize_body() {
     for model in ["bedrock/amazon.nova-2-5-sonic", "openai/gpt-live-1.1"] {
-        let mut start = start(1, json!("us-east-1"));
+        let mut start = start(2, json!("us-east-1"));
         start["model"] = json!(model);
         // An open, silent audio pipe: neither model connects until it hears audio.
         start["audio"] = json!({"command": ["/bin/cat"]});
@@ -171,7 +171,7 @@ fn alsa_home(name: &str, pcm: &str) -> std::path::PathBuf {
 
 #[cfg(target_os = "linux")]
 fn audio_start(home: &std::path::Path) -> Value {
-    let mut start = start(1, json!("us-east-1"));
+    let mut start = start(2, json!("us-east-1"));
     start["audio"] = json!({"command": [env!("CARGO_BIN_EXE_sonny-voice"), "audio"]});
     let _ = home;
     start
@@ -335,7 +335,7 @@ fn a_frame_the_helper_can_t_read_is_passed_over_and_each_voice_keeps_a_private_l
     use std::os::unix::fs::PermissionsExt;
     use std::time::Duration;
     let home = alsa_home("log", "type null");
-    let mut start = start(1, json!("us-east-1"));
+    let mut start = start(2, json!("us-east-1"));
     start["context"] = json!("User: the secret plan");
     let mut child = agent_client::process::spawn(
         Command::new(env!("CARGO_BIN_EXE_sonny-voice"))

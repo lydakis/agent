@@ -8,9 +8,7 @@
 //!
 //! The devices' callbacks only copy samples; one thread of its own does
 //! the processing, so nothing here runs on the session's runtime.
-use crate::audio::{
-    AudioEnd, AudioLink, FromAudio, MIC_FRAME, MIC_RATE, Opening, SPEAK_RATE, ToAudio,
-};
+use crate::audio::{AudioLink, FromAudio, MIC_FRAME, MIC_RATE, Opening, SPEAK_RATE, ToAudio};
 use crate::lock;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use rubato::audioadapter_buffers::direct::InterleavedSlice;
@@ -18,11 +16,16 @@ use rubato::{Fft, FixedSync, Resampler};
 use sonora::config::{EchoCanceller, GainController2, NoiseSuppression};
 use sonora::{AudioProcessing, Config, StreamConfig};
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Sonora works in 10 ms frames.
 const APM_FRAME: usize = MIC_RATE as usize / 100;
+
+/// Defensive park timeout when completely idle; normal wakeups are immediate
+/// via [`Wake::notify`].
+const IDLE_PARK: Duration = Duration::from_millis(50);
 
 /// Opens the mic and speaker `opening` names, else the system's own, and
 /// starts the audio half, holding the machine's mic lock, which its `name`
@@ -41,14 +44,35 @@ pub fn open(opening: &Opening) -> Result<AudioLink, (&'static str, String)> {
         moved.await;
         let _ = to_session.send(FromAudio::Moved(lock::taker(&path))).await;
     });
+    let inbox = Arc::new(CommandInbox::new());
+    let (wake_tx, wake_rx) = std::sync::mpsc::channel::<Arc<Wake>>();
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let thread_inbox = Arc::clone(&inbox);
+    let thread_to = end.to;
     std::thread::Builder::new()
         .name("sonny-voice-audio".into())
         .spawn(move || {
             let _held = held;
-            run(end, ready_tx, &opening)
+            let wake = Arc::new(Wake::current());
+            let _ = wake_tx.send(Arc::clone(&wake));
+            run(thread_to, thread_inbox, wake, ready_tx, &opening)
         })
         .map_err(|e| ("device_lost", e.to_string()))?;
+    let wake = wake_rx
+        .recv()
+        .map_err(|_| ("device_lost", "the audio thread ended".to_owned()))?;
+    let mut from_session = end.from;
+    tokio::spawn(async move {
+        while let Some(cmd) = from_session.recv().await {
+            inbox.push(cmd);
+            while let Ok(more) = from_session.try_recv() {
+                inbox.push(more);
+            }
+            wake.notify();
+        }
+        inbox.close();
+        wake.notify();
+    });
     match ready_rx.recv() {
         Ok(Ok(())) => Ok(link),
         Ok(Err(failed)) => Err(failed),
@@ -68,10 +92,107 @@ fn failed(code: &'static str) -> impl Fn(cpal::Error) -> Failed {
     }
 }
 
+/// Event-driven wakeup for the processing thread, callable from audio
+/// callbacks and Tokio tasks without waiting on a fixed sleep interval.
+struct Wake {
+    thread: std::thread::Thread,
+    notified: AtomicBool,
+}
+
+impl Wake {
+    fn current() -> Self {
+        Wake {
+            thread: std::thread::current(),
+            notified: AtomicBool::new(false),
+        }
+    }
+
+    fn notify(&self) {
+        if !self.notified.swap(true, Ordering::SeqCst) {
+            self.thread.unpark();
+        }
+    }
+
+    fn clear(&self) {
+        self.notified.store(false, Ordering::SeqCst);
+    }
+
+    fn park_if_idle(&self, timeout: Duration) {
+        if !self.notified.load(Ordering::SeqCst) {
+            std::thread::park_timeout(timeout);
+        }
+    }
+}
+
+/// Session-to-audio command inbox. `Flush` immediately drops queued `Speak`
+/// chunks ahead of it and raises `flush_pending` so an in-progress batch stops
+/// resampling stale speech.
+struct CommandInbox {
+    flush_pending: AtomicBool,
+    inner: Mutex<PendingCommands>,
+}
+
+#[derive(Default)]
+struct PendingCommands {
+    flushed: bool,
+    speaks: VecDeque<Vec<i16>>,
+    muted: Option<bool>,
+    cut: Option<u64>,
+    closed: bool,
+}
+
+impl CommandInbox {
+    fn new() -> Self {
+        CommandInbox {
+            flush_pending: AtomicBool::new(false),
+            inner: Mutex::new(PendingCommands::default()),
+        }
+    }
+
+    fn push(&self, cmd: ToAudio) {
+        if matches!(cmd, ToAudio::Flush) {
+            self.flush_pending.store(true, Ordering::Release);
+        }
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        match cmd {
+            ToAudio::Speak(samples) => guard.speaks.push_back(samples),
+            ToAudio::Flush => {
+                guard.speaks.clear();
+                guard.flushed = true;
+            }
+            ToAudio::Mute(on) => guard.muted = Some(on),
+            ToAudio::Cut(serial) => guard.cut = Some(serial),
+        }
+    }
+
+    fn close(&self) {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).closed = true;
+    }
+
+    fn has_pending_flush(&self) -> bool {
+        self.flush_pending.load(Ordering::Acquire)
+    }
+
+    fn drain(&self, speaks: &mut VecDeque<Vec<i16>>) -> (bool, Option<bool>, Option<u64>, bool) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let flushed = std::mem::take(&mut guard.flushed);
+        if flushed {
+            self.flush_pending.store(false, Ordering::Release);
+        }
+        let muted = guard.muted.take();
+        let closed = guard.closed;
+        speaks.append(&mut guard.speaks);
+        (flushed, muted, guard.cut.take(), closed)
+    }
+}
+
 /// What the device callbacks share with the processing thread.
 struct Shared {
     /// Captured mic samples, mono, at the mic's rate.
     captured: VecDeque<f32>,
+    /// A device callback may already be waiting on this lock when the
+    /// audio thread marks capture. Its samples predate the marker too.
+    captured_after: Option<Instant>,
     /// Speech to play, mono, at the speaker's rate.
     playing: VecDeque<f32>,
     /// What the speaker played, mono, at its rate: the echo to cancel.
@@ -84,6 +205,7 @@ impl Shared {
     fn new() -> Shared {
         Shared {
             captured: VecDeque::new(),
+            captured_after: None,
             playing: VecDeque::new(),
             played: VecDeque::new(),
             pulled: Instant::now(),
@@ -171,17 +293,23 @@ fn missing(what: &str, named: &str, found: &[String]) -> String {
     }
 }
 
-fn run(mut end: AudioEnd, ready: std::sync::mpsc::Sender<Result<(), Failed>>, opening: &Opening) {
+fn run(
+    to_session: tokio::sync::mpsc::Sender<FromAudio>,
+    inbox: Arc<CommandInbox>,
+    wake: Arc<Wake>,
+    ready: std::sync::mpsc::Sender<Result<(), Failed>>,
+    opening: &Opening,
+) {
     // While the person is asked, the session runs on and the window says
     // the voice waits for them; what opening comes to follows as a frame.
     let asking = unasked();
     if asking {
-        let _ = end.to.try_send(FromAudio::Asking);
+        let _ = to_session.try_send(FromAudio::Asking);
         let _ = ready.send(Ok(()));
     }
     let host = cpal::default_host();
     let shared = Arc::new(Mutex::new(Shared::new()));
-    let lost = end.to.clone();
+    let lost = to_session.clone();
     let on_error = move |e: cpal::Error| {
         let code = match e.kind() {
             cpal::ErrorKind::PermissionDenied => "mic_denied",
@@ -196,8 +324,20 @@ fn run(mut end: AudioEnd, ready: std::sync::mpsc::Sender<Result<(), Failed>>, op
         let speaker_config = speaker
             .default_output_config()
             .map_err(failed("no_speaker"))?;
-        let input = input_stream(&mic, &mic_config, Arc::clone(&shared), on_error.clone())?;
-        let output = output_stream(&speaker, &speaker_config, Arc::clone(&shared), on_error)?;
+        let input = input_stream(
+            &mic,
+            &mic_config,
+            Arc::clone(&shared),
+            Arc::clone(&wake),
+            on_error.clone(),
+        )?;
+        let output = output_stream(
+            &speaker,
+            &speaker_config,
+            Arc::clone(&shared),
+            Arc::clone(&wake),
+            on_error,
+        )?;
         input.play().map_err(failed("no_mic"))?;
         output.play().map_err(failed("no_speaker"))?;
         Ok((
@@ -210,8 +350,8 @@ fn run(mut end: AudioEnd, ready: std::sync::mpsc::Sender<Result<(), Failed>>, op
     let (_input, _output, mic_rate, speaker_rate) = match streams {
         Ok(streams) => streams,
         Err((code, detail)) if asking => {
-            let _ = end.to.try_send(FromAudio::Answered);
-            let _ = end.to.try_send(FromAudio::DeviceError(code, detail));
+            let _ = to_session.try_send(FromAudio::Answered);
+            let _ = to_session.try_send(FromAudio::DeviceError(code, detail));
             return;
         }
         Err(failed) => {
@@ -220,51 +360,214 @@ fn run(mut end: AudioEnd, ready: std::sync::mpsc::Sender<Result<(), Failed>>, op
         }
     };
     if asking {
-        let _ = end.to.try_send(FromAudio::Answered);
+        let _ = to_session.try_send(FromAudio::Answered);
     } else {
         let _ = ready.send(Ok(()));
     }
     // Opening can wait on the person's answer to the mic prompt.
     shared.lock().unwrap_or_else(|e| e.into_inner()).pulled = Instant::now();
+    process_loop(to_session, inbox, wake, shared, mic_rate, speaker_rate);
+}
+
+fn process_loop(
+    to_session: tokio::sync::mpsc::Sender<FromAudio>,
+    inbox: Arc<CommandInbox>,
+    wake: Arc<Wake>,
+    shared: Arc<Mutex<Shared>>,
+    mic_rate: u32,
+    speaker_rate: u32,
+) {
     let mut processor = Processor::new(mic_rate, speaker_rate);
+    let mut local_speaks: VecDeque<Vec<i16>> = VecDeque::new();
     let mut captured = Vec::new();
     let mut played = Vec::new();
+    let mut cutting = None;
+    // Bound each pass to ~40 ms of samples so a startup burst or fast virtual
+    // device (e.g. ALSA null) never stalls the first mic frame or Flush behind
+    // seconds of queued audio.
+    let mic_batch = (mic_rate as usize / 25).max(APM_FRAME);
+    let speaker_batch = (speaker_rate as usize / 25).max(APM_FRAME);
     loop {
-        std::thread::sleep(Duration::from_millis(10));
-        loop {
-            match end.from.try_recv() {
-                Ok(ToAudio::Speak(samples)) => {
-                    let out = processor.speak(&samples);
-                    let mut shared = shared.lock().unwrap_or_else(|e| e.into_inner());
-                    let since_pulled = shared.pulled.elapsed();
-                    queue_speech(&mut shared.playing, out, since_pulled);
+        wake.clear();
+        let mut did_work = false;
+        let (flushed, muted, cut, closed) = inbox.drain(&mut local_speaks);
+        if let Some(serial) = cut {
+            cutting = Some(serial);
+            processor.reset_capture();
+        }
+        if flushed {
+            did_work = true;
+            shared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .playing
+                .clear();
+            processor.flush();
+        }
+        if let Some(on) = muted {
+            did_work = true;
+            processor.muted = on;
+        }
+        if !local_speaks.is_empty() {
+            did_work = true;
+            while let Some(samples) = local_speaks.pop_front() {
+                if inbox.has_pending_flush() {
+                    local_speaks.clear();
+                    break;
                 }
-                Ok(ToAudio::Flush) => {
-                    shared
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .playing
-                        .clear();
-                    processor.flush();
-                }
-                Ok(ToAudio::Mute(on)) => processor.muted = on,
-                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
-                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => return,
+                let out = processor.speak(&samples);
+                let mut shared = shared.lock().unwrap_or_else(|e| e.into_inner());
+                let since_pulled = shared.pulled.elapsed();
+                queue_speech(&mut shared.playing, out, since_pulled);
             }
         }
         {
             let mut shared = shared.lock().unwrap_or_else(|e| e.into_inner());
-            captured.extend(shared.captured.drain(..));
-            played.extend(shared.played.drain(..));
+            if cutting.is_some() {
+                shared.captured.clear();
+                shared.captured_after = Some(Instant::now());
+                acknowledge(&mut cutting, &to_session);
+            }
+            let cap_n = shared.captured.len().min(mic_batch);
+            captured.extend(shared.captured.drain(..cap_n));
+            let play_n = shared.played.len().min(speaker_batch);
+            played.extend(shared.played.drain(..play_n));
         }
-        processor.played(&played);
-        played.clear();
-        for frame in processor.captured(&captured) {
-            // A session that falls behind loses mic frames, never blocks
-            // the devices.
-            let _ = end.to.try_send(FromAudio::Mic(frame));
+        if !played.is_empty() {
+            did_work = true;
+            processor.played(&played);
+            played.clear();
         }
-        captured.clear();
+        if !captured.is_empty() {
+            did_work = true;
+            for frame in processor.captured(&captured) {
+                // A session that falls behind loses mic frames, never blocks
+                // the devices.
+                let _ = to_session.try_send(FromAudio::Mic(frame));
+            }
+            captured.clear();
+        }
+        if closed {
+            return;
+        }
+        if !did_work {
+            wake.park_if_idle(IDLE_PARK);
+        }
+    }
+}
+
+/// A full mic channel never blocks a device. Keep just the latest cut,
+/// retrying before any more mic may enter that channel.
+fn acknowledge(cut: &mut Option<u64>, tx: &tokio::sync::mpsc::Sender<FromAudio>) -> bool {
+    if let Some(serial) = *cut
+        && tx.try_send(FromAudio::Captured(serial)).is_err()
+    {
+        return false;
+    }
+    *cut = None;
+    true
+}
+
+/// Synthetic local audio device driving the real [`process_loop`] thread
+/// without touching OS audio hardware, for end-to-end latency measurements.
+#[cfg(test)]
+pub(crate) struct SyntheticDevices {
+    shared: Arc<Mutex<Shared>>,
+    wake: Arc<Wake>,
+    relay: tokio::task::JoinHandle<()>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    inbox: Arc<CommandInbox>,
+}
+
+#[cfg(test)]
+impl SyntheticDevices {
+    pub(crate) fn open(mic_rate: u32, speaker_rate: u32) -> (AudioLink, Self) {
+        let (link, end) = AudioLink::pair(256);
+        let shared = Arc::new(Mutex::new(Shared::new()));
+        let inbox = Arc::new(CommandInbox::new());
+        let (wake_tx, wake_rx) = std::sync::mpsc::channel::<Arc<Wake>>();
+        let thread_shared = Arc::clone(&shared);
+        let thread_inbox = Arc::clone(&inbox);
+        let thread_to = end.to;
+        let thread = std::thread::Builder::new()
+            .name("sonny-voice-synth-audio".into())
+            .spawn(move || {
+                let wake = Arc::new(Wake::current());
+                let _ = wake_tx.send(Arc::clone(&wake));
+                process_loop(
+                    thread_to,
+                    thread_inbox,
+                    wake,
+                    thread_shared,
+                    mic_rate,
+                    speaker_rate,
+                );
+            })
+            .expect("spawn synthetic audio thread");
+        let wake = wake_rx.recv().expect("wake handle");
+        let relay_inbox = Arc::clone(&inbox);
+        let relay_wake = Arc::clone(&wake);
+        let mut from_session = end.from;
+        let relay = tokio::spawn(async move {
+            while let Some(cmd) = from_session.recv().await {
+                relay_inbox.push(cmd);
+                while let Ok(more) = from_session.try_recv() {
+                    relay_inbox.push(more);
+                }
+                relay_wake.notify();
+            }
+            relay_inbox.close();
+            relay_wake.notify();
+        });
+        (
+            link,
+            SyntheticDevices {
+                shared,
+                wake,
+                relay,
+                thread: Some(thread),
+                inbox,
+            },
+        )
+    }
+
+    pub(crate) fn push_mic(&self, samples: &[f32]) {
+        {
+            let mut shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            shared.captured.extend(samples.iter().copied());
+            trim(&mut shared.captured);
+        }
+        self.wake.notify();
+    }
+
+    pub(crate) fn stamp_pulled(&self) {
+        self.shared.lock().unwrap_or_else(|e| e.into_inner()).pulled = Instant::now();
+    }
+
+    pub(crate) fn playing_len(&self) -> usize {
+        self.shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .playing
+            .len()
+    }
+
+    pub(crate) fn clear_playing(&self) {
+        let mut shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        shared.playing.clear();
+        shared.pulled = Instant::now();
+    }
+}
+
+#[cfg(test)]
+impl Drop for SyntheticDevices {
+    fn drop(&mut self) {
+        self.relay.abort();
+        self.inbox.close();
+        self.wake.notify();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
     }
 }
 
@@ -285,13 +588,27 @@ fn input_stream(
     device: &cpal::Device,
     config: &cpal::SupportedStreamConfig,
     shared: Arc<Mutex<Shared>>,
+    wake: Arc<Wake>,
     on_error: impl FnMut(cpal::Error) + Send + 'static,
 ) -> Result<cpal::Stream, Failed> {
     let channels = config.channels() as usize;
     let push = move |mono: &mut dyn Iterator<Item = f32>| {
-        let mut shared = shared.lock().unwrap_or_else(|e| e.into_inner());
-        shared.captured.extend(mono);
-        trim(&mut shared.captured);
+        let arrived = Instant::now();
+        let mut pushed = false;
+        {
+            let mut shared = shared.lock().unwrap_or_else(|e| e.into_inner());
+            if shared.captured_after.is_some_and(|cut| arrived <= cut) {
+                return;
+            }
+            for sample in mono {
+                shared.captured.push_back(sample);
+                pushed = true;
+            }
+            trim(&mut shared.captured);
+        }
+        if pushed {
+            wake.notify();
+        }
     };
     macro_rules! build {
         ($t:ty, $to_f32:expr) => {{
@@ -328,25 +645,30 @@ fn output_stream(
     device: &cpal::Device,
     config: &cpal::SupportedStreamConfig,
     shared: Arc<Mutex<Shared>>,
+    wake: Arc<Wake>,
     on_error: impl FnMut(cpal::Error) + Send + 'static,
 ) -> Result<cpal::Stream, Failed> {
     let channels = config.channels() as usize;
     macro_rules! build {
         ($t:ty, $from_f32:expr) => {{
             let shared = Arc::clone(&shared);
+            let wake = Arc::clone(&wake);
             device.build_output_stream::<$t, _, _>(
                 config.config(),
                 move |data: &mut [$t], _| {
-                    let mut shared = shared.lock().unwrap_or_else(|e| e.into_inner());
-                    shared.pulled = Instant::now();
-                    for frame in data.chunks_mut(channels) {
-                        let sample = shared.playing.pop_front().unwrap_or(0.0);
-                        shared.played.push_back(sample);
-                        for out in frame {
-                            *out = $from_f32(sample);
+                    {
+                        let mut shared = shared.lock().unwrap_or_else(|e| e.into_inner());
+                        shared.pulled = Instant::now();
+                        for frame in data.chunks_mut(channels) {
+                            let sample = shared.playing.pop_front().unwrap_or(0.0);
+                            shared.played.push_back(sample);
+                            for out in frame {
+                                *out = $from_f32(sample);
+                            }
                         }
+                        trim(&mut shared.played);
                     }
-                    trim(&mut shared.played);
+                    wake.notify();
                 },
                 on_error,
                 None,
@@ -397,30 +719,41 @@ impl Rate {
         }
     }
 
-    pub fn push(&mut self, samples: &[f32]) -> Vec<f32> {
+    pub fn push_into(&mut self, samples: &[f32], dst: &mut Vec<f32>) {
         let Some(resampler) = &mut self.resampler else {
-            return samples.to_vec();
+            dst.extend_from_slice(samples);
+            return;
         };
         self.held.extend_from_slice(samples);
-        let mut out = Vec::new();
+        let mut consumed = 0usize;
         loop {
             let need = resampler.input_frames_next();
-            if self.held.len() < need {
-                return out;
+            if self.held.len() - consumed < need {
+                break;
             }
-            let Ok(input) = InterleavedSlice::new(&self.held[..need], 1, need) else {
-                return out;
+            let Ok(input) = InterleavedSlice::new(&self.held[consumed..consumed + need], 1, need)
+            else {
+                break;
             };
             let capacity = self.out.len();
             let Ok(mut output) = InterleavedSlice::new_mut(&mut self.out, 1, capacity) else {
-                return out;
+                break;
             };
             match resampler.process_into_buffer(&input, &mut output, None) {
-                Ok((_, written)) => out.extend_from_slice(&self.out[..written]),
-                Err(_) => return out,
+                Ok((_, written)) => dst.extend_from_slice(&self.out[..written]),
+                Err(_) => break,
             }
-            self.held.drain(..need);
+            consumed += need;
         }
+        if consumed > 0 {
+            self.held.drain(..consumed);
+        }
+    }
+
+    pub fn push(&mut self, samples: &[f32]) -> Vec<f32> {
+        let mut out = Vec::new();
+        self.push_into(samples, &mut out);
+        out
     }
 
     pub fn reset(&mut self) {
@@ -446,20 +779,30 @@ pub struct Processor {
 }
 
 impl Processor {
-    pub fn new(mic_rate: u32, speaker_rate: u32) -> Processor {
+    fn processing() -> AudioProcessing {
         let config = Config {
             echo_canceller: Some(EchoCanceller::default()),
             noise_suppression: Some(NoiseSuppression::default()),
             gain_controller2: Some(GainController2::default()),
             ..Default::default()
         };
-        let apm = AudioProcessing::builder()
+        AudioProcessing::builder()
             .config(config)
             .capture_config(StreamConfig::new(MIC_RATE, 1))
             .render_config(StreamConfig::new(MIC_RATE, 1))
-            .build();
+            .build()
+    }
+
+    fn reset_capture(&mut self) {
+        self.mic.clear();
+        self.frame.clear();
+        self.mic_in.reset();
+        self.apm = Self::processing();
+    }
+
+    pub fn new(mic_rate: u32, speaker_rate: u32) -> Processor {
         Processor {
-            apm,
+            apm: Self::processing(),
             mic_in: Rate::new(mic_rate, MIC_RATE),
             echo_in: Rate::new(speaker_rate, MIC_RATE),
             speak_out: Rate::new(SPEAK_RATE, speaker_rate),
@@ -654,6 +997,102 @@ mod tests {
         assert!((48_000 - out.len() as i64).abs() <= 480, "{}", out.len());
     }
 
+    #[test]
+    fn a_full_mic_fifo_cannot_lose_a_coalesced_capture_boundary() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        tx.try_send(FromAudio::Mic(vec![1400; MIC_FRAME])).unwrap();
+        let mut cut = Some(8);
+        assert!(!acknowledge(&mut cut, &tx));
+        assert_eq!(rx.try_recv(), Ok(FromAudio::Mic(vec![1400; MIC_FRAME])));
+        assert!(acknowledge(&mut cut, &tx));
+        assert_eq!(rx.try_recv(), Ok(FromAudio::Captured(8)));
+        assert_eq!(cut, None);
+    }
+
+    #[tokio::test]
+    async fn a_device_cut_discards_both_the_backlog_and_partial_mic() {
+        let (mut link, devices) = SyntheticDevices::open(MIC_RATE, SPEAK_RATE);
+        devices.push_mic(&[0.8; 3 * APM_FRAME]);
+        link.to.send(ToAudio::Cut(9)).unwrap();
+        let marker = tokio::time::timeout(Duration::from_secs(5), link.from.recv())
+            .await
+            .unwrap();
+        assert_eq!(marker, Some(FromAudio::Captured(9)));
+        devices.push_mic(&[0.0; 3 * APM_FRAME]);
+        link.to.send(ToAudio::Cut(10)).unwrap();
+        // Each batch alone is less than a 512-sample frame. Combining
+        // them across the cut would have yielded a spurious mic frame.
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), link.from.recv())
+                .await
+                .unwrap(),
+            Some(FromAudio::Captured(10))
+        );
+        devices.push_mic(&[0.0; 5 * APM_FRAME]);
+        assert!(
+            matches!(tokio::time::timeout(Duration::from_secs(5),link.from.recv()).await.unwrap(),Some(FromAudio::Mic(samples)) if samples.iter().all(|s| *s == 0))
+        );
+    }
+
+    #[test]
+    fn command_inbox_flush_preempts_queued_speech_and_wakes_immediately() {
+        let inbox = Arc::new(CommandInbox::new());
+        inbox.push(ToAudio::Speak(vec![1; 240]));
+        inbox.push(ToAudio::Mute(true));
+        inbox.push(ToAudio::Cut(7));
+        inbox.push(ToAudio::Mute(false));
+        inbox.push(ToAudio::Cut(8));
+        inbox.push(ToAudio::Speak(vec![2; 240]));
+        inbox.push(ToAudio::Flush);
+        inbox.push(ToAudio::Speak(vec![3; 240]));
+        assert!(inbox.has_pending_flush());
+
+        let mut speaks = VecDeque::new();
+        let (flushed, muted, cut, closed) = inbox.drain(&mut speaks);
+        assert!(flushed);
+        assert!(!inbox.has_pending_flush());
+        assert_eq!(muted, Some(false));
+        assert_eq!(cut, Some(8));
+        assert!(!closed);
+        assert_eq!(speaks.into_iter().collect::<Vec<_>>(), vec![vec![3; 240]]);
+
+        // Event-driven wakeup: a parked audio thread wakes promptly on Flush
+        // instead of waiting for a fixed 10 ms sleep.
+        let (wake_tx, wake_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let inbox_bg = Arc::clone(&inbox);
+        let thread = std::thread::spawn(move || {
+            let wake = Arc::new(Wake::current());
+            wake_tx.send(Arc::clone(&wake)).unwrap();
+            let mut buf = VecDeque::new();
+            loop {
+                wake.clear();
+                let (flushed, _, _, closed) = inbox_bg.drain(&mut buf);
+                if flushed {
+                    done_tx.send(Instant::now()).unwrap();
+                    return;
+                }
+                if closed {
+                    return;
+                }
+                wake.park_if_idle(Duration::from_secs(5));
+            }
+        });
+        let wake = wake_rx.recv().unwrap();
+        // Give the thread a brief moment to park.
+        std::thread::sleep(Duration::from_millis(5));
+        let sent = Instant::now();
+        inbox.push(ToAudio::Flush);
+        wake.notify();
+        let woke = done_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        thread.join().unwrap();
+        assert!(
+            woke.saturating_duration_since(sent) < Duration::from_millis(20),
+            "wakeup took {:?}",
+            woke.saturating_duration_since(sent)
+        );
+    }
+
     /// What a minute of talk costs the audio thread: echo cancellation,
     /// noise suppression, gain and resampling at 48 kHz both ways, as one
     /// core's share of real time. `cargo test --release -p sonny-voice --
@@ -678,6 +1117,62 @@ mod tests {
         println!(
             "audio: {spent:.3} s of one core for 60 s of talk ({:.2}%)",
             spent / 60.0 * 100.0
+        );
+    }
+
+    /// Barge-in wakeup latency from `ToAudio::Flush` enqueue to audio-thread
+    /// `playing.clear()` completion across 100 parked wakeups.
+    /// `cargo test --release -p sonny-voice -- --ignored --nocapture barge_in_wake_cost`
+    #[test]
+    #[ignore]
+    fn barge_in_wake_cost() {
+        let inbox = Arc::new(CommandInbox::new());
+        let shared = Arc::new(Mutex::new(Shared::new()));
+        let (wake_tx, wake_rx) = std::sync::mpsc::channel();
+        let (ack_tx, ack_rx) = std::sync::mpsc::channel();
+        let inbox_bg = Arc::clone(&inbox);
+        let shared_bg = Arc::clone(&shared);
+        let thread = std::thread::spawn(move || {
+            let wake = Arc::new(Wake::current());
+            wake_tx.send(Arc::clone(&wake)).unwrap();
+            let mut buf = VecDeque::new();
+            loop {
+                wake.clear();
+                let (flushed, _, _, closed) = inbox_bg.drain(&mut buf);
+                if flushed {
+                    shared_bg
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .playing
+                        .clear();
+                    let _ = ack_tx.send(Instant::now());
+                }
+                if closed {
+                    return;
+                }
+                wake.park_if_idle(IDLE_PARK);
+            }
+        });
+        let wake = wake_rx.recv().unwrap();
+        let mut latencies = Vec::with_capacity(100);
+        for _ in 0..100 {
+            std::thread::sleep(Duration::from_millis(1));
+            let t0 = Instant::now();
+            inbox.push(ToAudio::Flush);
+            wake.notify();
+            let t1 = ack_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+            latencies.push(t1.saturating_duration_since(t0));
+        }
+        inbox.close();
+        wake.notify();
+        thread.join().unwrap();
+        latencies.sort();
+        let p50 = latencies[latencies.len() / 2];
+        let p99 = latencies[latencies.len() * 99 / 100];
+        println!(
+            "barge_in_wake: p50={:.1} us, p99={:.1} us (vs 5,000 us median / 10,000 us max fixed sleep)",
+            p50.as_secs_f64() * 1e6,
+            p99.as_secs_f64() * 1e6
         );
     }
 }

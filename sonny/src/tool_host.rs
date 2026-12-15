@@ -23,14 +23,18 @@ const USAGE: &str = "usage: sonny tool-host [--store PATH] [--socket PATH]";
 const GONE_AFTER: Duration = Duration::from_secs(30);
 
 /// The events that tell the host a call waits, that a turn whose calls
-/// it runs ended, or that a turn started, whose task's worktree it makes
-/// again if it was removed. The calls themselves it reads from the daemon.
-const KINDS: [&str; 5] = [
+/// it runs ended, that a script it runs is asked to yield, that a turn
+/// started, whose task's worktree it makes again if it was removed, or
+/// that an agent was closed, whose open questions it withdraws. The calls
+/// themselves it reads from the daemon.
+const KINDS: [&str; 7] = [
     "accepted",
     "tool_started",
     "turn_finished",
     "call_lifted",
     "lifted_ended",
+    "yield_asked",
+    "closed",
 ];
 
 /// How often the host's place in the stream is saved, when it moved: every
@@ -118,6 +122,16 @@ async fn serve(store: PathBuf, socket: PathBuf) -> Result<(), String> {
                             event = events.recv() => {
                                 let Some(event) = event else { break };
                                 server.event(&event);
+                                // One cut short is withdrawn at the next
+                                // connect.
+                                if event["event"] == "closed"
+                                    && let Some(bot) = event["bot"].as_str()
+                                {
+                                    let (client, bot) = (client.clone(), bot.to_owned());
+                                    tokio::spawn(async move {
+                                        crate::asks::withdraw_closed(&client, &bot).await
+                                    });
+                                }
                                 if let Some(at) = event["cursor"].as_i64()
                                     && at > cursor
                                 {
@@ -146,6 +160,33 @@ async fn serve(store: PathBuf, socket: PathBuf) -> Result<(), String> {
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
+}
+
+/// The store's asks, at each connect: what its histories said of them
+/// written once as relations, then the asks they hold open flagged so,
+/// once; then those left open on closed agents withdrawn, every time, for
+/// a close this host missed or whose withdrawal was cut short.
+async fn settle_asks(client: Arc<Client>, record: PathBuf) {
+    let related = crate::upgrade::done(&record, crate::asks::RELATED);
+    let started = Instant::now();
+    if !related {
+        if !crate::asks::backfill(&client).await {
+            return;
+        }
+        crate::upgrade::add(&record, &[crate::asks::RELATED.to_owned()]);
+        say(json!({"event": "asks_related",
+            "ms": started.elapsed().as_millis() as u64}));
+    }
+    let started = Instant::now();
+    if !related || !crate::upgrade::done(&record, crate::asks::FLAGGED) {
+        if !crate::asks::raise_open(&client).await {
+            return;
+        }
+        crate::upgrade::add(&record, &[crate::asks::FLAGGED.to_owned()]);
+        say(json!({"event": "asks_flagged",
+            "ms": started.elapsed().as_millis() as u64}));
+    }
+    crate::asks::withdraw_all_closed(&client).await;
 }
 
 /// Where the host's stream starts again: after the last event it saw, or,
@@ -258,30 +299,7 @@ async fn follow_config(client: Arc<Client>, store: PathBuf) {
     let mut sets = crate::declared::sets();
     let mut declared = publish(&client, &sets).await;
     let record = beside(&store, ".sonny-migrated");
-    // What the store's histories said of their asks, written once as
-    // relations, beside the rest.
-    // Then the asks they hold open flagged so, once.
-    let related = crate::upgrade::done(&record, crate::asks::RELATED);
-    if !related || !crate::upgrade::done(&record, crate::asks::FLAGGED) {
-        let (client, record) = (client.clone(), record.clone());
-        tokio::spawn(async move {
-            let started = Instant::now();
-            if !related {
-                if !crate::asks::backfill(&client).await {
-                    return;
-                }
-                crate::upgrade::add(&record, &[crate::asks::RELATED.to_owned()]);
-                say(json!({"event": "asks_related",
-                    "ms": started.elapsed().as_millis() as u64}));
-            }
-            let started = Instant::now();
-            if crate::asks::raise_open(&client).await {
-                crate::upgrade::add(&record, &[crate::asks::FLAGGED.to_owned()]);
-                say(json!({"event": "asks_flagged",
-                    "ms": started.elapsed().as_millis() as u64}));
-            }
-        });
-    }
+    tokio::spawn(settle_asks(client.clone(), record.clone()));
     // What each agent's history did to its margin, likewise.
     if !crate::upgrade::done(&record, crate::margin::BACKFILLED) {
         let (client, record) = (client.clone(), record.clone());
@@ -693,6 +711,56 @@ mod tests {
     use super::*;
     use std::collections::HashSet;
     use std::sync::LazyLock;
+
+    /// A close whose withdrawal was cut short, its event long past, is
+    /// withdrawn at the next connect, the store's steps done before: once,
+    /// its flag lowered, and a connect after writes nothing more.
+    #[tokio::test]
+    async fn a_connect_withdraws_what_a_missed_close_left_open() {
+        let relates = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let heard = relates.clone();
+        let flags = std::sync::Mutex::new(vec![(3, "c1")]);
+        let client = crate::tests::daemon_answering(move |request| {
+            match request["op"].as_str().unwrap_or_default() {
+                "flagged" => {
+                    let flagged: Vec<Value> = (flags.lock().unwrap().iter())
+                        .map(|(node, call)| {
+                            json!({"bot": "calc.fork", "node": node, "call_id": call,
+                                "relation": {"by": {"from": {"turn": 1}}}})
+                        })
+                        .collect();
+                    json!({"flagged": flagged, "next_after": null})
+                }
+                "relations" => json!({"relations": [], "next_before": null}),
+                "inspect" => json!({"name": "calc.fork", "head": 9, "closed_ms": 1_000}),
+                "relate" => {
+                    flags.lock().unwrap().clear();
+                    heard.lock().unwrap().push(request.clone());
+                    json!({"relation": {}})
+                }
+                _ => json!({}),
+            }
+        })
+        .await;
+        let dir = std::env::temp_dir().join(crate::unique("settle-asks"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let record = dir.join("state.sqlite.sonny-migrated");
+        let steps = [
+            crate::asks::RELATED.to_owned(),
+            crate::asks::FLAGGED.to_owned(),
+        ];
+        crate::upgrade::add(&record, &steps);
+        settle_asks(client.clone(), record.clone()).await;
+        {
+            let relates = relates.lock().unwrap();
+            assert_eq!(relates.len(), 1, "{relates:?}");
+            assert_eq!(relates[0]["target"]["call_id"], "c1");
+            assert_eq!(relates[0]["lower"], crate::asks::FLAG);
+        }
+        settle_asks(client, record).await;
+        assert_eq!(relates.lock().unwrap().len(), 1, "nothing more");
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     /// `[speeds]` and `[context_windows]` go to every agent as they
     /// change, for its next turn, and come off when the file drops them.

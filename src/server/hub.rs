@@ -17,7 +17,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::sync::{Semaphore, mpsc, watch};
+use tokio::sync::{mpsc, watch};
 
 pub struct Subscription {
     session: u64,
@@ -248,10 +248,10 @@ pub struct Hub {
     inner: Arc<Mutex<HubInner>>,
     /// The newest durable cursor delivered to every live follower.
     published: Arc<watch::Sender<i64>>,
-    /// Seats for replay pages on the reader pool: all readers but one, as
-    /// the observation lane takes them, so a turn's own reads always find
-    /// a connection however many followers are catching up.
-    pages: Arc<Semaphore>,
+    /// Seats for replay pages on the reader pool, the observation lane's,
+    /// so a turn's own reads always find a connection however many
+    /// followers are catching up.
+    pages: Arc<super::lane::Seats>,
     counts: Arc<Counts>,
 }
 /// What the hub carried since the daemon started, for `stats`: events
@@ -292,7 +292,7 @@ impl Default for Hub {
                 ..HubInner::default()
             })),
             published: Arc::default(),
-            pages: Arc::new(Semaphore::new(1)),
+            pages: Arc::new(super::lane::Seats::new(1)),
             counts: Arc::default(),
         }
     }
@@ -369,7 +369,7 @@ fn lost(tag: &str, lease: u64) -> Value {
 impl Hub {
     /// Replay pages take `seats`, shared with the observation lane, so
     /// together they leave a reader for turns' own reads.
-    pub fn with_page_seats(mut self, seats: Arc<Semaphore>) -> Self {
+    pub fn with_page_seats(mut self, seats: Arc<super::lane::Seats>) -> Self {
         self.pages = seats;
         self
     }
@@ -947,12 +947,7 @@ pub async fn replay(store: Store, hub: Hub, bot: String, sub: Sub) -> Result<()>
         let (page_bot, page_kinds) = (bot.clone(), kinds.clone());
         // The seat goes with the read itself: a replay cancelled while its
         // page waits or runs on a reader keeps it until the read is done.
-        let seat = hub
-            .pages
-            .clone()
-            .acquire_owned()
-            .await
-            .expect("page seats are never closed");
+        let seat = hub.pages.take().await;
         let mut page = reader
             .read("events_after", move |db| {
                 let _seat = seat;

@@ -19,7 +19,7 @@ use rquickjs::{Context, Function, Runtime};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -47,11 +47,11 @@ pub const TIMEOUT: Duration = Duration::from_secs(600);
 const YIELD_TIME: Duration = Duration::from_secs(30);
 /// Past any call's own time: a bound on one that has none.
 const CALL_BOUND: Duration = Duration::from_secs(24 * 3600);
-/// Scripts alive at once in the tool host, running or waiting, sharing
-/// the fixed QuickJS worker pool instead of holding one OS thread and
-/// Tokio runtime each. One past it is refused at once, as Codex's is,
+/// Scripts alive at once in the tool host, running or waiting, each on
+/// its own thread: Codex's `MAX_ACTIVE_CELLS`, its host's one bound,
+/// shared by every agent. One past it is refused at once, as Codex's is,
 /// never kept waiting.
-const LIVE: usize = 50_000;
+const LIVE: usize = 2_048;
 static ALIVE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(LIVE);
 /// What a script past [`LIVE`] answers: Codex's words, of its cells.
 const TOO_MANY: &str = "code-mode host has too many active scripts";
@@ -879,6 +879,22 @@ fn mcp_access(annotations: &Value) -> Option<&'static str> {
     }
 }
 
+/// How a step of `name` the daemon answered with `reply` ended, as the
+/// MCP `CallToolResult` a script reads: refused, by its gates or by what
+/// ended it first, says how and after how long, as a step put to the gate
+/// first says.
+fn step_ended(name: &str, reply: &Value, began: Instant) -> crate::mcp::Called {
+    if reply["decision"] != "deny" {
+        return stepped(reply);
+    }
+    let text = not_approved(&format!("tools.{name}"), reply, began);
+    let json = json!({"content": [{"type": "text", "text": text}], "isError": true});
+    crate::mcp::Called {
+        json: json.to_string(),
+        is_error: true,
+    }
+}
+
 /// A step's reply, `{"output", "failed", "parts"?}`, as the MCP
 /// `CallToolResult` a script reads.
 fn stepped(reply: &Value) -> crate::mcp::Called {
@@ -941,6 +957,15 @@ fn not_approved(called: &str, reply: &Value, began: Instant) -> String {
     )
 }
 
+/// Whether a step of `tool` runs beside the call's other steps: a command
+/// or a read, as Codex runs its commands together and every other tool
+/// alone, and as the daemon runs a round's commands and reads together.
+/// The rest, a change to files among them, wait for the call's steps in
+/// flight to end, and those asked after wait for them.
+fn overlaps(tool: &str) -> bool {
+    matches!(tool, "shell" | "read")
+}
+
 /// Calls answered in this process, so two answerings of one call differ.
 static ANSWERINGS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -953,13 +978,18 @@ pub struct Steps {
     /// one, which the agent's judge would take as reviewed already.
     run: String,
     next: std::sync::atomic::AtomicU64,
-    /// The one step of the call the daemon runs at a time.
-    one: tokio::sync::Mutex<()>,
+    /// The call's steps in flight: those that overlap share it, any other
+    /// holds it alone ([`overlaps`]).
+    flying: tokio::sync::RwLock<()>,
     /// A call a command made, through `sonny mcp exec`: its script is
     /// shown the MCP tools alone and is never handed back.
     commanded: bool,
     /// Sonny's own tools the agent has, which its script calls as steps.
     own: Option<Own>,
+    /// Its script's journal, which keeps the id of each step a call runs
+    /// as: the host runs the script again when the daemon goes away or
+    /// holds its work, and a step cut short so is rejoined, or run, then.
+    journal: Option<Arc<Journal>>,
 }
 
 /// What Sonny answers a call of one of its tools with: the call's output,
@@ -1065,9 +1095,10 @@ impl Steps {
                 ANSWERINGS.fetch_add(1, Ordering::Relaxed)
             ),
             next: Default::default(),
-            one: Default::default(),
+            flying: Default::default(),
             commanded: false,
             own: None,
+            journal: None,
         }
     }
 
@@ -1142,9 +1173,17 @@ impl Steps {
 
     /// Run the agent's own tool `name` as a step of this call: its daemon
     /// decides it as the same call from the model, runs it and records it,
-    /// and the result comes back as an MCP `CallToolResult`. Steps of one
-    /// call go one at a time, as the daemon takes them.
-    pub async fn run(&self, name: &str, arguments: Value) -> Result<crate::mcp::Called, String> {
+    /// and the result comes back as an MCP `CallToolResult`. Commands and
+    /// reads run beside the call's others; any other step runs alone, in
+    /// the order the script asked ([`overlaps`]). The journal keeps
+    /// the step's id as the script's call `n` before it is sent, so a host
+    /// that runs the script again can rejoin it ([`Steps::rejoin`]).
+    pub async fn run(
+        &self,
+        n: u64,
+        name: &str,
+        arguments: Value,
+    ) -> Result<crate::mcp::Called, String> {
         let Via::Daemon {
             client,
             bot,
@@ -1154,32 +1193,81 @@ impl Steps {
         else {
             return Err(format!("tools.{name} runs only on this machine"));
         };
-        // Keep one daemon step in flight per call: `src/server/steps.rs` keys
-        // in-flight `run_step` requests by `(turn, call_id)` and rejects any
-        // concurrent step on the same call with `step_in_flight`, including
-        // read-only tools.
-        let _one = self.one.lock().await;
+        let (_beside, _alone);
+        match overlaps(name) {
+            true => _beside = self.flying.read().await,
+            false => _alone = self.flying.write().await,
+        }
         let step = format!(
             "{}.{}",
             self.run,
             self.next.fetch_add(1, Ordering::SeqCst) + 1
         );
+        if let Some(journal) = &self.journal {
+            journal.step(n, &step);
+        }
         let asked = json!({"bot": bot, "turn": turn, "call_id": call_id,
             "step": step, "name": name, "arguments": arguments});
         let began = Instant::now();
-        let reply = (client.request("run_step", asked).await)
+        let reply = (self.answer("run_step", client, asked).await)
             .map_err(|error| format!("tools.{name} did not run {}: {error}", after(began)))?;
-        // Refused, by its gates or by what ended it first: how, and after
-        // how long, as a step put to the gate first says.
-        if reply["decision"] == "deny" {
-            let text = not_approved(&format!("tools.{name}"), &reply, began);
-            let json = json!({"content": [{"type": "text", "text": text}], "isError": true});
-            return Ok(crate::mcp::Called {
-                json: json.to_string(),
-                is_error: true,
-            });
+        Ok(step_ended(name, &reply, began))
+    }
+
+    /// The daemon's answer to step request `op`: none at all, for a script
+    /// kept in a journal, when the daemon went away, stops or is paused, as
+    /// its host then stops the script and runs it again later.
+    async fn answer(
+        &self,
+        op: &str,
+        client: &Client,
+        asked: Value,
+    ) -> Result<Value, agent_client::Error> {
+        match client.request(op, asked).await {
+            Err(error)
+                if self.journal.is_some()
+                    && matches!(
+                        error.code.as_str(),
+                        "daemon_disconnected" | "daemon_draining" | "daemon_paused"
+                    ) =>
+            {
+                std::future::pending().await
+            }
+            answered => answered,
         }
-        Ok(stepped(&reply))
+    }
+
+    /// Rejoin `step`, which ran `name` for this call when the host that
+    /// answered it before this one stopped: the daemon keeps a step
+    /// running while its call waits, or keeps its end, and tells it here
+    /// as [`Steps::run`] would have. None when the daemon never started
+    /// it, which may run now; an error when it started and its end is lost.
+    pub async fn rejoin(
+        &self,
+        step: &str,
+        name: &str,
+    ) -> Result<Option<crate::mcp::Called>, String> {
+        let Via::Daemon {
+            client,
+            bot,
+            turn,
+            call_id,
+        } = &self.via
+        else {
+            return Err(format!("tools.{name} runs only on this machine"));
+        };
+        let (_beside, _alone);
+        match overlaps(name) {
+            true => _beside = self.flying.read().await,
+            false => _alone = self.flying.write().await,
+        }
+        let asked = json!({"bot": bot, "turn": turn, "call_id": call_id, "step": step});
+        let began = Instant::now();
+        let reply = match self.answer("rejoin_step", client, asked).await {
+            Err(error) if error.code == "step_not_started" => return Ok(None),
+            reply => reply.map_err(|e| e.to_string())?,
+        };
+        Ok(Some(step_ended(name, &reply, began)))
     }
 
     /// Why the agent's daemon refuses `name` as a step of this call, in
@@ -1341,6 +1429,15 @@ impl Steps {
     /// Whether a script answering this call can yield it.
     fn yields(&self) -> bool {
         matches!(self.via, Via::Daemon { .. }) && !self.commanded
+    }
+
+    /// The call these steps are of, by its turn and ID, on this machine's
+    /// daemon.
+    fn call(&self) -> Option<(i64, String)> {
+        match &self.via {
+            Via::Daemon { turn, call_id, .. } => Some((*turn, call_id.clone())),
+            Via::Link(_) => None,
+        }
     }
 
     /// Tell the agent how an allowed step ended, so its judge counts it
@@ -1747,7 +1844,10 @@ async fn run_keeping(
         pictures: Arc::default(),
         calls: Arc::default(),
         halt: Arc::default(),
-        steps: steps.map(Arc::new),
+        steps: steps.map(|mut steps| {
+            steps.journal = journal.clone();
+            Arc::new(steps)
+        }),
         clock: Clock::new(started + timeout, started + left.min(CALL_BOUND)),
         yielding: Arc::default(),
         at_once: Arc::new(tokio::sync::Semaphore::new(CALLS)),
@@ -1775,18 +1875,20 @@ async fn run_keeping(
             let (said, pictures) = (Arc::clone(&run.said), Arc::clone(&run.pictures));
             let (clock, now) = (Arc::clone(&run.clock), Arc::clone(&run.yielding));
             let journal = journal.clone();
+            let asked = steps.call().map(|call| Asked::new(call, &now));
             Abort(tokio::spawn(async move {
+                let _asked = asked;
                 tokio::select! {
                     // Tokio holds a time too far for an instant to hold
                     // (macOS's ends sooner than Linux's) as far off.
                     _ = tokio::time::sleep(wait.saturating_sub(started.elapsed())) => {}
                     _ = now.notified() => {}
                 }
-                let head = format!(
-                    "Script running\nWall time {:.1} seconds\nOutput:\n",
-                    started.elapsed().as_secs_f64()
-                );
-                let text = head + &said.lock().unwrap().so_far();
+                // One run again yields what it said once it has said it.
+                if let Some(journal) = &journal {
+                    journal.replayed().await;
+                }
+                let text = running(started) + &said.lock().unwrap().so_far();
                 let pictures = pictures.lock().unwrap().clone();
                 if steps.yield_call(parts(text, pictures)).await {
                     clock.yielded();
@@ -1802,20 +1904,25 @@ async fn run_keeping(
         Arc::clone(&run.calls),
         Arc::clone(&run.pictures),
     );
-    let ended = run.drive(script.code, alive).await?;
+    let clock = Arc::clone(&run.clock);
+    // Each script on a thread of its own, as each of Codex's cells is, so
+    // none waits behind another for a thread.
+    let (done, ran) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("exec".into())
+        .spawn(move || {
+            let _ = done.send(script_thread(
+                run,
+                script.code,
+                (clock, alive),
+                started,
+                calls,
+                output,
+            ));
+        })
+        .map_err(|e| e.to_string())?;
+    let (text, sent) = ran.await.map_err(|e| e.to_string())??;
     drop(yielder);
-    let calls = calls.lock().unwrap().clone();
-    let output = std::mem::replace(
-        &mut *output.lock().unwrap(),
-        Output::new(0, &Whole::Saved(None)),
-    );
-    let (text, sent) = if output.needs_io() {
-        tokio::task::spawn_blocking(move || said(&ended, started, &calls, output))
-            .await
-            .map_err(|e| e.to_string())?
-    } else {
-        said(&ended, started, &calls, output)
-    };
     if let (Whole::Sent(_, cut), Some(sent)) = (whole, sent) {
         *cut.lock().unwrap() = Some(sent);
     }
@@ -1874,6 +1981,100 @@ pub enum Again {
     Replay,
     Elsewhere,
     Unknown,
+}
+
+/// What makes each script that may yield yield now, by its call (turn and
+/// ID), for its daemon to ask it; none for a call asked before a script
+/// of it listened, which yields as soon as one does.
+static ASKED: std::sync::LazyLock<Mutex<Asks>> = std::sync::LazyLock::new(Mutex::default);
+
+/// [`ASKED`]'s map.
+type Asks = HashMap<(i64, String), Option<Yielding>>;
+
+/// What a script waits on to yield now.
+type Yielding = Arc<tokio::sync::Notify>;
+
+/// A script's place in [`ASKED`], held while it may yield.
+struct Asked((i64, String), Yielding);
+
+impl Asked {
+    fn new(call: (i64, String), now: &Yielding) -> Self {
+        let early = ASKED
+            .lock()
+            .unwrap()
+            .insert(call.clone(), Some(Arc::clone(now)));
+        // Asked while it started: it yields once it can.
+        if matches!(early, Some(None)) {
+            now.notify_one();
+        }
+        Self(call, Arc::clone(now))
+    }
+}
+
+impl Drop for Asked {
+    fn drop(&mut self) {
+        let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
+        // Its call run again by a later script is that one's now.
+        if let Some(Some(now)) = asked.get(&self.0)
+            && Arc::ptr_eq(now, &self.1)
+        {
+            asked.remove(&self.0);
+        }
+    }
+}
+
+/// Have the script answering `call` yield now, as `yield_control()` does:
+/// its daemon asks once a message joins the turn, as Codex's `exec` yields
+/// once a message comes. A script of the call not listening yet, as it
+/// starts, yields once it does.
+pub fn yield_now(call: &(i64, String)) {
+    match ASKED.lock().unwrap().entry(call.clone()) {
+        std::collections::hash_map::Entry::Occupied(asked) => {
+            if let Some(now) = asked.get() {
+                now.notify_one();
+            }
+        }
+        std::collections::hash_map::Entry::Vacant(early) => {
+            early.insert(None);
+        }
+    }
+}
+
+/// Let go of `call`'s ask once its host lets the call go: answered,
+/// stopped, its turn ended, or dropped to be taken again. A script of it
+/// still on its way out no longer hears an ask meant for the next one.
+pub fn unask(call: &(i64, String)) {
+    ASKED.lock().unwrap().remove(call);
+}
+
+/// Whether `call` was asked to yield before a script of it listened.
+#[cfg(test)]
+pub fn asked_early(call: &(i64, String)) -> bool {
+    ASKED.lock().unwrap().get(call).is_some_and(Option::is_none)
+}
+
+/// Await `answer`, that of a script `steps` lent to another machine,
+/// yielding its call once its daemon asks ([`yield_now`]) with what this
+/// machine has of its output so far: none, as the script's output comes
+/// back with its answer. Its answer, once it ends, is the call's result,
+/// as a script yielded here has.
+pub async fn yield_lent<T>(steps: &Steps, answer: impl std::future::Future<Output = T>) -> T {
+    let (now, started) = (Arc::new(tokio::sync::Notify::new()), Instant::now());
+    let _asked = steps.call().map(|call| Asked::new(call, &now));
+    tokio::pin!(answer);
+    tokio::select! {
+        answer = &mut answer => return answer,
+        () = now.notified() => {}
+    }
+    steps.yield_call(Value::String(running(started))).await;
+    answer.await
+}
+
+/// How a script yielded `started` on says it runs on, ahead of its output
+/// so far.
+fn running(started: Instant) -> String {
+    let wall = started.elapsed().as_secs_f64();
+    format!("Script running\nWall time {wall:.1} seconds\nOutput:\n")
 }
 
 /// The journals taken to run their scripts again, until the call's answer
@@ -1950,6 +2151,33 @@ pub fn sweep(journals: PathBuf, waiting: std::collections::HashSet<(i64, String)
 /// A place among a script's calls in flight, held until its result is the
 /// script's.
 type Place = tokio::sync::OwnedSemaphorePermit;
+
+/// A script's whole run on its thread: what it said once it ended.
+fn script_thread(
+    run: Run,
+    code: String,
+    held: (Arc<Clock>, tokio::sync::SemaphorePermit<'static>),
+    started: Instant,
+    calls: Arc<Mutex<BTreeMap<String, usize>>>,
+    output: Arc<Mutex<Output>>,
+) -> Result<(String, Option<String>), String> {
+    // Its place is held until the script's runtime is gone, so an
+    // interrupted turn frees it only once its script has stopped.
+    let _alive = held;
+    let ended = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .map_err(|e| e.to_string())?
+        .block_on(run.script(code))?;
+    // Here, off the runtime: the end of a saved output is written and
+    // its file closed.
+    let calls = calls.lock().unwrap().clone();
+    let output = std::mem::replace(
+        &mut *output.lock().unwrap(),
+        Output::new(0, &Whole::Saved(None)),
+    );
+    Ok(said(&ended, started, &calls, output))
+}
 
 /// Mark where an `image()` call's picture goes in the output, opening and
 /// closing its number: characters of the private use area, taken out of
@@ -2589,12 +2817,6 @@ impl Output {
         format!("{}\n…{cut} tokens truncated…\n{tail}", self.head)
     }
 
-    /// Whether [`Output::finish`] needs blocking file I/O to flush and close a
-    /// spilled output file.
-    fn needs_io(&self) -> bool {
-        self.total as usize != self.head.len() && matches!(self.sink, Sink::File(_, Some(Ok(_))))
-    }
-
     /// What the model is shown, the bytes cut from between its halves
     /// counted and where the whole of it is named, and the whole to hand
     /// back over a link, once it passed the window.
@@ -2711,17 +2933,27 @@ impl Halt {
 /// How long the outputs scripts save are kept.
 const KEPT: Duration = Duration::from_secs(7 * 24 * 3600);
 
-/// `dir`, made, with what was saved there over `KEPT` ago removed, so
-/// saved outputs hold a week's worth rather than ever more.
-fn fresh(dir: &Path) -> Result<&Path, String> {
-    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())?.flatten() {
+/// Remove files in `dir` older than [`KEPT`].
+fn prune_old(dir: &Path) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let old = (entry.metadata().and_then(|m| m.modified()).ok())
             .and_then(|modified| modified.elapsed().ok())
             .is_some_and(|age| age > KEPT);
         if old {
             let _ = std::fs::remove_file(entry.path());
         }
+    }
+}
+
+/// Make the output folder and prune it off the runtime thread. A
+/// spill in a script need not wait for the scan of earlier outputs.
+fn fresh(dir: &Path) -> Result<&Path, String> {
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let dir = dir.to_path_buf();
+        handle.spawn_blocking(move || prune_old(&dir));
+    } else {
+        prune_old(dir);
     }
     Ok(dir)
 }
@@ -3111,584 +3343,46 @@ fn told(thrown: rquickjs::Value<'_>, error: rquickjs::Error) -> Ended {
     Ended::Failed(text)
 }
 
-/// Fixed pool of QuickJS worker threads shared across all `exec` scripts.
-/// Each script's `Runtime` and `Context` stay single-threaded on one shard
-/// thread while its async `drive()` loop runs as a lightweight task on the
-/// tool host's Tokio runtime.
-struct JsPool {
-    shards: Vec<Shard>,
-    next_id: AtomicU64,
-}
-
-#[cfg(test)]
-static LIVE_CELLS: AtomicUsize = AtomicUsize::new(0);
-
-struct Shard {
-    tx: std::sync::mpsc::Sender<Work>,
-    /// True while the shard's OS thread is running QuickJS bytecode.
-    busy: Arc<AtomicBool>,
-    /// Number of Init/Deliver turns queued or executing on this shard.
-    pending: Arc<AtomicUsize>,
-}
-
-/// Everything a shard needs to create and initialize one script's QuickJS cell.
-struct CellInit {
-    listed: Arc<str>,
-    shown: Arc<BTreeMap<String, Nested>>,
-    store: Option<PathBuf>,
-    said: Arc<Mutex<Output>>,
-    pictures: Arc<Mutex<Vec<Picture>>>,
-    halt: Arc<Halt>,
-    clock: Arc<Clock>,
-    yielding: Arc<tokio::sync::Notify>,
-    journal: Option<Arc<Journal>>,
-    shared: Arc<Shared>,
-    alive: tokio::sync::SemaphorePermit<'static>,
-}
-
-/// A live suspended script cell owned exclusively by its shard worker thread.
-struct JsCell {
-    // Drop `context` before `_runtime`, and `_alive` last so the `ALIVE`
-    // permit is released only once QuickJS memory is freed.
-    context: Context,
-    _runtime: Runtime,
-    shared: Arc<Shared>,
-    halt: Arc<Halt>,
-    clock: Arc<Clock>,
-    _alive: tokio::sync::SemaphorePermit<'static>,
-}
-
-/// Outcome of one synchronous QuickJS turn (`Init` or `Deliver`).
-enum Turn {
-    /// Script yielded to the host waiting on tool results; cell remains on shard.
-    Suspended,
-    /// Script completed, failed, or was interrupted; cell has already been dropped.
-    Ended(Ended),
-}
-
-enum Work {
-    Init {
-        id: u64,
-        init: Box<CellInit>,
-        code: String,
-        queued: Stopped,
-        reply: tokio::sync::oneshot::Sender<Result<Turn, String>>,
-    },
-    Deliver {
-        id: u64,
-        call: u64,
-        raw: String,
-        queued: Stopped,
-        reply: tokio::sync::oneshot::Sender<Turn>,
-    },
-    Drop {
-        id: u64,
-        ack: Option<tokio::sync::oneshot::Sender<()>>,
-    },
-}
-
-static JS_POOL: std::sync::LazyLock<JsPool> = std::sync::LazyLock::new(JsPool::new);
-
-impl JsPool {
-    fn new() -> Self {
-        let count = std::thread::available_parallelism()
-            .map_or(2, |n| n.get())
-            .clamp(2, 8);
-        let mut shards = Vec::with_capacity(count);
-        for idx in 0..count {
-            let (tx, rx) = std::sync::mpsc::channel();
-            let busy = Arc::new(AtomicBool::new(false));
-            let pending = Arc::new(AtomicUsize::new(0));
-            let (worker_busy, worker_pending) = (Arc::clone(&busy), Arc::clone(&pending));
-            std::thread::Builder::new()
-                .name(format!("exec-js-{idx}"))
-                .spawn(move || shard_loop(rx, worker_busy, worker_pending))
-                .expect("spawn exec QuickJS worker");
-            shards.push(Shard { tx, busy, pending });
-        }
-        Self {
-            shards,
-            next_id: AtomicU64::new(1),
-        }
-    }
-
-    /// Assign a unique script id and a shard, preferring an idle shard with
-    /// the shortest queue so a spinning script on one shard does not delay
-    /// newly arriving scripts.
-    fn allocate(&self) -> (u64, usize) {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let n = self.shards.len();
-        let start = (id as usize) % n;
-        let mut best = start;
-        let mut best_key = (true, usize::MAX);
-        for offset in 0..n {
-            let idx = (start + offset) % n;
-            let shard = &self.shards[idx];
-            let key = (
-                shard.busy.load(Ordering::Relaxed),
-                shard.pending.load(Ordering::Relaxed),
-            );
-            if key < best_key {
-                best_key = key;
-                best = idx;
-                if !key.0 && key.1 == 0 {
-                    break;
-                }
-            }
-        }
-        (id, best)
-    }
-
-    async fn init(
-        &self,
-        id: u64,
-        shard: usize,
-        init: Box<CellInit>,
-        code: String,
-    ) -> Result<Turn, String> {
-        let (reply, rx) = tokio::sync::oneshot::channel();
-        let queued = init.clock.wait();
-        let target = &self.shards[shard];
-        target.pending.fetch_add(1, Ordering::AcqRel);
-        if target
-            .tx
-            .send(Work::Init {
-                id,
-                init,
-                code,
-                queued,
-                reply,
-            })
-            .is_err()
-        {
-            target.pending.fetch_sub(1, Ordering::AcqRel);
-            return Err("script worker pool stopped".into());
-        }
-        rx.await.map_err(|_| "script worker exited".to_owned())?
-    }
-
-    async fn deliver(
-        &self,
-        id: u64,
-        shard: usize,
-        call: u64,
-        raw: String,
-        clock: &Arc<Clock>,
-    ) -> Result<Turn, String> {
-        let (reply, rx) = tokio::sync::oneshot::channel();
-        let queued = clock.wait();
-        let target = &self.shards[shard];
-        target.pending.fetch_add(1, Ordering::AcqRel);
-        if target
-            .tx
-            .send(Work::Deliver {
-                id,
-                call,
-                raw,
-                queued,
-                reply,
-            })
-            .is_err()
-        {
-            target.pending.fetch_sub(1, Ordering::AcqRel);
-            return Err("script worker pool stopped".into());
-        }
-        rx.await.map_err(|_| "script worker exited".to_owned())
-    }
-
-    fn drop_cell_async(&self, id: u64, shard: usize) {
-        let _ = self.shards[shard].tx.send(Work::Drop { id, ack: None });
-    }
-
-    async fn drop_cell_wait(&self, id: u64, shard: usize) {
-        let (ack, rx) = tokio::sync::oneshot::channel();
-        if self.shards[shard]
-            .tx
-            .send(Work::Drop { id, ack: Some(ack) })
-            .is_ok()
-        {
-            let _ = rx.await;
-        }
-    }
-
-    #[cfg(test)]
-    fn worker_count(&self) -> usize {
-        self.shards.len()
-    }
-
-    #[cfg(test)]
-    fn live_cells(&self) -> usize {
-        LIVE_CELLS.load(Ordering::Acquire)
-    }
-}
-
-/// Ensures a suspended [`JsCell`] is always removed from its worker shard
-/// even when the driving future is cancelled/dropped mid-await.
-struct CellGuard {
-    id: u64,
-    shard: usize,
-    halt: Arc<Halt>,
-    active: bool,
-}
-
-impl CellGuard {
-    fn new(id: u64, shard: usize, halt: Arc<Halt>) -> Self {
-        Self {
-            id,
-            shard,
-            halt,
-            active: true,
-        }
-    }
-
-    fn disarm(&mut self) {
-        self.active = false;
-    }
-
-    async fn close(mut self) {
-        if self.active {
-            self.active = false;
-            JS_POOL.drop_cell_wait(self.id, self.shard).await;
-        }
-    }
-}
-
-impl Drop for CellGuard {
-    fn drop(&mut self) {
-        self.halt.stop();
-        if self.active {
-            self.active = false;
-            JS_POOL.drop_cell_async(self.id, self.shard);
-        }
-    }
-}
-
-fn remove_cell(cells: &mut HashMap<u64, JsCell>, id: u64) {
-    let removed = cells.remove(&id).is_some();
-    #[cfg(test)]
-    if removed {
-        LIVE_CELLS.fetch_sub(1, Ordering::AcqRel);
-    }
-    #[cfg(not(test))]
-    let _ = removed;
-}
-
-fn shard_loop(
-    rx: std::sync::mpsc::Receiver<Work>,
-    busy: Arc<AtomicBool>,
-    pending: Arc<AtomicUsize>,
-) {
-    let mut cells: HashMap<u64, JsCell> = HashMap::new();
-    while let Ok(work) = rx.recv() {
-        match work {
-            Work::Init {
-                id,
-                init,
-                code,
-                queued,
-                reply,
-            } => {
-                drop(queued);
-                busy.store(true, Ordering::Release);
-                let result = run_init(&mut cells, id, *init, &code);
-                busy.store(false, Ordering::Release);
-                pending.fetch_sub(1, Ordering::AcqRel);
-                let _ = reply.send(result);
-            }
-            Work::Deliver {
-                id,
-                call,
-                raw,
-                queued,
-                reply,
-            } => {
-                drop(queued);
-                busy.store(true, Ordering::Release);
-                let turn = run_deliver(&mut cells, id, call, raw);
-                busy.store(false, Ordering::Release);
-                pending.fetch_sub(1, Ordering::AcqRel);
-                let _ = reply.send(turn);
-            }
-            Work::Drop { id, ack } => {
-                remove_cell(&mut cells, id);
-                if let Some(ack) = ack {
-                    let _ = ack.send(());
-                }
-            }
-        }
-    }
-}
-
-fn finish_turn(
-    step: Result<(), Ended>,
-    shared: &Shared,
-    halt: &Halt,
-    clock: &Clock,
-) -> Option<Ended> {
-    let ended = match step {
-        Err(ended) => ended,
-        Ok(()) => match shared.ended.lock().unwrap().take() {
-            Some(None) => Ended::Completed,
-            Some(Some(error)) => Ended::Failed(error),
-            None => return None,
-        },
-    };
-    Some(match ended {
-        // An interrupt ends the evaluation as an uncatchable error.
-        Ended::Failed(_) if halt.is_stopped() => Ended::Terminated("its turn ended".into()),
-        Ended::Failed(_) if clock.out() => Ended::Terminated("it ran out of time".into()),
-        ended => ended,
-    })
-}
-
-fn run_init(
-    cells: &mut HashMap<u64, JsCell>,
-    id: u64,
-    init: CellInit,
-    code: &str,
-) -> Result<Turn, String> {
-    if init.halt.is_stopped() {
-        return Ok(Turn::Ended(Ended::Terminated("its turn ended".into())));
-    }
-    if init.clock.out() {
-        return Ok(Turn::Ended(Ended::Terminated("it ran out of time".into())));
-    }
-    let runtime = Runtime::new().map_err(|e| e.to_string())?;
-    runtime.set_memory_limit(MEMORY);
-    let (halt, clock) = (Arc::clone(&init.halt), Arc::clone(&init.clock));
-    runtime.set_interrupt_handler(Some(Box::new(move || halt.is_stopped() || clock.check())));
-    let context = Context::full(&runtime).map_err(|e| e.to_string())?;
-    let begun = context.with(|ctx| {
-        install_globals(&init, &ctx)
-            .and_then(|()| ctx.eval::<(), _>(PRELUDE))
-            .map_err(|error| caught(&ctx, error))?;
-        // The script on the wrapper's first line, so its line numbers hold.
-        let wrapped = format!(
-            "(async () => {{{code}\n}})().then(() => __ended_with(null), (e) => __ended_with(__ended(e)))"
-        );
-        ctx.eval::<(), _>(wrapped)
-            .map_err(|error| caught(&ctx, error))?;
-        ctx.drain_jobs().map_err(|failed| job_failed(&ctx, &failed))
-    });
-    match finish_turn(begun, &init.shared, &init.halt, &init.clock) {
-        Some(ended) => {
-            drop(context);
-            drop(runtime);
-            Ok(Turn::Ended(ended))
-        }
-        None => {
-            cells.insert(
-                id,
-                JsCell {
-                    context,
-                    _runtime: runtime,
-                    shared: init.shared,
-                    halt: init.halt,
-                    clock: init.clock,
-                    _alive: init.alive,
-                },
-            );
-            #[cfg(test)]
-            LIVE_CELLS.fetch_add(1, Ordering::AcqRel);
-            Ok(Turn::Suspended)
-        }
-    }
-}
-
-fn run_deliver(cells: &mut HashMap<u64, JsCell>, id: u64, call: u64, raw: String) -> Turn {
-    let Some(cell) = cells.get(&id) else {
-        return Turn::Ended(Ended::Terminated("its turn ended".into()));
-    };
-    if cell.halt.is_stopped() {
-        remove_cell(cells, id);
-        return Turn::Ended(Ended::Terminated("its turn ended".into()));
-    }
-    if cell.clock.out() {
-        remove_cell(cells, id);
-        return Turn::Ended(Ended::Terminated("it ran out of time".into()));
-    }
-    let step = cell.context.with(|ctx| {
-        let deliver: Function = ctx
-            .globals()
-            .get("__deliver")
-            .map_err(|error| caught(&ctx, error))?;
-        deliver
-            .call::<_, ()>((call as f64, raw))
-            .map_err(|error| caught(&ctx, error))?;
-        ctx.drain_jobs().map_err(|failed| job_failed(&ctx, &failed))
-    });
-    match finish_turn(step, &cell.shared, &cell.halt, &cell.clock) {
-        Some(ended) => {
-            remove_cell(cells, id);
-            Turn::Ended(ended)
-        }
-        None => Turn::Suspended,
-    }
-}
-
-fn install_globals<'js>(init: &CellInit, ctx: &rquickjs::Ctx<'js>) -> rquickjs::Result<()> {
-    let globals = ctx.globals();
-    let exit = rquickjs::Object::new(ctx.clone())?;
-    globals.set("__exit", exit)?;
-    let listed = Arc::clone(&init.listed);
-    globals.set(
-        "__tools",
-        Function::new(ctx.clone(), move || listed.to_string())?,
-    )?;
-    let shared = Arc::clone(&init.shared);
-    globals.set(
-        "__ended_with",
-        Function::new(ctx.clone(), move |error: Option<String>| {
-            *shared.ended.lock().unwrap() = Some(error);
-        })?,
-    )?;
-    let said = Arc::clone(&init.said);
-    globals.set(
-        "__text",
-        Function::new(ctx.clone(), move |text: String| {
-            let mut said = said.lock().unwrap();
-            said.push(&text.replace([OPEN, CLOSE], ""));
-            // Said where it cannot go: the script stops on it.
-            said.broken.clone()
-        })?,
-    )?;
-    let shared = Arc::clone(&init.shared);
-    globals.set(
-        "__start",
-        Function::new(ctx.clone(), move |id: String, arguments: String| -> f64 {
-            let n = shared.count.fetch_add(1, Ordering::SeqCst) + 1;
-            shared.made.lock().unwrap().push((n, id, arguments));
-            n as f64
-        })?,
-    )?;
-    let shown = Arc::clone(&init.shown);
-    globals.set(
-        "__search",
-        Function::new(ctx.clone(), move |arguments: String| {
-            search(&shown, &arguments).to_string()
-        })?,
-    )?;
-    let shared = Arc::clone(&init.shared);
-    globals.set(
-        "__now",
-        Function::new(ctx.clone(), move || {
-            shared.now_ms.load(Ordering::SeqCst) as f64
-        })?,
-    )?;
-    let seed = init.shared.seed;
-    globals.set("__seed", Function::new(ctx.clone(), move || seed as f64)?)?;
-    let (said, pictures) = (Arc::clone(&init.said), Arc::clone(&init.pictures));
-    globals.set(
-        "__image",
-        Function::new(ctx.clone(), move |item: String| {
-            said_of(image(&item).and_then(|picture| {
-                let mut pictures = pictures.lock().unwrap();
-                let bytes: usize = pictures.iter().map(|p| p.bytes).sum();
-                if pictures.len() == PICTURES || bytes + picture.bytes > PICTURE_BYTES {
-                    return Err(format!(
-                        "image() refused: a result holds up to {PICTURES} images, {} MB together",
-                        PICTURE_BYTES >> 20
-                    ));
-                }
-                let mark = format!("{OPEN}{}{CLOSE}", pictures.len());
-                pictures.push(picture);
-                said.lock().unwrap().push(&mark);
-                Ok("shown".to_owned())
-            }))
-        })?,
-    )?;
-    // What `store()` said is recorded, and a script run again is told
-    // it without writing again: a later script may have changed the key.
-    let (store, halt, journal) = (
-        init.store.clone(),
-        Arc::clone(&init.halt),
-        init.journal.clone(),
-    );
-    globals.set(
-        "__store",
-        Function::new(ctx.clone(), move |key: String, value: String| {
-            if let Some(journal) = &journal
-                && let Some(said) = journal.replay.lock().unwrap().stores.pop_front()
-            {
-                return said;
-            }
-            let said = said_of(
-                (halt.refuse("store()"))
-                    .and_then(|()| store.as_deref().ok_or("no HOME".into()))
-                    .and_then(|file| keep(file, &key, &value))
-                    .map(|()| "stored".to_owned()),
-            );
-            if let Some(journal) = &journal {
-                journal.stored(&said);
-            }
-            said
-        })?,
-    )?;
-    let yielding = Arc::clone(&init.yielding);
-    globals.set(
-        "__yield",
-        Function::new(ctx.clone(), move || yielding.notify_one())?,
-    )?;
-    // What `load()` read is recorded, as nothing else keeps it: a script
-    // run again reads what it read the first time.
-    let (store, journal) = (init.store.clone(), init.journal.clone());
-    globals.set(
-        "__load",
-        Function::new(ctx.clone(), move |key: String| -> Option<String> {
-            if let Some(journal) = &journal
-                && let Some(read) = journal.replay.lock().unwrap().loads.pop_front()
-            {
-                return read;
-            }
-            let read = store
-                .as_deref()
-                .and_then(|store| kept(store).get(&key).map(Value::to_string));
-            if let Some(journal) = &journal {
-                journal.load(&read);
-            }
-            read
-        })?,
-    )?;
-    Ok(())
-}
-
 impl Run {
-    /// Run the script: its JavaScript runs on the shared [`JsPool`] until it
-    /// waits on a call, then this async loop on `self.host` delivers the next
-    /// result one at a time, so what it does depends only on what it is given
-    /// and in what order. An earlier run's results come first, from the
-    /// journal, checked against the calls it makes again; then those of the
-    /// calls a restart cut off, as errors; then the live ones as they come.
-    async fn drive(
-        self,
-        code: String,
-        alive: tokio::sync::SemaphorePermit<'static>,
-    ) -> Result<Ended, String> {
-        let (id, shard) = JS_POOL.allocate();
-        let mut cell = CellGuard::new(id, shard, Arc::clone(&self.halt));
-        let init = Box::new(CellInit {
-            listed: Arc::clone(&self.listed),
-            shown: Arc::clone(&self.shown),
-            store: self.store.clone(),
-            said: Arc::clone(&self.said),
-            pictures: Arc::clone(&self.pictures),
-            halt: Arc::clone(&self.halt),
-            clock: Arc::clone(&self.clock),
-            yielding: Arc::clone(&self.yielding),
-            journal: self.journal.clone(),
-            shared: Arc::clone(&self.shared),
-            alive,
+    async fn script(self, code: String) -> Result<Ended, String> {
+        let runtime = Runtime::new().map_err(|e| e.to_string())?;
+        runtime.set_memory_limit(MEMORY);
+        let (halt, clock) = (Arc::clone(&self.halt), Arc::clone(&self.clock));
+        runtime.set_interrupt_handler(Some(Box::new(move || halt.is_stopped() || clock.check())));
+        let context = Context::full(&runtime).map_err(|e| e.to_string())?;
+        let ended = self.drive(&context, &code).await;
+        Ok(match ended {
+            // An interrupt ends the evaluation as an uncatchable error.
+            Ended::Failed(_) if self.halt.is_stopped() => {
+                Ended::Terminated("its turn ended".into())
+            }
+            Ended::Failed(_) if self.clock.out() => Ended::Terminated("it ran out of time".into()),
+            ended => ended,
+        })
+    }
+
+    /// Run the script: its JavaScript until it waits on a call, then the
+    /// next result given to it, one at a time, so that what it does
+    /// depends only on what it is given and in what order. An earlier
+    /// run's results come first, from the journal, checked against the
+    /// calls it makes again; then those of the calls a restart cut off,
+    /// as errors; then the live ones as they come, among them those of
+    /// the daemon steps a restart cut off, rejoined.
+    async fn drive(&self, context: &Context, code: &str) -> Ended {
+        let begun = context.with(|ctx| {
+            self.globals(&ctx)
+                .and_then(|()| ctx.eval::<(), _>(PRELUDE))
+                .map_err(|error| caught(&ctx, error))?;
+            // The script on the wrapper's first line, so its line numbers
+            // hold.
+            let wrapped = format!(
+                "(async () => {{{code}\n}})().then(() => __ended_with(null), (e) => __ended_with(__ended(e)))"
+            );
+            ctx.eval::<(), _>(wrapped)
+                .map_err(|error| caught(&ctx, error))
         });
-        match JS_POOL.init(id, shard, init, code).await {
-            Ok(Turn::Ended(ended)) => {
-                cell.disarm();
-                return Ok(ended);
-            }
-            Ok(Turn::Suspended) => {}
-            Err(error) => {
-                cell.disarm();
-                return Err(error);
-            }
+        if let Err(ended) = begun {
+            return ended;
         }
         let (given, mut results) = tokio::sync::mpsc::unbounded_channel();
         let mut flying: HashMap<u64, Abort<()>> = HashMap::new();
@@ -3698,10 +3392,20 @@ impl Run {
         // The place of the call whose result is being handed over, so no
         // more results wait outside the script than calls may fly.
         let mut held: Option<Place> = None;
-        let ended = loop {
+        loop {
+            let drained =
+                context.with(|ctx| ctx.drain_jobs().map_err(|failed| job_failed(&ctx, &failed)));
+            if let Err(ended) = drained {
+                return ended;
+            }
+            if let Some(ended) = self.shared.ended.lock().unwrap().take() {
+                return match ended {
+                    None => Ended::Completed,
+                    Some(error) => Ended::Failed(error),
+                };
+            }
             let made = std::mem::take(&mut *self.shared.made.lock().unwrap());
-            let mut fresh = Vec::new();
-            let mut diverged_at = None;
+            let (mut fresh, mut rejoined) = (Vec::new(), Vec::new());
             {
                 let replay = self
                     .journal
@@ -3715,24 +3419,20 @@ impl Run {
                     });
                     match before {
                         Some(((was, hashed), answered)) if *was == tool && *hashed == hash => {
-                            if !answered {
-                                cut.push_back((n, tool));
+                            let step = replay.as_ref().and_then(|replay| replay.steps.get(&n));
+                            match step {
+                                _ if answered => {}
+                                Some(step) => rejoined.push((n, tool, arguments, step.clone())),
+                                None => cut.push_back((n, tool)),
                             }
                         }
-                        Some(_) => {
-                            diverged_at = Some(format!("tools.{tool}"));
-                            break;
-                        }
+                        Some(_) => return diverged(&format!("tools.{tool}")),
                         None if replay.as_ref().is_some_and(|r| !r.results.is_empty()) => {
-                            diverged_at = Some(format!("tools.{tool}"));
-                            break;
+                            return diverged(&format!("tools.{tool}"));
                         }
                         None => fresh.push((n, tool, arguments, hash)),
                     }
                 }
-            }
-            if let Some(at) = diverged_at {
-                break diverged(&at);
             }
             if !fresh.is_empty() {
                 // Recorded before they start, so a host that runs the
@@ -3746,16 +3446,24 @@ impl Run {
                 for (n, tool, arguments, _) in fresh {
                     let (caller, given) = (self.caller(), given.clone());
                     let call = self.host.spawn(async move {
-                        let (raw, counted, place) = caller.call(tool, arguments).await;
+                        let (raw, counted, place) = caller.call(n, tool, arguments).await;
                         let _ = given.send((n, raw, counted, place));
                     });
                     flying.insert(n, Abort(call));
                 }
             }
+            for (n, tool, arguments, step) in rejoined {
+                let (caller, given) = (self.caller(), given.clone());
+                let call = self.host.spawn(async move {
+                    let (raw, counted, place) = caller.rejoin(n, tool, arguments, step).await;
+                    let _ = given.send((n, raw, counted, place));
+                });
+                flying.insert(n, Abort(call));
+            }
             let replayed = (self.journal.as_ref()).and_then(|journal| journal.next_result());
             let next = match replayed {
                 Some(None) => {
-                    break Ended::Terminated(
+                    return Ended::Terminated(
                         "it ran again after Sonny's tool host restarted, and a result it was given \
                          could not be read back from its journal; each call before that ran once"
                             .into(),
@@ -3763,7 +3471,7 @@ impl Run {
                 }
                 Some(Some(given)) => {
                     if given.call > self.shared.count.load(Ordering::SeqCst) {
-                        break diverged(&format!("its call {}", given.call));
+                        return diverged(&format!("its call {}", given.call));
                     }
                     if let Some(counted) = &given.counted {
                         *self
@@ -3784,11 +3492,14 @@ impl Run {
                             counted: None,
                         },
                         None => {
+                            if let Some(journal) = &self.journal {
+                                journal.caught_up();
+                            }
                             let (halt, clock) = (&self.halt, &self.clock);
                             let (call, raw, counted, place) = tokio::select! {
                                 Some(result) = results.recv(), if !flying.is_empty() => result,
-                                _ = clock.run_out() => break Ended::Terminated("it ran out of time".into()),
-                                _ = halt.stopped() => break Ended::Terminated("its turn ended".into()),
+                                _ = clock.run_out() => return Ended::Terminated("it ran out of time".into()),
+                                _ = halt.stopped() => return Ended::Terminated("its turn ended".into()),
                             };
                             flying.remove(&call);
                             held = place;
@@ -3808,30 +3519,16 @@ impl Run {
                 }
             };
             self.shared.now_ms.fetch_max(next.now_ms, Ordering::SeqCst);
-            match JS_POOL
-                .deliver(id, shard, next.call, next.raw, &self.clock)
-                .await
-            {
-                Ok(Turn::Ended(ended)) => {
-                    cell.disarm();
-                    drop(held.take());
-                    return Ok(ended);
-                }
-                Ok(Turn::Suspended) => {
-                    // The script has the result: its place goes to the next call.
-                    drop(held.take());
-                }
-                Err(error) => {
-                    cell.disarm();
-                    drop(held.take());
-                    return Err(error);
-                }
+            let handed = context.with(|ctx| {
+                let deliver: Function = ctx.globals().get("__deliver")?;
+                deliver.call::<_, ()>((next.call as f64, next.raw))
+            });
+            if let Err(error) = handed {
+                return context.with(|ctx| caught(&ctx, error));
             }
-        };
-        drop(flying);
-        drop(held);
-        cell.close().await;
-        Ok(ended)
+            // The script has the result: its place goes to the next call.
+            drop(held.take());
+        }
     }
 
     fn caller(&self) -> Caller {
@@ -3847,6 +3544,132 @@ impl Run {
             at_once: Arc::clone(&self.at_once),
             halt: Arc::clone(&self.halt),
         }
+    }
+
+    fn globals<'js>(&self, ctx: &rquickjs::Ctx<'js>) -> rquickjs::Result<()> {
+        let globals = ctx.globals();
+        let exit = rquickjs::Object::new(ctx.clone())?;
+        globals.set("__exit", exit)?;
+        let listed = Arc::clone(&self.listed);
+        globals.set(
+            "__tools",
+            Function::new(ctx.clone(), move || listed.to_string())?,
+        )?;
+        let shared = Arc::clone(&self.shared);
+        globals.set(
+            "__ended_with",
+            Function::new(ctx.clone(), move |error: Option<String>| {
+                *shared.ended.lock().unwrap() = Some(error);
+            })?,
+        )?;
+        let said = Arc::clone(&self.said);
+        globals.set(
+            "__text",
+            Function::new(ctx.clone(), move |text: String| {
+                let mut said = said.lock().unwrap();
+                said.push(&text.replace([OPEN, CLOSE], ""));
+                // Said where it cannot go: the script stops on it.
+                said.broken.clone()
+            })?,
+        )?;
+        let shared = Arc::clone(&self.shared);
+        globals.set(
+            "__start",
+            Function::new(ctx.clone(), move |id: String, arguments: String| -> f64 {
+                let n = shared.count.fetch_add(1, Ordering::SeqCst) + 1;
+                shared.made.lock().unwrap().push((n, id, arguments));
+                n as f64
+            })?,
+        )?;
+        let shown = Arc::clone(&self.shown);
+        globals.set(
+            "__search",
+            Function::new(ctx.clone(), move |arguments: String| {
+                search(&shown, &arguments).to_string()
+            })?,
+        )?;
+        let shared = Arc::clone(&self.shared);
+        globals.set(
+            "__now",
+            Function::new(ctx.clone(), move || {
+                shared.now_ms.load(Ordering::SeqCst) as f64
+            })?,
+        )?;
+        let seed = self.shared.seed;
+        globals.set("__seed", Function::new(ctx.clone(), move || seed as f64)?)?;
+        let (said, pictures) = (Arc::clone(&self.said), Arc::clone(&self.pictures));
+        globals.set(
+            "__image",
+            Function::new(ctx.clone(), move |item: String| {
+                said_of(image(&item).and_then(|picture| {
+                    let mut pictures = pictures.lock().unwrap();
+                    let bytes: usize = pictures.iter().map(|p| p.bytes).sum();
+                    if pictures.len() == PICTURES || bytes + picture.bytes > PICTURE_BYTES {
+                        return Err(format!(
+                            "image() refused: a result holds up to {PICTURES} images, {} MB together",
+                            PICTURE_BYTES >> 20
+                        ));
+                    }
+                    let mark = format!("{OPEN}{}{CLOSE}", pictures.len());
+                    pictures.push(picture);
+                    said.lock().unwrap().push(&mark);
+                    Ok("shown".to_owned())
+                }))
+            })?,
+        )?;
+        // What `store()` said is recorded, and a script run again is told
+        // it without writing again: a later script may have changed the key.
+        let (store, halt, journal) = (
+            self.store.clone(),
+            Arc::clone(&self.halt),
+            self.journal.clone(),
+        );
+        globals.set(
+            "__store",
+            Function::new(ctx.clone(), move |key: String, value: String| {
+                if let Some(journal) = &journal
+                    && let Some(said) = journal.replay.lock().unwrap().stores.pop_front()
+                {
+                    return said;
+                }
+                let said = said_of(
+                    (halt.refuse("store()"))
+                        .and_then(|()| store.as_deref().ok_or("no HOME".into()))
+                        .and_then(|file| keep(file, &key, &value))
+                        .map(|()| "stored".to_owned()),
+                );
+                if let Some(journal) = &journal {
+                    journal.stored(&said);
+                }
+                said
+            })?,
+        )?;
+        let yielding = Arc::clone(&self.yielding);
+        globals.set(
+            "__yield",
+            Function::new(ctx.clone(), move || yielding.notify_one())?,
+        )?;
+        // What `load()` read is recorded, as nothing else keeps it: a script
+        // run again reads what it read the first time.
+        let (store, journal) = (self.store.clone(), self.journal.clone());
+        globals.set(
+            "__load",
+            Function::new(ctx.clone(), move |key: String| -> Option<String> {
+                if let Some(journal) = &journal
+                    && let Some(read) = journal.replay.lock().unwrap().loads.pop_front()
+                {
+                    return read;
+                }
+                let read = store
+                    .as_deref()
+                    .and_then(|store| kept(store).get(&key).map(Value::to_string));
+                if let Some(journal) = &journal {
+                    journal.load(&read);
+                }
+                read
+            })?,
+        )?;
+        Ok(())
     }
 }
 
@@ -3879,13 +3702,61 @@ impl Caller {
     /// Call the tool `id` names: `{"ok": CallToolResult}` or `{"error"}`,
     /// as JSON for the script, and what the call counts under among its
     /// calls, if it reached a tool.
-    async fn call(&self, id: String, arguments: String) -> (String, Option<String>, Option<Place>) {
+    async fn call(
+        &self,
+        n: u64,
+        id: String,
+        arguments: String,
+    ) -> (String, Option<String>, Option<Place>) {
         let (mut counted, mut place) = (None, None);
-        let raw = match self.called(id, arguments, &mut counted, &mut place).await {
+        let raw = match self
+            .called(n, id, arguments, &mut counted, &mut place)
+            .await
+        {
             Ok(called) => format!("{{\"ok\":{}}}", called.json),
             Err(error) => json!({"error": error}).to_string(),
         };
         (raw, counted, place)
+    }
+
+    /// Rejoin daemon `step`, which ran call `n` of `tool` when the host
+    /// that ran the script before stopped: its result as [`Caller::call`]
+    /// gives it. One the daemon never started runs now, with `arguments`;
+    /// one whose end it lost is told the line a call cut off by the
+    /// restart is.
+    async fn rejoin(
+        &self,
+        n: u64,
+        tool: String,
+        arguments: String,
+        step: String,
+    ) -> (String, Option<String>, Option<Place>) {
+        let Some(steps) = self.steps.clone() else {
+            return (cut_off(&tool), None, None);
+        };
+        let place = self.place().await.ok();
+        let stopped = self.clock.stop();
+        let name = tool.clone();
+        let rejoined = Abort(
+            self.host
+                .spawn(async move { steps.rejoin(&step, &name).await }),
+        )
+        .await;
+        drop(stopped);
+        match rejoined
+            .map_err(|e| e.to_string())
+            .and_then(|rejoined| rejoined)
+        {
+            Ok(Some(called)) => {
+                *self.calls.lock().unwrap().entry(tool.clone()).or_default() += 1;
+                (format!("{{\"ok\":{}}}", called.json), Some(tool), place)
+            }
+            Ok(None) => {
+                drop(place);
+                self.call(n, tool, arguments).await
+            }
+            Err(_) => (cut_off(&tool), None, place),
+        }
     }
 
     /// A place among the script's calls in flight.
@@ -3895,6 +3766,7 @@ impl Caller {
 
     async fn called(
         &self,
+        n: u64,
         id: String,
         arguments: String,
         counted: &mut Option<String>,
@@ -3910,7 +3782,7 @@ impl Caller {
             return self.sonny(id, arguments, counted, place).await;
         }
         // The agent's own tool: its daemon decides, runs and records it as
-        // a step of this call, one at a time.
+        // a step of this call.
         if nested.runs == Runs::Daemon {
             let steps = self
                 .steps
@@ -3936,7 +3808,7 @@ impl Caller {
                     Some(machine) => {
                         (steps.run_on(&machine, &id, arguments, schema.as_deref())).await
                     }
-                    None => steps.run(&id, arguments).await,
+                    None => steps.run(n, &id, arguments).await,
                 }
             }))
             .await;
@@ -4759,6 +4631,86 @@ mod tests {
         (client, steps)
     }
 
+    /// A daemon that answers each `run_step` once the test lets one through
+    /// `go`, with each request sent on as it comes.
+    async fn held_steps(
+        dir: &Path,
+        go: Arc<tokio::sync::Semaphore>,
+    ) -> (Arc<Client>, tokio::sync::mpsc::UnboundedReceiver<Value>) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let socket = dir.join("held.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let (asked, steps) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, write) = stream.into_split();
+            let write = Arc::new(tokio::sync::Mutex::new(write));
+            let ready = json!({"event": "ready", "protocol": agent_client::PROTOCOL});
+            let ready = format!("{ready}\n");
+            write
+                .lock()
+                .await
+                .write_all(ready.as_bytes())
+                .await
+                .unwrap();
+            let mut lines = tokio::io::BufReader::new(read).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let request: Value = serde_json::from_str(&line).unwrap();
+                asked.send(request.clone()).unwrap();
+                let (write, go) = (Arc::clone(&write), Arc::clone(&go));
+                tokio::spawn(async move {
+                    go.acquire().await.unwrap().forget();
+                    let result = json!({"failed": false, "output": request["name"]});
+                    let reply = format!("{}\n", json!({"id": request["id"], "result": result}));
+                    write
+                        .lock()
+                        .await
+                        .write_all(reply.as_bytes())
+                        .await
+                        .unwrap();
+                });
+            }
+        });
+        let (client, _events) = Client::connect(&socket).await.unwrap();
+        (client, steps)
+    }
+
+    /// A script's commands and reads go to the daemon together; any other
+    /// step waits for those in flight, and those asked after it wait for
+    /// it, as Codex runs its commands together and a patch alone.
+    #[tokio::test]
+    async fn a_call_s_commands_and_reads_run_together_and_a_change_to_files_alone() {
+        let dir = scratch("together");
+        let go = Arc::new(tokio::sync::Semaphore::new(0));
+        let (client, mut asked) = held_steps(&dir, Arc::clone(&go)).await;
+        let steps = Arc::new(Steps::new(client, "Lead".into(), 1, "c".into()));
+        let mut names = Vec::new();
+        for name in ["shell", "read", "write", "shell"] {
+            let steps = Arc::clone(&steps);
+            tokio::spawn(async move { steps.run(0, name, json!({})).await });
+            // Each is asked for in the order the script made it.
+            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let quiet = |asked: &mut tokio::sync::mpsc::UnboundedReceiver<Value>| {
+            let mut names = Vec::new();
+            while let Ok(request) = asked.try_recv() {
+                names.push(request["name"].as_str().unwrap().to_owned());
+            }
+            names
+        };
+        names.extend(quiet(&mut asked));
+        assert_eq!(names, ["shell", "read"]);
+        // Both answered, the change to files goes, alone.
+        go.add_permits(2);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(quiet(&mut asked), ["write"]);
+        go.add_permits(1);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(quiet(&mut asked), ["shell"]);
+        go.add_permits(1);
+    }
+
     /// A yield time too far off for an instant to hold, as a model may
     /// ask, waits as long as any other: the script runs to its end (it
     /// panicked on macOS, whose instants end sooner than Linux's).
@@ -4854,6 +4806,88 @@ mod tests {
         };
         assert!(error.contains("runs only here"), "{error}");
         assert!(asked.try_recv().is_err());
+    }
+
+    /// Asked by its daemon, as once a message joins its turn while a step
+    /// of it waits on a gate, a script yields with what it said so far, as
+    /// Codex's `exec` yields once a message comes, and its step waits on.
+    #[tokio::test]
+    async fn a_script_its_daemon_asks_to_yield_yields_with_what_it_said_so_far() {
+        let dir = scratch("asked");
+        let hub = hub(&dir).await;
+        let mut servers = hub.servers();
+        let test = servers.get_mut("test").unwrap();
+        test.tools
+            .insert("echo".into(), agent_client::config::ApprovalMode::Prompt);
+        hub.configure(&servers).await;
+        hub.tools("test").await.unwrap();
+        let go = Arc::new(tokio::sync::Semaphore::new(0));
+        let (client, mut asked) = gate(&dir, Duration::ZERO, Some(go)).await;
+        let steps = Steps::new(client, "shop.lead".into(), 7, "c1".into());
+        let script = r#"text("sent 1 of 3");
+await tools.mcp__test__echo({text: "hi"});
+text("sent 2 of 3");"#;
+        let running = tokio::spawn({
+            let (hub, dir) = (hub.clone(), dir.clone());
+            async move {
+                let left = Duration::from_secs(30);
+                run(&hub, Some(&dir), "shop.lead", script, left, Some(steps)).await
+            }
+        });
+        let next = async |asked: &mut tokio::sync::mpsc::UnboundedReceiver<Value>, op: &str| loop {
+            let request = tokio::time::timeout(Duration::from_secs(5), asked.recv())
+                .await
+                .expect("asked in time")
+                .expect("the script runs on");
+            if request["op"] == op && request["record"] != true {
+                return request;
+            }
+        };
+        next(&mut asked, "approve_step").await;
+        // A call no script here answers is not this one.
+        yield_now(&(7, "c2".into()));
+        unask(&(7, "c2".into()));
+        yield_now(&(7, "c1".into()));
+        let yielded = next(&mut asked, "yield_call").await;
+        let said = yielded["output"].to_string();
+        assert!(said.contains("Script running"), "{said}");
+        assert!(
+            said.contains("sent 1 of 3") && !said.contains("sent 2"),
+            "{said}"
+        );
+        assert!(!running.is_finished());
+        running.abort();
+    }
+
+    #[tokio::test]
+    async fn a_script_lent_to_another_machine_yields_once_its_daemon_asks() {
+        let dir = scratch("lent");
+        let (client, mut asked) = gate(&dir, Duration::ZERO, None).await;
+        // Asked as it starts, before it listens: it yields once it does.
+        let call = (8, "lent".to_owned());
+        yield_now(&call);
+        let steps = Steps::new(client, "shop.lead".into(), call.0, call.1.clone());
+        let (end, ended) = tokio::sync::oneshot::channel::<&str>();
+        let answering =
+            tokio::spawn(async move { yield_lent(&steps, async { ended.await.unwrap() }).await });
+        let yielded = loop {
+            let request = tokio::time::timeout(Duration::from_secs(5), asked.recv())
+                .await
+                .expect("yielded in time")
+                .expect("the call runs on");
+            if request["op"] == "yield_call" {
+                break request;
+            }
+        };
+        let said = yielded["output"].as_str().unwrap();
+        assert!(
+            said.starts_with("Script running") && said.ends_with("Output:\n"),
+            "{said}"
+        );
+        // Its answer, once the other machine sends it, is the call's.
+        assert!(!answering.is_finished());
+        end.send("done").unwrap();
+        assert_eq!(answering.await.unwrap(), "done");
     }
 
     #[tokio::test]
@@ -5470,7 +5504,7 @@ text(ALL_TOOLS.some(t => t.name === "wait"));"#;
 
     #[test]
     fn a_script_past_those_alive_is_refused_at_once() {
-        assert_eq!(LIVE, 50_000);
+        assert_eq!(LIVE, 2_048);
         let alive: &'static tokio::sync::Semaphore =
             Box::leak(Box::new(tokio::sync::Semaphore::new(2)));
         let held = (admit(alive).unwrap(), admit(alive).unwrap());
@@ -6581,219 +6615,5 @@ text(pages.join(","));"#;
         assert_eq!(sessions.lines().count(), 1, "{sessions}");
         hub.stop().await;
         let _ = child.kill();
-    }
-
-    #[cfg(target_os = "linux")]
-    fn process_threads() -> Option<usize> {
-        let status = std::fs::read_to_string("/proc/self/status").ok()?;
-        status.lines().find_map(|line| {
-            line.strip_prefix("Threads:")
-                .and_then(|rest| rest.trim().parse().ok())
-        })
-    }
-
-    #[tokio::test]
-    async fn five_hundred_concurrent_yielded_scripts_share_fixed_worker_pool_and_clean_up() {
-        let dir = scratch("pool-500");
-        let hub = Hub::new(Some(dir.join("mcp")));
-        let (client, _steps) = gate(&dir, Duration::ZERO, None).await;
-        let parked = Arc::new(AtomicUsize::new(0));
-        let release = Arc::new(tokio::sync::Notify::new());
-        let (parked_cb, release_cb) = (Arc::clone(&parked), Arc::clone(&release));
-        let park_tool = json!({
-            "name": "park",
-            "description": "Wait until released.",
-            "parameters": {"type": "object", "properties": {"id": {"type": "number"}}},
-            "answered_by": crate::served::TAG,
-            "steps": true,
-        });
-        let own = Own {
-            digest: Some("pool-500".into()),
-            tools: vec![park_tool].into(),
-            held: Vec::new().into(),
-            run: Arc::new(move |call: Value| {
-                let (parked, release) = (Arc::clone(&parked_cb), Arc::clone(&release_cb));
-                Box::pin(async move {
-                    let wait = release.notified();
-                    tokio::pin!(wait);
-                    wait.as_mut().enable();
-                    parked.fetch_add(1, Ordering::AcqRel);
-                    wait.await;
-                    Ok(Value::String(format!(
-                        "ok-{}",
-                        call["arguments"]["id"].as_u64().unwrap_or(0)
-                    )))
-                })
-            }),
-        };
-
-        // Warm the pool once so we measure steady-state thread delta.
-        let warmup = ran(&hub, &dir, "text('warm');").await;
-        assert!(warmup.ends_with("Output:\nwarm"), "{warmup}");
-        assert!(
-            (2..=8).contains(&JS_POOL.worker_count()),
-            "workers={}",
-            JS_POOL.worker_count()
-        );
-        #[cfg(target_os = "linux")]
-        let threads_before = process_threads().unwrap();
-
-        const N: usize = 512;
-        let mut running = Vec::with_capacity(N);
-        for i in 0..N {
-            let hub = hub.clone();
-            let dir = dir.clone();
-            let steps = Steps::new(client.clone(), "shop.lead".into(), 1, format!("p{i}"))
-                .with_own(own.clone());
-            let script = format!(
-                "yield_control();\nconst r = await tools.park({{id: {i}}});\ntext(r.content[0].text);"
-            );
-            running.push(tokio::spawn(async move {
-                run(
-                    &hub,
-                    Some(&dir),
-                    "shop.lead",
-                    &script,
-                    Duration::from_secs(30),
-                    Some(steps),
-                )
-                .await
-            }));
-        }
-
-        // Also run 8 scripts that time out and 8 scripts that are cancelled mid-wait.
-        let mut timed_out = Vec::new();
-        for _ in 0..8 {
-            let (hub, dir) = (hub.clone(), dir.clone());
-            timed_out.push(tokio::spawn(async move {
-                ran(
-                    &hub,
-                    &dir,
-                    "// @exec: {\"timeout_ms\": 150}\nawait new Promise(() => {});",
-                )
-                .await
-            }));
-        }
-        let mut cancelled = Vec::new();
-        for _ in 0..8 {
-            let (hub, dir) = (hub.clone(), dir.clone());
-            cancelled.push(tokio::spawn(async move {
-                let _ = ran(&hub, &dir, "await new Promise(() => {});").await;
-            }));
-        }
-
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while parked.load(Ordering::Acquire) < N {
-            assert!(
-                Instant::now() < deadline,
-                "only {}/{} parked",
-                parked.load(Ordering::Acquire),
-                N
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-
-        // All 512 scripts are concurrently live/suspended on the fixed worker pool.
-        assert!(
-            JS_POOL.live_cells() >= N,
-            "live_cells={}",
-            JS_POOL.live_cells()
-        );
-        #[cfg(target_os = "linux")]
-        {
-            let threads_now = process_threads().unwrap();
-            assert!(
-                threads_now.saturating_sub(threads_before) < 64,
-                "threads grew from {threads_before} to {threads_now} for {N} concurrent scripts"
-            );
-        }
-
-        // Cancel the 8 suspended tasks and wait for the 8 timed-out tasks.
-        for handle in &cancelled {
-            handle.abort();
-        }
-        for handle in cancelled {
-            let _ = handle.await;
-        }
-        for handle in timed_out {
-            let said = handle.await.unwrap();
-            assert!(
-                said.starts_with("Script terminated: it ran out of time"),
-                "{said}"
-            );
-        }
-
-        // Release all 512 parked scripts and confirm every one finishes cleanly.
-        release.notify_waiters();
-        for (i, handle) in running.into_iter().enumerate() {
-            let said = handle.await.unwrap().unwrap();
-            let said = said.as_str().unwrap();
-            assert!(
-                said.starts_with("Script completed") && said.ends_with(&format!("Output:\nok-{i}")),
-                "script {i}: {said}"
-            );
-        }
-
-        // Fire-and-forget Work::Drop from aborted tasks drains promptly.
-        let cleanup_deadline = Instant::now() + Duration::from_secs(5);
-        while JS_POOL.live_cells() >= N && Instant::now() < cleanup_deadline {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert!(
-            JS_POOL.live_cells() < 16,
-            "cells leaked: {}",
-            JS_POOL.live_cells()
-        );
-        hub.stop().await;
-    }
-
-    #[tokio::test]
-    async fn infinite_loop_script_hits_timeout_without_hanging_other_scripts() {
-        let dir = scratch("pool-spin");
-        let hub = Hub::new(Some(dir.join("mcp")));
-        // Warm the pool first.
-        assert!(
-            ran(&hub, &dir, "text('ready');")
-                .await
-                .ends_with("Output:\nready")
-        );
-
-        let (hub_spin, dir_spin) = (hub.clone(), dir.clone());
-        let spinner = tokio::spawn(async move {
-            ran(
-                &hub_spin,
-                &dir_spin,
-                "// @exec: {\"timeout_ms\": 400}\nwhile (true) {}",
-            )
-            .await
-        });
-
-        // Give the spinning script a moment to occupy its shard.
-        tokio::time::sleep(Duration::from_millis(30)).await;
-
-        // While the spinning script is still running, other scripts route to
-        // idle shard(s) and finish well before the spinner's timeout.
-        let fast_start = Instant::now();
-        let mut fast = tokio::task::JoinSet::new();
-        for i in 0..16 {
-            let (hub, dir) = (hub.clone(), dir.clone());
-            fast.spawn(async move { ran(&hub, &dir, &format!("text('fast-{i}');")).await });
-        }
-        let fast_results = fast.join_all().await;
-        let fast_elapsed = fast_start.elapsed();
-        assert!(
-            fast_elapsed < Duration::from_millis(350),
-            "fast scripts waited behind spinner: {fast_elapsed:?}"
-        );
-        for said in fast_results {
-            assert!(said.starts_with("Script completed"), "{said}");
-        }
-
-        let spun = spinner.await.unwrap();
-        assert!(
-            spun.starts_with("Script terminated: it ran out of time"),
-            "{spun}"
-        );
-        hub.stop().await;
     }
 }

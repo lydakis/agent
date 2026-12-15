@@ -6,6 +6,9 @@ use rusqlite::{Connection, params};
 
 #[path = "support/schema_90.rs"]
 mod schema_90;
+#[path = "support/store_path.rs"]
+mod store_path;
+use store_path::store_path;
 
 /// A whole artifact stream, read page by page as clients read it.
 fn artifact(
@@ -55,12 +58,7 @@ fn binding(family: Family) -> Binding<'static> {
 #[test]
 fn shared_prompts_survive_queue_steer_restart_and_source_deletion() {
     for family in [Family::Responses, Family::Anthropic] {
-        let path = std::env::temp_dir().join(format!(
-            "agent-payload-{}-{}.sqlite",
-            std::process::id(),
-            family.name()
-        ));
-        let _ = std::fs::remove_file(&path);
+        let (_root, path) = store_path();
         let prompt = "é\0🙂 exact\n".repeat(1024);
         let plain = TurnOptions::default();
         let queue = TurnOptions {
@@ -160,11 +158,7 @@ fn shared_prompts_survive_queue_steer_restart_and_source_deletion() {
 #[test]
 fn old_prompt_copies_migrate_without_touching_queued_work() {
     let prompt = "é\0exact".repeat(1024);
-    let path = std::env::temp_dir().join(format!(
-        "agent-prompt-migrate-{}.sqlite",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     {
         let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
         db.create("bot", Some("/synthetic"), binding(Family::Responses))
@@ -242,11 +236,7 @@ fn old_prompt_copies_migrate_without_touching_queued_work() {
 #[test]
 fn large_artifacts_remain_exact_after_reopen_and_background_completion() {
     use agent_runtime::{provider::ToolCall, store::Retained, tools::Outcome};
-    let path = std::env::temp_dir().join(format!(
-        "agent-artifact-codec-{}.sqlite",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     let data = "é\0🙂 record\n".repeat(60000);
     let turn;
     {

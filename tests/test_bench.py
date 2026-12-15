@@ -69,6 +69,58 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(client.saved, [{"event": "text_delta"}])
 
 
+class ConversationOpenTests(unittest.TestCase):
+    """bench.conversation_open's screen tests, on frames as Sonny writes
+    them: each a synchronized update (mode 2026)."""
+
+    def term(self):
+        import threading
+        import pyte
+        from bench.sonny_screen import Terminal
+        term = ui_loads.Term.__new__(ui_loads.Term)
+        term.watches, term.stamp_lock, term.lock = [], threading.Lock(), threading.Lock()
+        term.whole_frames, term.mid_frame, term.drawn, term.last = True, False, 0, b''
+        term.screen = Terminal(ui_loads.COLUMNS, ui_loads.ROWS)
+        term.stream = pyte.ByteStream(term.screen)
+        return term
+
+    @staticmethod
+    def frame(*rows, begin=True, end=True):
+        """Rows written at their places, a screen cleared first."""
+        drawn = b''.join(f'\x1b[{at};1H{text}'.encode() for at, text in rows)
+        return (b'\x1b[?2026h\x1b[H\x1b[2J' if begin else b'') + drawn + (b'\x1b[?2026l' if end else b'')
+
+    def stamped(self, chunks):
+        from bench.conversation_open import FILLED
+        term = self.term()
+        watch = term.expect(filled=FILLED)
+        for at, chunk in enumerate(chunks, 1):
+            term.take(chunk, float(at))
+        return watch.seen.get('filled')
+
+    def test_the_prompt_alone_never_counts_as_the_newest_reply(self):
+        from bench.conversation_open import NEWEST, OLDER
+        rows = [(1, '  a script ran'), (3, f'• {OLDER}'), (5, f'› md:0 {NEWEST}')]
+        self.assertIsNone(self.stamped([self.frame(*rows)]))
+        self.assertEqual(self.stamped([self.frame(*rows, (7, f'• {NEWEST}'))]), 1.0)
+
+    def test_a_frame_counts_once_written_whole_however_the_terminal_reads_it(self):
+        from bench.conversation_open import NEWEST, OLDER
+        rows = [(1, '  a script ran'), (3, f'• {OLDER}'), (5, f'› md:0 {NEWEST}'), (7, f'• {NEWEST}')]
+        whole = self.frame(*rows)
+        # Split mid-frame, the end of the update in the next read, its
+        # escape split too: stamped only with the frame's end.
+        for cut in (len(whole) - 3, len(whole) - 10, len(whole) // 2):
+            self.assertEqual(self.stamped([whole[:cut], whole[cut:]]), 2.0, cut)
+        # Every row in, the update not ended: not yet.
+        self.assertIsNone(self.stamped([self.frame(*rows, end=False)]))
+        # Two frames in one read, the first without the newest reply.
+        first = self.frame(*rows[:3])
+        self.assertEqual(self.stamped([first + whole]), 1.0)
+        # The reply before it missing from the frame: not filled.
+        self.assertIsNone(self.stamped([self.frame(rows[0], rows[2], rows[3])]))
+
+
 class OutputTests(unittest.TestCase):
     def test_project_seed_workspace_is_exclusive_and_preserves_existing_files(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -1,0 +1,2987 @@
+{
+ "agent_tool_calls_1210": {
+  "by_kind": {
+   "agents": 45410,
+   "browser": 543,
+   "file": 33535,
+   "mcp": 106085,
+   "null": 32243,
+   "shell": 100002,
+   "web": 1571
+  },
+  "history_arg_shapes": {
+   "audit,before,bot": 1,
+   "audit,bot": 5,
+   "before,query": 11,
+   "bot": 28,
+   "bot,offset,turn": 21,
+   "bot,query": 49,
+   "bot,turn": 36,
+   "handle": 110,
+   "handle,offset": 15,
+   "query": 24,
+   "turn": 10
+  },
+  "history_query_target_nodes": {
+   "max": 208417,
+   "mean": 35036.23,
+   "min": 208,
+   "n": 47,
+   "p50": 7404,
+   "p90": 124900,
+   "p95": 208417,
+   "p99": 208417
+  },
+  "in_scripts_share": 0.583,
+  "per_min_all": {
+   "max": 1066,
+   "mean": 221.8,
+   "min": 0,
+   "n": 1440,
+   "p50": 211,
+   "p95": 504,
+   "p99": 736
+  },
+  "per_min_by_tool": {
+   "ask": {
+    "max": 3,
+    "mean": 0.03,
+    "min": 0,
+    "n": 1440,
+    "p50": 0,
+    "p95": 0,
+    "p99": 1,
+    "total": 46
+   },
+   "automations": {
+    "max": 37,
+    "mean": 2.01,
+    "min": 0,
+    "n": 1440,
+    "p50": 1,
+    "p95": 7,
+    "p99": 12,
+    "total": 2894
+   },
+   "close_agent": {
+    "max": 10,
+    "mean": 1.44,
+    "min": 0,
+    "n": 1440,
+    "p50": 1,
+    "p95": 5,
+    "p99": 7,
+    "total": 2073
+   },
+   "close_ask": {
+    "max": 1,
+    "mean": 0.0,
+    "min": 0,
+    "n": 1440,
+    "p50": 0,
+    "p95": 0,
+    "p99": 0,
+    "total": 6
+   },
+   "commons": {
+    "max": 30,
+    "mean": 0.87,
+    "min": 0,
+    "n": 1440,
+    "p50": 0,
+    "p95": 4,
+    "p99": 8,
+    "total": 1246
+   },
+   "end_turn": {
+    "max": 77,
+    "mean": 19.29,
+    "min": 0,
+    "n": 1440,
+    "p50": 18,
+    "p95": 44,
+    "p99": 54,
+    "total": 27783
+   },
+   "follows": {
+    "max": 68,
+    "mean": 1.45,
+    "min": 0,
+    "n": 1440,
+    "p50": 0,
+    "p95": 6,
+    "p99": 12,
+    "total": 2086
+   },
+   "history": {
+    "max": 33,
+    "mean": 1.12,
+    "min": 0,
+    "n": 1440,
+    "p50": 0,
+    "p95": 5,
+    "p99": 11,
+    "total": 1612
+   },
+   "list_agents": {
+    "max": 28,
+    "mean": 0.91,
+    "min": 0,
+    "n": 1440,
+    "p50": 0,
+    "p95": 3,
+    "p99": 6,
+    "total": 1306
+   },
+   "live": {
+    "max": 0,
+    "mean": 0.0,
+    "min": 0,
+    "n": 1440,
+    "p50": 0,
+    "p95": 0,
+    "p99": 0,
+    "total": 0
+   },
+   "margin": {
+    "max": 4,
+    "mean": 0.07,
+    "min": 0,
+    "n": 1440,
+    "p50": 0,
+    "p95": 1,
+    "p99": 2,
+    "total": 100
+   },
+   "memory": {
+    "max": 63,
+    "mean": 1.37,
+    "min": 0,
+    "n": 1440,
+    "p50": 0,
+    "p95": 5,
+    "p99": 12,
+    "total": 1973
+   },
+   "plan": {
+    "max": 11,
+    "mean": 1.89,
+    "min": 0,
+    "n": 1440,
+    "p50": 1,
+    "p95": 6,
+    "p99": 9,
+    "total": 2723
+   },
+   "react": {
+    "max": 1,
+    "mean": 0.01,
+    "min": 0,
+    "n": 1440,
+    "p50": 0,
+    "p95": 0,
+    "p99": 0,
+    "total": 9
+   },
+   "remove_task": {
+    "max": 0,
+    "mean": 0.0,
+    "min": 0,
+    "n": 1440,
+    "p50": 0,
+    "p95": 0,
+    "p99": 0,
+    "total": 0
+   },
+   "send_message": {
+    "max": 107,
+    "mean": 19.46,
+    "min": 0,
+    "n": 1440,
+    "p50": 17,
+    "p95": 51,
+    "p99": 71,
+    "total": 28026
+   },
+   "show_agent": {
+    "max": 0,
+    "mean": 0.0,
+    "min": 0,
+    "n": 1440,
+    "p50": 0,
+    "p95": 0,
+    "p99": 0,
+    "total": 0
+   },
+   "spawn_agent": {
+    "max": 8,
+    "mean": 0.57,
+    "min": 0,
+    "n": 1440,
+    "p50": 0,
+    "p95": 3,
+    "p99": 5,
+    "total": 815
+   },
+   "start_task": {
+    "max": 5,
+    "mean": 0.13,
+    "min": 0,
+    "n": 1440,
+    "p50": 0,
+    "p95": 1,
+    "p99": 2,
+    "total": 192
+   },
+   "wait": {
+    "max": 26,
+    "mean": 4.65,
+    "min": 0,
+    "n": 1440,
+    "p50": 4,
+    "p95": 13,
+    "p99": 19,
+    "total": 6699
+   },
+   "workflow": {
+    "max": 1,
+    "mean": 0.01,
+    "min": 0,
+    "n": 1440,
+    "p50": 0,
+    "p95": 0,
+    "p99": 0,
+    "total": 10
+   }
+  },
+  "rows": 319389
+ },
+ "automations": {
+  "by_kind": {
+   "at": 515,
+   "commit": 0,
+   "cron": 127,
+   "every": 136,
+   "file": 11
+  },
+  "last_outcome": {
+   "None": 131,
+   "ended": 62,
+   "failed": 24,
+   "sent": 572
+  },
+  "not_done_by_kind": {
+   "at": 97,
+   "cron": 127,
+   "every": 136,
+   "file": 8
+  },
+  "turns_started_per_hour_3d": {
+   "max": 124,
+   "mean": 64.54,
+   "min": 0,
+   "n": 72,
+   "p50": 62,
+   "p95": 115,
+   "total": 4647
+  }
+ },
+ "commons": {
+  "other_files": 5,
+  "post_line_bytes": {
+   "max": 16538,
+   "mean": 1239.81,
+   "min": 153,
+   "n": 12681,
+   "p50": 948,
+   "p90": 2437,
+   "p95": 3153,
+   "p99": 5249
+  },
+  "posts_per_thread": {
+   "max": 257,
+   "mean": 7.67,
+   "min": 1,
+   "n": 1654,
+   "p50": 4,
+   "p90": 12,
+   "p95": 16,
+   "p99": 51
+  },
+  "posts_total": 12681,
+  "thread_file_bytes": {
+   "max": 349529,
+   "mean": 9515.7,
+   "min": 682,
+   "n": 1654,
+   "p50": 4629,
+   "p90": 16619,
+   "p95": 25696,
+   "p99": 109832
+  },
+  "threads": 1654
+ },
+ "daemon_stats": {
+  "commands": {
+   "answer": {
+    "count": 122,
+    "per_min": 2.42,
+    "slowest_ms": 0,
+    "waited_ms_sum": 102
+   },
+   "approvals": {
+    "count": 1390,
+    "per_min": 27.59,
+    "slowest_ms": 16,
+    "waited_ms_sum": 16233
+   },
+   "approve_step": {
+    "count": 2481,
+    "per_min": 49.24,
+    "slowest_ms": 12,
+    "waited_ms_sum": 84319
+   },
+   "audit": {
+    "count": 9,
+    "per_min": 0.18,
+    "slowest_ms": 0,
+    "waited_ms_sum": 54
+   },
+   "bots": {
+    "count": 14844,
+    "per_min": 294.62,
+    "slowest_ms": 23,
+    "waited_ms_sum": 47143
+   },
+   "call": {
+    "count": 4,
+    "per_min": 0.08,
+    "slowest_ms": 0,
+    "waited_ms_sum": 50
+   },
+   "close": {
+    "count": 127,
+    "per_min": 2.52,
+    "slowest_ms": 94,
+    "waited_ms_sum": 1148
+   },
+   "companions": {
+    "count": 63,
+    "per_min": 1.25,
+    "slowest_ms": 4,
+    "waited_ms_sum": 2704
+   },
+   "configure": {
+    "count": 168,
+    "per_min": 3.33,
+    "slowest_ms": 140,
+    "waited_ms_sum": 1513
+   },
+   "create": {
+    "count": 53,
+    "per_min": 1.05,
+    "slowest_ms": 2,
+    "waited_ms_sum": 1361
+   },
+   "declare_set": {
+    "count": 24,
+    "per_min": 0.48,
+    "slowest_ms": 13,
+    "waited_ms_sum": 64
+   },
+   "delete": {
+    "count": 125,
+    "per_min": 2.48,
+    "slowest_ms": 49,
+    "waited_ms_sum": 361
+   },
+   "flagged": {
+    "count": 1053,
+    "per_min": 20.9,
+    "slowest_ms": 2,
+    "waited_ms_sum": 5558
+   },
+   "follow": {
+    "count": 1962,
+    "per_min": 38.94,
+    "slowest_ms": 450,
+    "waited_ms_sum": 2240
+   },
+   "fork": {
+    "count": 126,
+    "per_min": 2.5,
+    "slowest_ms": 0,
+    "waited_ms_sum": 162
+   },
+   "hello": {
+    "count": 2042,
+    "per_min": 40.53,
+    "slowest_ms": 8,
+    "waited_ms_sum": 12444
+   },
+   "history_items": {
+    "count": 18839,
+    "per_min": 373.91,
+    "slowest_ms": 5,
+    "waited_ms_sum": 23681
+   },
+   "history_nodes": {
+    "count": 14058,
+    "per_min": 279.02,
+    "slowest_ms": 35,
+    "waited_ms_sum": 21664
+   },
+   "history_search": {
+    "count": 6,
+    "per_min": 0.12,
+    "slowest_ms": 0,
+    "waited_ms_sum": 0
+   },
+   "inspect": {
+    "count": 35874,
+    "per_min": 712.02,
+    "slowest_ms": 19,
+    "waited_ms_sum": 192663
+   },
+   "lend": {
+    "count": 378,
+    "per_min": 7.5,
+    "slowest_ms": 15,
+    "waited_ms_sum": 3397
+   },
+   "messages": {
+    "count": 4833,
+    "per_min": 95.92,
+    "slowest_ms": 9,
+    "waited_ms_sum": 12452
+   },
+   "processes": {
+    "count": 1,
+    "per_min": 0.02,
+    "slowest_ms": 0,
+    "waited_ms_sum": 0
+   },
+   "prompts": {
+    "count": 2823,
+    "per_min": 56.03,
+    "slowest_ms": 1,
+    "waited_ms_sum": 20397
+   },
+   "provider_models": {
+    "count": 1,
+    "per_min": 0.02,
+    "slowest_ms": 0,
+    "waited_ms_sum": 0
+   },
+   "relations": {
+    "count": 796,
+    "per_min": 15.8,
+    "slowest_ms": 0,
+    "waited_ms_sum": 427
+   },
+   "run_step": {
+    "count": 16077,
+    "per_min": 319.09,
+    "slowest_ms": 33,
+    "waited_ms_sum": 299332
+   },
+   "serve_approvals": {
+    "count": 1,
+    "per_min": 0.02,
+    "slowest_ms": 1,
+    "waited_ms_sum": 0
+   },
+   "stats": {
+    "count": 4,
+    "per_min": 0.08,
+    "slowest_ms": 6,
+    "waited_ms_sum": 0
+   },
+   "step_calls": {
+    "count": 70946,
+    "per_min": 1408.12,
+    "slowest_ms": 17,
+    "waited_ms_sum": 40449
+   },
+   "step_result": {
+    "count": 2467,
+    "per_min": 48.96,
+    "slowest_ms": 22,
+    "waited_ms_sum": 64837
+   },
+   "submit": {
+    "count": 4500,
+    "per_min": 89.32,
+    "slowest_ms": 16,
+    "waited_ms_sum": 48899
+   },
+   "take_call": {
+    "count": 6418,
+    "per_min": 127.38,
+    "slowest_ms": 16,
+    "waited_ms_sum": 206958
+   },
+   "tool_calls": {
+    "count": 6200,
+    "per_min": 123.06,
+    "slowest_ms": 18,
+    "waited_ms_sum": 57257
+   },
+   "tool_result": {
+    "count": 6701,
+    "per_min": 133.0,
+    "slowest_ms": 53,
+    "waited_ms_sum": 157998
+   },
+   "tools": {
+    "count": 1,
+    "per_min": 0.02,
+    "slowest_ms": 0,
+    "waited_ms_sum": 7
+   },
+   "turns": {
+    "count": 2509,
+    "per_min": 49.8,
+    "slowest_ms": 4,
+    "waited_ms_sum": 17745
+   },
+   "usage": {
+    "count": 5,
+    "per_min": 0.1,
+    "slowest_ms": 0,
+    "waited_ms_sum": 11
+   },
+   "wait": {
+    "count": 213,
+    "per_min": 4.23,
+    "slowest_ms": 7,
+    "waited_ms_sum": 1881
+   },
+   "yield_call": {
+    "count": 114,
+    "per_min": 2.26,
+    "slowest_ms": 13,
+    "waited_ms_sum": 5413
+   }
+  },
+  "commit_group_sizes": {
+   "le1": 91918,
+   "le16": 156,
+   "le2": 12617,
+   "le32": 18,
+   "le4": 4568,
+   "le8": 1084
+  },
+  "commits": 110361,
+  "connections": 74,
+  "connections_by_program": {
+   "agent": 1,
+   "lookout": 66,
+   "reviewer": 1,
+   "sky": 2,
+   "tool_host": 2,
+   "window": 2
+  },
+  "jobs": 636887,
+  "program_waited_ms": {
+   "agent": 45530,
+   "lookout": 21711,
+   "reviewer": 2407,
+   "scheduler": 10209,
+   "sky": 51,
+   "tool_host": 1091959,
+   "unnamed": 3489,
+   "window": 175579
+  },
+  "requests_by_program": {
+   "agent": 7109,
+   "lookout": 9570,
+   "reviewer": 5401,
+   "scheduler": 715,
+   "sky": 249,
+   "tool_host": 134836,
+   "unnamed": 691,
+   "window": 59787
+  },
+  "requests_per_min_by_program": {
+   "agent": 141.1,
+   "lookout": 189.9,
+   "reviewer": 107.2,
+   "scheduler": 14.2,
+   "sky": 4.9,
+   "tool_host": 2676.2,
+   "unnamed": 13.7,
+   "window": 1186.6
+  },
+  "slow_list": [
+   {
+    "ms": 1311,
+    "op": "history_search",
+    "program": null
+   },
+   {
+    "ms": 1327,
+    "op": "window",
+    "program": null
+   },
+   {
+    "ms": 5998,
+    "op": "history_search",
+    "program": null
+   },
+   {
+    "ms": 1168,
+    "op": "history_search",
+    "program": null
+   },
+   {
+    "ms": 2871,
+    "op": "history_search",
+    "program": null
+   },
+   {
+    "ms": 1674,
+    "op": "history_search",
+    "program": null
+   },
+   {
+    "ms": 2508,
+    "op": "history_search",
+    "program": null
+   },
+   {
+    "ms": 1658,
+    "op": "history_search",
+    "program": null
+   },
+   {
+    "ms": 5850,
+    "op": "audit",
+    "program": "tool_host"
+   },
+   {
+    "ms": 1197,
+    "op": "history_search",
+    "program": null
+   },
+   {
+    "ms": 6332,
+    "op": "history_search",
+    "program": null
+   },
+   {
+    "ms": 2814,
+    "op": "history_search",
+    "program": null
+   },
+   {
+    "ms": 1349,
+    "op": "relations",
+    "program": "window"
+   },
+   {
+    "ms": 5899,
+    "op": "history_search",
+    "program": null
+   },
+   {
+    "ms": 15470,
+    "op": "history_search",
+    "program": null
+   },
+   {
+    "ms": 4063,
+    "op": "history_search",
+    "program": null
+   },
+   {
+    "ms": 1641,
+    "op": "history_search",
+    "program": null
+   },
+   {
+    "ms": 38714,
+    "op": "history_search",
+    "program": null
+   },
+   {
+    "ms": 1936,
+    "op": "history_search",
+    "program": null
+   },
+   {
+    "ms": 8825,
+    "op": "history_search",
+    "program": null
+   },
+   {
+    "ms": 1654,
+    "op": "messages",
+    "program": "reviewer"
+   },
+   {
+    "ms": 3146,
+    "op": "history_search",
+    "program": null
+   },
+   {
+    "ms": 2627,
+    "op": "history_search",
+    "program": null
+   },
+   {
+    "ms": 1276,
+    "op": "commit",
+    "program": null
+   },
+   {
+    "ms": 1383,
+    "op": "window",
+    "program": null
+   },
+   {
+    "ms": 60159,
+    "op": "history_search",
+    "program": null
+   },
+   {
+    "ms": 4279,
+    "op": "history_search",
+    "program": null
+   },
+   {
+    "ms": 4475,
+    "op": "history_search",
+    "program": null
+   },
+   {
+    "ms": 6209,
+    "op": "usage",
+    "program": "tool_host"
+   },
+   {
+    "ms": 3144,
+    "op": "commit",
+    "program": null
+   },
+   {
+    "ms": 1601,
+    "op": "list",
+    "program": "window"
+   },
+   {
+    "ms": 1765,
+    "op": "omitted_turns",
+    "program": null
+   },
+   {
+    "ms": 1636,
+    "op": "commit",
+    "program": null
+   },
+   {
+    "ms": 7427,
+    "op": "history_search",
+    "program": null
+   },
+   {
+    "ms": 16546,
+    "op": "history_search",
+    "program": null
+   },
+   {
+    "ms": 1240,
+    "op": "commit",
+    "program": null
+   },
+   {
+    "ms": 1203,
+    "op": "writer_checkpoint",
+    "program": null
+   },
+   {
+    "ms": 1185,
+    "op": "omitted_turns",
+    "program": null
+   },
+   {
+    "ms": 2714,
+    "op": "history_search",
+    "program": null
+   },
+   {
+    "ms": 3804,
+    "op": "history_search",
+    "program": null
+   },
+   {
+    "ms": 1056,
+    "op": "history_items",
+    "program": "window"
+   },
+   {
+    "ms": 11754,
+    "op": "history_search",
+    "program": null
+   },
+   {
+    "ms": 13739,
+    "op": "history_search",
+    "program": null
+   },
+   {
+    "ms": 1943,
+    "op": "omitted_turns",
+    "program": null
+   },
+   {
+    "ms": 1670,
+    "op": "history_search",
+    "program": null
+   },
+   {
+    "ms": 16728,
+    "op": "history_search",
+    "program": null
+   },
+   {
+    "ms": 1096,
+    "op": "window",
+    "program": null
+   },
+   {
+    "ms": 1024,
+    "op": "history_search",
+    "program": null
+   },
+   {
+    "ms": 3002,
+    "op": "history_search",
+    "program": null
+   },
+   {
+    "ms": 1559,
+    "op": "history_search",
+    "program": null
+   },
+   {
+    "ms": 10017,
+    "op": "history_search",
+    "program": null
+   },
+   {
+    "ms": 2079,
+    "op": "audit",
+    "program": null
+   },
+   {
+    "ms": 1339,
+    "op": "relations",
+    "program": "tool_host"
+   },
+   {
+    "ms": 1436,
+    "op": "relations",
+    "program": "tool_host"
+   }
+  ],
+  "store_jobs_note": "jobs = all store jobs incl. reads; commit groups count write jobs per commit, buckets up to 1/2/4/8/16/32",
+  "store_ops": {
+   "absorb": {
+    "answered_ms_sum": 20572,
+    "count": 1454,
+    "ran_ms_sum": 4608,
+    "slowest_ms": 475
+   },
+   "answer": {
+    "answered_ms_sum": 771,
+    "count": 122,
+    "ran_ms_sum": 18,
+    "slowest_ms": 0
+   },
+   "answer_take": {
+    "answered_ms_sum": 64486,
+    "count": 16612,
+    "ran_ms_sum": 2022,
+    "slowest_ms": 23
+   },
+   "append": {
+    "answered_ms_sum": 259995,
+    "count": 9094,
+    "ran_ms_sum": 47084,
+    "slowest_ms": 469
+   },
+   "approvals": {
+    "answered_ms_sum": 5097,
+    "count": 1390,
+    "ran_ms_sum": 4906,
+    "slowest_ms": 126
+   },
+   "approve_step": {
+    "answered_ms_sum": 21868,
+    "count": 2481,
+    "ran_ms_sum": 3237,
+    "slowest_ms": 154
+   },
+   "begin": {
+    "answered_ms_sum": 79386,
+    "count": 4626,
+    "ran_ms_sum": 19768,
+    "slowest_ms": 493
+   },
+   "checkpoint": {
+    "answered_ms_sum": 21865,
+    "count": 1346,
+    "ran_ms_sum": 21742,
+    "slowest_ms": 482
+   },
+   "close": {
+    "answered_ms_sum": 617,
+    "count": 127,
+    "ran_ms_sum": 86,
+    "slowest_ms": 13
+   },
+   "commit": {
+    "answered_ms_sum": 406049,
+    "count": 110361,
+    "ran_ms_sum": 406049,
+    "slowest_ms": 3144
+   },
+   "compact": {
+    "answered_ms_sum": 1730,
+    "count": 33,
+    "ran_ms_sum": 1267,
+    "slowest_ms": 490
+   },
+   "compaction_plan": {
+    "answered_ms_sum": 3339,
+    "count": 35,
+    "ran_ms_sum": 3338,
+    "slowest_ms": 384
+   },
+   "compaction_refused": {
+    "answered_ms_sum": 7,
+    "count": 23,
+    "ran_ms_sum": 7,
+    "slowest_ms": 2
+   },
+   "configure": {
+    "answered_ms_sum": 922,
+    "count": 175,
+    "ran_ms_sum": 161,
+    "slowest_ms": 18
+   },
+   "configure_running": {
+    "answered_ms_sum": 22,
+    "count": 23,
+    "ran_ms_sum": 16,
+    "slowest_ms": 11
+   },
+   "context": {
+    "answered_ms_sum": 61035,
+    "count": 5173,
+    "ran_ms_sum": 5254,
+    "slowest_ms": 141
+   },
+   "create": {
+    "answered_ms_sum": 1276,
+    "count": 53,
+    "ran_ms_sum": 314,
+    "slowest_ms": 79
+   },
+   "cursor_since": {
+    "answered_ms_sum": 3073,
+    "count": 1957,
+    "ran_ms_sum": 655,
+    "slowest_ms": 95
+   },
+   "declare_set": {
+    "answered_ms_sum": 37,
+    "count": 24,
+    "ran_ms_sum": 13,
+    "slowest_ms": 9
+   },
+   "delete_bot": {
+    "answered_ms_sum": 2252,
+    "count": 125,
+    "ran_ms_sum": 711,
+    "slowest_ms": 98
+   },
+   "events_after": {
+    "answered_ms_sum": 11332,
+    "count": 2405,
+    "ran_ms_sum": 11275,
+    "slowest_ms": 249
+   },
+   "expired": {
+    "answered_ms_sum": 196,
+    "count": 34,
+    "ran_ms_sum": 192,
+    "slowest_ms": 121
+   },
+   "finish": {
+    "answered_ms_sum": 34186,
+    "count": 1849,
+    "ran_ms_sum": 10339,
+    "slowest_ms": 554
+   },
+   "flagged": {
+    "answered_ms_sum": 927,
+    "count": 1053,
+    "ran_ms_sum": 866,
+    "slowest_ms": 59
+   },
+   "follow_live": {
+    "answered_ms_sum": 3418,
+    "count": 1978,
+    "ran_ms_sum": 687,
+    "slowest_ms": 62
+   },
+   "gone": {
+    "answered_ms_sum": 119,
+    "count": 125,
+    "ran_ms_sum": 111,
+    "slowest_ms": 44
+   },
+   "history_items": {
+    "answered_ms_sum": 151789,
+    "count": 18839,
+    "ran_ms_sum": 151173,
+    "slowest_ms": 1056
+   },
+   "history_nodes": {
+    "answered_ms_sum": 139776,
+    "count": 14058,
+    "ran_ms_sum": 139418,
+    "slowest_ms": 722
+   },
+   "history_search": {
+    "answered_ms_sum": 290361,
+    "count": 91,
+    "ran_ms_sum": 290352,
+    "slowest_ms": 60159
+   },
+   "history_usage": {
+    "answered_ms_sum": 1544,
+    "count": 95,
+    "ran_ms_sum": 1532,
+    "slowest_ms": 208
+   },
+   "identity": {
+    "answered_ms_sum": 410,
+    "count": 73,
+    "ran_ms_sum": 407,
+    "slowest_ms": 175
+   },
+   "inspect": {
+    "answered_ms_sum": 107839,
+    "count": 41013,
+    "ran_ms_sum": 87082,
+    "slowest_ms": 488
+   },
+   "items_by_ids": {
+    "answered_ms_sum": 370504,
+    "count": 186907,
+    "ran_ms_sum": 361531,
+    "slowest_ms": 387
+   },
+   "joining_steer": {
+    "answered_ms_sum": 265,
+    "count": 224,
+    "ran_ms_sum": 249,
+    "slowest_ms": 47
+   },
+   "lift": {
+    "answered_ms_sum": 219,
+    "count": 31,
+    "ran_ms_sum": 93,
+    "slowest_ms": 16
+   },
+   "lifted_check": {
+    "answered_ms_sum": 5009,
+    "count": 576,
+    "ran_ms_sum": 736,
+    "slowest_ms": 57
+   },
+   "list": {
+    "answered_ms_sum": 51550,
+    "count": 14846,
+    "ran_ms_sum": 50888,
+    "slowest_ms": 1601
+   },
+   "messages": {
+    "answered_ms_sum": 33421,
+    "count": 4833,
+    "ran_ms_sum": 33139,
+    "slowest_ms": 1654
+   },
+   "next_expiry": {
+    "answered_ms_sum": 40,
+    "count": 35,
+    "ran_ms_sum": 40,
+    "slowest_ms": 24
+   },
+   "next_ready": {
+    "answered_ms_sum": 272,
+    "count": 55,
+    "ran_ms_sum": 1,
+    "slowest_ms": 0
+   },
+   "note_pacing": {
+    "answered_ms_sum": 391,
+    "count": 29,
+    "ran_ms_sum": 29,
+    "slowest_ms": 25
+   },
+   "omitted_turns": {
+    "answered_ms_sum": 66039,
+    "count": 8112,
+    "ran_ms_sum": 65283,
+    "slowest_ms": 1943
+   },
+   "process_detached": {
+    "answered_ms_sum": 824,
+    "count": 75,
+    "ran_ms_sum": 20,
+    "slowest_ms": 7
+   },
+   "process_finish": {
+    "answered_ms_sum": 2189,
+    "count": 113,
+    "ran_ms_sum": 134,
+    "slowest_ms": 17
+   },
+   "process_start": {
+    "answered_ms_sum": 1169,
+    "count": 148,
+    "ran_ms_sum": 102,
+    "slowest_ms": 23
+   },
+   "prompts": {
+    "answered_ms_sum": 17144,
+    "count": 2823,
+    "ran_ms_sum": 17066,
+    "slowest_ms": 599
+   },
+   "reasoning_of": {
+    "answered_ms_sum": 1248,
+    "count": 471,
+    "ran_ms_sum": 1214,
+    "slowest_ms": 162
+   },
+   "relations": {
+    "answered_ms_sum": 7266,
+    "count": 796,
+    "ran_ms_sum": 7242,
+    "slowest_ms": 1436
+   },
+   "resume": {
+    "answered_ms_sum": 116061,
+    "count": 7542,
+    "ran_ms_sum": 12309,
+    "slowest_ms": 394
+   },
+   "round_ended": {
+    "answered_ms_sum": 7599,
+    "count": 4960,
+    "ran_ms_sum": 6996,
+    "slowest_ms": 88
+   },
+   "set_thinking": {
+    "answered_ms_sum": 1414,
+    "count": 201,
+    "ran_ms_sum": 48,
+    "slowest_ms": 11
+   },
+   "start": {
+    "answered_ms_sum": 382,
+    "count": 27,
+    "ran_ms_sum": 60,
+    "slowest_ms": 12
+   },
+   "steered_park": {
+    "answered_ms_sum": 9931,
+    "count": 3241,
+    "ran_ms_sum": 9321,
+    "slowest_ms": 128
+   },
+   "step_calls": {
+    "answered_ms_sum": 131248,
+    "count": 70946,
+    "ran_ms_sum": 129564,
+    "slowest_ms": 251
+   },
+   "step_check": {
+    "answered_ms_sum": 1021,
+    "count": 198,
+    "ran_ms_sum": 125,
+    "slowest_ms": 8
+   },
+   "step_close": {
+    "answered_ms_sum": 190514,
+    "count": 16058,
+    "ran_ms_sum": 17784,
+    "slowest_ms": 112
+   },
+   "step_open": {
+    "answered_ms_sum": 166176,
+    "count": 16811,
+    "ran_ms_sum": 15898,
+    "slowest_ms": 394
+   },
+   "step_result": {
+    "answered_ms_sum": 28096,
+    "count": 2467,
+    "ran_ms_sum": 2596,
+    "slowest_ms": 87
+   },
+   "stop_handle": {
+    "answered_ms_sum": 297,
+    "count": 24,
+    "ran_ms_sum": 102,
+    "slowest_ms": 41
+   },
+   "suspend": {
+    "answered_ms_sum": 6142,
+    "count": 509,
+    "ran_ms_sum": 1106,
+    "slowest_ms": 174
+   },
+   "suspend_answer": {
+    "answered_ms_sum": 120687,
+    "count": 2768,
+    "ran_ms_sum": 19178,
+    "slowest_ms": 353
+   },
+   "take_call": {
+    "answered_ms_sum": 62419,
+    "count": 6418,
+    "ran_ms_sum": 1729,
+    "slowest_ms": 21
+   },
+   "tool_calls": {
+    "answered_ms_sum": 83595,
+    "count": 6200,
+    "ran_ms_sum": 83109,
+    "slowest_ms": 565
+   },
+   "tool_finish": {
+    "answered_ms_sum": 123436,
+    "count": 9791,
+    "ran_ms_sum": 27543,
+    "slowest_ms": 393
+   },
+   "tool_result": {
+    "answered_ms_sum": 63789,
+    "count": 6701,
+    "ran_ms_sum": 2833,
+    "slowest_ms": 118
+   },
+   "tool_start": {
+    "answered_ms_sum": 125146,
+    "count": 9936,
+    "ran_ms_sum": 14736,
+    "slowest_ms": 372
+   },
+   "turn_answers": {
+    "answered_ms_sum": 160,
+    "count": 45,
+    "ran_ms_sum": 155,
+    "slowest_ms": 104
+   },
+   "turn_called": {
+    "answered_ms_sum": 13,
+    "count": 46,
+    "ran_ms_sum": 3,
+    "slowest_ms": 0
+   },
+   "turns": {
+    "answered_ms_sum": 5381,
+    "count": 2509,
+    "ran_ms_sum": 5265,
+    "slowest_ms": 181
+   },
+   "unowned_process": {
+    "answered_ms_sum": 2972,
+    "count": 359,
+    "ran_ms_sum": 128,
+    "slowest_ms": 10
+   },
+   "wait_lookup": {
+    "answered_ms_sum": 2025,
+    "count": 918,
+    "ran_ms_sum": 1954,
+    "slowest_ms": 177
+   },
+   "window": {
+    "answered_ms_sum": 186788,
+    "count": 10635,
+    "ran_ms_sum": 108159,
+    "slowest_ms": 1383
+   },
+   "writer_checkpoint": {
+    "answered_ms_sum": 21439,
+    "count": 435,
+    "ran_ms_sum": 21437,
+    "slowest_ms": 1203
+   },
+   "yield_call": {
+    "answered_ms_sum": 3644,
+    "count": 114,
+    "ran_ms_sum": 1626,
+    "slowest_ms": 452
+   }
+  },
+  "turns_now": {
+   "active": 70,
+   "queued": 71,
+   "waiting": 34
+  },
+  "uptime_s": 3023.0
+ },
+ "fleet": {
+  "active_last_started": {
+   "1": 1775,
+   "30": 22425,
+   "7": 7459
+  },
+  "bots_total": 22764,
+  "by_kind": {
+   "helper": 10356,
+   "helper-shell": 3719,
+   "lead": 34,
+   "other": 981,
+   "other-no-maker": 11,
+   "sonny-internal": 1,
+   "task": 5394,
+   "workflow": 2268
+  },
+  "context_fill_buckets": {
+   "0": 12284,
+   "10": 4983,
+   "20": 2567,
+   "30": 1271,
+   "40": 664,
+   "50": 441,
+   "60": 334,
+   "70": 135,
+   "80": 33,
+   "90": 3
+  },
+  "context_fill_pct": {
+   "max": 97.3,
+   "mean": 14.23,
+   "min": 0.1,
+   "n": 22715,
+   "p50": 8.7,
+   "p90": 33.9,
+   "p95": 46.4,
+   "p99": 68.1
+  },
+  "context_tokens": {
+   "max": 875102,
+   "mean": 134724.39,
+   "min": 593,
+   "n": 22723,
+   "p50": 84861,
+   "p90": 314484,
+   "p95": 421276,
+   "p99": 638145
+  },
+  "conv_bytes_per_bot": {
+   "max": 575884513,
+   "mean": 880080.31,
+   "min": 290,
+   "n": 22759,
+   "p50": 220818,
+   "p90": 1107152,
+   "p95": 1752741,
+   "p99": 9401872
+  },
+  "conv_nodes_per_bot": {
+   "max": 263753,
+   "mean": 242.41,
+   "min": 1,
+   "n": 22759,
+   "p50": 40,
+   "p90": 217,
+   "p95": 391,
+   "p99": 2769
+  },
+  "namespace_size": {
+   "max": 5895,
+   "mean": 355.69,
+   "min": 1,
+   "n": 64,
+   "p50": 5,
+   "p90": 852,
+   "p95": 1991,
+   "p99": 5895
+  },
+  "namespace_size_buckets": {
+   "1": 25,
+   "11-100": 13,
+   "2-10": 8,
+   ">100": 18
+  },
+  "namespaces": 64,
+  "nodes_per_bot_by_kind": {
+   "helper": {
+    "max": 77549,
+    "mean": 62.97,
+    "min": 1,
+    "n": 10356,
+    "p50": 26,
+    "p90": 123,
+    "p95": 169,
+    "p99": 381
+   },
+   "helper-shell": {
+    "max": 15611,
+    "mean": 86.17,
+    "min": 1,
+    "n": 3719,
+    "p50": 31,
+    "p90": 198,
+    "p95": 287,
+    "p99": 675
+   },
+   "lead": {
+    "max": 263753,
+    "mean": 36643.24,
+    "min": 0,
+    "n": 34,
+    "p50": 12123,
+    "p90": 106348,
+    "p95": 208385,
+    "p99": 263753
+   },
+   "other": {
+    "max": 64141,
+    "mean": 256.89,
+    "min": 5,
+    "n": 981,
+    "p50": 49,
+    "p90": 190,
+    "p95": 345,
+    "p99": 2696
+   },
+   "other-no-maker": {
+    "max": 159,
+    "mean": 37.55,
+    "min": 0,
+    "n": 11,
+    "p50": 4,
+    "p90": 92,
+    "p95": 159,
+    "p99": 159
+   },
+   "sonny-internal": {
+    "max": 0,
+    "mean": 0.0,
+    "min": 0,
+    "n": 1,
+    "p50": 0,
+    "p90": 0,
+    "p95": 0,
+    "p99": 0
+   },
+   "task": {
+    "max": 124864,
+    "mean": 553.4,
+    "min": 1,
+    "n": 5394,
+    "p50": 129,
+    "p90": 710,
+    "p95": 1912,
+    "p99": 9785
+   },
+   "workflow": {
+    "max": 362,
+    "mean": 26.97,
+    "min": 2,
+    "n": 2268,
+    "p50": 17,
+    "p90": 59,
+    "p95": 83,
+    "p99": 165
+   }
+  },
+  "open_by_kind": {
+   "helper": 129,
+   "helper-shell": 9,
+   "lead": 25,
+   "other": 74,
+   "other-no-maker": 5,
+   "sonny-internal": 1,
+   "task": 331,
+   "workflow": 23
+  },
+  "top10_conversations": [
+   {
+    "bytes": 402763947,
+    "kind": "lead",
+    "nodes": 263753,
+    "turns": 35482
+   },
+   {
+    "bytes": 293349409,
+    "kind": "lead",
+    "nodes": 208385,
+    "turns": 35525
+   },
+   {
+    "bytes": 187163866,
+    "kind": "task",
+    "nodes": 124864,
+    "turns": 14572
+   },
+   {
+    "bytes": 172656452,
+    "kind": "lead",
+    "nodes": 107771,
+    "turns": 11935
+   },
+   {
+    "bytes": 138407564,
+    "kind": "lead",
+    "nodes": 106348,
+    "turns": 14292
+   },
+   {
+    "bytes": 144874821,
+    "kind": "lead",
+    "nodes": 103519,
+    "turns": 15149
+   },
+   {
+    "bytes": 575884513,
+    "kind": "lead",
+    "nodes": 80097,
+    "turns": 12625
+   },
+   {
+    "bytes": 124399067,
+    "kind": "helper",
+    "nodes": 77549,
+    "turns": 272
+   },
+   {
+    "bytes": 161927208,
+    "kind": "other",
+    "nodes": 64141,
+    "turns": 3227
+   },
+   {
+    "bytes": 108404373,
+    "kind": "task",
+    "nodes": 59677,
+    "turns": 9158
+   }
+  ],
+  "turns_per_bot_all": {
+   "max": 35525,
+   "mean": 16.77,
+   "min": 0,
+   "n": 22764,
+   "p50": 1,
+   "p90": 5,
+   "p95": 12,
+   "p99": 137
+  },
+  "turns_per_bot_by_kind": {
+   "helper": {
+    "max": 615,
+    "mean": 1.96,
+    "min": 1,
+    "n": 10356,
+    "p50": 1,
+    "p90": 3,
+    "p95": 4,
+    "p99": 12
+   },
+   "helper-shell": {
+    "max": 493,
+    "mean": 2.62,
+    "min": 1,
+    "n": 3719,
+    "p50": 1,
+    "p90": 4,
+    "p95": 7,
+    "p99": 19
+   },
+   "lead": {
+    "max": 35525,
+    "mean": 5231.62,
+    "min": 0,
+    "n": 34,
+    "p50": 2161,
+    "p90": 14292,
+    "p95": 35482,
+    "p99": 35525
+   },
+   "other": {
+    "max": 6994,
+    "mean": 20.06,
+    "min": 1,
+    "n": 981,
+    "p50": 1,
+    "p90": 6,
+    "p95": 14,
+    "p99": 189
+   },
+   "other-no-maker": {
+    "max": 25,
+    "mean": 3.64,
+    "min": 0,
+    "n": 11,
+    "p50": 2,
+    "p90": 3,
+    "p95": 25,
+    "p99": 25
+   },
+   "sonny-internal": {
+    "max": 0,
+    "mean": 0.0,
+    "min": 0,
+    "n": 1,
+    "p50": 0,
+    "p90": 0,
+    "p95": 0,
+    "p99": 0
+   },
+   "task": {
+    "max": 14572,
+    "mean": 28.16,
+    "min": 1,
+    "n": 5394,
+    "p50": 2,
+    "p90": 26,
+    "p95": 79,
+    "p99": 487
+   },
+   "workflow": {
+    "max": 5,
+    "mean": 1.04,
+    "min": 1,
+    "n": 2268,
+    "p50": 1,
+    "p90": 1,
+    "p95": 1,
+    "p99": 2
+   }
+  },
+  "workspaces_distinct": 2040
+ },
+ "indexes": {
+  "auto": 21,
+  "declared": 64,
+  "total": 85
+ },
+ "interactive": {
+  "agents_per_lead_project": {
+   "max": 5896,
+   "mean": 899.92,
+   "min": 5,
+   "n": 25,
+   "p50": 455,
+   "p90": 2353,
+   "p95": 4060,
+   "p99": 5896
+  },
+  "daemon_start_to_ready_s_inferred": 23.5,
+  "history_search_slow_ms": [
+   1024,
+   1168,
+   1197,
+   1311,
+   1559,
+   1641,
+   1658,
+   1670,
+   1674,
+   1936,
+   2508,
+   2627,
+   2714,
+   2814,
+   2871,
+   3002,
+   3146,
+   3804,
+   4063,
+   4279,
+   4475,
+   5899,
+   5998,
+   6332,
+   7427,
+   8825,
+   10017,
+   11754,
+   13739,
+   15470,
+   16546,
+   16728,
+   38714,
+   60159
+  ],
+  "lead_asks_ever": {
+   "max": 816,
+   "mean": 49.28,
+   "min": 0,
+   "n": 25,
+   "p50": 4,
+   "p90": 47,
+   "p95": 197,
+   "p99": 816
+  },
+  "lead_conv_bytes": {
+   "max": 576054828,
+   "mean": 104681935.72,
+   "min": 510410,
+   "n": 25,
+   "p50": 53671743,
+   "p90": 293437415,
+   "p95": 403033659,
+   "p99": 576054828
+  },
+  "lead_margin_rows": {
+   "max": 1879,
+   "mean": 199.08,
+   "min": 0,
+   "n": 25,
+   "p50": 47,
+   "p90": 427,
+   "p95": 1116,
+   "p99": 1879
+  },
+  "lead_nodes": {
+   "max": 263897,
+   "mean": 49834.64,
+   "min": 304,
+   "n": 25,
+   "p50": 30610,
+   "p90": 107849,
+   "p95": 208436,
+   "p99": 263897
+  },
+  "lead_relations": {
+   "max": 3666,
+   "mean": 304.0,
+   "min": 0,
+   "n": 25,
+   "p50": 109,
+   "p90": 431,
+   "p95": 1511,
+   "p99": 3666
+  },
+  "lead_turns": {
+   "max": 35529,
+   "mean": 7113.92,
+   "min": 47,
+   "n": 25,
+   "p50": 3981,
+   "p90": 15155,
+   "p95": 35485,
+   "p99": 35529
+  },
+  "longest_conversation_bytes": 402763947,
+  "longest_conversation_nodes": 263753,
+  "note": "read 4 min after fleet; the largest lead grew",
+  "open_agents_per_lead_project": {
+   "max": 150,
+   "mean": 23.44,
+   "min": 1,
+   "n": 25,
+   "p50": 6,
+   "p90": 68,
+   "p95": 148,
+   "p99": 150
+  },
+  "open_agents_total": 605,
+  "open_leads": 25,
+  "open_leads_no_turn_7d": 0,
+  "projects_with_open_lead": 25,
+  "stale_lead_nodes": {}
+ },
+ "links": "turn id = its starting message id; nodes one chain per agent by parent/depth, bots.head newest; nodes.turn on a turn first node only; lineage/openings/senders per node; events carry bot and turn; step_calls.id = audit.id; relations by bot_id and node",
+ "lookout": {
+  "census_sibling_1205": {
+   "agent_follows": 63,
+   "agents_with_follows": 607,
+   "follows": 2975,
+   "made_by_agents_approx": 1560,
+   "made_by_sonny": 1414,
+   "sources_named_by_follows": 27,
+   "with_digest": 133,
+   "with_filter": 1131,
+   "with_quiet": 29,
+   "with_steer": 2132
+  },
+  "configured_command_sources": 25,
+  "follows_per_agent": {
+   "max": 233,
+   "p50": 1
+  },
+  "note_turns_per_hour_3d": {
+   "max": 560,
+   "mean": 268.17,
+   "min": 32,
+   "n": 72,
+   "p50": 260,
+   "p95": 493,
+   "total": 19308
+  },
+  "own_3d": {
+   "events_per_note": {
+    "max": 237,
+    "mean": 2.13,
+    "min": 1,
+    "n": 57763,
+    "p50": 1,
+    "p90": 2,
+    "p95": 6,
+    "p99": 20
+   },
+   "fanout_subscribers_per_event": {
+    "max": 22,
+    "mean": 1.6,
+    "min": 1,
+    "n": 76732,
+    "p50": 1,
+    "p90": 3,
+    "p95": 3,
+    "p99": 10
+   },
+   "lookout_read_ms": {
+    "max": 6005,
+    "mean": 15.32,
+    "min": 0,
+    "n": 57763,
+    "p50": 0,
+    "p90": 6,
+    "p95": 29,
+    "p99": 412
+   },
+   "note_subscribers_3d": 182,
+   "notes_per_min_3d": {
+    "max": 98,
+    "mean": 13.37,
+    "min": 0,
+    "n": 4320,
+    "p50": 9,
+    "p95": 40,
+    "p99": 57
+   },
+   "notes_total_3d": 57763,
+   "waiting_at_delivery": {
+    "max": 1024,
+    "mean": 17.19,
+    "min": 0,
+    "n": 57763,
+    "p50": 0,
+    "p90": 15,
+    "p95": 46,
+    "p99": 508
+   }
+  },
+  "sibling_7d": {
+   "distinct_events": 151557,
+   "events_per_source_hour_p50_max": {
+    "agent tasks": [
+     360,
+     1865
+    ],
+    "alarm source": [
+     4,
+     34
+    ],
+    "build pipeline source": [
+     111,
+     485
+    ],
+    "chat source": [
+     0,
+     44
+    ],
+    "code review source": [
+     35,
+     251
+    ],
+    "code source": [
+     1,
+     73
+    ],
+    "commons": [
+     6,
+     116
+    ],
+    "log error source": [
+     108,
+     482
+    ],
+    "other 16 sources": [
+     0,
+     76
+    ],
+    "runner source": [
+     2,
+     41
+    ],
+    "session source": [
+     20,
+     688
+    ],
+    "task tracker source": [
+     2,
+     288
+    ]
+   },
+   "fanout": {
+    "max": 24,
+    "p50": 1,
+    "p99": 8
+   },
+   "notes": 116280,
+   "notes_per_min": {
+    "max": 108,
+    "p50": 8,
+    "p95": 36
+   }
+  }
+ },
+ "margin_files": {
+  "agents": 153,
+  "bytes": 448104,
+  "files": 1164
+ },
+ "memory": {
+  "fact_bytes": {
+   "max": 16362,
+   "mean": 5067.64,
+   "min": 604,
+   "n": 2473,
+   "p50": 2813,
+   "p90": 13266,
+   "p95": 14408,
+   "p99": 15846
+  },
+  "facts_per_project": {
+   "max": 270,
+   "mean": 91.16,
+   "min": 1,
+   "n": 25,
+   "p50": 84,
+   "p90": 211,
+   "p95": 218,
+   "p99": 270
+  },
+  "project_facts": 2254,
+  "project_index_bytes": {
+   "max": 66469,
+   "mean": 25871.2,
+   "min": 55,
+   "n": 25,
+   "p50": 26399,
+   "p90": 50744,
+   "p95": 64936,
+   "p99": 66469
+  },
+  "projects": 25,
+  "user_facts": 219,
+  "user_index_files": [
+   1365,
+   77113
+  ]
+ },
+ "page_count": 12864192,
+ "page_size": 4096,
+ "per_day": {
+  "11-27": {
+   "audit_rows": 125914,
+   "cut": 0,
+   "events": 418668,
+   "failed": 73,
+   "interrupted": 33,
+   "messages": 18926,
+   "nodes": 129265,
+   "turns": 10750
+  },
+  "11-28": {
+   "audit_rows": 106956,
+   "cut": 0,
+   "events": 318502,
+   "failed": 53,
+   "interrupted": 12,
+   "messages": 10798,
+   "nodes": 88661,
+   "turns": 6574
+  },
+  "11-29": {
+   "audit_rows": 171861,
+   "cut": 0,
+   "events": 550195,
+   "failed": 68,
+   "interrupted": 27,
+   "messages": 19913,
+   "nodes": 161788,
+   "turns": 11041
+  },
+  "11-30": {
+   "audit_rows": 246842,
+   "cut": 0,
+   "events": 712362,
+   "failed": 57,
+   "interrupted": 20,
+   "messages": 27075,
+   "nodes": 215589,
+   "turns": 14147
+  },
+  "12-01": {
+   "audit_rows": 344228,
+   "cut": 0,
+   "events": 1163471,
+   "failed": 14,
+   "interrupted": 44,
+   "messages": 46234,
+   "nodes": 367512,
+   "turns": 21129
+  },
+  "12-02": {
+   "audit_rows": 317762,
+   "cut": 0,
+   "events": 1048760,
+   "failed": 9,
+   "interrupted": 43,
+   "messages": 45119,
+   "nodes": 314756,
+   "turns": 21500
+  },
+  "12-03": {
+   "audit_rows": 372343,
+   "cut": 0,
+   "events": 1220382,
+   "failed": 15,
+   "interrupted": 43,
+   "messages": 47636,
+   "nodes": 357020,
+   "turns": 20620
+  },
+  "12-04": {
+   "audit_rows": 319140,
+   "cut": 6,
+   "events": 1050944,
+   "failed": 11,
+   "interrupted": 37,
+   "messages": 47840,
+   "nodes": 307162,
+   "turns": 22688
+  },
+  "12-05": {
+   "audit_rows": 274884,
+   "cut": 10,
+   "events": 889580,
+   "failed": 4,
+   "interrupted": 11,
+   "messages": 40374,
+   "nodes": 272219,
+   "turns": 18672
+  },
+  "12-06": {
+   "audit_rows": 115030,
+   "cut": 3,
+   "events": 353283,
+   "failed": 0,
+   "interrupted": 9,
+   "messages": 17187,
+   "nodes": 111787,
+   "turns": 9749
+  },
+  "12-07": {
+   "audit_rows": 265111,
+   "cut": 9,
+   "events": 828844,
+   "failed": 0,
+   "interrupted": 20,
+   "messages": 42551,
+   "nodes": 263726,
+   "turns": 19670
+  },
+  "12-08": {
+   "audit_rows": 291394,
+   "cut": 4,
+   "events": 955564,
+   "failed": 3,
+   "interrupted": 14,
+   "messages": 49375,
+   "nodes": 278695,
+   "turns": 22270
+  },
+  "12-09": {
+   "audit_rows": 210500,
+   "cut": 7,
+   "events": 689784,
+   "failed": 1,
+   "interrupted": 8,
+   "messages": 37616,
+   "nodes": 219553,
+   "turns": 17312
+  },
+  "12-10": {
+   "audit_rows": 319389,
+   "cut": 14,
+   "events": 1025057,
+   "failed": 1,
+   "interrupted": 7,
+   "messages": 55601,
+   "nodes": 323324,
+   "turns": 24457
+  },
+  "12-11": {
+   "audit_rows": 138543,
+   "cut": 2,
+   "events": 434949,
+   "failed": 1,
+   "interrupted": 7,
+   "messages": 21877,
+   "nodes": 132865,
+   "turns": 10454
+  }
+ },
+ "per_day_note": "turns exact (turns_started_ms); events, nodes, audit, messages: id range x density from 2,000 sample ids per day; 12-11 is to 11:55",
+ "read": "2026-12-11 11:52-12:03 ET, read-only store (mode=ro, nice 19); daemon stats one read 11:58:24; lookout census from a sibling measure at 12:05",
+ "relations": {
+  "agents_with_asks": 73,
+  "agents_with_margin_rows": 19495,
+  "asks_open": 3,
+  "asks_opened": 1511,
+  "asks_per_asking_agent": {
+   "max": 816,
+   "mean": 20.7,
+   "min": 1,
+   "n": 73,
+   "p50": 3,
+   "p90": 23,
+   "p95": 45,
+   "p99": 816
+  },
+  "body_bytes": {
+   "max": 2043,
+   "mean": 128.74,
+   "min": 0,
+   "n": 28027,
+   "p50": 0,
+   "p90": 674,
+   "p95": 1032,
+   "p99": 1485
+  },
+  "by_kind": {
+   "answer": 1110,
+   "closed": 550,
+   "opened": 1511,
+   "reaction": 8,
+   "sonny.margin": 5339,
+   "sonny.margin.closed": 14,
+   "sonny.margin.ready": 19492,
+   "sonny.margin.start": 3
+  },
+  "margin_relation_rows_per_agent": {
+   "max": 1879,
+   "mean": 1.27,
+   "min": 1,
+   "n": 19495,
+   "p50": 1,
+   "p90": 1,
+   "p95": 1,
+   "p99": 1
+  },
+  "relations_per_ask": {
+   "max": 7,
+   "mean": 2.21,
+   "min": 1,
+   "n": 1511,
+   "p50": 2,
+   "p90": 3,
+   "p95": 4,
+   "p99": 5
+  },
+  "rows": 28027
+ },
+ "release_fixture_v0_12_11": {
+  "bots": 4,
+  "bytes": 37656,
+  "events": 32,
+  "file": "tests/fixtures/store-v0.12.10.sql",
+  "messages": 5,
+  "nodes": 12,
+  "turns": 4
+ },
+ "retention": {
+  "events_ids_gone_share": 0.04,
+  "turn_ids_gone_share": 0.54
+ },
+ "scaling": "multiply agents, namespaces, rows and rates by k; keep per-agent and per-turn distributions; a deep run also multiplies lead sizes by k",
+ "schema_user_version": 127,
+ "sizes": {
+  "event_data_bytes_all": {
+   "max": 3021,
+   "mean": 357.5,
+   "min": 14,
+   "n": 19806,
+   "p50": 149,
+   "p90": 967,
+   "p95": 1863,
+   "p99": 2390
+  },
+  "event_kinds_3d": {
+   "accepted": {
+    "bytes_max": 388,
+    "bytes_p50": 263,
+    "bytes_p99": 333,
+    "share": 0.024
+   },
+   "approval_requested": {
+    "bytes_max": 264,
+    "bytes_p50": 228,
+    "bytes_p99": 264,
+    "share": 0.0028
+   },
+   "call_lifted": {
+    "bytes_max": 114,
+    "bytes_p50": 107,
+    "bytes_p99": 114,
+    "share": 0.002
+   },
+   "closed": {
+    "bytes_max": 27,
+    "bytes_p50": 27,
+    "bytes_p99": 27,
+    "share": 0.0021
+   },
+   "compacted": {
+    "bytes_max": 789,
+    "bytes_p50": 775,
+    "bytes_p99": 789,
+    "share": 0.0004
+   },
+   "created": {
+    "bytes_max": 517,
+    "bytes_p50": 452,
+    "bytes_p99": 517,
+    "share": 0.0012
+   },
+   "elided": {
+    "bytes_max": 84,
+    "bytes_p50": 84,
+    "bytes_p99": 84,
+    "share": 0.0001
+   },
+   "lifted_ended": {
+    "bytes_max": 2331,
+    "bytes_p50": 743,
+    "bytes_p99": 2331,
+    "share": 0.002
+   },
+   "message": {
+    "bytes_max": 16,
+    "bytes_p50": 16,
+    "bytes_p99": 16,
+    "share": 0.1232
+   },
+   "queued": {
+    "bytes_max": 450,
+    "bytes_p50": 258,
+    "bytes_p99": 365,
+    "share": 0.0329
+   },
+   "related": {
+    "bytes_max": 2224,
+    "bytes_p50": 164,
+    "bytes_p99": 2034,
+    "share": 0.0097
+   },
+   "retry": {
+    "bytes_max": 191,
+    "bytes_p50": 159,
+    "bytes_p99": 191,
+    "share": 0.0004
+   },
+   "steered": {
+    "bytes_max": 238,
+    "bytes_p50": 55,
+    "bytes_p99": 124,
+    "share": 0.0299
+   },
+   "step_completed": {
+    "bytes_max": 195,
+    "bytes_p50": 149,
+    "bytes_p99": 163,
+    "share": 0.1492
+   },
+   "step_decided": {
+    "bytes_max": 3021,
+    "bytes_p50": 671,
+    "bytes_p99": 2609,
+    "share": 0.148
+   },
+   "tool_completed": {
+    "bytes_max": 96,
+    "bytes_p50": 94,
+    "bytes_p99": 96,
+    "share": 0.129
+   },
+   "tool_started": {
+    "bytes_max": 2697,
+    "bytes_p50": 665,
+    "bytes_p99": 2376,
+    "share": 0.1253
+   },
+   "turn_finished": {
+    "bytes_max": 91,
+    "bytes_p50": 91,
+    "bytes_p99": 91,
+    "share": 0.0238
+   },
+   "turn_paced": {
+    "bytes_max": 61,
+    "bytes_p50": 30,
+    "bytes_p99": 61,
+    "share": 0.0016
+   },
+   "turn_resumed": {
+    "bytes_max": 51,
+    "bytes_p50": 49,
+    "bytes_p99": 51,
+    "share": 0.038
+   },
+   "turn_waiting": {
+    "bytes_max": 244,
+    "bytes_p50": 94,
+    "bytes_p99": 168,
+    "share": 0.0359
+   },
+   "usage": {
+    "bytes_max": 532,
+    "bytes_p50": 299,
+    "bytes_p99": 306,
+    "share": 0.1185
+   }
+  },
+  "events_per_turn": {
+   "max": 1822,
+   "mean": 36.59,
+   "min": 2,
+   "n": 3000,
+   "p50": 16,
+   "p90": 75,
+   "p95": 136,
+   "p99": 353
+  },
+  "node_item_bytes_all": {
+   "max": 2541453,
+   "mean": 3385.82,
+   "min": 61,
+   "n": 19718,
+   "p50": 1003,
+   "p90": 7771,
+   "p95": 13792,
+   "p99": 31268
+  },
+  "node_over_512k_share": 0.0001,
+  "node_over_64k_share": 0.0023,
+  "nodes_per_turn": {
+   "max": 468,
+   "mean": 11.87,
+   "min": 1,
+   "n": 2867,
+   "p50": 6,
+   "p90": 24,
+   "p95": 38,
+   "p99": 101
+  },
+  "step_args_bytes": {
+   "max": 415759,
+   "mean": 1756.38,
+   "min": 2,
+   "n": 11715,
+   "p50": 312,
+   "p90": 2233,
+   "p95": 4657,
+   "p99": 29406
+  },
+  "step_calls_per_turn": {
+   "max": 414,
+   "mean": 6.38,
+   "min": 0,
+   "n": 3000,
+   "p50": 2,
+   "p90": 14,
+   "p95": 26,
+   "p99": 86
+  },
+  "step_failed_share": 0.0135,
+  "step_output_bytes": {
+   "max": 524282,
+   "mean": 9081.3,
+   "min": 0,
+   "n": 11715,
+   "p50": 267,
+   "p90": 26772,
+   "p95": 49950,
+   "p99": 91121
+  },
+  "step_output_over_512k_share": 0.0,
+  "step_output_over_64k_share": 0.0402
+ },
+ "store_bytes": 52691730432,
+ "store_bytes_by_day_0630": {
+  "12-01": 16760954880,
+  "12-03": 22375309312,
+  "12-04": 26904530944,
+  "12-05": 30984802304,
+  "12-06": 35244285952,
+  "12-07": 36831154176,
+  "12-08": 40707207168,
+  "12-09": 45026476032,
+  "12-10": 47500439552,
+  "12-11": 51356569600
+ },
+ "tables": {
+  "answers": {
+   "est_payload_bytes": 7425781,
+   "id_max": 1430402,
+   "id_min": 1405551,
+   "mean_row_payload_bytes": 3136,
+   "method": "exact",
+   "rows": 2368
+  },
+  "approval_tags": {
+   "id_max": 58582,
+   "id_min": 11601,
+   "method": "exact",
+   "rows": 2
+  },
+  "approvals": {
+   "id_max": 58582,
+   "id_min": 11601,
+   "method": "exact",
+   "rows": 1
+  },
+  "artifacts": {
+   "est_payload_bytes": 2292249,
+   "id_max": 1122,
+   "id_min": 41,
+   "mean_row_payload_bytes": 2541,
+   "method": "id range x density (sample 1082)",
+   "rows": 902
+  },
+  "audit": {
+   "est_payload_bytes": 1728521938,
+   "id_max": 5064960,
+   "id_min": 1,
+   "mean_row_payload_bytes": 341,
+   "method": "id range x density (sample 20000)",
+   "rows": 5064960
+  },
+  "bot_instructions": {
+   "est_payload_bytes": 262187,
+   "id_max": 86350,
+   "id_min": 220,
+   "mean_row_payload_bytes": 12,
+   "method": "exact",
+   "rows": 22761
+  },
+  "bots": {
+   "id_max": 28030,
+   "id_min": 23,
+   "method": "exact",
+   "rows": 22764
+  },
+  "checkpoints": {
+   "est_payload_bytes": 12057306,
+   "id_max": 387256,
+   "id_min": 52,
+   "mean_row_payload_bytes": 32,
+   "method": "exact",
+   "rows": 380631
+  },
+  "compactions": {
+   "est_payload_bytes": 202705406,
+   "id_max": 5762917,
+   "id_min": 48617,
+   "mean_row_payload_bytes": 34334,
+   "method": "exact",
+   "rows": 5904
+  },
+  "companions": {
+   "id_max": 6,
+   "id_min": 1,
+   "method": "exact",
+   "rows": 4
+  },
+  "cut_replies": {
+   "id_max": 5720016,
+   "id_min": 3998947,
+   "method": "exact",
+   "rows": 55
+  },
+  "declined": {
+   "id_max": 3933049,
+   "id_min": 78422,
+   "method": "exact",
+   "rows": 73
+  },
+  "deleted_bots": {
+   "est_payload_bytes": 2579219,
+   "id_max": 86352,
+   "id_min": 5,
+   "mean_row_payload_bytes": 41,
+   "method": "exact",
+   "rows": 63393
+  },
+  "elisions": {
+   "id_max": 5035659,
+   "id_min": 38852,
+   "method": "exact",
+   "rows": 362
+  },
+  "events": {
+   "est_payload_bytes": 7030327597,
+   "id_max": 17606631,
+   "id_min": 16844,
+   "mean_row_payload_bytes": 417,
+   "method": "id range x density (sample 20000)",
+   "rows": 16879161
+  },
+  "flags": {
+   "id_max": 4528,
+   "id_min": 242,
+   "method": "exact",
+   "rows": 12
+  },
+  "forks": {
+   "id_max": 70827,
+   "id_min": 4528,
+   "method": "exact",
+   "rows": 34
+  },
+  "lineage": {
+   "est_payload_bytes": 168943662,
+   "id_max": 5763902,
+   "id_min": 9256,
+   "mean_row_payload_bytes": 31,
+   "method": "id range x density (sample 20000)",
+   "rows": 5437854
+  },
+  "messages": {
+   "est_payload_bytes": 967234736,
+   "id_max": 826254,
+   "id_min": 349,
+   "mean_row_payload_bytes": 1274,
+   "method": "id range x density (sample 20000)",
+   "rows": 759173
+  },
+  "nodes": {
+   "est_payload_bytes": 17341312352,
+   "id_max": 5763902,
+   "id_min": 9256,
+   "mean_row_payload_bytes": 3195,
+   "method": "id range x density (sample 20000)",
+   "rows": 5427783
+  },
+  "notes": {
+   "id_max": null,
+   "id_min": null,
+   "method": "exact",
+   "rows": 0
+  },
+  "openings": {
+   "est_payload_bytes": 865561687,
+   "id_max": 5763899,
+   "id_min": 9256,
+   "mean_row_payload_bytes": 1145,
+   "method": "exact",
+   "rows": 755921
+  },
+  "pauses": {
+   "id_max": 3,
+   "id_min": 1,
+   "method": "exact",
+   "rows": 3
+  },
+  "pins": {
+   "id_max": 5762328,
+   "id_min": 369184,
+   "method": "exact",
+   "rows": 40401
+  },
+  "processes": {
+   "est_payload_bytes": 155723640,
+   "id_max": 85213,
+   "id_min": 16,
+   "mean_row_payload_bytes": 1871,
+   "method": "exact",
+   "rows": 83210
+  },
+  "relations": {
+   "est_payload_bytes": 7695200,
+   "id_max": 28025,
+   "id_min": 1,
+   "mean_row_payload_bytes": 275,
+   "method": "exact",
+   "rows": 28027
+  },
+  "retained_turns": {
+   "est_payload_bytes": 11738173,
+   "id_max": 826253,
+   "id_min": 349,
+   "mean_row_payload_bytes": 31,
+   "method": "exact",
+   "rows": 381683
+  },
+  "senders": {
+   "est_payload_bytes": 21379593,
+   "id_max": 5763899,
+   "id_min": 9276,
+   "mean_row_payload_bytes": 29,
+   "method": "id range x density (sample 20000)",
+   "rows": 738031
+  },
+  "step_calls": {
+   "est_payload_bytes": 16057380878,
+   "id_max": 5064960,
+   "id_min": 2892815,
+   "mean_row_payload_bytes": 12131,
+   "method": "id range x density (sample 20000)",
+   "rows": 1323706
+  },
+  "stepped_calls": {
+   "id_max": 5763894,
+   "id_min": 3599269
+  },
+  "steps": {
+   "id_max": 826215,
+   "id_min": 811579
+  },
+  "stop_notes": {
+   "id_max": 5756535,
+   "id_min": 2125960,
+   "method": "exact",
+   "rows": 341
+  },
+  "stubs": {
+   "est_payload_bytes": 90788423,
+   "id_max": 5754276,
+   "id_min": 9270,
+   "mean_row_payload_bytes": 823,
+   "method": "exact",
+   "rows": 110261
+  },
+  "switches": {
+   "id_max": 3,
+   "id_min": 1,
+   "method": "exact",
+   "rows": 3
+  },
+  "texts": {
+   "est_payload_bytes": 369993156,
+   "id_max": 9742,
+   "id_min": 1,
+   "mean_row_payload_bytes": 41202,
+   "method": "id range x density (sample 9742)",
+   "rows": 8980
+  },
+  "tool_lists": {
+   "id_max": 345,
+   "id_min": 5,
+   "method": "exact",
+   "rows": 9
+  },
+  "tool_sets": {
+   "id_max": "sonny.tasks",
+   "id_min": "sonny",
+   "method": "exact",
+   "rows": 6
+  },
+  "tools": {
+   "est_payload_bytes": 126665384,
+   "id_max": 2279006,
+   "id_min": 3130,
+   "mean_row_payload_bytes": 58,
+   "method": "id range x density (sample 20000)",
+   "rows": 2188370
+  },
+  "translated": {
+   "id_max": 3394176,
+   "id_min": 2711314,
+   "method": "exact",
+   "rows": 2460
+  },
+  "translating": {
+   "id_max": null,
+   "id_min": null,
+   "method": "exact",
+   "rows": 0
+  },
+  "turn_models": {
+   "id_max": 826240,
+   "id_min": 351
+  },
+  "turns": {
+   "est_payload_bytes": 55499707,
+   "id_max": 826253,
+   "id_min": 349,
+   "mean_row_payload_bytes": 146,
+   "method": "exact",
+   "rows": 381834
+  },
+  "worded": {
+   "id_max": null,
+   "id_min": null,
+   "method": "exact",
+   "rows": 0
+  }
+ },
+ "turns_active_bots_3d": 3408,
+ "turns_by_hour_of_day_mean_14d": {
+  "0": 548,
+  "1": 506,
+  "10": 1005,
+  "11": 1006,
+  "12": 945,
+  "13": 1027,
+  "14": 1090,
+  "15": 1122,
+  "16": 1105,
+  "17": 1047,
+  "18": 849,
+  "19": 818,
+  "2": 429,
+  "20": 676,
+  "21": 549,
+  "22": 450,
+  "23": 466,
+  "3": 426,
+  "4": 400,
+  "5": 416,
+  "6": 372,
+  "7": 444,
+  "8": 591,
+  "9": 897
+ },
+ "turns_input_tokens_per_turn": {
+  "max": 312883821,
+  "mean": 2105037.06,
+  "min": 0,
+  "n": 64039,
+  "p50": 1123518,
+  "p90": 3951626,
+  "p95": 6642741,
+  "p99": 18787947
+ },
+ "turns_n_turns_3d": 64039,
+ "turns_output_tokens_per_turn": {
+  "max": 854371,
+  "mean": 4498.12,
+  "min": 0,
+  "n": 64039,
+  "p50": 726,
+  "p90": 9077,
+  "p95": 18922,
+  "p99": 69325
+ },
+ "turns_rounds": {
+  "max": 510,
+  "mean": 4.89,
+  "min": 0,
+  "n": 64039,
+  "p50": 2,
+  "p90": 9,
+  "p95": 17,
+  "p99": 48
+ },
+ "turns_running_per_minute_3d": {
+  "max": 276,
+  "mean": 41.23,
+  "min": 0,
+  "n": 4320,
+  "p50": 35,
+  "p95": 92,
+  "p99": 119
+ },
+ "turns_starters_3d": {
+  "agent": 38664,
+  "origin:automation": 4647,
+  "origin:background": 920,
+  "origin:commons": 305,
+  "origin:lookout": 19305,
+  "origin:lookout.bounce": 3,
+  "origin:sonny.away": 53,
+  "origin:sonny.upgrade": 3,
+  "origin:workflow": 23,
+  "person-or-cli": 116
+ },
+ "turns_starts_per_minute_3d": {
+  "max": 233,
+  "mean": 14.82,
+  "min": 0,
+  "n": 4320,
+  "p50": 12,
+  "p95": 35,
+  "p99": 53
+ },
+ "turns_tool_calls_per_turn": {
+  "max": 571,
+  "mean": 5.21,
+  "min": 0,
+  "n": 64039,
+  "p50": 2,
+  "p90": 10,
+  "p95": 18,
+  "p99": 51
+ },
+ "turns_turns_per_active_bot_3d": {
+  "max": 3426,
+  "mean": 18.79,
+  "min": 1,
+  "n": 3408,
+  "p50": 1,
+  "p90": 13,
+  "p95": 47,
+  "p99": 269
+ },
+ "turns_wall_s": {
+  "max": 39467.205,
+  "mean": 108.77,
+  "min": 0.112,
+  "n": 64039,
+  "p50": 15.252,
+  "p90": 148.323,
+  "p95": 350.785,
+  "p99": 1815.443
+ },
+ "wal_bytes": 16777216,
+ "writes_sample_hours": {
+  "12-08 14h": {
+   "distinct_ms_stamps_per_s": {
+    "max": 128,
+    "mean": 22.86,
+    "min": 0,
+    "n": 3600,
+    "p50": 19,
+    "p95": 56,
+    "p99": 81
+   },
+   "events": 87689,
+   "nodes": 27722,
+   "rows_per_min": {
+    "max": 4540,
+    "mean": 1923.52,
+    "min": 925,
+    "n": 60,
+    "p50": 1708,
+    "p95": 3520
+   },
+   "rows_per_s": {
+    "max": 189,
+    "mean": 32.06,
+    "min": 0,
+    "n": 3600,
+    "p50": 27,
+    "p95": 78,
+    "p99": 116
+   }
+  },
+  "12-09 11h": {
+   "distinct_ms_stamps_per_s": {
+    "max": 70,
+    "mean": 11.04,
+    "min": 0,
+    "n": 3600,
+    "p50": 9,
+    "p95": 29,
+    "p99": 41
+   },
+   "events": 41547,
+   "nodes": 13154,
+   "rows_per_min": {
+    "max": 1798,
+    "mean": 911.68,
+    "min": 365,
+    "n": 60,
+    "p50": 888,
+    "p95": 1420
+   },
+   "rows_per_s": {
+    "max": 110,
+    "mean": 15.19,
+    "min": 0,
+    "n": 3600,
+    "p50": 13,
+    "p95": 40,
+    "p99": 55
+   }
+  },
+  "12-10 03h": {
+   "distinct_ms_stamps_per_s": {
+    "max": 43,
+    "mean": 1.99,
+    "min": 0,
+    "n": 3600,
+    "p50": 0,
+    "p95": 10,
+    "p99": 18
+   },
+   "events": 7786,
+   "nodes": 2495,
+   "rows_per_min": {
+    "max": 584,
+    "mean": 171.35,
+    "min": 20,
+    "n": 60,
+    "p50": 136,
+    "p95": 429
+   },
+   "rows_per_s": {
+    "max": 56,
+    "mean": 2.86,
+    "min": 0,
+    "n": 3600,
+    "p50": 0,
+    "p95": 14,
+    "p99": 24
+   }
+  },
+  "12-10 15h": {
+   "distinct_ms_stamps_per_s": {
+    "max": 99,
+    "mean": 18.04,
+    "min": 0,
+    "n": 3600,
+    "p50": 16,
+    "p95": 41,
+    "p99": 54
+   },
+   "events": 70303,
+   "nodes": 22367,
+   "rows_per_min": {
+    "max": 3285,
+    "mean": 1544.5,
+    "min": 851,
+    "n": 60,
+    "p50": 1458,
+    "p95": 2179
+   },
+   "rows_per_s": {
+    "max": 194,
+    "mean": 25.74,
+    "min": 0,
+    "n": 3600,
+    "p50": 23,
+    "p95": 58,
+    "p99": 79
+   }
+  }
+ }
+}

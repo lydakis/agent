@@ -3201,8 +3201,7 @@ mod tests {
 
     #[test]
     fn a_worktree_with_work_not_committed_is_kept_and_names_its_repository() {
-        let dir = std::env::temp_dir().join(format!("sonny-kept-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let (fixture, dir) = crate::testing::fixture();
         let repo = repository(&dir);
         let tree = dir.join("tree");
         let target = tree.to_string_lossy();
@@ -3224,7 +3223,7 @@ mod tests {
         assert!(said.contains("uncommitted changes"), "{said}");
         let said = kept("shop.own", None, true).unwrap_err();
         assert!(said.contains("with discard"), "{said}");
-        std::fs::remove_dir_all(dir).unwrap();
+        crate::testing::cleaned(fixture, &dir);
     }
 
     #[test]

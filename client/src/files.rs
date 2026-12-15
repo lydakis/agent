@@ -37,6 +37,16 @@ pub(crate) fn temporary(path: &Path, mode: u32) -> std::io::Result<(PathBuf, std
 /// Write a file whole beside its place, then rename it there, with its mode
 /// set from creation, so the new name never has any other.
 pub fn replace_mode(path: &Path, text: &[u8], mode: u32) -> Result<(), String> {
+    replace_mode_inner(path, text, mode, true)
+}
+
+/// [`replace_mode`] without `sync_all` fsyncs: atomic rename with private mode,
+/// for non-durable bookkeeping files where crash-recovery fsyncs are unnecessary.
+pub(crate) fn replace_mode_nosync(path: &Path, text: &[u8], mode: u32) -> Result<(), String> {
+    replace_mode_inner(path, text, mode, false)
+}
+
+fn replace_mode_inner(path: &Path, text: &[u8], mode: u32, sync: bool) -> Result<(), String> {
     let dir = path.parent().ok_or("no folder")?;
     let dir = if dir.as_os_str().is_empty() {
         Path::new(".")
@@ -50,7 +60,9 @@ pub fn replace_mode(path: &Path, text: &[u8], mode: u32) -> Result<(), String> {
         // Past the umask, on the file opened, not on its name.
         file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(mode))?;
         file.write_all(text)?;
-        file.sync_all()?;
+        if sync {
+            file.sync_all()?;
+        }
         std::fs::rename(&temporary, path)
     })();
     if written.is_err() {
@@ -59,7 +71,12 @@ pub fn replace_mode(path: &Path, text: &[u8], mode: u32) -> Result<(), String> {
     // Once renamed, another writer can own the staging name, even if
     // syncing the directory fails.
     written
-        .and_then(|()| std::fs::File::open(dir)?.sync_all())
+        .and_then(|()| {
+            if sync {
+                std::fs::File::open(dir)?.sync_all()?;
+            }
+            Ok(())
+        })
         .map_err(|e| format!("{}: {e}", path.display()))
 }
 

@@ -8,6 +8,9 @@ The daemon brings a store forward by itself when it starts, one schema at a
 time. Each of those steps has its way back here, newest first, so a release
 that knows only SCHEMA opens the store with nothing lost that it can hold:
 
+    128 -> 127  the history index beside the store (STORE-index) goes:
+                an older release keeps none, and the daemon builds it
+                again, in the background, when it brings the store forward
     127 -> 126  agents no longer keep how full their context is: a
                 client reads it from their newest rounds again
     126 -> 125  relations no longer raise or lower flags: which flag each
@@ -74,7 +77,8 @@ zstd; an older release's is STORE.schema-N.backup, not packed). The
 copy is unpacked beside the store and checked (it opens, passes SQLite's
 integrity check, and is a versioned store with its agents), the store as
 it is now is copied to STORE.schema-AT.TIME.backup as above, and only then
-does the copy take the store's place, with the store's permissions. A packed copy needs Python
+does the copy take the store's place, with the store's permissions; the
+history index beside the store goes, built again by the daemon. A packed copy needs Python
 3.14+, or the zstandard module. A release that knows schema N opens it.
 
 Every release installs this script with its helper, store_lift_yields.py:
@@ -100,7 +104,7 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 
 import store_lift_yields  # noqa: E402
 
-NEWEST = 127
+NEWEST = 128
 OLDEST = 106
 
 
@@ -154,6 +158,21 @@ def unpacked_file():
     except ImportError:
         return None
     return lambda path: zstandard.open(path, "rb")
+
+
+def back_128(conn):
+    """Nothing in the store: the history index beside it goes
+    (`drop_index`), since an older release does not keep it up to date."""
+
+
+def drop_index(store):
+    """The history index beside `store` and its log go. It is derived from
+    the store alone, so nothing is lost: the daemon builds it again."""
+    for suffix in ("", "-wal", "-shm"):
+        try:
+            os.unlink(f"{store}-index{suffix}")
+        except FileNotFoundError:
+            pass
 
 
 def back_127(conn):
@@ -588,7 +607,7 @@ def back_107(conn):
 
 
 # Each schema's way back to the one before it.
-BACK = {127: back_127, 126: back_126, 125: back_125, 124: back_124, 123: back_123, 122: back_122, 121: back_121, 120: back_120, 119: back_119, 118: back_118, 117: back_117, 116: back_116, 115: back_115, 114: back_114, 113: back_113, 112: back_112, 111: back_111, 110: back_110, 109: back_109, 108: back_108, 107: back_107}
+BACK = {128: back_128, 127: back_127, 126: back_126, 125: back_125, 124: back_124, 123: back_123, 122: back_122, 121: back_121, 120: back_120, 119: back_119, 118: back_118, 117: back_117, 116: back_116, 115: back_115, 114: back_114, 113: back_113, 112: back_112, 111: back_111, 110: back_110, 109: back_109, 108: back_108, 107: back_107}
 
 
 def back_up(conn, store, copy):
@@ -655,6 +674,10 @@ def down(store, to, dry=False):
                     raise SystemExit(f"foreign keys broken in {sorted({row[0] for row in broken})}")
                 conn.execute(f"PRAGMA user_version={int(to)}")
                 markers = []
+                if not dry and to < 128 <= at:
+                    # Before the commit: a store at 127 never has an index
+                    # beside it that an older release let fall behind.
+                    drop_index(store)
                 if not dry and to < 126 <= at:
                     publish_relations(store, "flags")
                     # Sonny's record of raising its flags from what its
@@ -779,6 +802,8 @@ def restore(store, copy, dry=False):
         for sidecar in (log, store + "-shm"):
             if os.path.exists(sidecar):
                 os.unlink(sidecar)
+        # The history index was built for the store being replaced.
+        drop_index(store)
         os.replace(partial, store)
         return at, aside
 

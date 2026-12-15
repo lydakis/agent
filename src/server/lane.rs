@@ -1,20 +1,26 @@
 //! The observation lane: reads that decide nothing (history, turns,
 //! listings, usage) run beside the service loop instead of inside it, so a
 //! deep history read never holds another session's submit, interrupt or
-//! pause behind it. As Kubernetes' API Priority and Fairness gives each
-//! priority level its own seats: at most `limit` run at once on the store's
-//! reader pool (all but one of its connections, so turns' own reads always
-//! find one free), and the rest wait in the order they came. A session waits for its
-//! own read before its next request is taken (the run loop parks it), so
-//! each session's requests keep their order, every session has at most one
-//! read here, and sessions waiting for a seat are served in turn.
+//! pause behind it. As Kubernetes' API Priority and Fairness does, reads
+//! take seats by priority level ([`Priority`]): bots' reads take at most
+//! all of the store's readers but one, so turns' own reads always find
+//! one, and a person's reads, such as a window's, may take one seat more,
+//! so they never wait for bots' reads to end. Reads wait for a seat in
+//! the order they came. A session waits for its own read before its next
+//! request is taken (the run loop parks it), so each session's requests
+//! keep their order and every session has at most one read here. A read
+//! whose session closes before it has a seat is dropped unread, as an
+//! HTTP server drops a request whose client has gone.
 use agent_runtime::{
     Error, Result,
     output::{Output, Reply},
+    store::{Priority, carry},
 };
 use futures_util::future::BoxFuture;
 use serde_json::Value;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
+use std::sync::Arc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::{Id, JoinSet};
 
 /// Who asked for a read, and where its answer goes.
@@ -29,34 +35,73 @@ pub struct Asker {
 /// which the service loop does not wait for either.
 pub type Deliver = fn(u64, Output, Value, Result<Reply>) -> BoxFuture<'static, bool>;
 
+/// Reader seats, shared by the lane's reads and follows' replay pages: a
+/// read holds one while it reads, never while it delivers. There is one
+/// seat more than bots' reads may take, so a person's read always finds
+/// one.
+pub struct Seats {
+    all: Arc<Semaphore>,
+    bots: Arc<Semaphore>,
+}
+
+/// A seat, given back as it drops.
+pub struct Seat {
+    _bots: Option<OwnedSemaphorePermit>,
+    _all: OwnedSemaphorePermit,
+}
+
+impl Seats {
+    pub fn new(bots: usize) -> Self {
+        let bots = bots.max(1);
+        Seats {
+            all: Arc::new(Semaphore::new(bots + 1)),
+            bots: Arc::new(Semaphore::new(bots)),
+        }
+    }
+
+    /// A seat at the level of the reads queued now.
+    pub async fn take(&self) -> Seat {
+        let bots = match Priority::current() {
+            Priority::Bots => Some(self.bots.clone().acquire_owned().await),
+            Priority::Person => None,
+        };
+        let all = self.all.clone().acquire_owned().await;
+        Seat {
+            _bots: bots.map(|seat| seat.expect("seats are never closed")),
+            _all: all.expect("seats are never closed"),
+        }
+    }
+
+    /// Seats no read holds.
+    #[cfg(test)]
+    pub fn free(&self) -> usize {
+        self.all.available_permits()
+    }
+}
+
 pub struct Lane {
-    /// Reader seats, shared with follows' replay pages: a read holds one
-    /// while it reads, never while it delivers.
-    seats: std::sync::Arc<tokio::sync::Semaphore>,
+    seats: Arc<Seats>,
     running: JoinSet<bool>,
     askers: HashMap<Id, Asker>,
-    waiting: VecDeque<(Asker, BoxFuture<'static, Result<Reply>>)>,
     /// Sessions given a read since the run loop last looked: it parks them.
     parked: Vec<u64>,
-    limit: usize,
     deliver: Deliver,
 }
 
 impl Lane {
-    pub fn new(limit: usize, deliver: Deliver) -> Self {
+    /// A lane whose bots' reads take at most `bots` seats.
+    pub fn new(bots: usize, deliver: Deliver) -> Self {
         Lane {
-            seats: std::sync::Arc::new(tokio::sync::Semaphore::new(limit.max(1))),
+            seats: Arc::new(Seats::new(bots)),
             running: JoinSet::new(),
             askers: HashMap::new(),
-            waiting: VecDeque::new(),
             parked: Vec::new(),
-            limit: limit.max(1),
             deliver,
         }
     }
 
     /// The lane's reader seats, for other observers to share.
-    pub fn seats(&self) -> std::sync::Arc<tokio::sync::Semaphore> {
+    pub fn seats(&self) -> Arc<Seats> {
         self.seats.clone()
     }
 
@@ -68,9 +113,24 @@ impl Lane {
         read: impl Future<Output = Result<T>> + Send + 'static,
     ) {
         self.parked.push(asker.session);
-        let read = async move { read.await.map(Into::into) };
-        self.waiting.push_back((asker, Box::pin(read)));
-        self.seat();
+        let (session, output, id) = (asker.session, asker.output.clone(), asker.id.clone());
+        let (deliver, seats) = (self.deliver, self.seats.clone());
+        let mut closed = output.subscribe_closed();
+        let task = self.running.spawn(carry(async move {
+            // A session that closed can take no answer: its read is
+            // dropped where it is, waiting for a seat or for the store, and
+            // what it had not yet asked of the store is never made.
+            let answer = tokio::select! {
+                biased;
+                Ok(_) = closed.wait_for(|closed| *closed) => return false,
+                answer = async {
+                    let _seat = seats.take().await;
+                    read.await.map(Into::into)
+                } => answer,
+            };
+            deliver(session, output, id, answer).await
+        }));
+        self.askers.insert(task.id(), asker);
     }
 
     /// The sessions given a read since the last call.
@@ -80,11 +140,11 @@ impl Lane {
 
     /// No read running or waiting.
     pub fn is_empty(&self) -> bool {
-        self.running.is_empty() && self.waiting.is_empty()
+        self.running.is_empty()
     }
 
     /// The next read answered, who asked for it, and whether the answer
-    /// reached them; the next waiting read takes its seat. Cancel-safe.
+    /// reached them. Cancel-safe.
     pub async fn next(&mut self) -> Option<(Asker, bool)> {
         let joined = self.running.join_next_with_id().await?;
         let (task, sent) = match joined {
@@ -100,37 +160,15 @@ impl Lane {
                 .try_respond_reply(asker.id.clone(), failed)
                 .is_ok()
         });
-        self.seat();
         Some((asker, sent))
     }
 
     /// Stop every read: at shutdown, answering is no longer owed, and the
     /// outputs they hold must go before stdout joins.
     pub async fn stop(&mut self) {
-        self.waiting.clear();
         self.running.abort_all();
         while self.running.join_next().await.is_some() {}
         self.askers.clear();
-    }
-
-    fn seat(&mut self) {
-        while self.running.len() < self.limit
-            && let Some((asker, read)) = self.waiting.pop_front()
-        {
-            let (session, output, id) = (asker.session, asker.output.clone(), asker.id.clone());
-            let (deliver, seats) = (self.deliver, self.seats.clone());
-            let task = self
-                .running
-                .spawn(async move {
-                    let answer = {
-                        let _seat = seats.acquire().await.expect("seats are never closed");
-                        read.await
-                    };
-                    deliver(session, output, id, answer).await
-                })
-                .id();
-            self.askers.insert(task, asker);
-        }
     }
 }
 
@@ -198,18 +236,115 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_read_whose_session_closed_before_it_had_a_seat_is_dropped_unread() {
+        let mut lane = Lane::new(1, noted);
+        let (first, held) = oneshot::channel::<()>();
+        lane.observe(asker(51), async move {
+            let _ = held.await;
+            Ok(Value::from("one"))
+        });
+        // Waiting behind the first for the only seat, its session closes.
+        let gone = asker(52);
+        let output = gone.output.clone();
+        let read = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reading = read.clone();
+        lane.observe(gone, async move {
+            reading.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(Value::from("two"))
+        });
+        output.close();
+        let (asker, sent) = lane.next().await.unwrap();
+        assert_eq!((asker.session, sent), (52, false));
+        first.send(()).unwrap();
+        let (asker, sent) = lane.next().await.unwrap();
+        assert_eq!((asker.session, sent), (51, true));
+        assert!(
+            !read.load(std::sync::atomic::Ordering::SeqCst),
+            "a read nobody takes was made"
+        );
+        assert!(answered(52).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_read_whose_session_closed_while_it_waited_on_the_store_lets_go() {
+        let mut lane = Lane::new(1, noted);
+        let seats = lane.seats();
+        let gone = asker(61);
+        let output = gone.output.clone();
+        let (asked, waits) = oneshot::channel::<()>();
+        let (_store, answers) = oneshot::channel::<()>();
+        lane.observe(gone, async move {
+            // Seated, it waits on the store, as for a reader to take it.
+            let _ = asked.send(());
+            let _ = answers.await;
+            Ok(Value::from("late"))
+        });
+        waits.await.unwrap();
+        output.close();
+        let next = tokio::time::timeout(Duration::from_secs(1), lane.next()).await;
+        let (closed, sent) = next
+            .expect("a closed session's read must not wait on the store")
+            .unwrap();
+        assert_eq!((closed.session, sent), (61, false));
+        // Its seat is free for the next read.
+        lane.observe(asker(62), async { Ok(Value::from("next")) });
+        let (asker, sent) = lane.next().await.unwrap();
+        assert_eq!((asker.session, sent), (62, true));
+        assert_eq!(seats.free(), 2);
+        assert!(answered(61).is_empty());
+    }
+
+    #[tokio::test]
     async fn a_seat_another_observer_holds_is_not_the_lane_s_to_take() {
         let mut lane = Lane::new(2, noted);
         let seats = lane.seats();
-        // A replay page holds both seats: the lane's read waits for one.
-        let held = seats.clone().acquire_many_owned(2).await.unwrap();
+        // Replay pages hold both seats bots' reads may take: the lane's
+        // read, a bot's too, waits for one.
+        let held = (seats.take().await, seats.take().await);
         lane.observe(asker(31), async { Ok(Value::from("read")) });
         let early = tokio::time::timeout(Duration::from_millis(20), lane.next()).await;
         assert!(early.is_err(), "a read took a seat a replay held");
         drop(held);
         let (asker, sent) = lane.next().await.unwrap();
         assert_eq!((asker.session, sent), (31, true));
-        assert_eq!(seats.available_permits(), 2);
+        assert_eq!(seats.free(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_person_s_read_never_waits_for_bots_reads() {
+        let mut lane = Lane::new(2, noted);
+        let (first, held) = oneshot::channel::<()>();
+        let (second, also_held) = oneshot::channel::<()>();
+        // Bots' reads hold every seat they may.
+        lane.observe(asker(41), async move {
+            let _ = held.await;
+            Ok(Value::from("bots"))
+        });
+        lane.observe(asker(42), async move {
+            let _ = also_held.await;
+            Ok(Value::from("bots"))
+        });
+        lane.observe(asker(43), async { Ok(Value::from("bots waiting")) });
+        // A window's read takes the seat kept for a person.
+        let window = agent_runtime::store::Who::default();
+        agent_runtime::store::asked_by(window, async {
+            lane.observe(asker(44), async { Ok(Value::from("person")) });
+        })
+        .await;
+        let (asker, sent) = lane.next().await.unwrap();
+        assert_eq!((asker.session, sent), (44, true));
+        assert!(
+            answered(43).is_empty(),
+            "a bot's read took the person's seat"
+        );
+        first.send(()).unwrap();
+        second.send(()).unwrap();
+        let mut rest: Vec<u64> = Vec::new();
+        while let Some((asker, _)) = lane.next().await {
+            rest.push(asker.session);
+        }
+        rest.sort();
+        assert_eq!(rest, [41, 42, 43]);
     }
 
     #[tokio::test]

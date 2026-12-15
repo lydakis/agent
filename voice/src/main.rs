@@ -119,30 +119,9 @@ async fn serve() -> i32 {
             return finish(out_tx, writer, 1).await;
         }
     };
-    // The mic and speaker here, or a command that serves the audio pipe
-    // (`sonny-voice audio`, here or through a link to another machine).
-    let command: Option<Vec<String>> =
-        (start.audio.get("command")).and_then(|argv| serde_json::from_value(argv.clone()).ok());
-    let opening = audio::Opening {
-        name: start.name.clone(),
-        microphone: start.microphone.clone(),
-        speaker: start.speaker.clone(),
-    };
-    let audio = match (start.audio.as_str(), command) {
-        (Some("local"), _) => devices::open(&opening),
-        (None, Some(argv)) => audio::AudioLink::spawn(&argv, &opening),
-        _ => Err((
-            "invalid_frame",
-            format!("audio {} is not one this helper knows", start.audio),
-        )),
-    };
-    let audio = match audio {
-        Ok(audio) => audio,
-        Err((code, detail)) => {
-            failed(code, detail);
-            return finish(out_tx, writer, 1).await;
-        }
-    };
+    // Start reading window frames before opening devices so buffered messages
+    // (early Stop/Mute or malformed frames) are observed even if device open
+    // or credential lookup finishes immediately.
     let (in_tx, in_rx) = mpsc::unbounded_channel();
     let errors = out_tx.clone();
     tokio::spawn(async move {
@@ -171,6 +150,32 @@ async fn serve() -> i32 {
             return;
         }
     });
+    // The mic and speaker here, or a command that serves the audio pipe
+    // (`sonny-voice audio`, here or through a link to another machine).
+    let command: Option<Vec<String>> =
+        (start.audio.get("command")).and_then(|argv| serde_json::from_value(argv.clone()).ok());
+    let opening = audio::Opening {
+        name: start.name.clone(),
+        microphone: start.microphone.clone(),
+        speaker: start.speaker.clone(),
+    };
+    let audio = match (start.audio.as_str(), command) {
+        (Some("local"), _) => tokio::task::spawn_blocking(move || devices::open(&opening))
+            .await
+            .unwrap_or_else(|e| Err(("audio", format!("opening audio panicked: {e}")))),
+        (None, Some(argv)) => audio::AudioLink::spawn(&argv, &opening),
+        _ => Err((
+            "invalid_frame",
+            format!("audio {} is not one this helper knows", start.audio),
+        )),
+    };
+    let audio = match audio {
+        Ok(audio) => audio,
+        Err((code, detail)) => {
+            failed(code, detail);
+            return finish(out_tx, writer, 1).await;
+        }
+    };
     let outcome = match model {
         Model::Sonic(endpoint, name) => {
             let start = Start {

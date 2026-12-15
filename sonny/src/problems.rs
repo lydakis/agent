@@ -86,11 +86,23 @@ fn seen_file(file: &Path) -> PathBuf {
 
 /// The lines of `file`, none when there is none.
 fn lines_of(file: &Path) -> Result<Vec<String>, String> {
-    match std::fs::read_to_string(file) {
-        Ok(text) => Ok(text.lines().map(str::to_owned).collect()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(error) => Err(error.to_string()),
+    use std::os::unix::fs::OpenOptionsExt;
+    // The store can live in a workspace. Never copy another file through
+    // a link into a newly published report or seen file.
+    let input = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(file)
+    {
+        Ok(input) => input,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.to_string()),
+    };
+    if !input.metadata().map_err(|e| e.to_string())?.is_file() {
+        return Err(format!("{}: not a regular file", file.display()));
     }
+    let text = std::io::read_to_string(input).map_err(|e| e.to_string())?;
+    Ok(text.lines().map(str::to_owned).collect())
 }
 
 fn seen_in(file: &Path) -> Result<Seen, String> {
@@ -189,19 +201,27 @@ fn keep(file: &Path, mut report: Value, now_ms: i64) -> Result<bool, String> {
     let _one = crate::pinned::lock(file)?;
     let mut lines = lines_of(file)?;
     let seen = seen_in(file)?;
-    let fresh = !(lines.iter())
-        .filter_map(|line| serde_json::from_str::<Report>(line).ok())
-        .any(|kept| is_new(&kept, &seen));
-    let earlier = (lines.iter().enumerate()).find_map(|(at, line)| {
-        let kept: Value = serde_json::from_str(line).ok()?;
-        let same = kept["agent"] == report["agent"] && kept["problem"] == report["problem"];
-        same.then_some((at, kept))
-    });
+    let mut fresh = true;
+    let mut earlier = None;
+    for (at, line) in lines.iter().enumerate() {
+        let Ok(kept) = serde_json::from_str::<Report>(line) else {
+            continue;
+        };
+        if fresh && is_new(&kept, &seen) {
+            fresh = false;
+        }
+        if earlier.is_none() && report["agent"] == kept.agent && report["problem"] == kept.problem {
+            earlier = Some((at, kept.first_ms, kept.count));
+        }
+        if !fresh && earlier.is_some() {
+            break;
+        }
+    }
     report["last_ms"] = json!(now_ms);
     match earlier {
-        Some((at, kept)) => {
-            report["first_ms"] = kept["first_ms"].clone();
-            report["count"] = json!(kept["count"].as_i64().unwrap_or(1) + 1);
+        Some((at, first_ms, count)) => {
+            report["first_ms"] = json!(first_ms);
+            report["count"] = json!(count.max(1).saturating_add(1));
             lines[at] = report.to_string();
         }
         None => {
@@ -351,6 +371,49 @@ mod tests {
             .collect();
         assert_eq!(new, ["shop.web"]);
         assert_eq!(keep(&file, report("shop.web"), 5), Ok(false));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn read_only_sidecar_open_requires_a_regular_file_at_its_own_name() {
+        let dir = std::env::temp_dir().join(crate::unique("problems-input"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let plain = dir.join("plain");
+        let alias = dir.join("alias");
+        assert!(lines_of(&plain).unwrap().is_empty());
+        std::fs::write(&plain, "one\ntwo").unwrap();
+        assert_eq!(lines_of(&plain).unwrap(), ["one", "two"]);
+        std::os::unix::fs::symlink(&plain, &alias).unwrap();
+        assert!(lines_of(&alias).is_err());
+        assert!(lines_of(&dir).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn new_and_repeated_reports_replace_the_file_and_keep_prior_readers_intact() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(crate::unique("problems-replace"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("state.sqlite.problems");
+        std::fs::write(&file, "half a li").unwrap();
+        for (now, words) in [(10, "one"), (20, "two"), (30, "one")] {
+            let before = std::fs::read_to_string(&file).unwrap();
+            let reader = std::fs::File::open(&file).unwrap();
+            let report = json!({"agent": "shop.a", "problem": words});
+            assert_eq!(keep(&file, report, now), Ok(now == 10));
+            assert_eq!(std::io::read_to_string(reader).unwrap(), before);
+            assert_eq!(
+                std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        let rows = read(&file);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0], "half a li");
+        assert_eq!(rows[1]["first_ms"], 10);
+        assert_eq!(rows[1]["last_ms"], 30);
+        assert_eq!(rows[1]["count"], 2);
+        assert_eq!(rows[2]["problem"], "two");
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

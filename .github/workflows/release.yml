@@ -261,7 +261,7 @@ jobs:
         # The voice helper reaches the mic and speaker through ALSA.
         run: |
           for attempt in 1 2 3 4 5; do
-            sudo apt-get update && sudo apt-get install -y libasound2-dev && break
+            { sudo apt-get update || true; } && sudo apt-get install -y libasound2-dev && break
             [ "$attempt" = 5 ] && exit 1
             sleep $((attempt * 30))
           done
