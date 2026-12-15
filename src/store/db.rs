@@ -3188,44 +3188,69 @@ pub const CHECKPOINT_HELD: std::os::raw::c_int = 4 * CHECKPOINT_PAGES;
 /// keeps every frame after it in the log, however long the log grows.
 pub const CHECKPOINT_PRESSED: std::os::raw::c_int = 64 * CHECKPOINT_PAGES;
 /// What the log's checkpoints found, the writer's and the readers':
-/// the frames in the log and those copied back at the last one, and how
-/// many copied nothing new while frames were left, because a reader still
-/// reads a snapshot they come after.
+/// the frames in the log and those copied back at the last one, how many
+/// copied nothing new while frames were left, because a reader still reads
+/// a snapshot they come after, and when one last copied back the whole log.
 #[derive(Default)]
 pub struct LogState {
     log: std::sync::atomic::AtomicI64,
     copied: std::sync::atomic::AtomicI64,
+    /// What the readers' last checkpoint copied back, and the writer's
+    /// own. Each is measured against its own side's last: the two run
+    /// about a second apart, and one slow read across both would make the
+    /// second look pinned.
+    readers_copied: std::sync::atomic::AtomicI64,
+    writer_copied: std::sync::atomic::AtomicI64,
     pinned: std::sync::atomic::AtomicBool,
     pinned_count: std::sync::atomic::AtomicU64,
+    whole_at_ms: std::sync::atomic::AtomicI64,
 }
 impl LogState {
-    /// Note what a checkpoint found, answering whether it moved: copied
-    /// frames it had not, finished the log, or found it started over.
+    /// Note what one of the readers' checkpoints found, answering whether
+    /// it moved: copied frames the readers' last had not, finished the
+    /// log, or found it started over.
     pub fn note(&self, log: i64, copied: i64) -> bool {
+        self.noted(&self.readers_copied, log, copied)
+    }
+    /// The same for one of the writer's own checkpoints.
+    fn note_own(&self, log: i64, copied: i64) -> bool {
+        self.noted(&self.writer_copied, log, copied)
+    }
+    fn noted(&self, side: &std::sync::atomic::AtomicI64, log: i64, copied: i64) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
         let was_log = self.log.swap(log, Relaxed);
-        let was_copied = self.copied.swap(copied, Relaxed);
-        let moved = copied >= log || copied > was_copied || log < was_log;
+        self.copied.store(copied, Relaxed);
+        let was_copied = side.swap(copied, Relaxed);
+        let whole = copied >= log;
+        let moved = whole || copied > was_copied || log < was_log;
         self.pinned.store(!moved, Relaxed);
         if !moved {
             self.pinned_count.fetch_add(1, Relaxed);
         }
+        if whole {
+            self.whole_at_ms.store(epoch_ms(), Relaxed);
+        }
         moved
     }
-    /// The log started over: nothing is pinned in it.
+    /// The log started over: nothing is pinned in it, and nothing of it
+    /// copied back yet.
     fn started_over(&self) {
-        self.pinned
-            .store(false, std::sync::atomic::Ordering::Relaxed);
+        use std::sync::atomic::Ordering::Relaxed;
+        self.pinned.store(false, Relaxed);
+        self.readers_copied.store(0, Relaxed);
+        self.writer_copied.store(0, Relaxed);
     }
     /// The last checkpoint copied nothing new while frames were left.
     pub fn pinned(&self) -> bool {
         self.pinned.load(std::sync::atomic::Ordering::Relaxed)
     }
-    /// For `stats`.
+    /// For `stats`: `whole_at_ms` is when a checkpoint last copied back the
+    /// whole log, so the next commit could start it over; 0 if none has
+    /// since the daemon started.
     pub fn json(&self) -> Value {
         use std::sync::atomic::Ordering::Relaxed;
         json!({"log_frames": self.log.load(Relaxed), "copied_frames": self.copied.load(Relaxed),
-            "pinned": self.pinned_count.load(Relaxed)})
+            "pinned": self.pinned_count.load(Relaxed), "whole_at_ms": self.whole_at_ms.load(Relaxed)})
     }
 }
 /// How far a commit is on the disk when the writer answers it: the
@@ -5224,9 +5249,11 @@ impl Database {
     ///
     /// Every checkpoint is noted in `log`. One that copied nothing new
     /// while frames were left found the log pinned by a reader, and no
-    /// checkpoint gets further until that reader moves on: the asks and
-    /// the writer's own tries then wait for twice the growth each time,
-    /// and go back to every [`CHECKPOINT_PAGES`] once one moves.
+    /// checkpoint gets further until that reader moves on. Until one
+    /// moves, the writer makes no tries of its own, which could only wait
+    /// on the readers' checkpoints and copy nothing, and the asks wait for
+    /// twice the growth each time, up to [`CHECKPOINT_HELD`]; they go back
+    /// to every [`CHECKPOINT_PAGES`] once one moves.
     pub fn checkpoint_aside(
         &mut self,
         running: Arc<std::sync::Mutex<()>>,
@@ -5249,7 +5276,7 @@ impl Database {
                     log.started_over();
                 }
                 last = pages;
-                if pages >= own_at {
+                if !log.pinned() && pages >= own_at {
                     let hook_started = std::time::Instant::now();
                     let _running = (pages >= CHECKPOINT_PRESSED)
                         .then(|| running.lock().unwrap_or_else(|e| e.into_inner()));
@@ -5258,7 +5285,7 @@ impl Database {
                     match wal.checkpoint_v2(rusqlite::wal::CheckpointMode::PASSIVE) {
                         Ok((frames, copied)) => {
                             own(started, false);
-                            own_step = if log.note(frames.into(), copied.into()) {
+                            own_step = if log.note_own(frames.into(), copied.into()) {
                                 CHECKPOINT_PAGES
                             } else {
                                 own_step.saturating_mul(2)
@@ -5288,7 +5315,7 @@ impl Database {
                     );
                 } else if pages >= asked.saturating_add(ask_step) {
                     ask_step = if log.pinned() {
-                        ask_step.saturating_mul(2)
+                        ask_step.saturating_mul(2).min(CHECKPOINT_HELD)
                     } else {
                         CHECKPOINT_PAGES
                     };
@@ -28994,6 +29021,29 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_checkpoint_counts_as_pinned_only_against_its_own_side_s_last() {
+        let log = LogState::default();
+        // The readers' checkpoint copies back to frame 500, where a slow
+        // read stands; the writer's own, a moment later, finds it there
+        // still. It copied nothing new, but its side had copied nothing
+        // before: the log moved since the writer last looked.
+        assert!(log.note(3000, 500));
+        assert!(log.note_own(3100, 500));
+        assert!(!log.pinned());
+        // Each side's next that gets no further finds it pinned.
+        assert!(!log.note(3200, 500));
+        assert!(!log.note_own(3300, 500));
+        assert!(log.pinned());
+        // Once the log starts over, neither side has copied any of it.
+        log.started_over();
+        assert!(log.note_own(40, 10));
+        assert_eq!(log.json()["whole_at_ms"], 0);
+        assert!(log.note(40, 40));
+        assert!(log.json()["whole_at_ms"].as_i64().unwrap() > 0);
+        assert_eq!(log.json()["pinned"], 2);
+    }
 
     #[test]
     fn a_gate_holds_the_tools_it_names_and_those_of_the_sets_it_names_and_the_bot_follows() {
