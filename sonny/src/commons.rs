@@ -1952,21 +1952,6 @@ fn read_unseen(dir: &Path, name: &str, author: &str, who: &str) -> Result<Value,
     let (mut shown, log) = thread(dir, name)?;
     let all = log.posts();
     let upto = self::shown(dir, name, who).min(all);
-    // The page that ends with the newest post and holds `bytes`, at least
-    // one post and none before `first`, oldest first.
-    let newest = |first: usize, bytes: usize| -> Result<Vec<Value>, String> {
-        let (mut page, mut held) = (Vec::new(), 0);
-        for n in (first..all).rev() {
-            let post = shown_post(&log.post(n)?);
-            held += size(&post);
-            if !page.is_empty() && held > bytes {
-                break;
-            }
-            page.push(post);
-        }
-        page.reverse();
-        Ok(page)
-    };
     let unseen = all - upto;
     // Read only until a page is full, so a long thread costs a page.
     let (mut page, mut held, mut fits) = (Vec::new(), 0, true);
@@ -1979,6 +1964,25 @@ fn read_unseen(dir: &Path, name: &str, author: &str, who: &str) -> Result<Value,
         }
         page.push(post);
     }
+    // The page that ends with the newest post and holds `bytes`, at least
+    // one post and none before `first`, oldest first; a post read above is
+    // not read again.
+    let newest = |first: usize, bytes: usize| -> Result<Vec<Value>, String> {
+        let (mut newest, mut held) = (Vec::new(), 0);
+        for n in (first..all).rev() {
+            let post = match n.checked_sub(upto).and_then(|k| page.get(k)) {
+                Some(post) => post.clone(),
+                None => shown_post(&log.post(n)?),
+            };
+            held += size(&post);
+            if !newest.is_empty() && held > bytes {
+                break;
+            }
+            newest.push(post);
+        }
+        newest.reverse();
+        Ok(newest)
+    };
     let (posts, start, hidden) = if upto == all {
         let page = newest(0, READ_BYTES)?;
         let start = all - page.len();

@@ -5,6 +5,8 @@
 //!
 //! `SONNY_COMMONS_POST` is each seeded post's text in bytes (200 when
 //! unset), so 16384 measures posts at the most a post holds.
+//! `TMPDIR=/dev/shm` keeps the disk's flushes of the commons' other files
+//! out of the numbers.
 use super::*;
 use std::time::{Duration, Instant};
 
@@ -51,8 +53,6 @@ fn seed(dir: &Path, thread: &str, count: usize, work: bool) {
         writeln!(out, "{post}").unwrap();
     }
     out.flush().unwrap();
-    // Written out, so no call measured waits on the seed's writeback.
-    std::process::Command::new("sync").status().unwrap();
 }
 
 fn call(home: &Path, by: &str, arguments: Value) -> Result<Value, String> {
