@@ -2703,9 +2703,16 @@ impl Output {
             if text.starts_with(OPEN) || self.broken.is_some() {
                 return;
             }
-            // Waits while the command reads what came before; fails at
-            // once when the command is gone or its call stopped.
-            if lines.send(text.to_owned()).is_err() {
+            // Waits while the command reads what came before, on a worker
+            // of its own; fails at once when the command is gone or its
+            // call stopped.
+            let sent = match lines.try_send(text.to_owned()) {
+                Err(std::sync::mpsc::TrySendError::Full(line)) => {
+                    JS_POOL.blocking(|| lines.send(line).is_ok())
+                }
+                sent => sent.is_ok(),
+            };
+            if !sent {
                 self.broken = Some("its command no longer reads its output".into());
                 return;
             }
@@ -3359,6 +3366,7 @@ fn told(thrown: rquickjs::Value<'_>, error: rquickjs::Error) -> Ended {
 /// another that holds the thread it ran on before.
 struct JsPool {
     jobs: std::sync::mpsc::Sender<Job>,
+    taken: Arc<Mutex<std::sync::mpsc::Receiver<Job>>>,
     cells: Mutex<HashMap<u64, JsCell>>,
     next_id: AtomicU64,
     #[cfg(test)]
@@ -3421,6 +3429,12 @@ enum Job {
 
 static JS_POOL: std::sync::LazyLock<JsPool> = std::sync::LazyLock::new(JsPool::new);
 
+thread_local! {
+    /// On a pool worker: whether it gave its place to a new worker, having
+    /// blocked in its job, and leaves once that job is done.
+    static WORKER: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 impl JsPool {
     fn new() -> Self {
         let workers = std::thread::available_parallelism()
@@ -3428,28 +3442,48 @@ impl JsPool {
             .clamp(2, 8);
         let (jobs, taken) = std::sync::mpsc::channel::<Job>();
         let taken = Arc::new(Mutex::new(taken));
-        for n in 0..workers {
-            let taken = Arc::clone(&taken);
-            std::thread::Builder::new()
-                .name(format!("exec-js-{n}"))
-                .spawn(move || {
-                    loop {
-                        let job = taken.lock().unwrap().recv();
-                        match job {
-                            Ok(job) => JS_POOL.run(job),
-                            Err(_) => return,
-                        }
-                    }
-                })
-                .expect("spawn exec QuickJS worker");
+        for _ in 0..workers {
+            Self::worker(Arc::clone(&taken));
         }
         Self {
             jobs,
+            taken,
             cells: Mutex::default(),
             next_id: AtomicU64::new(1),
             #[cfg(test)]
             workers,
         }
+    }
+
+    fn worker(taken: Arc<Mutex<std::sync::mpsc::Receiver<Job>>>) {
+        std::thread::Builder::new()
+            .name("exec-js".into())
+            .spawn(move || {
+                WORKER.set(Some(false));
+                loop {
+                    let job = taken.lock().unwrap().recv();
+                    match job {
+                        Ok(job) => JS_POOL.run(job),
+                        Err(_) => return,
+                    }
+                    if WORKER.get() == Some(true) {
+                        return;
+                    }
+                }
+            })
+            .expect("spawn exec QuickJS worker");
+    }
+
+    /// Run `f`, which may block for long outside JavaScript: on a worker,
+    /// a new worker takes the queue first and this one leaves once its job
+    /// is done, as Go's scheduler hands a thread's work on when it blocks
+    /// in a system call.
+    fn blocking<T>(&self, f: impl FnOnce() -> T) -> T {
+        if WORKER.get() == Some(false) {
+            WORKER.set(Some(true));
+            Self::worker(Arc::clone(&self.taken));
+        }
+        f()
     }
 
     fn send(&self, job: Job) {
@@ -7044,6 +7078,56 @@ text(pages.join(","));"#;
         );
         for spinner in spinning {
             spinner.abort();
+        }
+        hub.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_script_its_command_stopped_reading_holds_up_no_other() {
+        let _heavy = POOL_HEAVY.lock().await;
+        let dir = scratch("pool-blocked-output");
+        let hub = Hub::new(Some(dir.join("mcp")));
+        // As many scripts as workers, each blocked on a command that reads
+        // none of its lines past the first.
+        let mut unread = Vec::new();
+        let mut blocked = Vec::new();
+        for _ in 0..JS_POOL.workers {
+            let (lines, said) = std::sync::mpsc::sync_channel::<String>(1);
+            unread.push(said);
+            let (hub, dir) = (hub.clone(), dir.clone());
+            blocked.push(tokio::spawn(async move {
+                let whole = Whole::Streamed(lines);
+                let script = "for (let i = 0; i < 3; i++) text('line');";
+                run_keeping(
+                    &hub,
+                    Some(&dir),
+                    &whole,
+                    "shop.lead",
+                    script,
+                    Duration::from_secs(30),
+                    None,
+                    None,
+                )
+                .await
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(blocked.iter().all(|script| !script.is_finished()));
+        let said = tokio::time::timeout(
+            Duration::from_secs(2),
+            ran(&hub, &dir, "text('meanwhile');"),
+        )
+        .await
+        .expect("held up behind scripts whose commands stopped reading");
+        assert!(said.ends_with("Output:\nmeanwhile"), "{said}");
+        // Read on: each ends, keeping every line, in order.
+        for said in &unread {
+            for _ in 0..3 {
+                assert_eq!(said.recv_timeout(Duration::from_secs(5)).unwrap(), "line");
+            }
+        }
+        for script in blocked {
+            script.await.unwrap().unwrap();
         }
         hub.stop().await;
     }
