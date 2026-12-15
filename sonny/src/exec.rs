@@ -2797,11 +2797,14 @@ impl Output {
             Sink::File(dir, saving) => {
                 // A folder or a file that cannot be made leaves the output
                 // unsaved, as no home does, and says so.
-                let mut opened = Saving::open(dir);
-                if let Ok(saving) = &mut opened {
-                    saving.write(head, 0);
-                }
-                *saving = Some(opened);
+                // Files, which may stall: on a worker handed on meanwhile.
+                *saving = Some(JS_POOL.blocking(|| {
+                    let mut opened = Saving::open(dir);
+                    if let Ok(saving) = &mut opened {
+                        saving.write(head, 0);
+                    }
+                    opened
+                }));
             }
             Sink::Sent(_, whole, _) => *whole = Some(head.to_owned()),
             Sink::Printed | Sink::Streamed(_) => {}
@@ -2811,7 +2814,7 @@ impl Output {
     fn save(&mut self, text: &str, at: u64) {
         match &mut self.sink {
             Sink::Dropped => {}
-            Sink::File(_, Some(Ok(saving))) => saving.write(text, at),
+            Sink::File(_, Some(Ok(saving))) => JS_POOL.blocking(|| saving.write(text, at)),
             Sink::File(..) => {}
             Sink::Sent(_, Some(whole), full @ false) => {
                 let room = LENT_BYTES.saturating_sub(whole.len());
@@ -3484,10 +3487,10 @@ impl JsPool {
     }
 
     /// Run `f`, which may block for long outside JavaScript (a file, or a
-    /// command that reads slowly): on a worker,
-    /// a new worker takes the queue first and this one leaves once its job
-    /// is done, as Go's scheduler hands a thread's work on when it blocks
-    /// in a system call.
+    /// command that reads slowly): on a worker, a new worker takes the
+    /// queue first and this one leaves once its job is done, as Go's
+    /// scheduler hands a thread's work on when it blocks in a system call.
+    /// One handoff covers the rest of the job.
     fn blocking<T>(&self, f: impl FnOnce() -> T) -> T {
         if WORKER.get() == Some(false) {
             WORKER.set(Some(true));
