@@ -18227,6 +18227,70 @@ sizes. With four times as many projects, that query still grew from 1,061
 to 4,157. The lead suffix query (`6be63958`) still grew on both axes.
 Only the first exception was removed: growth there is now a failure.
 
+### At George's shape, 2026-12-15
+
+Linux container (4 cores), release builds of main `4b603c4a`, this branch
+`50099cb1`, and this branch without `bots_open_maker`, all from one cargo
+command. Objective: the open listing Sonny pages through (Projects, switch,
+the tool host) gets faster. Guardrails: creating, closing and reopening
+agents and opening an upgraded store cost no more. One seed made by main
+(schema 128): 300 projects, each a lead and the tasks it made, 22,000 agents,
+every lead and every 72nd task open (602 open), 61 MiB. Each side opens a
+copy, so its open time includes its upgrade. Three alternating rounds;
+listings are the median of 20 walks of 256-row pages, store time is the
+daemon's own `list` time per walk.
+
+| Measure | Main | Name index | Both indexes |
+| --- | ---: | ---: | ---: |
+| Every open agent (602), ms | 10.4-11.0 | 4.6-5.0 | 5.0-5.2 |
+| ... store time, ms | 7.5-8.2 | 2.0-2.3 | 2.1-2.2 |
+| Sparse open prefix (22 rows), ms | 0.49-0.79 | 0.28-0.33 | 0.29-0.35 |
+| Empty open prefix, ms | 0.13-0.14 | 0.12-0.15 | 0.13 |
+| Open `*.lead` suffix (Projects, 300), ms | 3.5-3.9 | 3.6-3.8 | 3.8-4.0 |
+| Open by an empty maker, ms | 0.13-0.20 | 0.14-0.15 | 0.13-0.15 |
+| Create 64, store ms | 20-24 | 17-24 | 23-25 |
+| Close 64, store ms | 11-14 | 11-15 | 14-61 |
+| Reopen turns, store ms per turn | 0.75-0.80 | 0.73-1.53 | 0.66-1.20 |
+| Open with upgrade, ms (rounds 1, 2, 3) | 24.5, 27.1, 28.0 | 38.1, 24.6, 24.6 | 41.2, 24.7, 26.7 |
+
+Then a heavy maker on the same shape: `p000.lead` made 5,000 more agents
+(18 of its 5,073 open). Five rounds each, medians:
+
+| Measure | Main | Name index | Both indexes |
+| --- | ---: | ---: | ---: |
+| Open agents by the heavy maker, ms | 0.80 | 0.88 | 0.29 |
+| ... store time, ms | 0.60 | 0.65 | 0.05 |
+| Create 64, store ms | 21 | 20 | 19 |
+| Close 64, store ms | 14 | 12 | 12 |
+
+Close 64 had outliers on every side (worst 121, 59 and 52 ms); the 52 and
+61 ms closes with both indexes in the first run did not repeat. The name
+index alone takes the open listing from about 11 ms to about 5 ms; the
+maker index costs nothing measurable on writes and cuts a heavy maker's
+open listing about three times, so both stay. Adding them is part of the
+upgrade (`ADDS_ONLY`, no store copy): they cover the `bots` rows only, so
+the time does not grow with a store's events. The first round's upgrade was
+about 15 ms slower on both branch builds (also in an earlier two-way run:
+20.2 against 44.6 ms), later rounds even; at most a few tens of
+milliseconds, once.
+
+[Hosted Linux release screen](https://github.com/lydakis/agent/actions/runs/49456260720/job/152241924750)
+on `50099cb1` (main `4b603c4a` merged in) against main, same runner, passed:
+
+| Measure | Base | Open-bot indexes |
+| --- | ---: | ---: |
+| Admission lone submit CPU, ms | 41.719 | 42.324 |
+| Admission burst submit p99, ms | 4.733 | 4.823 |
+| Completion release to terminal p99, ms | 11.624 | 10.413 |
+| Footprint idle RSS, MiB | 21.586 | 21.570 |
+| Footprint per idle bot, KiB | 2.182 | 2.182 |
+| Footprint RSS after a turn each, MiB | 39.633 | 39.633 |
+| Footprint CPU per turn, ms | 0.953 | 0.947 |
+| Footprint written per turn, KiB | 41.184 | 41.636 |
+| Lifecycle CPU, s | 0.615 | 0.605 |
+| Lifecycle turn p95, ms | 575.895 | 572.550 |
+| Lifecycle peak RSS, MiB | 32.600 | 32.029 |
+
 ## A daemon step outlives the session that asked for it (protocol 132), 2026-12-12
 
 Linux container (4 cores), release builds of main dd542b2 and this branch
@@ -18914,3 +18978,30 @@ The Perf workflow's benches (`bench.perf_gate`), base main (v0.12.14,
 Counted store work per turn was the same, and the screen warned on
 nothing. These benches make direct calls, not steps; the step path's own
 cost is the table above.
+
+## `usage` reads each turn once (2026-12-15)
+
+`usage` read the window's turns twice: once grouped by bot, bucket and
+origin in SQLite (a temporary B-tree to sort them), and once more for the
+clocks of finished turns. It now reads each turn once and adds it up in
+Rust, looking up a bot or origin it has seen without copying its name.
+With a name pattern or a list of names, the read keeps to those bots' turns
+by name, in name order, as the grouped read did: without the order, SQLite
+walked every bot's turns in the window instead (one project of 100, 13.5
+against 4.5 ms in plain SQLite).
+
+`Database::usage` on a synthetic store (bots copied from one made through
+the store, a turn per message, a third of them each origin, 1 in 7 not
+finished, 1 in 5 untimed), each read 15 times after one warm read, median
+of the 15, two rounds alternating main 4b603c4 and this change, release
+build, Linux x86_64:
+
+| Store | Read | Main, ms | Change, ms |
+| --- | --- | ---: | ---: |
+| 2,000 bots, 25,000 turns | every bot, whole store | 33.1 / 41.7 | 23.4 / 26.5 |
+| 2,000 bots, 25,000 turns | one project, minute buckets | 2.7 / 3.3 | 2.9 / 2.9 |
+| 5,000 bots, 100,000 turns | every bot, whole store | 252.1 / 252.8 | 103.2 / 99.7 |
+| 5,000 bots, 100,000 turns | one project, minute buckets | 14.8 / 14.5 | 13.5 / 12.1 |
+
+Nothing on the turn path changes, so the Perf workflow's screen is the
+check there.

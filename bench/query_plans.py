@@ -40,6 +40,7 @@ OPTIONAL = {'{glob}': ('', " AND t.bot GLOB :pattern AND t.bot >= :prefix AND t.
             '{activity}': ('', ' AND closed_ms IS NULL', ' AND running_turn IS NOT NULL',
                            ' AND running_turn IS NOT NULL AND +closed_ms IS NULL'),
             '{ran}': ('', ' AND (running_turn IS NOT NULL OR COALESCE(last_finished_ms,last_started_ms) >= ?7)'),
+            '{by_bot}': ('', ' ORDER BY t.bot'),
             '{record}': ('', ',settings,fallback,compaction_model'),
             '{order}': ('ASC', 'DESC'),
             '{line}': ('', "AND m.id IN (SELECT id FROM messages WHERE {pick} AND status='queued' "
@@ -99,7 +100,8 @@ def statements(source):
                 variant = variant.replace('{finished}', "AND status!='running'" if table == 'processes' else '')
             variants = [variant]
             for placeholder, values in OPTIONAL.items():
-                variants = [v.replace(placeholder, value) for v in variants for value in values]
+                if any(placeholder in v for v in variants):
+                    variants = [v.replace(placeholder, value) for v in variants for value in values]
             for variant in dict.fromkeys(variants):
                 yield re.sub(r'\s+', ' ', variant).strip()
 
