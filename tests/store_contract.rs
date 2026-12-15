@@ -5008,20 +5008,22 @@ fn a_spoken_message_reads_its_voice_conversation_after_its_words() {
     );
 }
 
-/// Schema 129 lets a spoken message carry its voice conversation: a store
-/// from 128 comes forward with none, and keeps it for those sent after.
+/// Schema 130 lets a spoken message carry its voice conversation: a store
+/// from 129 comes forward with none, with no copy taken first, and keeps
+/// it for those sent after.
 #[test]
-fn schema_129_lets_a_spoken_message_carry_its_voice_conversation() {
+fn schema_130_lets_a_spoken_message_carry_its_voice_conversation() {
     let (_root, path) = store_path();
     Database::initialize(Connection::open(&path).unwrap())
         .unwrap()
         .create("Bob", Some("/synthetic"), binding())
         .unwrap();
-    // As 128 wrote it: what release/store_down.py's step leaves.
+    // As 129 wrote it: what release/store_down.py's step leaves.
     Connection::open(&path)
         .unwrap()
-        .execute_batch("ALTER TABLE messages DROP COLUMN transcript; PRAGMA user_version=128;")
+        .execute_batch("ALTER TABLE messages DROP COLUMN transcript; PRAGMA user_version=129;")
         .unwrap();
+    assert!(Database::only_adds(129));
     let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
     let talk = TurnOptions {
         spoken: true,
@@ -8183,6 +8185,103 @@ fn bot_pages_filter_by_name_pattern_and_activity() {
         )
         .unwrap();
     assert!(plan.contains("bots_running"), "{plan}");
+}
+
+#[test]
+fn open_pages_follow_close_and_reopen_without_losing_a_makers_closed_children() {
+    let mut db = db();
+    let lead = db
+        .create("lead", Some("/synthetic"), binding())
+        .unwrap()
+        .0
+        .bot_id;
+    for name in ["lead.a", "lead.b", "lead.c", "lead.d"] {
+        let mut made = binding();
+        made.created_by = Some("lead");
+        made.created_by_id = Some(lead);
+        db.create(name, Some("/synthetic"), made).unwrap();
+    }
+    db.close("lead.a", 11).unwrap();
+    db.close("lead.c", 12).unwrap();
+    let first = db
+        .list(None, 1, None, false, Some(lead), true, None)
+        .unwrap();
+    assert_eq!(first["bots"][0]["name"], "lead.b");
+    assert_eq!(first["next_after"], "lead.b");
+    let rest = db
+        .list(Some("lead.b"), 1, Some("lead.*"), false, None, true, None)
+        .unwrap();
+    assert_eq!(rest["bots"][0]["name"], "lead.d");
+    assert!(rest["next_after"].is_null());
+    db.close("lead.d", 13).unwrap();
+    let empty = db
+        .list(Some("lead.b"), 1, None, false, Some(lead), true, None)
+        .unwrap();
+    assert_eq!(empty["bots"], json!([]));
+    db.begin(
+        "lead.c",
+        "r1",
+        "work",
+        true,
+        &TurnOptions::default(),
+        allow_provider,
+    )
+    .unwrap();
+    for active in [true, false] {
+        let page = db
+            .list(Some("lead.b"), 1, None, active, Some(lead), true, None)
+            .unwrap();
+        assert_eq!(page["bots"][0]["name"], "lead.c");
+        assert!(page["next_after"].is_null());
+    }
+    // The recent-turn predicate includes an open bot whose turn ended,
+    // but not one that closed, and is distinct from the active filter.
+    let done = db
+        .begin(
+            "lead.b",
+            "r2",
+            "done",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    db.finish(done, None).unwrap();
+    let recent = |db: &Database, active| {
+        let reply = db
+            .list_json(
+                None,
+                8,
+                Some("lead.*"),
+                active,
+                Some(lead),
+                true,
+                Some(0),
+                None,
+            )
+            .unwrap();
+        let page = match reply {
+            agent_runtime::output::Reply::Json(json) => {
+                serde_json::from_slice::<Value>(&json).unwrap()
+            }
+            agent_runtime::output::Reply::Value(value) => value,
+        };
+        page["bots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|bot| bot["name"].clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(recent(&db, false), ["lead.b", "lead.c"]);
+    assert_eq!(recent(&db, true), ["lead.c"]);
+    db.close("lead.b", 14).unwrap();
+    assert_eq!(recent(&db, false), ["lead.c"]);
+    let all = db
+        .list(None, 8, None, false, Some(lead), false, None)
+        .unwrap();
+    assert_eq!(all["bots"].as_array().unwrap().len(), 4);
 }
 
 #[test]
@@ -17645,6 +17744,7 @@ fn merged_schema_preserves_stores_from_both_published_branches() {
                     .unwrap();
                 conn.older(
                     "DROP INDEX bots_maker;
+                    DROP INDEX bots_open_maker;
                     ALTER TABLE bots DROP COLUMN created_by;
                     ALTER TABLE bots DROP COLUMN created_by_id;
                     PRAGMA user_version=24;",
@@ -27161,7 +27261,9 @@ fn schema_105_bots_that_message_with_tools_make_and_close_agents_too() {
     // the store was already at 104.
     let old = Connection::open(&path).unwrap();
     old.before_107(
-        "ALTER TABLE bots DROP COLUMN closed_ms;
+        "DROP INDEX bots_open;
+         DROP INDEX bots_open_maker;
+         ALTER TABLE bots DROP COLUMN closed_ms;
          UPDATE bots SET tools='shell,wait,history,send_message,list_agents,pause_agents' WHERE name='Bob';
          UPDATE bots SET tools='shell,read' WHERE name='Carol';
          PRAGMA user_version=104;",

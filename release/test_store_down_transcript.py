@@ -1,4 +1,4 @@
-"""The way back from a spoken message's voice conversation (schema 129):
+"""The way back from a spoken message's voice conversation (schema 130):
 messages no longer carry the talk they came out of."""
 import os
 import sqlite3
@@ -20,14 +20,14 @@ class BackFromTranscript(unittest.TestCase):
             "INSERT INTO messages VALUES (1,'Add the branch to the footer',1,"
             "'user: the branch in the footer\nassistant: Send that?\nuser: yes'),"
             "(2,'and the docs',1,NULL),(3,'no, wait',NULL,NULL);"
-            "PRAGMA user_version=129;")
+            "PRAGMA user_version=130;")
         conn.close()
 
     def test_messages_keep_their_words_and_lose_the_talk(self):
-        self.assertEqual(store_down.down(self.store, 128), 129)
+        self.assertEqual(store_down.down(self.store, 129), 130)
         conn = sqlite3.connect(self.store)
         try:
-            self.assertEqual(conn.execute("PRAGMA user_version").fetchone(), (128,))
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone(), (129,))
             columns = {row[1] for row in conn.execute("PRAGMA table_info(messages)")}
             self.assertNotIn("transcript", columns)
             self.assertEqual(conn.execute("SELECT id,text,spoken FROM messages ORDER BY id").fetchall(),
