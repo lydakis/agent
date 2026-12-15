@@ -19115,6 +19115,38 @@ it too and connected to the new daemon. With nothing held, the same log
 is copied back by the new daemon while it says it starts, which clients
 already wait for.
 
+## The writer makes no checkpoint of its own while a reader pins the log (2026-12-15)
+
+While a reader's snapshot pins the log, no checkpoint can copy past it. The
+writer used to keep trying its own (at 4,000, 6,000, 10,000 pages and on,
+doubling), and past 64,000 pages to wait for a reader's checkpoint first,
+though each could only copy nothing; the asks to the readers doubled with
+no bound. Now the writer makes no tries of its own while the log is pinned,
+and the asks double only up to 4,000 pages, so one comes at most 4,000
+pages after the reader lets go.
+
+A scratch test beside `a_log_a_reader_pins_is_checkpointed_ever_less_often_until_it_lets_go`
+(release build, Linux x86_64): a reader holds a snapshot while the writer
+commits 10 rows of 4,000 bytes at a time (about 12.6 pages a commit); it
+lets go, and the writer goes on until a checkpoint has copied the whole log
+back. Two rounds alternating main 4b603c4 and this change:
+
+| Reader pins the log for | Measure | Main | Change |
+| --- | --- | ---: | ---: |
+| 700 commits (~8,800 pages) | commit p99, ms | 1.95 / 2.23 | 1.36 / 0.93 |
+| | slowest commit, ms | 3.3 / 4.7 | 1.8 / 2.3 |
+| | writer's own checkpoints | 2 | 0 |
+| | commits after it lets go until the log is copied back | 40 | 192 |
+| 6,000 commits (~75,000 pages) | commit p99, ms | 1.95 / 1.58 | 1.53 / 1.99 |
+| | slowest commit, ms | 33.8 / 19.3 | 6.4 / 11.0 |
+| | writer's own checkpoints | 6 | 0 |
+| | commits after it lets go until the log is copied back | 3,441 / 3,443 | 205 / 202 |
+
+After a short pin the log grows about 2,000 pages (8 MiB) more before it is
+copied back; after a long one, about 40,000 pages (160 MiB) less, as the
+doubled tries of main came that far apart. The slowest commits under a long
+pin, the writer waiting on a checkpoint that could not copy, are gone.
+
 ## Only a person's message cuts a running script short (protocol 139), 2026-12-15
 
 A steer that joins a running turn now asks whether a person wrote it (one
