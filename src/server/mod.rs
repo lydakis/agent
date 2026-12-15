@@ -803,6 +803,9 @@ enum Command {
         /// not typing. The model reads this on the message. Not verified.
         #[serde(default)]
         spoken: bool,
+        /// With `spoken`: the voice conversation the words came out of,
+        /// as the client wrote it. The model reads it after the words.
+        transcript: Option<String>,
         /// Turns whose words the daemon copies after the prompt's, each
         /// with who wrote them: a turn's prompt, or with `reply` the reply
         /// it ended with.
@@ -9798,6 +9801,7 @@ impl Service {
             origin,
             person,
             spoken,
+            transcript,
             quotes,
             budget_tokens,
             budget_counts,
@@ -9845,6 +9849,24 @@ impl Service {
             return fail_with(
                 "invalid_spoken",
                 "a bot's turn writes its words, so from and spoken are mutually exclusive",
+            );
+        }
+        if transcript.is_some() && !spoken {
+            return fail_with(
+                "invalid_transcript",
+                "a transcript is the conversation spoken words came out of, so it needs spoken",
+            );
+        }
+        if transcript
+            .as_ref()
+            .is_some_and(|talk| talk.len() > agent_client::TRANSCRIPT_BYTES)
+        {
+            return fail_with(
+                "invalid_transcript",
+                format!(
+                    "a transcript may be up to {} bytes, the newest of the talk",
+                    agent_client::TRANSCRIPT_BYTES
+                ),
             );
         }
         let quotes = quotes.unwrap_or_default();
@@ -9977,6 +9999,7 @@ impl Service {
             origin,
             person,
             spoken,
+            transcript,
             quotes,
             kept: None,
             budget_tokens,
@@ -11773,6 +11796,7 @@ mod tests {
             origin: None,
             person: None,
             spoken: false,
+            transcript: None,
             quotes: None,
             budget_tokens: None,
             budget_counts: Default::default(),

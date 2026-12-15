@@ -19037,6 +19037,37 @@ Lazy shards save no idle heap at the default `--max-active` (64 shards'
 clients cost about 2 KiB) and about 250 KiB at `--max-active 16384`
 (256 shards).
 
+## A spoken message carries its voice conversation (schema 130), 2026-12-15
+
+`submit` takes an optional `transcript` with a spoken message, at most
+4 KiB, stored in its own column and read back after the message's words.
+The turn path gains one nullable column on the message row and nothing
+else; a message without a transcript writes and reads as before.
+
+### Daemon performance screen
+
+The Perf workflow's benches (`bench.perf_gate`), base main 9e666f8
+against this change, on #1946's head 8178c07:
+
+| Bench | Measure | Base | Change | Difference |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 30.038 | 30.054 | +0.1% |
+| admission | burst submit p99, ms | 3.269 | 3.252 | -0.5% |
+| completion | release to terminal p99, ms | 7.505 | 7.031 | -6.3% |
+| footprint | idle RSS, MiB | 21.455 | 21.531 | +0.4% |
+| footprint | per idle bot, KiB | 2.444 | 2.434 | -0.4% |
+| footprint | RSS after a turn each, MiB | 47.699 | 44.801 | -6.1% |
+| footprint | CPU per turn, ms | 0.698 | 0.681 | -2.4% |
+| footprint | written to disk per turn, KiB | 51.388 | 47.858 | -6.9% |
+| lifecycle | CPU, s | 0.44 | 0.43 | -2.3% |
+| lifecycle | p95 turn, ms | 574.242 | 575.383 | +0.2% |
+| lifecycle | peak RSS, MiB | 31.881 | 32.662 | +2.4% |
+
+The screen warned on nothing. Sonny's low-end ends bench, with and
+without `--voice`, against main 9e666f8 on a 4-CPU container: key p50
+0.43 ms on both, turn p99 9.2 and 9.9 ms (within its spread), PSS the same
+or lower.
+
 ## Only the model's output renews the stall bound, 2026-12-15
 
 [Hosted Perf screen](https://github.com/lydakis/agent/actions/runs/49461200571/job/152258413091)

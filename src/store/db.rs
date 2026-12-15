@@ -1769,6 +1769,9 @@ pub struct TurnOptions {
     /// The words came from speech, as the submitting client transcribed
     /// them, not typing.
     pub spoken: bool,
+    /// With `spoken`: the voice conversation the words came out of, as the
+    /// client wrote it, which the model reads after them.
+    pub transcript: Option<String>,
     /// Turns whose words the store copies after this prompt's, each with
     /// who wrote them.
     pub quotes: Vec<QuoteRef>,
@@ -5134,7 +5137,7 @@ impl Database {
     /// before versioning, stores at versions 1 to 5 and stores from newer
     /// binaries are rejected; an older store from version 6 on is migrated
     /// forward, one version at a time, at open.
-    pub const SCHEMA: i32 = 129;
+    pub const SCHEMA: i32 = 130;
     /// The person's messages a compaction keeps verbatim, newest first:
     /// per-message text, and the total text plus `(ordinal, String)` entry
     /// metadata. Empty entries cost space too, so the retained list cannot
@@ -5571,7 +5574,7 @@ impl Database {
                 origin TEXT, person TEXT, expected_turn INTEGER,
                 workspace TEXT, model TEXT, reasoning TEXT, budget_tokens INTEGER, budget_counts TEXT,
                 output_schema TEXT, wait_ms INTEGER, due_ms INTEGER, held TEXT,
-                sent_ms INTEGER, taken_ms INTEGER, speed TEXT, spoken INTEGER,
+                sent_ms INTEGER, taken_ms INTEGER, speed TEXT, spoken INTEGER, transcript TEXT,
                 UNIQUE(bot,request_id));
             CREATE INDEX IF NOT EXISTS messages_bot_id ON messages(bot,id);
             CREATE INDEX IF NOT EXISTS messages_turn ON messages(turn) WHERE turn IS NOT NULL;
@@ -11607,7 +11610,7 @@ impl Database {
                 "SELECT m.id,m.text,COALESCE(t.status,m.status),m.workspace,m.model,m.delivery,m.expected_turn,
                     m.node,m.from_bot,m.from_turn,m.origin,m.reasoning,m.budget_tokens,m.images,
                     m.person,m.quotes,m.wait_ms,m.budget_counts,m.output_schema,t.id IS NOT NULL,m.speed,
-                    m.spoken IS NOT NULL
+                    m.spoken IS NOT NULL,m.transcript
                  FROM messages m LEFT JOIN turns t ON t.id=m.id WHERE m.bot=? AND m.request_id=?",
             )?
             .query_row(
@@ -11636,6 +11639,7 @@ impl Database {
                             origin: r.get(10)?,
                             person: r.get(14)?,
                             spoken: r.get(21)?,
+                            transcript: r.get(22)?,
                             quotes: match r.get::<_, Option<String>>(15)? {
                                 // Kept with who wrote each and its words,
                                 // and those they brought; a retry names the
@@ -11709,6 +11713,7 @@ impl Database {
                 origin,
                 person,
                 spoken,
+                transcript,
                 quotes,
                 // As `from` and `quotes` were admitted.
                 kept: _,
@@ -11735,6 +11740,7 @@ impl Database {
                 ("origin", *origin != same.origin),
                 ("person", *person != same.person),
                 ("spoken", *spoken != same.spoken),
+                ("transcript", *transcript != same.transcript),
                 ("quotes", *quotes != same.quotes),
                 ("budget_tokens", *budget_tokens != same.budget_tokens),
                 ("budget_counts", *budget_counts != same.budget_counts),
@@ -11936,9 +11942,9 @@ impl Database {
         // range of numbers (`first_sent`), as the audit trail's are.
         tx.prepare_cached(
             "INSERT INTO messages(id,bot,request_id,text,status,workspace,model,delivery,expected_turn,from_bot,from_turn,from_id,origin,reasoning,budget_tokens,images,person,quotes,
-                wait_ms,due_ms,budget_counts,output_schema,sent_ms,turn,taken_ms,speed,spoken)
+                wait_ms,due_ms,budget_counts,output_schema,sent_ms,turn,taken_ms,speed,spoken,transcript)
              VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,
-                MAX(?23,COALESCE((SELECT sent_ms FROM messages WHERE id=(SELECT MAX(id) FROM messages)),?23)),?,?,?,?)",
+                MAX(?23,COALESCE((SELECT sent_ms FROM messages WHERE id=(SELECT MAX(id) FROM messages)),?23)),?,?,?,?,?)",
         )?.execute(
             // Queued work keeps the folder it was sent to even if the bot
             // moves before it starts; a steer without one joins any turn.
@@ -11954,7 +11960,8 @@ impl Database {
                 options.wait_ms.map(|n| now.saturating_add(n as i64)),
                 options.budget_counts.stored(), options.output_schema, now,
                 (status == "running").then_some(turn), (status == "running").then_some(now),
-                options.speed.map(crate::provider::Speed::name), options.spoken.then_some(1)],
+                options.speed.map(crate::provider::Speed::name), options.spoken.then_some(1),
+                options.transcript],
         )?;
         if let Some(to) = &options.relates_to {
             relations::keep(&tx, bot.bot_id, turn, to)?;
@@ -12694,7 +12701,7 @@ impl Database {
                 let (images, (after, quotes)) = self
                     .conn
                     .prepare_cached(
-                        "SELECT images,from_bot,from_turn,origin,person,quotes,sent_ms,spoken FROM messages WHERE id=?",
+                        "SELECT images,from_bot,from_turn,origin,person,quotes,sent_ms,spoken,transcript FROM messages WHERE id=?",
                     )?
                     .query_row([id], |r| {
                         Ok((
@@ -17870,12 +17877,13 @@ impl Database {
             Option<String>,
             Option<crate::provider::Speed>,
             bool,
+            Option<String>,
         );
-        let (effort, from, from_turn, from_id, origin, person, quotes, speed, spoken): Row = self
+        let (effort, from, from_turn, from_id, origin, person, quotes, speed, spoken, transcript): Row = self
             .conn
             .prepare_cached(
                 "SELECT reasoning,from_bot,from_turn,from_id,origin,person,quotes,speed,
-                    spoken IS NOT NULL FROM messages WHERE id=?",
+                    spoken IS NOT NULL,transcript FROM messages WHERE id=?",
             )?
             .query_row([steer], |r| {
                 Ok((
@@ -17888,6 +17896,7 @@ impl Database {
                     r.get(6)?,
                     stored_speed(r.get(7)?),
                     r.get(8)?,
+                    r.get(9)?,
                 ))
             })?;
         // The messages it quoted, as a retry names them, with the words it
@@ -17919,6 +17928,7 @@ impl Database {
                 origin,
                 person,
                 spoken,
+                transcript,
                 quotes,
                 kept: Some(Kept {
                     from_id,
@@ -24557,13 +24567,15 @@ fn quote_author(quote: &Value) -> String {
     }
 }
 /// What a prompt's item carries after its words, read from a message's
-/// `from_bot`, `from_turn`, `origin`, `person`, `quotes`, `sent_ms` and
-/// `spoken` at `at`: a line naming the message by its number, `message`
-/// of `to`, and who sent it when another bot's turn, a named client or a
-/// named person did, so the model can quote it and does not take
-/// another's words for its own person's, and whether the words were
-/// spoken, so it reads them as a transcript; then each quote's words,
-/// after a line saying whose they are.
+/// `from_bot`, `from_turn`, `origin`, `person`, `quotes`, `sent_ms`,
+/// `spoken` and `transcript` at `at`: a line naming the message by its
+/// number, `message` of `to`, and who sent it when another bot's turn, a
+/// named client or a named person did, so the model can quote it and does
+/// not take another's words for its own person's, and whether the words
+/// were spoken, so it reads them as a transcript; then the voice
+/// conversation they came out of, as Codex gives its agent each spoken
+/// request's `transcript_delta`; then each quote's words, after a line
+/// saying whose they are.
 /// `hide` leaves both kinds of line out. Also the quotes as the message
 /// keeps them once its item holds their words: where in the item each
 /// is, in place of its text.
@@ -24581,6 +24593,7 @@ fn after_words(
     let quotes: Option<String> = r.get(at + 4)?;
     let sent_ms: Option<i64> = r.get(at + 5)?;
     let spoken = r.get::<_, Option<bool>>(at + 6)?.unwrap_or(false);
+    let transcript: Option<String> = r.get(at + 7)?;
     let sender = trailer.contains(&Trailer::Sender);
     let time = sent_ms.filter(|_| trailer.contains(&Trailer::Time));
     let mut parts = Vec::new();
@@ -24621,6 +24634,13 @@ fn after_words(
         }
         line.push(']');
         parts.push(line);
+    }
+    if let Some(transcript) = transcript {
+        let escaped = transcript
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;");
+        parts.push(format!("<transcript_delta>{escaped}</transcript_delta>"));
     }
     let Some(quotes) = quotes else {
         return Ok((parts, None));
@@ -24729,14 +24749,14 @@ fn start_locked(
 ) -> Result<Option<i64>> {
     let (images, (after, quotes), effort) = tx
         .prepare_cached(
-            "SELECT images,from_bot,from_turn,origin,person,quotes,sent_ms,spoken,reasoning
+            "SELECT images,from_bot,from_turn,origin,person,quotes,sent_ms,spoken,transcript,reasoning
              FROM messages WHERE id=?",
         )?
         .query_row([turn], |r| {
             Ok((
                 r.get::<_, Option<String>>(0)?,
                 after_words(r, 1, bot.settings.trailer(), &bot.name, turn)?,
-                r.get::<_, Option<String>>(8)?,
+                r.get::<_, Option<String>>(9)?,
             ))
         })?;
     let pictures = images_from(images.as_deref())?;
@@ -25104,7 +25124,7 @@ fn store_size(bytes: u64) -> String {
 /// here by whoever writes it, as it is written; a step not named here is
 /// copied before, as every step was.
 const ADDS_ONLY: &[i32] = &[
-    110, 112, 115, 116, 117, 118, 119, 120, 121, 123, 124, 125, 126, 127, 128, 129,
+    110, 112, 115, 116, 117, 118, 119, 120, 121, 123, 124, 125, 126, 127, 128, 129, 130,
 ];
 
 /// Whether every step from `from` to [`Database::SCHEMA`] only adds.
@@ -26895,7 +26915,19 @@ fn migrate_since_73(conn: &Connection, from: i32) -> Result<()> {
     // release does neither, so it opens the store only once
     // release/store_down.py has taken it back and removed the index.
     // 128 -> 129 adds only the two open-bot indexes in the common DDL.
-
+    // 129 -> 130: a spoken message may carry the voice conversation it
+    // came out of. None did before. release/store_down.py takes it back.
+    // An earlier step that made the table made it as it is now.
+    if from < 130 {
+        let has: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name='transcript')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has {
+            conn.execute_batch("ALTER TABLE messages ADD COLUMN transcript TEXT;")?;
+        }
+    }
     Ok(())
 }
 

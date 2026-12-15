@@ -331,6 +331,7 @@ fn historical_fork_and_exact_resume_preserve_independent_lineage() {
         origin: None,
         person: None,
         spoken: false,
+        transcript: None,
         quotes: Vec::new(),
         kept: None,
         budget_tokens: None,
@@ -4933,6 +4934,141 @@ fn spoken_words_read_as_a_transcript_and_every_read_says_so() {
     );
 }
 
+/// A spoken message's voice conversation, as the client wrote it, reads
+/// after its words and the line saying they were spoken, as Codex's agent
+/// reads a spoken request's `transcript_delta`: on a turn's first message
+/// and on a steer, escaped so the talk can't close the block. The words
+/// alone stay the message's first part, which is what a client draws.
+#[test]
+fn a_spoken_message_reads_its_voice_conversation_after_its_words() {
+    const SPOKEN: &str =
+        ", spoken: a transcript that may be unpunctuated or contain recognition errors.]";
+    let mut db = db();
+    db.create("Bob", Some("/synthetic"), binding()).unwrap();
+    let talk = TurnOptions {
+        spoken: true,
+        transcript: Some(
+            "user: the branch in the footer\nassistant: And the PR number?\nuser: yes".into(),
+        ),
+        ..TurnOptions::default()
+    };
+    let started = (db.begin(
+        "Bob",
+        "t1",
+        "Show the branch and PR number in the footer",
+        true,
+        &talk,
+        allow_provider,
+    ))
+    .unwrap();
+    let turn = started.turn;
+    let node = started.entry.unwrap()["data"]["node"].as_i64().unwrap();
+    assert_eq!(
+        read_item(&db, "Bob", node).unwrap()["content"],
+        json!([{"type":"input_text","text":"Show the branch and PR number in the footer"},
+            {"type":"input_text","text":format!("[Message Bob/{turn}{SPOKEN}")},
+            {"type":"input_text","text":"<transcript_delta>user: the branch in the footer\nassistant: And the PR number?\nuser: yes</transcript_delta>"}])
+    );
+    // Sent again (the reply lost on the way): the same message, once,
+    // unless its talk differs.
+    let again = (db.begin(
+        "Bob",
+        "t1",
+        "Show the branch and PR number in the footer",
+        true,
+        &talk,
+        allow_provider,
+    ))
+    .unwrap();
+    assert!(!again.fresh);
+    assert_eq!(again.turn, turn);
+    let other = TurnOptions {
+        transcript: Some("user: yes".into()),
+        ..talk.clone()
+    };
+    let changed = (db.begin(
+        "Bob",
+        "t1",
+        "Show the branch and PR number in the footer",
+        true,
+        &other,
+        allow_provider,
+    ))
+    .err()
+    .unwrap();
+    assert_eq!(changed.code, "idempotency_conflict");
+    assert_eq!(changed.facts.unwrap()["field"], "transcript");
+    let steer = TurnOptions {
+        delivery: Delivery::Steer,
+        spoken: true,
+        transcript: Some("user: color it <red> & bold".into()),
+        ..TurnOptions::default()
+    };
+    let said = (db.begin(
+        "Bob",
+        "t2",
+        "Color it red and bold",
+        true,
+        &steer,
+        allow_provider,
+    ))
+    .unwrap()
+    .turn;
+    let absorbed = db
+        .absorb(
+            turn,
+            None,
+            8 << 20,
+            4096,
+            ContextUsage::default(),
+            false,
+            true,
+        )
+        .unwrap();
+    let node = (absorbed.entries.iter())
+        .find(|e| e["event"] == "steered")
+        .and_then(|e| e["data"]["node"].as_i64())
+        .unwrap();
+    assert_eq!(
+        read_item(&db, "Bob", node).unwrap()["content"],
+        json!([{"type":"input_text","text":"Color it red and bold"},
+            {"type":"input_text","text":format!("[Message Bob/{said}{SPOKEN}")},
+            {"type":"input_text","text":"<transcript_delta>user: color it &lt;red&gt; &amp; bold</transcript_delta>"}])
+    );
+}
+
+/// Schema 130 lets a spoken message carry its voice conversation: a store
+/// from 129 comes forward with none, with no copy taken first, and keeps
+/// it for those sent after.
+#[test]
+fn schema_130_lets_a_spoken_message_carry_its_voice_conversation() {
+    let (_root, path) = store_path();
+    Database::initialize(Connection::open(&path).unwrap())
+        .unwrap()
+        .create("Bob", Some("/synthetic"), binding())
+        .unwrap();
+    // As 129 wrote it: what release/store_down.py's step leaves.
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch("ALTER TABLE messages DROP COLUMN transcript; PRAGMA user_version=129;")
+        .unwrap();
+    assert!(Database::only_adds(129));
+    let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+    let talk = TurnOptions {
+        spoken: true,
+        transcript: Some("user: run the tests".into()),
+        ..TurnOptions::default()
+    };
+    let started = db
+        .begin("Bob", "t1", "Run the tests", true, &talk, allow_provider)
+        .unwrap();
+    let node = started.entry.unwrap()["data"]["node"].as_i64().unwrap();
+    assert_eq!(
+        read_item(&db, "Bob", node).unwrap()["content"][2]["text"],
+        "<transcript_delta>user: run the tests</transcript_delta>"
+    );
+}
+
 /// Schema 125 lets a message say its words were spoken: a store from 124
 /// comes forward with none said so, and says so of those sent after.
 #[test]
@@ -7310,6 +7446,7 @@ fn turn_options_are_recorded_and_part_of_idempotency() {
         origin: None,
         person: None,
         spoken: false,
+        transcript: None,
         quotes: Vec::new(),
         kept: None,
         budget_tokens: None,
@@ -7450,6 +7587,7 @@ fn a_bot_without_a_default_workspace_needs_one_per_submission() {
         origin: None,
         person: None,
         spoken: false,
+        transcript: None,
         quotes: Vec::new(),
         kept: None,
         budget_tokens: None,
@@ -9909,6 +10047,7 @@ fn forks_start_at_any_answered_message_and_default_to_the_head() {
                 origin: None,
                 person: None,
                 spoken: false,
+                transcript: None,
                 quotes: Vec::new(),
                 kept: None,
                 budget_tokens: None,

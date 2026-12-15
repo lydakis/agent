@@ -131,6 +131,9 @@ pub struct Session {
     /// The voice called `send`: the talk before it is let go once the
     /// person's side next speaks, the voice's words about that call with it.
     sent: bool,
+    /// What the person and the voice said since the voice last sent, as
+    /// Codex's `transcript_delta` has it: the next send carries it.
+    said: crate::frames::Talk,
     /// The window was asked for its agent's conversation as it stands, for
     /// the next connection, and has not yet answered.
     background_due: bool,
@@ -206,6 +209,7 @@ impl Session {
             talk: VecDeque::new(),
             talk_bytes: 0,
             sent: false,
+            said: Default::default(),
             background_due: false,
             background_stale: false,
             unsent: VecDeque::new(),
@@ -293,11 +297,14 @@ impl Session {
         Some(text)
     }
 
-    /// A tool call told to the window: a call to send ends the talk the
-    /// next connection is told.
-    fn tell_tool(&mut self, tool: ToWindow) {
-        if matches!(&tool, ToWindow::Tool { name, .. } if name == "send") {
+    /// A tool call told to the window: a call to send carries what was
+    /// said since the last, and ends the talk the next connection is told.
+    fn tell_tool(&mut self, mut tool: ToWindow) {
+        if let ToWindow::Tool { name, talk, .. } = &mut tool
+            && name == "send"
+        {
             self.sent = true;
+            *talk = self.said.take();
         }
         self.tell(tool);
     }
@@ -609,7 +616,11 @@ impl Session {
                         // starts, so the next one, unless one is opened or
                         // opening ahead, is opened now and takes over as a
                         // continuation does, at the first quiet moment.
+                        // What was said to the agent before and not sent
+                        // is not sent to this one.
                         FromWindow::Name { name, context } => {
+                            self.said.take();
+                            self.tell(ToWindow::Named);
                             self.background(context);
                             self.queued.push((crate::frames::window_line(&name), false));
                             if current.is_some() && next.is_none() && opening.is_none() {
@@ -979,6 +990,7 @@ impl Session {
                     id: str_of(body, "toolUseId"),
                     name: str_of(body, "toolName"),
                     input,
+                    talk: String::new(),
                 };
                 self.pending.insert(str_of(body, "toolUseId"), live.number);
                 match self.hearing {
@@ -1003,6 +1015,7 @@ impl Session {
                         if !text.is_empty() {
                             self.hushed = false;
                             self.remember("USER", text);
+                            self.said.push("user", text);
                             self.tell(ToWindow::Heard {
                                 text: text.to_owned(),
                             });
@@ -1011,6 +1024,7 @@ impl Session {
                     }
                     ("ASSISTANT", "TEXT", true) if !text.is_empty() => {
                         self.remember("ASSISTANT", text);
+                        self.said.push("assistant", text);
                         self.last_said = Instant::now();
                         self.tell(ToWindow::Said {
                             text: text.to_owned(),
