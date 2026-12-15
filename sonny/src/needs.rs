@@ -286,6 +286,83 @@ pub async fn open_by_relations(
     )
 }
 
+/// An ask the relations of a store say an agent put ([`taken_since`]).
+#[derive(Debug)]
+pub struct Taken {
+    pub bot: String,
+    /// Its `opened` relation's ID, which a fork's copy of its source's
+    /// ask shares.
+    pub relation: i64,
+    pub node: i64,
+    pub call: String,
+    pub turn: i64,
+    pub written_ms: Option<i64>,
+    /// Where its relations say it stands: none while open.
+    pub settled: Option<crate::asks::State>,
+}
+
+/// Every ask the relations of the bots `pattern` names say was put since
+/// `since_ms`, newest first, each with where they say it stands: one paged
+/// read of the store's ask relations, back to the first written before
+/// then, as an ask is settled after it is put. A fork's copy of its
+/// source's ask follows the source's. None unless every page came back.
+pub async fn taken_since(client: &Client, pattern: &str, since_ms: i64) -> Option<Vec<Taken>> {
+    let mut by_bot: HashMap<String, Opened> = HashMap::new();
+    let mut taken = Vec::new();
+    let mut before = Value::Null;
+    'pages: loop {
+        let page = client
+            .request(
+                "relations",
+                json!({"bot": pattern, "kinds": ASKED, "before": before, "limit": 1024}),
+            )
+            .await
+            .ok()?;
+        for relation in page["relations"].as_array().into_iter().flatten() {
+            if relation["written_ms"]
+                .as_i64()
+                .is_some_and(|ms| ms < since_ms)
+            {
+                break 'pages;
+            }
+            let of = relation["bot"].as_str().unwrap_or(pattern);
+            let opened = by_bot.entry(of.to_owned()).or_insert_with(|| Opened {
+                states: Some(HashMap::new()),
+                ..Opened::default()
+            });
+            opened.take(relation);
+            if relation["kind"] == crate::asks::OPENED
+                && let (Some(id), Some(node), Some(call), Some(turn)) = (
+                    relation["id"].as_i64(),
+                    relation["node"].as_i64(),
+                    relation["call_id"].as_str(),
+                    relation["by"]["from"]["turn"].as_i64(),
+                )
+            {
+                taken.push(Taken {
+                    bot: of.to_owned(),
+                    relation: id,
+                    node,
+                    call: call.to_owned(),
+                    turn,
+                    written_ms: relation["written_ms"].as_i64(),
+                    settled: None,
+                });
+            }
+        }
+        before = page["next_before"].clone();
+        if before.is_null() {
+            break;
+        }
+    }
+    for taken in &mut taken {
+        let states = by_bot.get(&taken.bot).and_then(|of| of.states.as_ref());
+        taken.settled =
+            states.and_then(|states| states.get(&(taken.node, taken.call.clone())).cloned());
+    }
+    Some(taken)
+}
+
 /// A missing row means no open questions only after a complete read.
 /// Failed checks belong to the affected bot, not the rest of a batch.
 #[derive(Default)]
@@ -633,7 +710,11 @@ pub fn flags_of_relations(asked: &Value, answer: &dyn Fn(&Value) -> Value) -> Va
 /// read at the call's entry, or for a script's step among the steps kept
 /// with its call; its result read after it. A call that put no question
 /// is passed by.
-async fn asks_at(client: &Client, bot: &str, open: Asked) -> Option<Vec<crate::asks::Ask>> {
+pub(crate) async fn asks_at(
+    client: &Client,
+    bot: &str,
+    open: Asked,
+) -> Option<Vec<crate::asks::Ask>> {
     // What this process read whole before is read no more: an ask's call
     // and its result do not change once both are there. Those of the bot
     // no longer open go.

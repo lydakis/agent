@@ -19037,6 +19037,37 @@ Lazy shards save no idle heap at the default `--max-active` (64 shards'
 clients cost about 2 KiB) and about 250 KiB at `--max-active 16384`
 (256 shards).
 
+## Only the model's output renews the stall bound, 2026-12-15
+
+[Hosted Perf screen](https://github.com/lydakis/agent/actions/runs/49461200571/job/152258413091)
+for #1948: Ubuntu 24.04 release builds, base `9e666f86` and head
+`0996efc2`. Two rounds, base then head each time. Medians across measured
+trials, excluding warmups:
+
+| Screen | Base | Head | Change |
+| --- | ---: | ---: | ---: |
+| Admission lone submit CPU, ms | 44.072 | 44.202 | +0.3% |
+| Admission burst submit p99, ms | 4.969 | 5.120 | +3.0% |
+| Completion release to terminal p99, ms | 12.142 | 12.338 | +1.6% |
+| Socket echo, 32 bots, lifecycle p95 turn, ms | 579.023 | 577.511 | -0.3% |
+| Lifecycle CPU, s | 0.695 | 0.710 | +2.2% |
+| Lifecycle peak RSS, MiB | 32.320 | 32.793 | +1.5% |
+| Footprint, empty daemon RSS, MiB | 21.562 | 21.580 | +0.1% |
+| Added RSS per idle bot, KiB | 2.252 | 2.314 | +2.8% |
+| RSS after one turn each, MiB | 37.533 | 39.779 | +6.0% |
+| Daemon CPU per turn, ms | 1.081 | 1.072 | -0.8% |
+| Written per turn, KiB | 41.472 | 40.670 | -1.9% |
+
+The screen passed with no warning. The change adds no allocation and no
+state: each event the parsers read now names whether it was the model's
+output, and an event that was not skips resetting the deadline, so a
+stream's per-event work only shrinks. The RSS after one turn moved within
+the overlap the gate allows. Sonny is untouched; its quiet-window CPU read
+0.77 then 0.98 ms/s, also inside the gate. The screens do not time a stall:
+the [runtime tests](https://github.com/lydakis/agent/actions/runs/49461200661/job/152258413758)
+check that status, metadata and unknown events end a call at the bound over
+HTTP and WebSocket, and that a tool call's arguments keep it going.
+
 ## The log copied back soon after a long read, 2026-12-15
 
 `bench.pinned_log` (4 CPUs, 30 bots taking 16 KiB turns back to back, a
