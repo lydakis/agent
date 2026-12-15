@@ -18979,6 +18979,38 @@ Counted store work per turn was the same, and the screen warned on
 nothing. These benches make direct calls, not steps; the step path's own
 cost is the table above.
 
+## The tool host's startup walks the daemon's pages (#1809), 2026-12-15
+
+Linux container (4 cores), main's release daemon `4b603c4a` with release
+Sonny from main and from this branch (`e1f6a152`). Objective: the tool
+host's start holds one page of agents at a time instead of every agent.
+Guardrail: the time until its first configuration pass (when its tools are
+answered) gets no worse. `bench/tool_host_start.py` at 22,000 agents named
+over 300 projects, every 37th left open (595), each holding one of Sonny's
+tools; the host's peak is its `VmHWM`. Three cases: the first start after
+upgrade (every one-time migration runs), an ordinary restart (median of
+three), and a first start killed after 20 s then started again.
+
+| Case | Measure | Main | This change |
+| --- | --- | ---: | ---: |
+| First start | time to first pass, s | 37.1 | 44.3 |
+| | host peak, MiB | 465.8 | 60.8 |
+| | host CPU, s | 10.8 | 13.1 |
+| | daemon CPU, s | 31.3 | 38.6 |
+| Ordinary restart | time to first pass, s | 18.4 | 19.1 |
+| | host peak, MiB | 128.4 | 16.0 |
+| Killed at 20 s, started again | time to first pass, s | 25.2 | 24.8 |
+| | host peak, MiB | 242.0 | 17.7 |
+| | agents left to configure | 15,215 | 14,387 |
+| Restart after that | time to first pass, s | 19.6 | 16.8 |
+| | host peak, MiB | 242.0 | 17.4 |
+| All | daemon RSS, MiB | 28.1-28.7 | 28.1-28.4 |
+
+The host's peak memory falls by 87-93% in every case. The first start
+after upgrade is 7 s (19%) slower, once, because the walk asks the daemon
+for every page in turn; ordinary restarts are even (one round each, so
+within a few seconds' noise).
+
 ## `usage` reads each turn once (2026-12-15)
 
 `usage` read the window's turns twice: once grouped by bot, bucket and
@@ -19037,34 +19069,33 @@ Lazy shards save no idle heap at the default `--max-active` (64 shards'
 clients cost about 2 KiB) and about 250 KiB at `--max-active 16384`
 (256 shards).
 
-## The tool host's startup walks the daemon's pages (#1809), 2026-12-15
+## Only the model's output renews the stall bound, 2026-12-15
 
-Linux container (4 cores), main's release daemon `4b603c4a` with release
-Sonny from main and from this branch (`e1f6a152`). Objective: the tool
-host's start holds one page of agents at a time instead of every agent.
-Guardrail: the time until its first configuration pass (when its tools are
-answered) gets no worse. `bench/tool_host_start.py` at 22,000 agents named
-over 300 projects, every 37th left open (595), each holding one of Sonny's
-tools; the host's peak is its `VmHWM`. Three cases: the first start after
-upgrade (every one-time migration runs), an ordinary restart (median of
-three), and a first start killed after 20 s then started again.
+[Hosted Perf screen](https://github.com/lydakis/agent/actions/runs/49461200571/job/152258413091)
+for #1948: Ubuntu 24.04 release builds, base `9e666f86` and head
+`0996efc2`. Two rounds, base then head each time. Medians across measured
+trials, excluding warmups:
 
-| Case | Measure | Main | This change |
-| --- | --- | ---: | ---: |
-| First start | time to first pass, s | 37.1 | 44.3 |
-| | host peak, MiB | 465.8 | 60.8 |
-| | host CPU, s | 10.8 | 13.1 |
-| | daemon CPU, s | 31.3 | 38.6 |
-| Ordinary restart | time to first pass, s | 18.4 | 19.1 |
-| | host peak, MiB | 128.4 | 16.0 |
-| Killed at 20 s, started again | time to first pass, s | 25.2 | 24.8 |
-| | host peak, MiB | 242.0 | 17.7 |
-| | agents left to configure | 15,215 | 14,387 |
-| Restart after that | time to first pass, s | 19.6 | 16.8 |
-| | host peak, MiB | 242.0 | 17.4 |
-| All | daemon RSS, MiB | 28.1-28.7 | 28.1-28.4 |
+| Screen | Base | Head | Change |
+| --- | ---: | ---: | ---: |
+| Admission lone submit CPU, ms | 44.072 | 44.202 | +0.3% |
+| Admission burst submit p99, ms | 4.969 | 5.120 | +3.0% |
+| Completion release to terminal p99, ms | 12.142 | 12.338 | +1.6% |
+| Socket echo, 32 bots, lifecycle p95 turn, ms | 579.023 | 577.511 | -0.3% |
+| Lifecycle CPU, s | 0.695 | 0.710 | +2.2% |
+| Lifecycle peak RSS, MiB | 32.320 | 32.793 | +1.5% |
+| Footprint, empty daemon RSS, MiB | 21.562 | 21.580 | +0.1% |
+| Added RSS per idle bot, KiB | 2.252 | 2.314 | +2.8% |
+| RSS after one turn each, MiB | 37.533 | 39.779 | +6.0% |
+| Daemon CPU per turn, ms | 1.081 | 1.072 | -0.8% |
+| Written per turn, KiB | 41.472 | 40.670 | -1.9% |
 
-The host's peak memory falls by 87-93% in every case. The first start
-after upgrade is 7 s (19%) slower, once, because the walk asks the daemon
-for every page in turn; ordinary restarts are even (one round each, so
-within a few seconds' noise).
+The screen passed with no warning. The change adds no allocation and no
+state: each event the parsers read now names whether it was the model's
+output, and an event that was not skips resetting the deadline, so a
+stream's per-event work only shrinks. The RSS after one turn moved within
+the overlap the gate allows. Sonny is untouched; its quiet-window CPU read
+0.77 then 0.98 ms/s, also inside the gate. The screens do not time a stall:
+the [runtime tests](https://github.com/lydakis/agent/actions/runs/49461200661/job/152258413758)
+check that status, metadata and unknown events end a call at the bound over
+HTTP and WebSocket, and that a tool call's arguments keep it going.
