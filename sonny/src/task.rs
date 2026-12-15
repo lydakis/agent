@@ -8,6 +8,7 @@
 //! a workspace, reading the lead's folder where it is. A task that could
 //! not start leaves no folder behind, and the `remove_task` tool takes away
 //! one that is done.
+use agent_client::Client;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -1225,20 +1226,10 @@ fn bot_record(agent: &Path, env: &[(String, String)], name: &str) -> Option<Valu
 /// The tasks `starter` started in `project` that are still there, by
 /// name and status, as the daemon lists the bots of the project: none when
 /// it cannot say.
-pub fn still_there(project: &str, starter: &str) -> Vec<(String, String)> {
-    let Some(agent) = crate::agent_bin() else {
-        return Vec::new();
-    };
-    let Ok(output) = agent_client::process::output(
-        Command::new(agent)
-            .args(["ls", "--name", &format!("{project}.*")])
-            .stdin(Stdio::null()),
-    ) else {
-        return Vec::new();
-    };
-    match serde_json::from_slice::<Value>(&output.stdout) {
-        Ok(Value::Array(bots)) => own(&bots, starter),
-        _ => Vec::new(),
+pub async fn still_there(client: &Client, project: &str, starter: &str) -> Vec<(String, String)> {
+    match listed(client, &format!("{project}.*")).await {
+        Some(bots) => own(&bots, starter),
+        None => Vec::new(),
     }
 }
 
@@ -1249,22 +1240,15 @@ pub fn still_there(project: &str, starter: &str) -> Vec<(String, String)> {
 /// for the worktrees of `here`'s repository, by its list of them. None
 /// when the agents can't be listed, so a task still there is never
 /// counted gone.
-pub fn left_behind(here: &Path, project: &str) -> Vec<(String, Size)> {
-    let (Some(agent), Ok(home)) = (crate::agent_bin(), home_dir()) else {
+pub async fn left_behind(client: &Client, here: &Path, project: &str) -> Vec<(String, Size)> {
+    let Ok(home) = home_dir() else {
         return Vec::new();
     };
-    let Ok(output) = agent_client::process::output(
-        Command::new(agent)
-            .args(["ls", "--name", &format!("{project}.*")])
-            .stdin(Stdio::null()),
-    ) else {
-        return Vec::new();
-    };
-    let Ok(Value::Array(bots)) = serde_json::from_slice::<Value>(&output.stdout) else {
+    let Some(bots) = listed(client, &format!("{project}.*")).await else {
         return Vec::new();
     };
     let folders = home.join(".agent/worktrees");
-    // This daemon's store, as the `agent ls` above found it.
+    // This daemon's store, the one `client` reaches.
     let store = crate::daemon_paths(None, None).ok().map(|(store, _)| store);
     let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
     let here = real(here);
@@ -1378,8 +1362,9 @@ pub fn board_line(board: &str) -> String {
 /// The agents of the task `name` (whole, with its project) that has
 /// several, NAME.1 on, closed or not, each by its number; empty when it
 /// has none or the daemon can't be read.
-pub fn agents_of(name: &str) -> Vec<(u64, Value)> {
-    let mut agents: Vec<(u64, Value)> = (listed(&format!("{name}.*")).into_iter().flatten())
+pub async fn agents_of(client: &Client, name: &str) -> Vec<(u64, Value)> {
+    let listed = listed(client, &format!("{name}.*")).await;
+    let mut agents: Vec<(u64, Value)> = (listed.into_iter().flatten())
         .filter_map(|bot| {
             let n = (bot["name"].as_str()?.strip_prefix(name)?.strip_prefix('.'))
                 .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))?
@@ -1392,19 +1377,19 @@ pub fn agents_of(name: &str) -> Vec<(u64, Value)> {
     agents
 }
 
-/// The daemon's records of agents named `name`, or None when it can't be
-/// read.
-fn listed(name: &str) -> Option<Vec<Value>> {
-    let agent = crate::agent_bin()?;
-    let output = agent_client::process::output(
-        Command::new(agent)
-            .args(["ls", "--name", name])
-            .stdin(Stdio::null()),
-    )
-    .ok()?;
-    match serde_json::from_slice::<Value>(&output.stdout) {
-        Ok(Value::Array(bots)) => Some(bots),
-        _ => None,
+/// The daemon's records of the agents `name` matches, as `agent ls
+/// --name` lists them, or None when it can't be read.
+async fn listed(client: &Client, name: &str) -> Option<Vec<Value>> {
+    let (mut bots, mut after) = (Vec::new(), Value::Null);
+    loop {
+        let page = (client.request("bots", json!({"name": name, "after": after, "limit": 256})))
+            .await
+            .ok()?;
+        bots.extend(page["bots"].as_array()?.iter().cloned());
+        after = page["next_after"].clone();
+        if after.is_null() {
+            return Some(bots);
+        }
     }
 }
 
@@ -1412,13 +1397,13 @@ fn listed(name: &str) -> Option<Vec<Value>> {
 /// is closed or no longer there, as the daemon lists it: a board's item
 /// it holds is then another's to take over. False when the daemon can't
 /// be read, so no claim is taken from an agent still working.
-pub fn gone(name: &str, id: Option<i64>) -> bool {
-    listed(name).is_some_and(|bots| gone_from(&bots, name, id))
+pub async fn gone(client: &Client, name: &str, id: Option<i64>) -> bool {
+    (listed(client, name).await).is_some_and(|bots| gone_from(&bots, name, id))
 }
 
 /// The profile the agent `name` runs as, on its record.
-pub fn profile(name: &str, id: Option<i64>) -> Option<String> {
-    let bots = listed(name)?;
+pub async fn profile(client: &Client, name: &str, id: Option<i64>) -> Option<String> {
+    let bots = listed(client, name).await?;
     let bot = find(&bots, name, id)?;
     bot["profile"].as_str().map(str::to_owned)
 }
@@ -2011,19 +1996,9 @@ fn add_confined(
     confined_in(agent, path, &["checkout", "-f", "-q"], &writable).map(drop)
 }
 
-/// The bot `name` as the daemon lists it, read with the CLI.
-pub fn record_of_bot(name: &str) -> Option<Value> {
-    record(&crate::agent_bin()?, name)
-}
-
-fn record(agent: &Path, name: &str) -> Option<Value> {
-    let output = agent_client::process::output(
-        Command::new(agent)
-            .args(["ls", "--name", name])
-            .stdin(Stdio::null()),
-    )
-    .ok()?;
-    let bots: Vec<Value> = serde_json::from_slice(&output.stdout).ok()?;
+/// The bot `name` as the daemon lists it.
+pub async fn record_of_bot(client: &Client, name: &str) -> Option<Value> {
+    let bots = listed(client, name).await?;
     bots.into_iter().find(|bot| bot["name"] == name)
 }
 

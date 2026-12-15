@@ -812,11 +812,12 @@ impl Invocation {
     }
 
     /// The shell an automation the call adds is added from: the agent's,
-    /// in its folder.
-    fn shell(&self) -> crate::trigger::Shell {
+    /// in its folder, asking the daemon through `client` when given.
+    fn shell(&self, client: Option<Arc<Client>>) -> crate::trigger::Shell {
         crate::trigger::Shell {
             agent: self.bot_id.map(|id| (self.bot.clone(), id)),
             dir: Some(self.pwd.clone()),
+            client,
         }
     }
 
@@ -828,6 +829,49 @@ impl Invocation {
             self.bot_id.map(|id| id.to_string()),
             self.store.as_ref().map(|store| store.display().to_string()),
         )
+    }
+}
+
+/// The daemon a call of Sonny's tools asks through: one connection of the
+/// call's own, made the first time it needs one and kept until it ends.
+/// Never the tool host's: the daemon serves its connections in turn, so
+/// calls at once sharing one would each wait for the rest.
+pub struct Reach {
+    client: tokio::sync::OnceCell<Arc<Client>>,
+    socket: Result<PathBuf, String>,
+}
+
+impl Reach {
+    /// To the daemon `invocation` names.
+    fn of(invocation: &Invocation) -> Reach {
+        Reach {
+            client: tokio::sync::OnceCell::new(),
+            socket: invocation.daemon().map(|(_, socket)| socket),
+        }
+    }
+
+    /// Run the call `name` with `arguments` as `invocation` names it,
+    /// through a connection of its own, closed as it ends.
+    async fn called(invocation: &Invocation, name: &str, arguments: &Value) -> Answer {
+        let reach = Reach::of(invocation);
+        let answer = called(&reach, invocation, name, arguments).await;
+        if let Some(client) = reach.client.get() {
+            client.close().await;
+        }
+        answer
+    }
+
+    /// The connection, made now if it is not yet.
+    async fn client(&self) -> Result<&Arc<Client>, String> {
+        (self.client)
+            .get_or_try_init(|| async {
+                let socket = self.socket.as_ref().map_err(Clone::clone)?;
+                let (client, _events) = Client::connect(socket)
+                    .await
+                    .map_err(|e| format!("{}: {}", e.code, e.detail.unwrap_or_default()))?;
+                Ok(client)
+            })
+            .await
     }
 }
 
@@ -850,7 +894,7 @@ pub fn answer_here(args: &[String]) -> Result<(), String> {
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?
-        .block_on(called(&invocation, name, &arguments));
+        .block_on(Reach::called(&invocation, name, &arguments));
     let line = match answer {
         Ok(output) => json!({"output": output}),
         Err((code, detail)) => json!({"error": {"code": code, "detail": detail}}),
@@ -861,7 +905,7 @@ pub fn answer_here(args: &[String]) -> Result<(), String> {
 
 /// One call of Sonny's tool `name`, from the agent `invocation` names and
 /// in its folder.
-async fn called(invocation: &Invocation, name: &str, arguments: &Value) -> Answer {
+async fn called(reach: &Reach, invocation: &Invocation, name: &str, arguments: &Value) -> Answer {
     let here = invocation.folder.clone();
     let text = |key: &str| arguments[key].as_str().map(str::to_owned);
     if invocation.bot.is_empty() {
@@ -870,7 +914,7 @@ async fn called(invocation: &Invocation, name: &str, arguments: &Value) -> Answe
     let caller = invocation.bot.clone();
     match name {
         START => {
-            let line = Line::of(&caller, &here);
+            let line = Line::of(reach, &caller, &here).await;
             // A side chat is gone soon, and what it started with it out of
             // its task's sight; the task starts its own.
             if let Some(task) = &line.side_of {
@@ -885,16 +929,13 @@ async fn called(invocation: &Invocation, name: &str, arguments: &Value) -> Answe
             // agent past it; asked first, by its own facts, so a start it
             // would refuse makes no folder and runs no setup.
             // Without a daemon to ask, the start goes on to meet its answer.
-            let most = match (line.depth > 0).then(|| invocation.daemon().ok()).flatten() {
-                Some((_, socket)) => match Client::connect(&socket).await {
-                    Ok((client, _events)) => {
-                        let most = client.max_depth();
-                        client.close().await;
-                        most
-                    }
-                    Err(_) => None,
-                },
-                None => None,
+            let most = match line.depth > 0 {
+                true => reach
+                    .client()
+                    .await
+                    .ok()
+                    .and_then(|client| client.max_depth()),
+                false => None,
             };
             if let Some(most) = most.filter(|most| line.depth >= *most) {
                 return Err((
@@ -916,7 +957,10 @@ async fn called(invocation: &Invocation, name: &str, arguments: &Value) -> Answe
             // A task with several agents already takes more as its next
             // numbers, on its board, by its title: more hands, not a new task.
             let joined = match crate::board::on() && !short.is_empty() {
-                true => crate::task::agents_of(&whole),
+                true => match reach.client().await {
+                    Ok(client) => crate::task::agents_of(client, &whole).await,
+                    Err(_) => Vec::new(),
+                },
                 false => Vec::new(),
             };
             let store = invocation.daemon().ok().map(|(store, _)| store);
@@ -963,7 +1007,10 @@ async fn called(invocation: &Invocation, name: &str, arguments: &Value) -> Answe
             // it, unless the starter says why it is separate. Joining one
             // is that task's work.
             if joined.is_empty() && text("reason").is_none_or(|reason| reason.trim().is_empty()) {
-                let there = crate::task::still_there(&line.project, &caller);
+                let there = match reach.client().await {
+                    Ok(client) => crate::task::still_there(client, &line.project, &caller).await,
+                    Err(_) => Vec::new(),
+                };
                 if !there.is_empty() {
                     let listed: Vec<String> = (there.iter())
                         .map(|(name, status)| format!("{name} ({status})"))
@@ -981,17 +1028,9 @@ async fn called(invocation: &Invocation, name: &str, arguments: &Value) -> Answe
             // A row asked for gates the task as Sonny gates that row, over
             // the tools it will have, which the daemon's providers decide.
             let providers = match text("permissions").is_some() {
-                true => match invocation.daemon() {
-                    Ok((_, socket)) => match Client::connect(&socket).await {
-                        Ok((client, _events)) => {
-                            let providers = client.providers().clone();
-                            client.close().await;
-                            providers
-                        }
-                        Err(_) => Value::Null,
-                    },
-                    Err(_) => Value::Null,
-                },
+                true => (reach.client().await)
+                    .map(|client| client.providers().clone())
+                    .unwrap_or_default(),
                 false => Value::Null,
             };
             // The agents it starts with: one, as the call names it, unless
@@ -1076,10 +1115,9 @@ async fn called(invocation: &Invocation, name: &str, arguments: &Value) -> Answe
                         };
                         if crate::board::on()
                             && let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
-                            && let Ok((store, socket)) = invocation.daemon()
-                            && let Ok((client, _events)) =
-                                agent_client::Client::connect(&socket).await
-                            && let Some(made) = crate::commons::listed(&client, &whole).await
+                            && let Ok((store, _)) = invocation.daemon()
+                            && let Ok(client) = reach.client().await
+                            && let Some(made) = crate::commons::listed(client, &whole).await
                         {
                             let profile = made["profile"].as_str();
                             let kept =
@@ -1111,9 +1149,11 @@ async fn called(invocation: &Invocation, name: &str, arguments: &Value) -> Answe
                 crate::board::follow_kept(&store, &caller, board, caller_id);
             }
             // What the lead's gone tasks left, which only it can clear.
-            let left = match line.lead {
-                true => crate::task::left_behind(&line.folder, &line.project),
-                false => Vec::new(),
+            let left = match (line.lead, reach.client().await) {
+                (true, Ok(client)) => {
+                    crate::task::left_behind(client, &line.folder, &line.project).await
+                }
+                _ => Vec::new(),
             };
             Ok(match left.is_empty() {
                 true => started,
@@ -1131,13 +1171,13 @@ async fn called(invocation: &Invocation, name: &str, arguments: &Value) -> Answe
             })
         }
         REMOVE => {
-            let line = Line::of(&caller, &here);
+            let line = Line::of(reach, &caller, &here).await;
             let task = text("task").unwrap_or_default();
             let task = crate::task::named(&task, &line.project)
                 .ok_or(("invalid_arguments", "a task's name, without /".to_owned()))?;
             // A lead removes any of its project's; another agent only one
             // of its own line, so no task removes its lead's others.
-            if !line.lead && !Line::made(&task, &caller) {
+            if !line.lead && !Line::made(reach, &task, &caller).await {
                 return Err((
                     "task_not_removed",
                     format!("{task} is not a task you or yours started; ask your lead"),
@@ -1169,7 +1209,8 @@ async fn called(invocation: &Invocation, name: &str, arguments: &Value) -> Answe
             if let Some(folder) = arguments["folder"].as_str().filter(|f| !f.is_empty()) {
                 arguments["folder"] = json!(invocation.pwd.join(folder));
             }
-            crate::project::add(&caller, Some(&invocation.model), &arguments)
+            let client = reach.client().await.map_err(|e| ("project_not_made", e))?;
+            crate::project::add(client, &caller, Some(&invocation.model), &arguments)
                 .await
                 .map(|made| made.to_string())
                 .map_err(|e| ("project_not_made", e))
@@ -1252,19 +1293,21 @@ async fn called(invocation: &Invocation, name: &str, arguments: &Value) -> Answe
             crate::live::answer(template, &data)
         }
         name if name == crate::margin::TOOL => {
-            let (store, socket) = invocation.daemon().map_err(|e| ("no_store", e))?;
-            let (client, _events) = Client::connect(&socket)
-                .await
-                .map_err(|e| ("margin_unread", e.to_string()))?;
+            let (store, _) = invocation.daemon().map_err(|e| ("no_store", e))?;
+            let client = reach.client().await.map_err(|e| ("margin_unread", e))?;
             // The margin is the conversation's whose turn called it, a side
             // chat's its own.
             let bot = invocation.call_bot.clone();
-            crate::margin::answer(&client, &store, &bot, arguments).await
+            crate::margin::answer(client, &store, &bot, arguments).await
         }
-        MEMORY if arguments["said"] == true => crate::said::read(arguments["since_ms"].as_i64())
-            .await
-            .map(|said| said.to_string())
-            .map_err(|e| ("memory_refused", e)),
+        MEMORY if arguments["said"] == true => {
+            let client = (reach.client().await)
+                .map_err(|e| ("memory_refused", format!("said_unread: {e}")))?;
+            crate::said::read(client, arguments["since_ms"].as_i64())
+                .await
+                .map(|said| said.to_string())
+                .map_err(|e| ("memory_refused", e))
+        }
         MEMORY => {
             let home = std::env::var_os("HOME")
                 .map(PathBuf::from)
@@ -1273,7 +1316,8 @@ async fn called(invocation: &Invocation, name: &str, arguments: &Value) -> Answe
             // and a live fact's file blanks read its own folder.
             let project = crate::task::source_folder(&here).unwrap_or_else(|| here.clone());
             if arguments["changed"] == true {
-                return crate::said::changed(&home, &project)
+                let client = async { reach.client().await.cloned() };
+                return crate::said::changed_on(&home, &project, client)
                     .await
                     .map(|said| said.to_string())
                     .map_err(|e| ("memory_refused", e));
@@ -1293,8 +1337,10 @@ async fn called(invocation: &Invocation, name: &str, arguments: &Value) -> Answe
             let caller_id = invocation.bot_id;
             // The model its turn runs, as the host set it for the call.
             let model = Some(invocation.model.clone());
-            if arguments["post"].is_object() {
-                crate::commons::recount(&home).await;
+            if arguments["post"].is_object()
+                && let Ok(client) = reach.client().await
+            {
+                crate::commons::recount(client, &home).await;
             }
             // What the answer shows counts for the conversation it reaches:
             // a side chat reads on its own, though it signs as its agent.
@@ -1304,13 +1350,31 @@ async fn called(invocation: &Invocation, name: &str, arguments: &Value) -> Answe
             );
             // The project the agent is named in, as its tasks are: only a
             // post or a reply writes it, so a read asks no one.
-            let project = (arguments["post"].is_object() || arguments["reply"].is_object())
-                .then(|| Line::of(&caller, &here).project);
-            // Whom reserved work is for: the profile it was made as, asked
-            // only of one taking work.
-            let profile = (arguments["reply"]["do"] == "take")
-                .then(|| crate::task::profile(&caller, caller_id))
-                .flatten();
+            let project = match arguments["post"].is_object() || arguments["reply"].is_object() {
+                true => Some(Line::of(reach, &caller, &here).await.project),
+                false => None,
+            };
+            // Whom reserved work is for, the profile it was made as, and
+            // whether the agent holding the work is gone: asked only of one
+            // taking work, before it is taken. Without the daemon, none is
+            // gone, so no claim is taken from one still working.
+            let (mut profile, mut held) = (None, None);
+            let thread = arguments["reply"]["thread"].as_str().unwrap_or_default();
+            if arguments["reply"]["do"] == "take"
+                && crate::commons::valid_name(thread).is_ok()
+                && let Ok(client) = reach.client().await
+            {
+                profile = crate::task::profile(client, &caller, caller_id).await;
+                let path = crate::commons::dir(&home).join(format!("{thread}.jsonl"));
+                let work = crate::commons::Log::open(&path)
+                    .ok()
+                    .and_then(|log| log.head.work);
+                if let Some(holder) = work.as_ref().and_then(|work| work["holder"].as_str()) {
+                    let id = work.as_ref().and_then(|work| work["holder_id"].as_i64());
+                    let gone = crate::task::gone(client, holder, id).await;
+                    held = Some((holder.to_owned(), id, gone));
+                }
+            }
             let as_caller = crate::board::Caller {
                 name: &caller,
                 id: caller_id,
@@ -1322,7 +1386,8 @@ async fn called(invocation: &Invocation, name: &str, arguments: &Value) -> Answe
                 folder: Some(&here),
             };
             let mut said = crate::commons::call_as(&home, &as_caller, arguments, &|holder, id| {
-                crate::task::gone(holder, id)
+                held.as_ref()
+                    .is_some_and(|(by, by_id, gone)| by == holder && *by_id == id && *gone)
             })
             .map_err(|e| ("commons_refused", e))?;
             // Posting in a thread follows it for the agent, in its store,
@@ -1348,15 +1413,21 @@ async fn called(invocation: &Invocation, name: &str, arguments: &Value) -> Answe
                     .and_then(|said| said.remove(crate::board::ASK_FOR))
                     .and_then(|threads| serde_json::from_value(threads).ok())
                     .unwrap_or_default();
-                if !ask_for.is_empty() {
-                    said["asked"] =
-                        json!(crate::commons::ask_for(&home, &store, &ask_for, &caller).await);
+                if !ask_for.is_empty()
+                    && let Ok(client) = reach.client().await
+                {
+                    said["asked"] = json!(
+                        crate::commons::ask_for(client, &home, &store, &ask_for, &caller).await
+                    );
                 }
                 // Each agent a post names as @NAME, open or closed, hears it once.
                 let mentioned = crate::board::mentioned(arguments, &caller);
-                if !mentioned.is_empty() {
+                if !mentioned.is_empty()
+                    && let Ok(client) = reach.client().await
+                {
                     said["mentioned"] = json!(
-                        crate::commons::mention(&home, &store, &said, &caller, &mentioned).await
+                        crate::commons::mention(client, &home, &store, &said, &caller, &mentioned)
+                            .await
                     );
                 }
             }
@@ -1367,23 +1438,22 @@ async fn called(invocation: &Invocation, name: &str, arguments: &Value) -> Answe
         crate::asks::CLOSE => {
             // The bot whose history holds the ask: a side chat's own.
             let asker = invocation.call_bot.clone();
-            crate::asks::served_close(arguments, &asker)
+            let client = reach.client().await.map_err(|e| ("ask_close_refused", e))?;
+            crate::asks::served_close(client, arguments, &asker)
                 .await
                 .map_err(|e| ("ask_close_refused", e))
         }
         // With no question, what was asked: the caller's lead's tree, as
         // `sonny ask list` reads it from the agent's shell.
         crate::asks::TOOL if crate::asks::lists(arguments) => {
-            let (_, socket) = invocation.daemon().map_err(|e| ("no_store", e))?;
-            let (client, _events) = Client::connect(&socket)
+            let client = reach.client().await.map_err(|e| ("ask_list_unread", e))?;
+            crate::asked::served(client, &caller, arguments)
                 .await
-                .map_err(|e| ("ask_list_unread", e.to_string()))?;
-            let listed = crate::asked::served(&client, &caller, arguments).await;
-            client.close().await;
-            listed.map(|listed| listed.to_string()).map_err(|e| {
-                let detail = e.strip_prefix("ask_list_unread: ").unwrap_or(&e);
-                ("ask_list_unread", detail.to_owned())
-            })
+                .map(|listed| listed.to_string())
+                .map_err(|e| {
+                    let detail = e.strip_prefix("ask_list_unread: ").unwrap_or(&e);
+                    ("ask_list_unread", detail.to_owned())
+                })
         }
         crate::asks::TOOL
             if ["open", "read", "from"]
@@ -1405,7 +1475,7 @@ async fn called(invocation: &Invocation, name: &str, arguments: &Value) -> Answe
             let (Some(call), Some(turn)) = (call, invocation.turn) else {
                 return Err(("no_caller", "the call names no turn".into()));
             };
-            let shell = invocation.shell();
+            let shell = invocation.shell(None);
             tokio::task::spawn_blocking(move || {
                 crate::asks::served(&arguments, &asker, turn, &call, &shell)
             })
@@ -1416,17 +1486,14 @@ async fn called(invocation: &Invocation, name: &str, arguments: &Value) -> Answe
         AUTOMATIONS => {
             // The daemon's store says whose automations are the caller's:
             // its id there, as fires deliver to it.
-            let client = match invocation.daemon() {
-                Ok((_, socket)) => Client::connect(&socket).await.ok().map(|(c, _)| c),
-                Err(_) => None,
-            };
+            let client = reach.client().await.ok().cloned();
             let caller = crate::trigger::Caller {
                 id: invocation.bot_id,
                 store: client.as_ref().and_then(|c| c.store()).map(str::to_owned),
             };
             // A trigger's add runs on a runtime of its own.
             let from = arguments["from"].as_u64().unwrap_or(0) as usize;
-            let (arguments, shell) = (arguments.clone(), invocation.shell());
+            let (arguments, shell) = (arguments.clone(), invocation.shell(client.clone()));
             let mut said = tokio::task::spawn_blocking(move || {
                 crate::trigger::tool(&arguments, &caller, &shell)
             })
@@ -1465,7 +1532,6 @@ async fn called(invocation: &Invocation, name: &str, arguments: &Value) -> Answe
                 {
                     crate::trigger::forget_done(&places, store, &ended);
                 }
-                client.close().await;
             }
             // A listing shows each one's line, as many as fit now that
             // they say how their turns ended; read shows one whole.
@@ -1512,15 +1578,35 @@ struct Line {
 impl Line {
     /// `caller`'s, whose own folder is `here`: a lead's folder is its own,
     /// that of every agent in its line is the lead's, and an agent no lead
-    /// heads the line of has its own. Read with the daemon's CLI, as the
-    /// start itself is made: who leads goes by who made each agent, never
-    /// by its name or the folder its turn is in, so no agent passes for a
-    /// lead, whose folder's setup runs as the person.
-    fn of(caller: &str, here: &Path) -> Line {
-        let record = crate::task::record_of_bot(caller);
+    /// heads the line of has its own. Read from the daemon `reach` asks:
+    /// who leads goes by who made each agent, never by its name or the
+    /// folder its turn is in, so no agent passes for a lead, whose
+    /// folder's setup runs as the person.
+    async fn of(reach: &Reach, caller: &str, here: &Path) -> Line {
+        let client = reach.client().await.ok();
+        let record = match client {
+            Some(client) => crate::task::record_of_bot(client, caller).await,
+            None => None,
+        };
+        // Its makers, each the one that made the one before, up to the
+        // first that leads.
+        let mut makers: Vec<Value> = Vec::new();
+        if let (Some(client), Some(record)) = (client, &record) {
+            let mut at = record.clone();
+            while makers.len() < 256
+                && !crate::project::is_lead_record(&at)
+                && let Some(by) = at["created_by"].as_str()
+                && let Some(maker) = crate::task::record_of_bot(client, by).await
+            {
+                makers.push(maker.clone());
+                at = maker;
+            }
+        }
         let lead = record.as_ref().and_then(|record| {
             crate::declared::lead_by(record, |at| {
-                crate::task::record_of_bot(at["created_by"].as_str()?)
+                (makers.iter())
+                    .find(|maker| maker["name"] == at["created_by"])
+                    .cloned()
             })
         });
         let lead_name = lead.as_ref().and_then(|lead| lead["name"].as_str());
@@ -1560,11 +1646,15 @@ impl Line {
     /// Whether `caller` made the agent `task`, or made one that made it:
     /// by the ids each was made by, so an agent that took the name of a
     /// removed one owns nothing that one made.
-    fn made(task: &str, caller: &str) -> bool {
-        let Some(me) = crate::task::record_of_bot(caller).and_then(|r| r["bot_id"].as_i64()) else {
+    async fn made(reach: &Reach, task: &str, caller: &str) -> bool {
+        let Ok(client) = reach.client().await else {
             return false;
         };
-        let Some(mut record) = crate::task::record_of_bot(task) else {
+        let me = crate::task::record_of_bot(client, caller).await;
+        let Some(me) = me.and_then(|me| me["bot_id"].as_i64()) else {
+            return false;
+        };
+        let Some(mut record) = crate::task::record_of_bot(client, task).await else {
             return false;
         };
         for _ in 0..256 {
@@ -1577,11 +1667,8 @@ impl Line {
             if by_id == me {
                 return true;
             }
-            if crate::task::record_of_bot(by).is_some_and(|by| crate::project::is_lead_record(&by))
-            {
-                return false;
-            }
-            match crate::task::record_of_bot(by) {
+            match crate::task::record_of_bot(client, by).await {
+                Some(maker) if crate::project::is_lead_record(&maker) => return false,
                 Some(maker) if maker["bot_id"].as_i64() == Some(by_id) => record = maker,
                 _ => return false,
             }
@@ -2199,7 +2286,7 @@ async fn run_call(
         Some(FOLLOWS) => follow(client, &call, me, store, socket, place)
             .await
             .map(Value::String),
-        _ => answer(client, &call, me, store, socket, place)
+        _ => answer(client, &call, me, store, socket, place, None)
             .await
             .map(Value::String),
     }
@@ -3009,8 +3096,8 @@ async fn automate(
     place: Place,
 ) -> Answer {
     let bot = str_of(&call["bot"]);
-    let (parts, reviewed) = match looks(&call["arguments"]) {
-        true => (Vec::new(), None),
+    let (parts, reviewed, known) = match looks(&call["arguments"]) {
+        true => (Vec::new(), None, None),
         false => automation_parts(client, &bot, &call["arguments"]).await?,
     };
     // What it removes, runs or replaces is the definition its parts were
@@ -3025,8 +3112,10 @@ async fn automate(
         }
     }
     let call = &call;
+    // The callers read for its parts, still as the daemon has them when
+    // no gate weighed it meanwhile.
     if parts.is_empty() {
-        return answer(client, call, me, store, socket, place).await;
+        return answer(client, call, me, store, socket, place, known).await;
     }
     let steps = crate::exec::Steps::new(
         client.clone(),
@@ -3058,7 +3147,7 @@ async fn automate(
     // The daemon's clock for the call stood still while the gates weighed
     // it, so this one does too.
     let call = later(call, asked.elapsed());
-    let answered = answer(client, &call, me, store, socket, place).await;
+    let answered = answer(client, &call, me, store, socket, place, None).await;
     for step in allowed {
         steps.ran(step, answered.is_err()).await;
     }
@@ -3095,7 +3184,7 @@ async fn follow(
     let step = (steps.ask(FOLLOWS, FOLLOWS, arguments.clone(), facts, false))
         .await
         .map_err(|why| ("follow_refused", why))?;
-    let answered = answer(client, call, me, store, socket, place).await;
+    let answered = answer(client, call, me, store, socket, place, None).await;
     steps.ran(step, answered.is_err()).await;
     answered
 }
@@ -3197,7 +3286,8 @@ async fn automation_parts(
     client: &Client,
     bot: &str,
     arguments: &Value,
-) -> Result<(Vec<Part>, Option<crate::trigger::Reviewed>), (&'static str, String)> {
+) -> Result<(Vec<Part>, Option<crate::trigger::Reviewed>, Option<Callers>), (&'static str, String)>
+{
     let named = |key: &str| arguments[key].as_str().filter(|name| !name.is_empty());
     let add = &arguments["add"];
     // The name an add replaces: its own, its agent's, or, run from the
@@ -3219,12 +3309,20 @@ async fn automation_parts(
         (false, None, Some(name)) => (Vec::new(), Some(Some(name.to_owned())), true),
         _ => (Vec::new(), None, false),
     };
-    let mut reviewed = None;
+    let (mut reviewed, mut known) = (None, None);
     if let Some(name) = acted {
-        let (me, id) = automation_caller(client, bot).await?;
+        // The names the agent acts as, its own and that of the agent a
+        // side chat copies, and the id its automations know it by.
+        let (record, caller) = callers(client, bot).await?;
+        let mut me = vec![bot.to_owned()];
+        if caller["name"] != bot {
+            me.extend(caller["name"].as_str().map(str::to_owned));
+        }
         let name = name.unwrap_or_else(|| replaced(&me));
+        let caller_id = caller["bot_id"].as_i64();
+        known = Some((record, caller));
         let caller = crate::trigger::Caller {
-            id,
+            id: caller_id,
             store: client.store().map(str::to_owned),
         };
         let places = crate::trigger::Places::home().map_err(|e| ("automation_refused", e))?;
@@ -3245,31 +3343,7 @@ async fn automation_parts(
             once.push(part);
         }
     }
-    Ok((once, reviewed))
-}
-
-/// The names the agent `bot` acts as, its own and that of the agent a side
-/// chat copies, and the id its automations know it by, as the tool's
-/// answer reads them.
-async fn automation_caller(
-    client: &Client,
-    bot: &str,
-) -> Result<(Vec<String>, Option<i64>), (&'static str, String)> {
-    let page = client
-        .request("bots", json!({"name": bot, "limit": 1}))
-        .await
-        .map_err(|e| ("caller_unknown", e.to_string()))?;
-    let record = page["bots"]
-        .get(0)
-        .filter(|record| record["name"] == bot)
-        .ok_or(("caller_unknown", format!("{bot} is gone")))?;
-    Ok(match crate::side_copy(record) {
-        Some(source) => (
-            vec![bot.to_owned(), source.to_owned()],
-            record["created_by_id"].as_i64(),
-        ),
-        None => (vec![bot.to_owned()], record["bot_id"].as_i64()),
-    })
+    Ok((once, reviewed, known))
 }
 
 /// Answer a `desktop` call in the host, with the agent's gate judging what
@@ -3452,6 +3526,7 @@ async fn answer(
     store: &Path,
     socket: &Path,
     place: Place,
+    known: Option<Callers>,
 ) -> Answer {
     let bot = call["bot"].as_str().unwrap_or_default();
     let name = call["name"].as_str().unwrap_or_default();
@@ -3463,7 +3538,12 @@ async fn answer(
     // What the call needs read of the daemon, asked at once: the caller,
     // its running turn, and whether that turn read outside content.
     let (callers, running, outside, pointer) = tokio::join!(
-        callers(client, bot),
+        async {
+            match known {
+                Some(known) => Ok(known),
+                None => callers(client, bot).await,
+            }
+        },
         running_turn(client, bot, turn),
         async { marks_outside && read_outside(client, bot, turn).await },
         pointer(name, arguments),
@@ -3595,10 +3675,13 @@ async fn answer(
     Ok(output)
 }
 
-/// The record of `bot`, the agent a call comes from, and of its caller:
-/// the agent itself, or for a side chat forked with its agent's tools, the
+/// The record of the agent a call comes from, and of its caller: the
+/// agent itself, or for a side chat forked with its agent's tools, the
 /// agent it copies, whose tasks, windows and projects they are.
-async fn callers(client: &Client, bot: &str) -> Result<(Value, Value), (&'static str, String)> {
+type Callers = (Value, Value);
+
+/// [`Callers`] of `bot`, as the daemon has them now.
+async fn callers(client: &Client, bot: &str) -> Result<Callers, (&'static str, String)> {
     let page = client
         .request("bots", json!({"name": bot, "limit": 1}))
         .await
@@ -3681,7 +3764,7 @@ async fn called_here(
             .enable_all()
             .build()
             .map_err(|e| ("tool_failed", e.to_string()))?
-            .block_on(called(&invocation, &name, &arguments))
+            .block_on(Reach::called(&invocation, &name, &arguments))
     })
     .await
 }
@@ -5225,6 +5308,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_automation_s_agent_is_read_once_when_no_gate_weighs_it() {
+        let (client, asked) = steps_daemon(&[]).await;
+        let call = json!({"bot": "watch", "turn": 1, "call_id": "c1", "name": AUTOMATIONS,
+            "arguments": {"remove": "nightly"}});
+        let none = Path::new("/nowhere");
+        let _ = automate(&client, &call, none, none, none, Place::Free).await;
+        let asked = asked.lock().unwrap();
+        let bots = (asked.iter()).filter(|request| request["op"] == "bots");
+        assert_eq!(bots.count(), 1, "{asked:?}");
+    }
+
+    #[tokio::test]
     async fn a_follows_call_is_recorded_never_judged_a_change_as_a_write() {
         let (client, asked) = steps_daemon(&[]).await;
         let none = Path::new("/nowhere");
@@ -5273,10 +5368,11 @@ mod tests {
         }
         let asked = asked.lock().unwrap();
         assert_eq!(steps_of(&asked), [], "{asked:?}");
-        assert!(
-            !asked.iter().any(|request| request["op"] == "inspect"),
-            "{asked:?}"
-        );
+        // No review reads the agent's rules by its id: the add itself only
+        // looks up the agent it messages, by name.
+        let reviews =
+            |request: &&Value| request["op"] == "inspect" && request.get("bot_id").is_some();
+        assert!(!asked.iter().any(|request| reviews(&request)), "{asked:?}");
     }
 
     #[tokio::test]
@@ -5549,7 +5645,7 @@ mod tests {
         // No `sonny tool` to run: it never starts one.
         let me = dir.join("no-such-sonny");
         let store = dir.join("state.sqlite");
-        let said = answer(&client, &call, &me, &store, &store, Place::Free).await;
+        let said = answer(&client, &call, &me, &store, &store, Place::Free, None).await;
         assert!(said.is_ok(), "{said:?}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -5569,7 +5665,7 @@ mod tests {
         let call = json!({"bot": "calc", "turn": 1, "name": START,
             "arguments": {"name": "fix", "brief": "Fix it."}});
         let none = Path::new("/nowhere");
-        let refused = answer(&client, &call, none, none, none, Place::Free).await;
+        let refused = answer(&client, &call, none, none, none, Place::Free, None).await;
         assert_eq!(refused.map_err(|(code, _)| code), Err("escalation_refused"));
         // A script calls MCP servers, which run as the person too.
         let script_call = json!({"bot": "calc", "turn": 1, "call_id": "c1", "name": EXEC,
@@ -5652,7 +5748,7 @@ mod tests {
         let store = dir.join("state.sqlite");
         // Its worktree is made again from its branch, and the tool runs in
         // it, saying nothing of it.
-        let said = answer(&client, &call, &me, &store, &store, Place::Free).await;
+        let said = answer(&client, &call, &me, &store, &store, Place::Free, None).await;
         let real = std::fs::canonicalize(&task).unwrap();
         assert_eq!(said, Ok(real.to_string_lossy().into_owned()));
         assert_eq!(std::fs::read_to_string(task.join("b.txt")).unwrap(), "b\n");
@@ -5661,7 +5757,7 @@ mod tests {
         // folder, and its answer says the folder is gone.
         git(&repo, &["worktree", "remove", "--force", &target]);
         git(&repo, &["branch", "-D", "agent/calc.mend"]);
-        let said = answer(&client, &call, &me, &store, &store, Place::Free)
+        let said = answer(&client, &call, &me, &store, &store, Place::Free, None)
             .await
             .unwrap();
         assert!(said.starts_with(&format!("{state}\n\nNote: ")), "{said}");

@@ -11,6 +11,8 @@ struct Lab {
     home: PathBuf,
     repo: PathBuf,
     agent: PathBuf,
+    /// The stand-in daemon's socket the calls ask.
+    socket: PathBuf,
     /// The agent whose call the lookout runs: the lead, unless a test
     /// says another.
     bot: std::cell::RefCell<String>,
@@ -18,6 +20,61 @@ struct Lab {
     model: std::cell::RefCell<Option<String>>,
     /// The speed its turn runs at, when faster than standard.
     speed: std::cell::RefCell<Option<String>>,
+}
+
+/// A stand-in for the daemon at a socket of its own: it lists the agents
+/// `run.log.ls` holds as its `bots` answers, with the calling agent
+/// (`run.log.bot`) when that names none, as the stand-in `agent ls` lists
+/// them, and refuses whatever else it is asked.
+fn daemon(scratch: &Path) -> PathBuf {
+    use std::io::{BufRead, Write};
+    static STARTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    // Short, as a socket's path must be.
+    let socket = std::env::temp_dir().join(format!(
+        "sonny-lab-{}-{}.sock",
+        std::process::id(),
+        STARTED.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+    ));
+    let _ = std::fs::remove_file(&socket);
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let log = scratch.join("run.log");
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { return };
+            let log = log.clone();
+            std::thread::spawn(move || {
+                let mut write = stream.try_clone().unwrap();
+                let ready = serde_json::json!({"event": "ready",
+                    "protocol": agent_client::PROTOCOL, "providers": {}});
+                let _ = writeln!(write, "{ready}");
+                for line in std::io::BufReader::new(stream).lines() {
+                    let Ok(line) = line else { return };
+                    let asked: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    let mut answer = match asked["op"].as_str() {
+                        Some("bots") => {
+                            let read = |end: &str| std::fs::read_to_string(log.with_extension(end));
+                            let listed = read("log.ls").unwrap_or_default();
+                            let mut bots: Vec<serde_json::Value> =
+                                serde_json::from_str(&listed).unwrap_or_default();
+                            let name = asked["name"].as_str().unwrap_or_default();
+                            if read("log.bot").is_ok_and(|bot| bot == name)
+                                && !bots.iter().any(|bot| bot["name"] == name)
+                            {
+                                bots = vec![serde_json::json!({"name": name, "bot_id": 1})];
+                            }
+                            serde_json::json!({"result": {"bots": bots, "next_after": null}})
+                        }
+                        _ => serde_json::json!({"error": "unknown_op", "message": "lab"}),
+                    };
+                    answer["id"] = asked["id"].clone();
+                    if writeln!(write, "{answer}").is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    socket
 }
 
 impl Lab {
@@ -47,11 +104,13 @@ impl Lab {
         )
         .unwrap();
         std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let socket = daemon(&scratch);
         let lab = Lab {
             home: scratch.join("home"),
             repo: scratch.join("repo"),
             scratch,
             agent,
+            socket,
             bot: std::cell::RefCell::new("demo.lead".into()),
             model: std::cell::RefCell::new(None),
             speed: std::cell::RefCell::new(None),
@@ -170,7 +229,10 @@ impl Lab {
             "pwd": dir,
             "folder": std::fs::canonicalize(dir).unwrap(),
             "store": self.store(),
+            "socket": self.socket,
         });
+        // The stand-in daemon lists the caller as `agent ls` did.
+        std::fs::write(self.scratch.join("run.log.bot"), self.bot.borrow().as_str()).unwrap();
         let given = serde_json::json!({"invocation": invocation, "arguments": arguments});
         let (ok, out, err) = self.run_with(
             dir,

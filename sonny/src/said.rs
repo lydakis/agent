@@ -465,10 +465,9 @@ fn cut(mut text: String) -> String {
 }
 
 /// The person's words since `since_ms`, else over the last day, from the
-/// daemon this shell reaches.
-pub async fn read(since_ms: Option<i64>) -> Result<Value, String> {
-    let client = connect().await?;
-    said(&client, since_ms.unwrap_or(now_ms() - DAY_MS)).await
+/// daemon `client` reaches.
+pub async fn read(client: &Client, since_ms: Option<i64>) -> Result<Value, String> {
+    said(client, since_ms.unwrap_or(now_ms() - DAY_MS)).await
 }
 
 /// Whether the nightly cleanup has work, for its trigger's `--if`: what
@@ -529,7 +528,7 @@ pub fn cli(args: &[String]) -> i32 {
     };
     printed(match since {
         Err(()) => Err("usage: memory said [SINCE_MS]".to_owned()),
-        Ok(since) => block_on(read(since)),
+        Ok(since) => block_on(async { read(&*connect().await?, since).await }),
     })
 }
 

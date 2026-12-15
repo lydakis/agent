@@ -1518,7 +1518,12 @@ fn lead_policy(
 /// A `new_project` call of `caller`'s: the project Sonny makes for a
 /// folder, on the caller's daemon (`created: false` when it was there
 /// already), its lead opened in a workspace of its own.
-pub async fn add(caller: &str, model: Option<&str>, arguments: &Value) -> Result<Value, String> {
+pub async fn add(
+    client: &Client,
+    caller: &str,
+    model: Option<&str>,
+    arguments: &Value,
+) -> Result<Value, String> {
     let (dir, mut picks) = picks(arguments, model)?;
     if is_home(&dir, std::env::var_os("HOME").as_deref().map(Path::new)) {
         return Err(format!(
@@ -1538,15 +1543,11 @@ pub async fn add(caller: &str, model: Option<&str>, arguments: &Value) -> Result
     let socket = std::env::var_os("AGENT_SOCKET")
         .map(PathBuf::from)
         .ok_or("AGENT_SOCKET is not set")?;
-    let (client, _events) = Client::connect(&socket)
-        .await
-        .map_err(|e| format!("{}: {}", e.code, e.detail.unwrap_or_default()))?;
-    let mut made = make(&client, &dir, &role(&dir, None)?, &picks, None, None).await;
+    let mut made = make(client, &dir, &role(&dir, None)?, &picks, None, None).await;
     if let Ok(made) = &mut made {
-        open_new_lead(&client, &socket, caller, made).await;
+        open_new_lead(client, &socket, caller, made).await;
         made.as_object_mut().map(|m| m.remove("record"));
     }
-    client.close().await;
     made
 }
 
@@ -2240,9 +2241,13 @@ mod tests {
         let Ok(home) = std::env::var("HOME") else {
             return;
         };
-        // Refused before any daemon is reached.
+        // Refused before the daemon is asked anything.
+        let client =
+            crate::tests::daemon_answering(|_| json!({"error": {"code": "unexpected"}})).await;
         let named = json!({"folder": home, "title": "Home"});
-        let error = add("work.lead", Some("a/b"), &named).await.unwrap_err();
+        let error = add(&client, "work.lead", Some("a/b"), &named)
+            .await
+            .unwrap_err();
         assert!(error.starts_with("home_folder: "), "{error}");
         assert!(error.contains("the person's home folder"), "{error}");
     }
