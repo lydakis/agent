@@ -1942,10 +1942,20 @@ async fn run_keeping(
     let ended = run.drive(script.code, alive).await?;
     drop(yielder);
     let calls = calls.lock().unwrap().clone();
-    let output = std::mem::replace(
-        &mut *output.lock().unwrap(),
-        Output::new(0, &Whole::Saved(None)),
-    );
+    let take = move || {
+        std::mem::replace(
+            &mut *output.lock().unwrap(),
+            Output::new(0, &Whole::Saved(None)),
+        )
+    };
+    // A script that ended at its call's time may still hold its output on
+    // a worker, waiting for its command to read a line: read on meanwhile.
+    let output = match whole {
+        Whole::Streamed(_) => tokio::task::spawn_blocking(take)
+            .await
+            .map_err(|e| e.to_string())?,
+        _ => take(),
+    };
     let (text, sent) = if output.needs_io() {
         tokio::task::spawn_blocking(move || said(&ended, started, &calls, output))
             .await
@@ -7130,6 +7140,65 @@ text(pages.join(","));"#;
             script.await.unwrap().unwrap();
         }
         hub.stop().await;
+    }
+
+    #[test]
+    fn a_script_out_of_time_while_its_command_reads_slowly_leaves_the_host_running() {
+        // As the tool host serves `sonny mcp exec`: one thread runs the
+        // script's answer and hands its lines on to the command.
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let host = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let said = host.block_on(async {
+                let _heavy = POOL_HEAVY.lock().await;
+                let dir = scratch("pool-slow-reader");
+                let hub = Hub::new(Some(dir.join("mcp")));
+                let (lines, said) = std::sync::mpsc::sync_channel::<String>(1);
+                let (sender, mut taken) = tokio::sync::mpsc::channel::<String>(1);
+                std::thread::spawn(move || {
+                    while let Ok(line) = said.recv() {
+                        if sender.blocking_send(line).is_err() {
+                            break;
+                        }
+                    }
+                });
+                let whole = Whole::Streamed(lines);
+                let ran = run_keeping(
+                    &hub,
+                    Some(&dir),
+                    &whole,
+                    "shop.lead",
+                    "for (;;) text('line');",
+                    Duration::from_millis(300),
+                    None,
+                    None,
+                );
+                // The command reads nothing until well past the call's time.
+                let read = async {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    while taken.recv().await.is_some() {}
+                    std::future::pending::<()>().await;
+                };
+                let said = tokio::select! {
+                    said = ran => said,
+                    () = read => unreachable!(),
+                };
+                hub.stop().await;
+                said
+            });
+            let _ = done.send(said);
+        });
+        let said = (finished.recv_timeout(Duration::from_secs(10)))
+            .expect("the host's thread stopped")
+            .unwrap();
+        let said = said.as_str().unwrap();
+        assert!(
+            said.starts_with("Script terminated: it ran out of time"),
+            "{said}"
+        );
     }
 
     #[tokio::test]
