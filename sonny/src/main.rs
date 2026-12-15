@@ -5606,7 +5606,7 @@ struct MarginReading {
 /// Speech held across a switch belongs to this window alone. A
 /// question outside its first page may not have come into focus yet.
 struct VoiceLanding {
-    calls: Vec<(String, String)>,
+    calls: Vec<(String, voice::Request)>,
     target: VoiceTarget,
 }
 
@@ -24949,17 +24949,26 @@ impl App {
             }
             // Going to another agent, what was heard goes where typing
             // goes: to the agent the window lands on.
-            voice::Came::Tool { id, name, .. }
-                if name == voice::SEND && self.switching_to.is_some() =>
-            {
+            voice::Came::Tool {
+                id,
+                name,
+                input,
+                talk,
+            } if name == voice::SEND && self.switching_to.is_some() => {
                 if let Some(voice) = &mut self.voice {
-                    voice.hold(&id);
+                    let request = voice.request(&input, talk);
+                    voice.hold(&id, request);
                 }
             }
-            voice::Came::Tool { id, name, .. } => {
+            voice::Came::Tool {
+                id,
+                name,
+                input,
+                talk,
+            } => {
                 // A call that sends is told how it went once the daemon
                 // says ([`App::sent`]); any other is told now.
-                if let Some(content) = self.voice_tool(&id, &name)
+                if let Some(content) = self.voice_tool(&id, &name, &input, talk)
                     && let Some(voice) = &mut self.voice
                 {
                     voice.result(&id, &content);
@@ -24989,19 +24998,18 @@ impl App {
 
     /// The voice model's call `id` to `name`, done: what it is told back,
     /// or none when what it sent is yet to go.
-    fn voice_tool(&mut self, id: &str, name: &str) -> Option<String> {
+    fn voice_tool(&mut self, id: &str, name: &str, input: &Value, talk: String) -> Option<String> {
         let voice = self.voice.as_mut()?;
-        // Each call is about what the person said since the last one.
-        let said = voice.take_heard();
-        if name == voice::SEND
-            && let Some(landing) = &mut self.voice_landed
-        {
-            // Another send heard here must not pass the held one.
-            landing.calls.push((id.to_owned(), said));
-            return None;
-        }
         let told = match name {
-            voice::SEND => return self.voice_send(id, said),
+            voice::SEND => {
+                let request = voice.request(input, talk);
+                match &mut self.voice_landed {
+                    // Another send heard here must not pass the held one.
+                    Some(landing) => landing.calls.push((id.to_owned(), request)),
+                    None => return self.voice_send(id, request),
+                }
+                return None;
+            }
             voice::SILENT => "ok".into(),
             _ => format!("there is no tool {name}"),
         };
@@ -25041,8 +25049,8 @@ impl App {
         if !sure || self.writing() {
             return self.voice_return_landed();
         }
-        for (id, said) in self.voice_landed.take().unwrap().calls {
-            if let Some(content) = self.voice_send(&id, said)
+        for (id, request) in self.voice_landed.take().unwrap().calls {
+            if let Some(content) = self.voice_send(&id, request)
                 && let Some(voice) = &mut self.voice
             {
                 voice.result(&id, &content);
@@ -25073,10 +25081,10 @@ impl App {
         self.voice_give_back(held, voice::STAYED);
     }
 
-    fn voice_give_back(&mut self, held: Vec<(String, String)>, why: &str) {
-        for (id, said) in held {
-            if !said.is_empty() {
-                self.give_back(&said, Vec::new());
+    fn voice_give_back(&mut self, held: Vec<(String, voice::Request)>, why: &str) {
+        for (id, voice::Request { words, .. }) in held {
+            if !words.is_empty() {
+                self.give_back(&words, Vec::new());
                 self.own_words();
             }
             if let Some(voice) = &mut self.voice {
@@ -25085,11 +25093,12 @@ impl App {
         }
     }
 
-    /// The voice model's call `id` to send `said`, the person's own
-    /// words, as Enter sends what is typed: a steer of the running turn,
-    /// or a turn of its own, answering the question in focus as typed
-    /// words do. Told how it went once it went.
-    fn voice_send(&mut self, id: &str, said: String) -> Option<String> {
+    /// The voice model's call `id` to send `request`'s words, as Enter
+    /// sends what is typed: a steer of the running turn, or a turn of its
+    /// own, answering the question in focus as typed words do, with the
+    /// talk that led to them for the agent. Told how it went once it went.
+    fn voice_send(&mut self, id: &str, request: voice::Request) -> Option<String> {
+        let voice::Request { words: said, talk } = request;
         if said.is_empty() {
             return Some("nothing new was heard to send".into());
         }
@@ -25109,6 +25118,9 @@ impl App {
         }
         let then = Then::Spoken { said, answering };
         let mut sent = self.message(prompt, None, (false, false), &[], then);
+        if !talk.is_empty() {
+            sent.submitted["transcript"] = json!(talk);
+        }
         sent.voice = call;
         self.send_all(vec![sent]);
         None
@@ -57660,6 +57672,75 @@ mod tests {
         drop(voice::Voice::left());
     }
 
+    /// As Codex gives its agent a spoken request: the words the voice
+    /// model wrote for it (its `prompt`), else the person's since the last
+    /// send, and the talk that led to them, which the window doesn't draw.
+    /// Only a send ends what the next is about: staying silent keeps it.
+    #[tokio::test]
+    async fn a_voice_send_gives_the_agent_its_request_and_the_talk_that_led_to_it() {
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let client = daemon_answering(move |request| {
+            seen.lock().unwrap().push(request.clone());
+            match request["op"].as_str().unwrap_or_default() {
+                "submit" => json!({"message": 5, "turn": 5, "status": "accepted"}),
+                _ => json!({}),
+            }
+        })
+        .await;
+        let mut app = app(client);
+        let (voice, mut hears, mut says) = mock_voice();
+        app.voice = Some(voice);
+        let talk =
+            "user: the branch in the footer\nassistant: And the PR number?\nuser: yes, send it";
+        helper_says(
+            &mut app,
+            &mut says,
+            &[
+                json!({"type": "heard", "text": "the branch in the footer"}),
+                json!({"type": "tool", "id": "t1", "name": "stay_silent", "input": {}}),
+                json!({"type": "heard", "text": "yes, send it"}),
+                json!({"type": "tool", "id": "t2", "name": "send",
+                    "input": {"prompt": "Show the branch and PR number in the footer."}, "talk": talk}),
+            ],
+        )
+        .await;
+        app.beside_done().await;
+        assert_eq!(
+            told(&mut hears).await,
+            json!({"type": "tool_result", "id": "t1", "content": "ok"})
+        );
+        assert_eq!(
+            told(&mut hears).await,
+            json!({"type": "tool_result", "id": "t2", "content": "sent"})
+        );
+        // GPT-Live writes no request: the person's words since the send
+        // before, a silent call between them or not.
+        helper_says(
+            &mut app,
+            &mut says,
+            &[
+                json!({"type": "heard", "text": "Color it."}),
+                json!({"type": "tool", "id": "t3", "name": "stay_silent", "input": {}}),
+                json!({"type": "tool", "id": "t4", "name": "send", "input": {},
+                    "talk": "user: Color it.\nassistant: Sure."}),
+            ],
+        )
+        .await;
+        app.beside_done().await;
+        let sent: Vec<Value> = (asked.lock().unwrap().iter())
+            .filter(|request| request["op"] == "submit")
+            .map(|request| json!([request["prompt"], request["spoken"], request["transcript"]]))
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                json!(["Show the branch and PR number in the footer.", true, talk]),
+                json!(["Color it.", true, "user: Color it.\nassistant: Sure."]),
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn voice_sends_the_persons_words_as_heard_as_their_own_steer_and_draws_them_spoken() {
         let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -57805,35 +57886,6 @@ mod tests {
                 .contains("User:\nOpen a PR\n\nAssistant:\nOpened PR 12.")
         );
         assert!(!app.voice.as_ref().unwrap().renewing);
-    }
-
-    #[tokio::test]
-    async fn what_the_person_said_before_stay_silent_never_goes_to_the_agent() {
-        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let seen = asked.clone();
-        let client = daemon_answering(move |request| {
-            seen.lock().unwrap().push(request.clone());
-            json!({"message": 6, "turn": 6})
-        })
-        .await;
-        let mut app = app(client);
-        let (voice, mut hears, mut says) = mock_voice();
-        app.voice = Some(voice);
-        helper_says(
-            &mut app,
-            &mut says,
-            &[
-                json!({"type": "heard", "text": "Hold on, I'm on a call."}),
-                json!({"type": "tool", "id": "t1", "name": "stay_silent", "input": {}}),
-                json!({"type": "heard", "text": "Ship it."}),
-                json!({"type": "tool", "id": "t2", "name": "send", "input": {}}),
-            ],
-        )
-        .await;
-        app.beside_done().await;
-        assert_eq!(told(&mut hears).await["content"], "ok");
-        assert_eq!(told(&mut hears).await["content"], "sent");
-        assert_eq!(submits(&asked)[0].0, "Ship it.");
     }
 
     #[tokio::test]
@@ -58595,7 +58647,13 @@ mod tests {
             again: false,
         });
         app.voice_landed = Some(VoiceLanding {
-            calls: vec![("t1".into(), "Wait until Friday.".into())],
+            calls: vec![(
+                "t1".into(),
+                voice::Request {
+                    words: "Wait until Friday.".into(),
+                    talk: String::new(),
+                },
+            )],
             target: VoiceTarget::Unclear,
         });
         go

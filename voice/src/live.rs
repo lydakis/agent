@@ -194,6 +194,8 @@ pub fn chunks(text: &str) -> Vec<&str> {
 struct Words {
     start_ms: u64,
     text: String,
+    /// In [`Live::said`] already.
+    said: bool,
 }
 
 pub struct Live {
@@ -207,6 +209,9 @@ pub struct Live {
     words: VecDeque<Words>,
     /// What the voice says, told once it has been played.
     saying: String,
+    /// What the person and the voice said since the last delegation, as
+    /// Codex's `transcript_delta` has it: the next one carries it.
+    said: Vec<String>,
     /// The delegation the window's words answer: the latest.
     delegation: Option<String>,
     /// Text from the window before the session started.
@@ -247,6 +252,7 @@ impl Live {
             events: 0,
             words: VecDeque::new(),
             saying: String::new(),
+            said: Vec::new(),
             delegation: None,
             queued: Vec::new(),
             opening: VecDeque::new(),
@@ -583,11 +589,27 @@ impl Live {
         let said = std::mem::take(&mut self.saying);
         let said = said.trim();
         if !said.is_empty() {
+            self.person_said(u64::MAX);
+            self.said.push(format!("assistant: {said}"));
             self.tell(ToWindow::Said {
                 text: said.to_owned(),
             });
         }
         self.show();
+    }
+
+    /// The person's words that started before `before` ms and are not in
+    /// [`Live::said`] yet, put there as one line.
+    fn person_said(&mut self, before: u64) {
+        let mut text = String::new();
+        for words in (self.words.iter_mut()).filter(|w| !w.said && w.start_ms < before) {
+            words.said = true;
+            text.push_str(&words.text);
+        }
+        let text = text.trim();
+        if !text.is_empty() {
+            self.said.push(format!("user: {text}"));
+        }
     }
 
     /// The person spoke over queued speech: drop unplayed audio immediately
@@ -637,6 +659,7 @@ impl Live {
                 self.words.push_back(Words {
                     start_ms: event["start_ms"].as_u64().unwrap_or(0),
                     text: delta.to_owned(),
+                    said: false,
                 });
             }
             "session.output_transcript.delta" => self.saying.push_str(text("delta")),
@@ -651,6 +674,7 @@ impl Live {
                 // The words said before the delegation, told first: the
                 // ordering the window counts on.
                 let offset = event["offset_ms"].as_u64().unwrap_or(u64::MAX);
+                self.person_said(offset);
                 let mut heard = String::new();
                 while self.words.front().is_some_and(|w| w.start_ms < offset) {
                     heard.push_str(&self.words.pop_front().unwrap().text);
@@ -662,10 +686,12 @@ impl Live {
                     });
                 }
                 self.delegation = Some(id.to_owned());
+                let talk = crate::frames::talk(&std::mem::take(&mut self.said));
                 self.tell(ToWindow::Tool {
                     id: id.to_owned(),
                     name: "send".into(),
                     input: json!({}),
+                    talk,
                 });
             }
             "session.closed" => {

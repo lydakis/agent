@@ -2330,6 +2330,16 @@ contain recognition errors.]` (`spoken by PERSON` with a `person`, `sent
 by ORIGIN, spoken` with an `origin`). The words themselves are kept as
 sent. Like `person` it is the client's word, not verified.
 
+`transcript`, with `spoken: true` only (else `invalid_transcript`), is the
+voice conversation the words came out of, as the client wrote it: Sonny
+sends what the person and its voice model said since the voice last sent,
+a `user: ...` or `assistant: ...` line each. It is kept with the message
+and read by the model right after the line above, as Codex gives its agent
+each spoken request's `transcript_delta`:
+`<transcript_delta>user: ...\nassistant: ...</transcript_delta>`, with
+`&`, `<` and `>` escaped. It is not a part of the words: a client reading
+a message's first part, as Sonny does, shows the words alone.
+
 `quotes`, a list of `{bot, message, reply?}`, copies other messages'
 words into the prompt: a message's own words, or with `reply: true` the
 last message the finished turn it opened ended with. The daemon copies them at submit, so

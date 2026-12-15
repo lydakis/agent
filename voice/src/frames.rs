@@ -175,10 +175,14 @@ pub enum ToWindow {
         mic: u8,
         voice: u8,
     },
+    /// A call of the voice model's. A call to send carries the talk that
+    /// led to it: what was said on both sides since the last send.
     Tool {
         id: String,
         name: String,
         input: Value,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        talk: String,
     },
     /// The next connection is opening to continue the talk: the window
     /// sends its agent's conversation as it stands.
@@ -193,6 +197,25 @@ pub enum ToWindow {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         to: Option<String>,
     },
+}
+
+/// The most of the talk a call to send carries, the newest kept: Codex's
+/// `RealtimeDelegation::FIELD_BYTES`.
+const TALK_BYTES: usize = 4 * 1024;
+
+/// The talk since the last send as Codex writes its `transcript_delta`,
+/// one `user: ...` or `assistant: ...` line each, the newest
+/// [`TALK_BYTES`] kept after a `…`.
+pub fn talk(lines: &[String]) -> String {
+    let talk = lines.join("\n");
+    if talk.len() <= TALK_BYTES {
+        return talk;
+    }
+    let mut start = talk.len() - (TALK_BYTES - '…'.len_utf8());
+    while !talk.is_char_boundary(start) {
+        start += 1;
+    }
+    format!("…{}", &talk[start..])
 }
 
 impl ToWindow {
@@ -277,6 +300,19 @@ pub async fn write<W: AsyncWrite + Unpin, T: Serialize>(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn the_talk_keeps_its_newest_4_kib_as_codex_does() {
+        let lines = vec!["user: hi".to_owned(), "assistant: hello".to_owned()];
+        assert_eq!(talk(&lines), "user: hi\nassistant: hello");
+        let long = vec![
+            format!("user: {}", "é".repeat(3000)),
+            "assistant: done".to_owned(),
+        ];
+        let kept = talk(&long);
+        assert!(kept.len() <= TALK_BYTES, "{}", kept.len());
+        assert!(kept.starts_with('…') && kept.ends_with("é\nassistant: done"));
+    }
 
     #[tokio::test]
     async fn frames_are_a_length_then_json_tagged_by_type() {

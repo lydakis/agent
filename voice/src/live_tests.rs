@@ -370,6 +370,7 @@ async fn a_delegation_is_a_send_told_after_the_words_before_it_and_answers_go_to
             id: "del_1".into(),
             name: "send".into(),
             input: json!({}),
+            talk: "user: Run the tests.".into(),
         }
     );
     // The call's result is context, not said; the agent's reply is said,
@@ -1167,4 +1168,44 @@ async fn synthetic_live_latency() {
     let _ = window.send(FromWindow::Stop);
     session.say(json!({"type": "session.closed"}));
     let _ = done.await;
+}
+
+/// A delegation carries both sides said since the last, in order, as
+/// Codex's `transcript_delta`: GPT-Live writes no request of its own.
+#[tokio::test]
+async fn a_delegation_carries_the_talk_since_the_last_one() {
+    let (port, mut taken) = mock(None).await;
+    let mut run = run(port);
+    let (session, _) = started(&mut run, &mut taken).await;
+    session.say(
+        json!({"type": "session.input_transcript.delta", "delta": "Add the branch",
+        "start_ms": 1000, "end_ms": 1500}),
+    );
+    let speech: Vec<u8> = std::iter::repeat_n(7i16.to_le_bytes(), 4800)
+        .flatten()
+        .collect();
+    session.say(json!({"type": "session.output_transcript.delta", "delta": "And the PR number?"}));
+    session.say(json!({"type": "session.output_audio.delta", "delta": B64.encode(&speech)}));
+    while !matches!(run.seen().await, ToWindow::Said { .. }) {}
+    session.say(
+        json!({"type": "session.input_transcript.delta", "delta": " yes, send it",
+        "start_ms": 3000, "end_ms": 3500}),
+    );
+    session.say(
+        json!({"type": "session.delegation.created", "offset_ms": 4000,
+        "delegation": {"id": "del_1", "target": "client"}}),
+    );
+    let mut heard = None;
+    let talk = loop {
+        match run.seen().await {
+            ToWindow::Heard { text } => heard = Some(text),
+            ToWindow::Tool { talk, .. } => break talk,
+            _ => {}
+        }
+    };
+    assert_eq!(heard.as_deref(), Some("Add the branch yes, send it"));
+    assert_eq!(
+        talk,
+        "user: Add the branch\nassistant: And the PR number?\nuser: yes, send it"
+    );
 }

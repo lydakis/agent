@@ -567,7 +567,8 @@ async fn a_tool_call_waits_for_the_words_that_led_to_it_and_its_result_goes_back
         ToWindow::Tool {
             id: "t1".into(),
             name: "send".into(),
-            input: json!({})
+            input: json!({}),
+            talk: "user: run the tests".into(),
         }
     );
     run.window
@@ -592,7 +593,36 @@ async fn a_tool_call_waits_for_the_words_that_led_to_it_and_its_result_goes_back
         ToWindow::Tool {
             id: "t2".into(),
             name: "stay_silent".into(),
-            input: json!({"why": 1})
+            input: json!({"why": 1}),
+            talk: String::new(),
+        }
+    );
+    // The next send carries both sides said since the last, as Codex's
+    // `transcript_delta`: a silent call between them ends nothing.
+    taken.say(
+        json!({"contentStart": {"contentId": "a", "type": "TEXT", "role": "ASSISTANT",
+        "additionalModelFields": "{\"generationStage\":\"FINAL\"}"}}),
+    );
+    taken.say(
+        json!({"textOutput": {"contentId": "a", "role": "ASSISTANT", "content": "Tests too?"}}),
+    );
+    taken.say(json!({"contentEnd": {"contentId": "a", "type": "TEXT", "stopReason": "END_TURN"}}));
+    assert!(matches!(run.seen().await, ToWindow::Said { .. }));
+    user_final(&taken, "v");
+    taken.say(json!({"textOutput": {"contentId": "v", "role": "USER", "content": "and the docs"}}));
+    taken.say(json!({"contentEnd": {"contentId": "v", "type": "TEXT", "stopReason": "END_TURN"}}));
+    assert!(matches!(run.seen().await, ToWindow::Heard { .. }));
+    taken.say(json!({"toolUse": {"toolName": "stay_silent", "toolUseId": "t3", "content": "{}"}}));
+    assert!(matches!(run.seen().await, ToWindow::Tool { talk, .. } if talk.is_empty()));
+    taken.say(json!({"toolUse": {"toolName": "send", "toolUseId": "t4",
+        "content": "{\"prompt\":\"Run the tests and the docs.\"}"}}));
+    assert_eq!(
+        run.seen().await,
+        ToWindow::Tool {
+            id: "t4".into(),
+            name: "send".into(),
+            input: json!({"prompt": "Run the tests and the docs."}),
+            talk: "assistant: Tests too?\nuser: and the docs".into(),
         }
     );
     assert_eq!(mock.bad_signatures.load(Ordering::SeqCst), 0);
