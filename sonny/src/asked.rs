@@ -18,6 +18,7 @@ use crate::asks::{Ask, State};
 use crate::needs::Taken;
 use agent_client::Client;
 use serde_json::{Value, json};
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 
 /// How many questions one call lists.
@@ -288,15 +289,30 @@ async fn newest(
     before: Option<i64>,
     kept_as: Kept,
 ) -> Result<(Vec<Found>, Option<i64>), String> {
-    let taken = crate::needs::taken_since(client, "*", now_ms() - LATELY_MS)
+    // Every question of the week has its `opened` relation written since;
+    // one written since about an older question (the store's raising of
+    // its flags, once) is left out by its call's own time ([`whole`]).
+    let since = now_ms() - LATELY_MS;
+    let taken = crate::needs::taken_since(client, "*", since)
         .await
         .ok_or("ask_list_unread: the store's ask relations could not be read")?;
-    // A fork's copy of its source's question is the first agent's that
-    // holds it, its source's when listed, as answered there: a fork may
-    // hold it open still.
-    let mut copied = HashSet::new();
-    let mut taken: Vec<Taken> = (taken.into_iter())
-        .filter(|taken| wanted(&taken.bot) && copied.insert(taken.relation))
+    // A question a fork shares with its source is its asker's, as answered
+    // there (a fork may hold it open still): its oldest `opened` relation,
+    // the asker's copy listed before its forks', though a fork may have one
+    // of its own written since.
+    let mut asked: HashMap<(i64, i64, String), Taken> = HashMap::new();
+    for taken in taken.into_iter().filter(|taken| wanted(&taken.bot)) {
+        match asked.entry((taken.node, taken.turn, taken.call.clone())) {
+            Entry::Occupied(mut kept) if taken.relation < kept.get().relation => {
+                kept.insert(taken);
+            }
+            Entry::Occupied(_) => {}
+            Entry::Vacant(new) => {
+                new.insert(taken);
+            }
+        }
+    }
+    let mut taken: Vec<Taken> = (asked.into_values())
         .filter(|taken| before.is_none_or(|before| taken.node < before))
         .filter(|taken| !kept_as.open || taken.settled.is_none())
         .collect();
@@ -310,7 +326,7 @@ async fn newest(
         while cut < rest.len() && rest[cut].node == rest[cut - 1].node {
             cut += 1;
         }
-        kept.extend(whole(client, &rest[..cut]).await?);
+        kept.extend(whole(client, &rest[..cut], since).await?);
         rest = &rest[cut..];
     }
     // Open by its relations, a question may have an answer waiting in its
@@ -338,10 +354,11 @@ async fn newest(
     Ok((kept, next))
 }
 
-/// The questions `taken` put, each read whole at its call, in their order;
-/// none of an agent the daemon no longer has (`bot_not_found`), as one
-/// deleted after the relations were read.
-async fn whole(client: &Client, taken: &[Taken]) -> Result<Vec<Found>, String> {
+/// The questions `taken` put since `since`, each read whole at its call,
+/// in their order, as old as its call's entry; none of an agent the daemon
+/// no longer has (`bot_not_found`), as one deleted after the relations
+/// were read.
+async fn whole(client: &Client, taken: &[Taken], since: i64) -> Result<Vec<Found>, String> {
     let mut by_bot: HashMap<&str, Vec<&Taken>> = HashMap::new();
     for taken in taken {
         by_bot.entry(&taken.bot).or_default().push(taken);
@@ -352,7 +369,7 @@ async fn whole(client: &Client, taken: &[Taken]) -> Result<Vec<Found>, String> {
             .map(|(bot, taken)| async move { (bot, questions(client, bot, &taken).await) }),
     )
     .await;
-    let mut asks = HashMap::new();
+    let (mut asks, mut written) = (HashMap::new(), HashMap::new());
     for (bot, read) in read {
         let Some(read) = read else {
             match client.request("inspect", json!({"bot": bot})).await {
@@ -364,32 +381,39 @@ async fn whole(client: &Client, taken: &[Taken]) -> Result<Vec<Found>, String> {
                 }
             }
         };
+        let (read, times) = read;
         asks.extend(read.into_iter().map(|ask| ((bot, ask.id.clone()), ask)));
+        written.extend(times.into_iter().map(|(node, ms)| ((bot, node), ms)));
     }
     Ok((taken.iter())
         .filter_map(|taken| {
             let ask =
                 asks.remove(&(taken.bot.as_str(), crate::asks::id(taken.turn, &taken.call)))?;
+            let written_ms =
+                (written.get(&(taken.bot.as_str(), taken.node)).copied()).or(taken.written_ms);
             Some(Found {
                 bot: taken.bot.clone(),
                 node: taken.node,
-                written_ms: taken.written_ms,
+                written_ms,
                 ask,
                 state: taken.settled.clone().unwrap_or(State::Open),
             })
         })
+        .filter(|found| found.written_ms.is_none_or(|ms| ms >= since))
         .collect())
 }
 
 /// The questions `taken`, all `bot`'s, put: a call the model made read at
 /// its entry alone, as a list shows nothing its result says; a script's
 /// step, or a call its entry does not hold, as the window reads it
-/// ([`crate::needs::asks_at`]). None when a read failed.
-async fn questions(client: &Client, bot: &str, taken: &[&Taken]) -> Option<Vec<Ask>> {
-    let mut nodes: Vec<i64> = (taken.iter())
-        .filter(|taken| !taken.call.contains('/'))
-        .map(|taken| taken.node)
-        .collect();
+/// ([`crate::needs::asks_at`]); with when each call's entry was written,
+/// by node. None when a read failed.
+async fn questions(
+    client: &Client,
+    bot: &str,
+    taken: &[&Taken],
+) -> Option<(Vec<Ask>, HashMap<i64, i64>)> {
+    let mut nodes: Vec<i64> = taken.iter().map(|taken| taken.node).collect();
     nodes.dedup();
     let mut entries = HashMap::new();
     let mut rest = nodes.as_slice();
@@ -434,7 +458,10 @@ async fn questions(client: &Client, bot: &str, taken: &[&Taken]) -> Option<Vec<A
     if !elsewhere.is_empty() {
         asks.extend(crate::needs::asks_at(client, bot, elsewhere).await?);
     }
-    Some(asks)
+    let written = (entries.iter())
+        .filter_map(|(node, entry)| Some((*node, entry["written_ms"].as_i64()?)))
+        .collect();
+    Some((asks, written))
 }
 
 /// Where `found`'s question stands, in words: what an agent weighs.
@@ -816,9 +843,19 @@ mod tests {
     /// named with its bot ([`crate::asks::Backfill`] reads them): a fork's
     /// (one with `source` and `upto`, the newest node it shares) its own
     /// past `upto`, and a copy of each of its source's to there, after
-    /// the source's own.
+    /// the source's own. Each of a bot's `raised`, a node, call and turn,
+    /// is an `opened` relation written now, as the store's raising of its
+    /// flags wrote one on each question open then, a fork's included.
     fn relations_of(histories: &[(Value, Vec<Held>)]) -> Vec<Value> {
         let mut listed = Vec::new();
+        for (bot, _) in histories {
+            for raised in bot["raised"].as_array().into_iter().flatten() {
+                let relation = json!({"id": 1_000_000 + listed.len() as i64, "kind": crate::asks::OPENED,
+                    "node": raised[0], "call_id": raised[1], "at": raised[0], "written_ms": now_ms(),
+                    "by": {"from": {"turn": raised[2]}}, "bot": bot["name"]});
+                listed.push((relation, 0));
+            }
+        }
         for (bot, held) in histories {
             let upto = bot["upto"].as_i64().unwrap_or(i64::MIN);
             let written = |at: i64| {
@@ -915,7 +952,8 @@ mod tests {
     }
 
     /// A fork's copy of a question it shares with its source is the
-    /// source's, as answered there after the fork.
+    /// source's, as answered there after the fork, though the fork has an
+    /// `opened` relation of its own on it, written since.
     #[tokio::test]
     async fn a_question_a_fork_shares_is_its_sources() {
         let shared = asking(1, 1, "s");
@@ -929,7 +967,7 @@ mod tests {
         let client = daemon_holding(vec![
             (
                 json!({"name": "calc.side", "bot_id": 5, "head": 47, "source": "calc.lead",
-                    "upto": 2}),
+                    "upto": 2, "raised": [[1, "s", 1]]}),
                 fork,
             ),
             (json!({"name": "calc.lead", "bot_id": 1, "head": 5}), source),
@@ -1132,7 +1170,9 @@ mod tests {
         task.extend(asking(30, 30, "q"));
         task.extend(old);
         let made_by = |lead: &str, id: i64| json!({"created_by": lead, "created_by_id": id});
-        let mut fix = json!({"name": "calc.fix", "bot_id": 2, "head": 41, "waiting": waiting});
+        // Its old question's flag raised this week, by a relation of now.
+        let mut fix = json!({"name": "calc.fix", "bot_id": 2, "head": 41, "waiting": waiting,
+            "raised": [[10, "old", 10]]});
         let mut sell = json!({"name": "shop.sell", "bot_id": 4, "head": 61});
         fix.as_object_mut()
             .unwrap()

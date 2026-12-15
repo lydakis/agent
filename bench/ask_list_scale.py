@@ -93,11 +93,8 @@ def run(side, agent, sonny, seeded, work, env):
 
 
 def same(main, branch):
-    """Whether both sides listed the same questions, in the same order and
-    standing, leaving out `written_ms`: main reads the call's entry's time,
-    the branch the time its `opened` relation was written, just after."""
-    strip = lambda asks: [{k: v for k, v in ask.items() if k != 'written_ms'} for ask in asks]  # noqa: E731
-    return {name: strip(main[name]) == strip(branch[name]) for name in main}
+    """Whether both sides listed the same questions, whole and in order."""
+    return {name: main[name] == branch[name] for name in main}
 
 
 def main():
