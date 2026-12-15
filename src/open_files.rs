@@ -65,12 +65,16 @@ pub fn count() -> (Option<usize>, Option<u64>) {
     let open = std::fs::read_dir(OPEN)
         .ok()
         .map(|entries| entries.count().saturating_sub(1));
+    (open, limit())
+}
+
+/// This process's soft limit on open files.
+pub fn limit() -> Option<u64> {
     // SAFETY: a zeroed rlimit is valid; getrlimit fills it.
     let mut limit: libc::rlimit = unsafe { std::mem::zeroed() };
     // SAFETY: a valid pointer to an rlimit this function owns.
-    let soft = (unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } == 0)
-        .then_some(limit.rlim_cur as u64);
-    (open, soft)
+    (unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } == 0)
+        .then_some(limit.rlim_cur as u64)
 }
 
 #[cfg(test)]

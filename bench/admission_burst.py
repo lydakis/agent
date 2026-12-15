@@ -69,8 +69,9 @@ def store_work(after, before):
 def phase(client, process, model, send, turns=0):
     """Run one timed phase and report replies, daemon CPU, and store work.
 
-    `stats` runs a job on the storage worker and counts it before answering,
-    so the snapshot that ends a phase includes its own job. Two snapshots
+    `stats` runs its counts (a read now, a job on the storage worker before)
+    and counts them before answering, so the snapshot that ends a phase
+    includes its own. Two snapshots
     back to back first measure one idle request's share, which is subtracted.
     CPU and store work both end once the phase's turns reach the model: a
     build may start its turns before its last reply or after it, and either

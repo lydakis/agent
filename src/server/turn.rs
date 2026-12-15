@@ -584,8 +584,8 @@ impl TokenTotals {
 /// stream end -> terminal event published).
 #[derive(Default)]
 pub struct TurnTimings {
-    pub begin_to_call: agent_runtime::store::AtomicHistogram,
-    pub reply_to_finished: agent_runtime::store::AtomicHistogram,
+    pub begin_to_call: agent_runtime::store::Histogram,
+    pub reply_to_finished: agent_runtime::store::Histogram,
     /// Turns currently between provider stream end and terminal publication,
     /// bounded by active turns.
     finishing: std::sync::Mutex<HashMap<i64, std::time::Instant>>,

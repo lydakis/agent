@@ -6,7 +6,7 @@
 use agent_runtime::{
     Error, Result, fail,
     output::{Frame, Output, Room},
-    store::{AtomicHistogram, Database, EVENT_PAGE_KINDS, Served, Store, glob},
+    store::{Database, EVENT_PAGE_KINDS, Histogram, Served, Store, glob},
 };
 use serde_json::{Value, json};
 use std::{
@@ -265,7 +265,7 @@ struct Counts {
     dropped: AtomicU64,
     /// Delivered, by the program of the session it went to.
     delivered_to: [AtomicU64; agent_runtime::output::PROGRAMS],
-    fan_out: AtomicHistogram,
+    fan_out: Histogram,
 }
 impl Counts {
     fn delivered(&self, output: &Output) {

@@ -1534,6 +1534,7 @@ impl Command {
                 | Command::Pauses { .. }
                 | Command::Held { .. }
                 | Command::Processes { .. }
+                | Command::Stats
         )
     }
     /// A write that only records what its client says, which the write
@@ -2710,7 +2711,7 @@ struct Service {
     /// Turn phase histograms (`begin_to_call`, `reply_to_finished`), for `stats`.
     turn_timings: Arc<turn::TurnTimings>,
     /// Wake-to-poll scheduling lag of the service loop, for `stats`.
-    loop_stall: Arc<agent_runtime::store::AtomicHistogram>,
+    loop_stall: Arc<agent_runtime::store::Histogram>,
     /// Time a ready message waited before `start_next_ready` spawned it, for `stats`.
     ready_lag: agent_runtime::store::Histogram,
     /// How long the service loop held each kind of request, for `stats`.
@@ -4776,7 +4777,7 @@ impl std::task::Wake for WakeClock {
 struct PollStall<F> {
     clock: Arc<WakeClock>,
     waker: std::task::Waker,
-    hist: Arc<agent_runtime::store::AtomicHistogram>,
+    hist: Arc<agent_runtime::store::Histogram>,
     inner: F,
 }
 impl<F: Future + Unpin> Future for PollStall<F> {
@@ -4811,7 +4812,7 @@ impl<F: Future + Unpin> Future for PollStall<F> {
     }
 }
 fn poll_stall<F: Future + Unpin>(
-    hist: Arc<agent_runtime::store::AtomicHistogram>,
+    hist: Arc<agent_runtime::store::Histogram>,
     inner: F,
 ) -> PollStall<F> {
     let clock = WakeClock::new();
@@ -8489,45 +8490,7 @@ impl Service {
                 Ok(json!({}))
             }
             Command::Stats => {
-                let (waiting, running, queued, paced, pending_bytes, approvals, held) = store
-                    .read("counts", |db| {
-                        let (waiting, running, queued, paced) = db.counts()?;
-                        Ok((
-                            waiting,
-                            running,
-                            queued,
-                            paced,
-                            db.pending()?.1,
-                            db.approval_requests(),
-                            db.held_steps(),
-                        ))
-                    })
-                    .await?;
                 let (waiters, retained) = self.handles.stats();
-                let mut steps = self.steps.counts();
-                // Ended steps of calls still running, held till they end.
-                steps["held"] = json!({"steps": held.0, "bytes": held.1});
-                // A folder read, the process's own record, a statvfs on each
-                // temporary folder, and the store's file sizes, off the run loop.
-                let stats_store = store.clone();
-                let ((open_files, file_limit), process, temp, store_stats) =
-                    tokio::task::spawn_blocking(move || {
-                        (
-                            agent_runtime::open_files::count(),
-                            agent_runtime::footprint::read(),
-                            agent_runtime::sandbox::temporary_room(),
-                            stats_store.stats(),
-                        )
-                    })
-                    .await
-                    .unwrap_or_else(|_| {
-                        (
-                            Default::default(),
-                            Default::default(),
-                            Default::default(),
-                            Value::Null,
-                        )
-                    });
                 let providers: serde_json::Map<String, Value> = self
                     .providers
                     .iter()
@@ -8537,19 +8500,10 @@ impl Service {
                     "sessions": self.sessions,
                     "active_turns": self.active.holding(),
                     "active_limit": self.limit_active,
-                    "waiting_turns": waiting,
-                    "paced_turns": paced,
-                    "approval_requests": approvals,
                     "approvers": self.hub.served(),
                     "companions": self.companions.listed(),
-                    "queued_turns": queued,
-                    "pending_bytes": pending_bytes,
                     "pending_limit": self.limits.pending,
                     "pending_bytes_limit": self.limits.pending_bytes,
-                    // What process_limit bounds: the background commands
-                    // whose results the store has yet to record, waiting
-                    // for a slot or not, and the foreground ones running.
-                    "running_processes": running + self.registry.foreground_running() as i64,
                     "queued_processes": self.registry.pending(),
                     "process_limit": self.limits.processes,
                     // Terminals and detached commands, which --max-lasting
@@ -8567,21 +8521,8 @@ impl Service {
                     },
                     "providers": providers,
                     "provider_reload": self.reload.as_ref().map(|reload| &reload.last),
-                    "store": store_stats,
                     "tokens": self.tokens.snapshot(),
                     "handles": {"waiters": waiters, "retained": retained},
-                    // Daemon steps asked and not answered, those in line,
-                    // the commands they run, the bytes they and their
-                    // unsent replies hold, and counts since start.
-                    "steps": steps,
-                    // What the daemon holds open against its limit, so a
-                    // leak (growing while idle) is told from a busy peak.
-                    "files": {"open": open_files, "limit": file_limit},
-                    // Its memory, threads and processor time.
-                    "process": process,
-                    // The room left in the temporary folders every agent's
-                    // commands share; inodes can run out with space to spare.
-                    "temp": temp,
                     "runtime": runtime_stats(),
                     // Events published and delivered to followers, subscribers,
                     // publisher lag behind committed watermark, and fan-out latency.
@@ -8616,7 +8557,78 @@ impl Service {
                 stats["turns"] = self.turn_timings.snapshot();
                 // Time a ready message waited before `start_next_ready` spawned it.
                 stats["ready_lag"] = self.ready_lag.snapshot_with_bounds();
-                Ok(stats)
+                // The writer's counts as of its last commit and the rest from
+                // a reader, so `stats` never waits on the writer; a folder
+                // read, the process's own record, a statvfs on each temporary
+                // folder, and the store's file sizes beside it, off the run
+                // loop.
+                let (reader, stats_store) = (store.reader(), store.clone());
+                let foreground = self.registry.foreground_running() as i64;
+                let mut steps = self.steps.counts();
+                self.observe(session, output, id, async move {
+                    let (waiting, running, queued, paced, pending_bytes, approvals, held) =
+                        (reader.read("counts", |db| {
+                            let (waiting, running, queued, paced) = db.counts()?;
+                            Ok((
+                                waiting,
+                                running,
+                                queued,
+                                paced,
+                                db.pending()?.1,
+                                db.approval_requests(),
+                                db.held_steps(),
+                            ))
+                        }))
+                        .await?;
+                    let ((open_files, file_limit), process, temp, store_stats) =
+                        tokio::task::spawn_blocking(move || {
+                            (
+                                agent_runtime::open_files::count(),
+                                agent_runtime::footprint::read(),
+                                agent_runtime::sandbox::temporary_room(),
+                                stats_store.stats(),
+                            )
+                        })
+                        .await
+                        .unwrap_or_else(|_| {
+                            (
+                                Default::default(),
+                                Default::default(),
+                                Default::default(),
+                                Value::Null,
+                            )
+                        });
+                    // Ended steps of calls still running, held till they end.
+                    steps["held"] = json!({"steps": held.0, "bytes": held.1});
+                    let more = json!({
+                        "waiting_turns": waiting,
+                        "paced_turns": paced,
+                        "approval_requests": approvals,
+                        "queued_turns": queued,
+                        "pending_bytes": pending_bytes,
+                        // What process_limit bounds: the background commands
+                        // whose results the store has yet to record, waiting
+                        // for a slot or not, and the foreground ones running.
+                        "running_processes": running + foreground,
+                        "store": store_stats,
+                        // Daemon steps asked and not answered, those in line,
+                        // the commands they run, the bytes they and their
+                        // unsent replies hold, and counts since start.
+                        "steps": steps,
+                        // What the daemon holds open against its limit, so a
+                        // leak (growing while idle) is told from a busy peak.
+                        "files": {"open": open_files, "limit": file_limit},
+                        // Its memory, threads and processor time.
+                        "process": process,
+                        // The room left in the temporary folders every agent's
+                        // commands share; inodes can run out with space to spare.
+                        "temp": temp,
+                    });
+                    if let (Value::Object(stats), Value::Object(more)) = (&mut stats, more) {
+                        stats.extend(more);
+                    }
+                    Ok(stats)
+                })
             }
             Command::Answer {
                 bot,
@@ -15489,7 +15501,7 @@ mod tests {
         let path = dir.join("state.sqlite");
         let (store, _publications) = Store::open(&path).await.unwrap();
         let mut service = bare_service(&store);
-        let (output, _lines) = Output::in_process();
+        let (output, mut lines) = Output::in_process();
         // Record one sample in each histogram and subscribe one follower so every
         // telemetry section carries live values.
         service.loop_stall.record(Duration::from_micros(300));
@@ -15508,10 +15520,14 @@ mod tests {
         let before_groups_jobs = before["groups"]["jobs"].as_u64().unwrap();
         let before_groups_count = before["groups"]["count"].as_u64().unwrap();
 
-        let stats = service
-            .dispatch(Command::Stats, 1, &output, json!(1), Bound::default())
+        // Answered beside the loop, from a reader.
+        let deferred = (service.dispatch(Command::Stats, 1, &output, json!(1), Bound::default()))
             .await
-            .unwrap();
+            .unwrap_err();
+        assert_eq!(deferred.code, "deferred");
+        service.lane.next().await.unwrap();
+        let line: Value = serde_json::from_slice(&lines.next().await.unwrap()).unwrap();
+        let stats = &line["result"];
 
         // `counts` ran on a reader without adding a writer group or writer job.
         assert_eq!(stats["store"]["groups"]["jobs"], before_groups_jobs);
@@ -15575,7 +15591,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn poll_stall_records_wake_to_poll_scheduling_lag() {
-        let hist = Arc::new(agent_runtime::store::AtomicHistogram::default());
+        let hist = Arc::new(agent_runtime::store::Histogram::default());
         let (tx, mut rx) = mpsc::channel::<()>(1);
         // Spawn a task on the same current_thread runtime that wakes `rx` and
         // immediately holds the thread for 15 ms before yielding.

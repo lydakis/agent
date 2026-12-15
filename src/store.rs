@@ -520,8 +520,8 @@ pub struct Counters {
     writer_queued_peak: std::sync::atomic::AtomicUsize,
     readers_queued: std::sync::atomic::AtomicUsize,
     readers_queued_peak: std::sync::atomic::AtomicUsize,
-    commit_fsync: AtomicHistogram,
-    wal_hook_checkpoint: AtomicHistogram,
+    commit_fsync: Histogram,
+    wal_hook_checkpoint: Histogram,
 }
 #[derive(Default, Clone)]
 struct Inner {
@@ -695,51 +695,16 @@ pub fn bucket(ns: u64) -> usize {
         .position(|bound| us < *bound)
         .unwrap_or(BUCKETS_US.len())
 }
-/// Fixed-size 14-bucket latency histogram over [`BUCKETS_US`] for
-/// single-threaded callers (136 bytes, zero allocations).
-#[derive(Default, Clone, Copy)]
-pub struct Histogram {
-    count: u64,
-    total_ns: u64,
-    slowest_ns: u64,
-    buckets: [u64; BUCKETS_US.len() + 1],
-}
-impl Histogram {
-    #[inline]
-    pub fn record_ns(&mut self, ns: u64) {
-        self.count += 1;
-        self.total_ns = self.total_ns.saturating_add(ns);
-        self.slowest_ns = self.slowest_ns.max(ns);
-        self.buckets[bucket(ns)] += 1;
-    }
-    #[inline]
-    pub fn record(&mut self, elapsed: std::time::Duration) {
-        self.record_ns(elapsed.as_nanos().min(u64::MAX as u128) as u64);
-    }
-    pub fn snapshot(&self) -> serde_json::Value {
-        serde_json::json!({
-            "count": self.count,
-            "total_ms": self.total_ns / 1_000_000,
-            "slowest_ms": self.slowest_ns / 1_000_000,
-            "buckets": self.buckets,
-        })
-    }
-    pub fn snapshot_with_bounds(&self) -> serde_json::Value {
-        let mut value = self.snapshot();
-        value["buckets_us"] = serde_json::json!(BUCKETS_US);
-        value
-    }
-}
-/// Lock-free fixed-size 14-bucket latency histogram over [`BUCKETS_US`]
+/// A latency histogram over [`BUCKETS_US`], shared without a lock
 /// (136 bytes, zero allocations on hot paths).
 #[derive(Default)]
-pub struct AtomicHistogram {
+pub struct Histogram {
     count: std::sync::atomic::AtomicU64,
     total_ns: std::sync::atomic::AtomicU64,
     slowest_ns: std::sync::atomic::AtomicU64,
     buckets: [std::sync::atomic::AtomicU64; BUCKETS_US.len() + 1],
 }
-impl AtomicHistogram {
+impl Histogram {
     #[inline]
     pub fn record_ns(&self, ns: u64) {
         use std::sync::atomic::Ordering::Relaxed;
