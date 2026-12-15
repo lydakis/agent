@@ -18906,3 +18906,32 @@ build, Linux x86_64:
 
 Nothing on the turn path changes, so the Perf workflow's screen is the
 check there.
+
+## Only a person's message cuts a running script short (protocol 138), 2026-12-15
+
+A steer that joins a running turn now asks whether a person wrote it (one
+more indexed read of the bot's queued steers), a message keeps one more
+column (`as_person`, null unless set), and a `wait` that a steer would make
+a poll first reads whether its handles are all yielded calls. Matched
+screen as the Perf workflow runs it, two rounds alternating main 17dcd07
+and this change, release builds in one target folder, Linux x86_64; base /
+head, medians of the gate's runs:
+
+| Bench | Measure | Main | Change |
+| --- | --- | ---: | ---: |
+| admission | lone submit CPU, ms | 40.8 | 41.1 |
+| admission | burst submit p99, ms | 4.72 | 4.45 |
+| completion | release to terminal p99, ms | 10.9 | 12.2 |
+| footprint | per idle bot, KiB | 2.21 | 1.34 |
+| footprint | RSS after a turn each, MiB | 39.2 | 40.7 |
+| footprint | CPU per turn, ms | 0.87 | 0.87 |
+| footprint | written to disk per turn, KiB | 43.4 | 44.7 |
+| lifecycle | CPU, s | 0.66 | 0.65 |
+| lifecycle | p95 turn, ms | 579 | 581 |
+
+The store's work per turn is the same on both sides. Two measures moved in
+the first screen and not in a second: completion p99 (second screen, runs
+of 8.6 to 15.3 ms on main and 9.2 to 14.6 ms with the change, medians 9.7
+and 10.2; nothing on that path changed) and idle RSS (21.5 against 25.1
+MiB, then 24.8 against 21.5 with the same main binary and a rebuilt
+change, so the host's, not the binary's).
