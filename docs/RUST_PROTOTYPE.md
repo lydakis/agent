@@ -2758,12 +2758,22 @@ Past 64,000 pages it first waits out the reader's checkpoint. That is
 pressure, not a bound: a reader keeps every frame after its snapshot in
 the log, however long it grows. A checkpoint that copies nothing new while
 frames are left found the log pinned by such a reader, and none gets
-further until it moves on, so the asks and the writer's own tries then
-wait for twice the growth each time, back to every 1,000 pages once one
-moves. `stats` reports `checkpoints`: `log_frames` and `copied_frames` at
-the last checkpoint, and how many found the log `pinned`; the readers'
-checkpoints are the `checkpoint` operation and the writer's own
-`writer_checkpoint`, each with its time.
+further until it moves on. Until one moves the writer makes no
+checkpoints of its own, and the asks wait for twice the growth each time,
+up to 4,000 pages, back to every 1,000 pages once one moves. So the log is
+copied back within about 16 MiB of the end of a long read, such as a
+backup's: an ask that finds the log still pinned copies and syncs nothing.
+Each side counts as pinned only
+against its own last checkpoint, since one slow read can stand across a
+reader's and the writer's a second apart. `stats` reports `checkpoints`:
+`log_frames` and `copied_frames` at the last checkpoint, how many found the
+log `pinned`, and `whole_at_ms`, when one last copied back the whole log;
+the readers' checkpoints are the `checkpoint` operation and the writer's
+own `writer_checkpoint`, each with its time.
+
+A daemon that copies a long log back as it closes is waited for, by the
+start that replaces it and by any other start meanwhile, for as long as it
+still writes the store, rather than for a fixed time.
 
 The writer sets
 `temp_store=MEMORY`: a job's savepoint journal (the pages it changed, kept so
@@ -3273,8 +3283,8 @@ held for its bot's `hold_ms` from when the hold began, five days unset, as
 mail is retried for four to five days (RFC 5321) before it is returned to
 its sender. Its last try comes when the hold ends, sooner than its backoff
 would bring it, and if that fails the turn fails with its cause, as it
-would have failed before, so whoever sent it hears (Sonny's lookout bounces it to
-the agent that sent it). `hold_ms` 0 fails at once, for a caller that waits
+would have failed before, so whoever follows or waits on it hears (in Sonny,
+the agent that made the bot follows it). `hold_ms` 0 fails at once, for a caller that waits
 on no person. An interrupt ends a held turn sooner. A turn resumed from a
 park on a call the model made, such as a wait, whose provider is gone
 after a restart still fails: the park's call has a result to record that a
