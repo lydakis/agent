@@ -412,7 +412,21 @@ job with the `bot` its request named, when it named one, and the request's
 and a commit, name neither) and, kept apart so a stalled store's never push
 them out, the last 100 holds of the loop of a second or more on a request
 or a chore (`loop`, with the request's `program` and `label`), together,
-newest first, each with `at_ms` (when it ended), `op` and `ms`. A store
+newest first, each with `at_ms` (when it ended), `op` and `ms`. Where a
+stall is now: `store.writer_queued` and `store.readers_queued` count the
+jobs waiting now for the storage worker and for a reader, with the most
+seen since start as `writer_queued_peak` and `readers_queued_peak`;
+`store.commit_fsync` and `store.wal_hook_checkpoint` split each group
+commit's time between its sync and a checkpoint the writer ran itself;
+`loop_stall` is how long the loop waited to run after it was woken;
+`turns` times a turn from its start to its model request sent
+(`begin_to_call`) and from its reply's end to its end published
+(`reply_to_finished`); `ready_lag` is how long a ready message waited to
+start; `hub.subscribers`, `hub.publisher_lag` (events committed and not yet
+published) and `hub.fan_out` (time to hand an event to its followers); and
+`process` adds context switches (`ru_nvcsw`, `ru_nivcsw`), blocks read and
+written (`ru_inblock`, `ru_oublock`) and major faults (`ru_majflt`). Each
+time is a histogram over the same `buckets_us` as `operations`. A store
 job carries who asked from its request's dispatch, and from the tasks that
 answer the request (a read beside the loop, a recorded write, a deletion,
 prune or trim, a follow's replay, a `wait`'s stored results, a model
@@ -1930,7 +1944,8 @@ does not, and each is one op:
   over it, `null` with no gate), turns queued or ready to
   start (`queued_turns`) with their prompt and quoted bytes (`pending_bytes`) and the
   bounds on both (`pending_limit`, `pending_bytes_limit`), daemon-wide in-flight
-  requests per shared HTTP client shard (`transport.in_flight_by_shard`),
+  requests per shared HTTP client shard built so far (`transport.in_flight_by_shard`;
+  shards are built as load needs them, up to `transport.max_shards`),
   and every provider's model pools with their learned allowance and current
   level (`providers.NAME.pools`). Shard loads count requests, not physical
   connections, and appear once even when multiple providers share transport.
@@ -2100,14 +2115,17 @@ keeps the bots the bot with that id made, read from a partial index by maker
 and name (`bots_maker`), so a client watching its own children reads only
 them however many other bots the store holds; it combines with `name` and
 `active`. An id, not a name, so a maker that reuses an earlier one's name
-sees none of that one's. Filtered pages page and bound like any
+sees none of that one's. With `open: true`, schema 129 adds partial
+indexes on just open names and on open names by maker (`bots_open`,
+`bots_open_maker`). Active pages keep their running or maker index and
+check openness on the rows it finds. Filtered pages page and bound like any
 other. `bots` and `turns` run on the store's reader connections, beside the
 service loop ([observation reads](#observation-reads)), so a listing never
 waits behind, or holds up, the writer or another client.
 Protocol 133 adds `turn_since_ms` (Unix ms, 0 or more), which keeps the bots
 with a turn running or whose last turn ended (or, ending, started) at or
-after it, closed or not: a filter on the rows the name's range reads, as
-`open` is (an index of turn times would have each page rebuild the whole
+after it, closed or not unless `open` was also requested. It filters the rows
+the range reads (an index of turn times would have each page rebuild the whole
 set of recent names, quadratic across a listing). It is
 `close`'s `no_turn_since_ms` turned around. Sonny's Projects reads open
 agents and those with a turn in the last seven days, so a project whose
@@ -2670,6 +2688,10 @@ running turn does not touch the line behind it. `delete` refuses a bot with
 queued work as `bot_busy`. `stats` reports queued and ready turns together
 as `queued_turns`, a count the storage worker keeps at each transition
 and recounts at open, so admission and `stats` cost the store nothing.
+`stats` reads it, and the worker's other counts, as of the worker's last
+commit from a reader, and answers beside the loop: it never waits on the
+worker, the loop or another session's requests, so it still answers while
+the worker is stuck.
 `agent run --delivery MODE` sets the field, defaulting
 to `AGENT_DELIVERY` in the client's environment, then `steer` (`queue`
 with `--workspace` or `--turn-budget-tokens`); with
