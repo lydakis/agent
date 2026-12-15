@@ -1195,15 +1195,14 @@ pub fn lend(flags: &[String], bot: &str, bot_id: Option<i64>) -> Result<Lent> {
 /// copies a long log back as it closes, moves `deadline` on: it is at
 /// work, not gone.
 fn answering(options: &Options, deadline: &mut Instant) -> Result<Option<Connection>> {
+    let mut writes = Writes::of(&options.store);
     loop {
         match Connection::connect_until(&options.socket, *deadline) {
             Ok(connection) => {
                 check_daemon(options, &connection.ready)?;
                 return Ok(Some(connection));
             }
-            Err(error)
-                if error.code == "daemon_start_timeout" && written_lately(&options.store) =>
-            {
+            Err(error) if error.code == "daemon_start_timeout" && writes.moved() => {
                 *deadline = Instant::now() + STARTUP_TIMEOUT;
             }
             // A daemon that answers with another protocol is running; starting
@@ -1997,30 +1996,48 @@ fn await_exit(pid: i32, timeout: Duration) -> Result<()> {
     Ok(())
 }
 
-/// Whether the store at `store`, or its log, was written in the last
-/// `STARTUP_TIMEOUT`: the daemon holding it still works on it, however
-/// long it says nothing.
-fn written_lately(store: &Path) -> bool {
-    let mut log = store.as_os_str().to_owned();
-    log.push("-wal");
-    [store, Path::new(&log)].into_iter().any(|path| {
-        std::fs::metadata(path)
-            .and_then(|found| found.modified())
-            .is_ok_and(|at| at.elapsed().map_or(true, |ago| ago < STARTUP_TIMEOUT))
-    })
+/// The store and its log as last looked at: a daemon that still writes
+/// them works on them, however long it says nothing. Only a change counts,
+/// not how recent a time the files carry, which a clock set back would
+/// leave in the future.
+struct Writes {
+    files: [PathBuf; 2],
+    seen: [Option<(std::time::SystemTime, u64)>; 2],
+}
+impl Writes {
+    fn of(store: &Path) -> Self {
+        let mut log = store.as_os_str().to_owned();
+        log.push("-wal");
+        let mut writes = Self {
+            files: [store.to_owned(), log.into()],
+            seen: [None, None],
+        };
+        writes.moved();
+        writes
+    }
+    /// Whether either was written since the last look.
+    fn moved(&mut self) -> bool {
+        let now = self.files.each_ref().map(|path| {
+            let found = std::fs::metadata(path).ok()?;
+            Some((found.modified().ok()?, found.len()))
+        });
+        std::mem::replace(&mut self.seen, now) != now
+    }
 }
 
 /// [`await_exit`], while `started` waits to take the store from it: a
 /// start that fails for another reason fails this at once. Past `timeout`
-/// the daemon is waited for as long as it still writes `store`: copying a
-/// long log back as it closes takes as long as the log is long.
+/// the daemon is waited for another `STARTUP_TIMEOUT` each time it has
+/// written `store` since the last look: copying a long log back as it
+/// closes takes as long as the log is long.
 fn await_exit_while(
     pid: i32,
     timeout: Duration,
     started: &mut Started,
     store: &Path,
 ) -> Result<()> {
-    let deadline = Instant::now() + timeout;
+    let mut deadline = Instant::now() + timeout;
+    let mut writes = Writes::of(store);
     while alive(pid) {
         if let Some(status) = started.child.try_wait()?
             && status.code() != Some(crate::DAEMON_OWNERSHIP_CONFLICT)
@@ -2032,8 +2049,11 @@ fn await_exit_while(
                 )
             }));
         }
-        if Instant::now() >= deadline && !written_lately(store) {
-            return fail_with("daemon_shutdown_timeout", pid.to_string());
+        if Instant::now() >= deadline {
+            if !writes.moved() {
+                return fail_with("daemon_shutdown_timeout", pid.to_string());
+            }
+            deadline = Instant::now() + STARTUP_TIMEOUT;
         }
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -4471,6 +4491,26 @@ fn preview(output: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_write_counts_as_the_store_at_work() {
+        let dir = std::env::temp_dir().join(format!("agent-writes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = dir.join("state.sqlite");
+        let file = std::fs::File::create(&store).unwrap();
+        // Written an hour ahead, as a clock set back leaves it.
+        file.set_modified(std::time::SystemTime::now() + Duration::from_secs(3600))
+            .unwrap();
+        let mut writes = Writes::of(&store);
+        assert!(!writes.moved());
+        std::fs::write(&store, b"page").unwrap();
+        assert!(writes.moved());
+        assert!(!writes.moved());
+        // The log appearing counts too.
+        std::fs::write(dir.join("state.sqlite-wal"), b"frame").unwrap();
+        assert!(writes.moved());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_made_bot_goes_without_those_taken() {
