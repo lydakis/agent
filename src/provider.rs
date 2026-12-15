@@ -303,10 +303,11 @@ pub(crate) fn encoded_len(text: &str) -> usize {
 /// turns one reset connection takes with it.
 pub const STREAMS_PER_CONNECTION: usize = 64;
 
-/// Default bound on time between content frames of an established stream.
-/// Keepalives do not count: a provider that only pings is stalled once this
-/// passes. A stream that sends no bytes at all, pings included, fails sooner,
-/// on the transport's read bound (`IDLE_READ`). Ten minutes is about where
+/// Default bound on time between pieces of the model's output on an
+/// established stream: text, thinking, or a tool call's arguments.
+/// Keepalives, status and metadata do not count: a provider that sends only
+/// those is stalled once this passes. A stream that sends no bytes at all
+/// fails sooner, on the transport's read bound (`IDLE_READ`). Ten minutes is about where
 /// Claude Code ends a stream of pings alone (its 5-minute event watchdog plus
 /// up to 7.5 more on pings); Anthropic and Bedrock document no gap bound and
 /// say thinking streams can pause, and Claude at high effort on long context
@@ -820,15 +821,17 @@ pub enum Delta {
     Text(usize, String),
     Thinking(usize, String),
 }
-/// What one decoded SSE frame carried.
+/// What one decoded event carried. Only the model's own output, `Delta` or
+/// `Output`, renews the stall bound.
 #[derive(Debug)]
 enum Frame {
     /// Text or thinking to publish as it streams.
     Delta(Delta),
-    /// Progress with nothing to publish.
+    /// Output with nothing to publish, such as a tool call's arguments.
+    Output,
+    /// Anything else: status, metadata, keepalives and events of a type
+    /// the parser does not know.
     Quiet,
-    /// Only holds the connection open, so it does not renew the stall bound.
-    Keepalive,
 }
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Usage {
@@ -1101,7 +1104,7 @@ where
 {
     let mut stream = std::pin::pin!(stream);
     let mut decoder = Decoder::default();
-    // Only a content frame renews the stall deadline. The client's read
+    // Only the model's output renews the stall deadline. The client's read
     // timeout restarts on any byte, so pings alone never trip it.
     let stall = tokio::time::sleep(stall_timeout);
     tokio::pin!(stall);
@@ -1131,9 +1134,9 @@ where
                 continue;
             }
             match parser.frame(&frame)? {
-                Frame::Keepalive => continue,
                 Frame::Delta(part) => delta(part).await?,
-                Frame::Quiet => {}
+                Frame::Output => {}
+                Frame::Quiet => continue,
             }
             progressed = true;
         }
@@ -1587,8 +1590,8 @@ impl Provider {
         Ok(self)
     }
 
-    /// Bound the time an established stream may go without a content frame:
-    /// more than zero, at most a day.
+    /// Bound the time an established stream may go without the model's
+    /// output: more than zero, at most a day.
     pub fn with_stall_timeout(mut self, bound: Duration) -> Result<Self> {
         if bound.is_zero() || bound > Duration::from_secs(86_400) {
             return Err(Error::with(
@@ -4712,6 +4715,167 @@ mod tests {
         let stalled = started.elapsed();
         assert!(stalled >= gap * 5 + bound, "{stalled:?}");
         assert!(stalled < gap * 5 + bound + gap / 4, "{stalled:?}");
+    }
+
+    /// A tool call in each wire family: its opening events, one piece of its
+    /// arguments, and its last event.
+    fn tool_call(family: Family) -> [&'static str; 4] {
+        match family {
+            Family::Responses => [
+                r#"{"type":"response.created","response":{"id":"r"}}"#,
+                r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"c","name":"f","arguments":""}}"#,
+                r#"{"type":"response.function_call_arguments.delta","output_index":0,"delta":" "}"#,
+                r#"{"type":"response.completed","response":{"id":"r","status":"completed","output":[{"type":"function_call","call_id":"c","name":"f","arguments":"{}"}],"usage":{"input_tokens":1,"output_tokens":1}}}"#,
+            ],
+            Family::Anthropic => [
+                r#"{"type":"message_start","message":{"usage":{"input_tokens":1}}}"#,
+                r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t","name":"f","input":{}}}"#,
+                r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":" "}}"#,
+                r#"{"type":"message_stop"}"#,
+            ],
+        }
+    }
+
+    /// `call`'s opening events, then `beat` every `gap`, `beats` times or
+    /// forever, then its last event.
+    fn beating(
+        call: [&'static str; 4],
+        beat: &'static str,
+        beats: Option<usize>,
+        gap: Duration,
+    ) -> impl Stream<Item = &'static str> + Send + 'static {
+        let beat = stream::unfold(0, move |n| async move {
+            if beats == Some(n) {
+                return None;
+            }
+            tokio::time::sleep(gap).await;
+            Some((beat, n + 1))
+        });
+        stream::iter([call[0], call[1]])
+            .chain(beat)
+            .chain(stream::iter([call[3]]))
+    }
+
+    /// Only the model's own output renews the bound, in both wire families:
+    /// status, metadata and events of unknown types sent forever stall, while
+    /// a tool call's arguments streaming for longer than the bound read whole.
+    #[tokio::test(start_paused = true)]
+    async fn only_the_models_output_renews_the_stall_bound() {
+        let gap = Duration::from_millis(100);
+        let bound = Duration::from_millis(300);
+        let quiet = [
+            (
+                Family::Responses,
+                r#"{"type":"response.in_progress","response":{"id":"r"}}"#,
+            ),
+            (Family::Responses, r#"{"type":"response.unknown"}"#),
+            (
+                Family::Anthropic,
+                r#"{"type":"message_delta","delta":{},"usage":{"output_tokens":1}}"#,
+            ),
+            (Family::Anthropic, r#"{"type":"unknown"}"#),
+        ]
+        .map(|(family, event)| (family, event, None));
+        let arguments = [Family::Responses, Family::Anthropic]
+            .map(|family| (family, tool_call(family)[2], Some(10)));
+        for (family, beat, beats) in quiet.into_iter().chain(arguments) {
+            let call = tool_call(family);
+            let body = beating(call, beat, beats, gap).map(|event| {
+                Ok::<_, std::convert::Infallible>(Bytes::from(format!("data: {event}\n\n")))
+            });
+            let mut parser = match family {
+                Family::Responses => Parser::Responses(Box::default()),
+                Family::Anthropic => Parser::Anthropic(Box::new(anthropic::State::new(false))),
+            };
+            let (mut frames, mut preview) = (0, Vec::new());
+            let started = tokio::time::Instant::now();
+            let mut delta = |_| async { Ok(()) };
+            let read = read_body(
+                body,
+                bound,
+                &mut parser,
+                &mut delta,
+                false,
+                &mut frames,
+                &mut preview,
+            );
+            let read = tokio::time::timeout(bound * 10, read)
+                .await
+                .expect("the stall guard ends the read");
+            match beats {
+                Some(_) => read.unwrap(),
+                None => {
+                    assert_eq!(read.unwrap_err().code, "provider_stream_stalled", "{beat}");
+                    assert_eq!(started.elapsed(), bound, "{beat}");
+                }
+            }
+        }
+    }
+
+    /// The same over a WebSocket: status sent forever ends the call as
+    /// stalled, and a tool call's arguments keep it going past the bound.
+    #[tokio::test]
+    async fn a_socket_call_stalls_on_anything_but_the_models_output() {
+        use futures_util::SinkExt;
+        use tokio_tungstenite::tungstenite::Message;
+        let call = tool_call(Family::Responses);
+        let status = r#"{"type":"response.in_progress","response":{"id":"r"}}"#;
+        for (beat, beats) in [(status, None), (call[2], Some(10))] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let Some(Ok(Message::Text(_))) = socket.next().await else {
+                    return;
+                };
+                let mut events =
+                    std::pin::pin!(beating(call, beat, beats, Duration::from_millis(50)));
+                while let Some(event) = events.next().await {
+                    if socket.send(Message::text(event)).await.is_err() {
+                        return;
+                    }
+                }
+                while socket.next().await.is_some() {}
+            });
+            let provider =
+                Provider::new(Transport::new(0, 1).unwrap(), Family::Responses, &url, None)
+                    .unwrap()
+                    .with_socket()
+                    .unwrap()
+                    .with_stall_timeout(Duration::from_millis(200))
+                    .unwrap();
+            let tools = none();
+            let request = Request {
+                model: "m",
+                instructions: "",
+                reasoning: None,
+                tools: &tools,
+                allow_tool_calls: true,
+                output_schema: None,
+                web_search: false,
+                fallback_credit: None,
+                effort_marks: false,
+                asker: Asker::Waits,
+                cache_key: None,
+                items: Items::empty(),
+                chain: Some(Chain {
+                    bot: "b",
+                    window: None,
+                    tail: Box::new(|_| Items::empty()),
+                }),
+                route: None,
+                sent: None,
+            };
+            let call = provider.complete(request, |_| async { Ok(()) });
+            let result = tokio::time::timeout(Duration::from_secs(10), call)
+                .await
+                .expect("the stall guard ends the call");
+            match beats {
+                Some(_) => drop(result.unwrap()),
+                None => assert_eq!(result.unwrap_err().code, "provider_stream_stalled"),
+            }
+        }
     }
 
     /// A whole response has no bound, as in Codex and Pi: a stream longer
