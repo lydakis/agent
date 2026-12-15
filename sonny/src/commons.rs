@@ -2837,7 +2837,11 @@ pub fn news(home: &Path, cursor: &Path) -> News {
                 lines.push(line.to_string());
             }
         }
-        read.insert(thread, json!({"posts": log.posts(), "bytes": bytes}));
+        // Whole lines only: a line still being written is news to come.
+        read.insert(
+            thread,
+            json!({"posts": log.posts(), "bytes": log.head.bytes}),
+        );
         changed = true;
     }
     // What the commons addressed to one agent, each line as it was kept;
@@ -6337,6 +6341,8 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         line["at"] = json!(line["at"].as_i64().unwrap() - 60);
         std::fs::write(&path, format!("{line}\n")).unwrap();
+        // History rewritten in place: its head no longer says it.
+        std::fs::remove_file(path.with_extension("head")).unwrap();
         view.reload();
         let listed = text(view.card(60).0);
         let at = |needle: &str| listed.iter().position(|l| l.contains(needle)).unwrap();

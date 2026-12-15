@@ -270,8 +270,11 @@ impl Log {
     }
 
     /// Where post `n` starts and its line, if the index points at one
-    /// whole line inside the log: none when it points anywhere else.
+    /// whole line inside the log: none when it points anywhere else. Read
+    /// a block at a time up to the line's end, so an index astray costs
+    /// no more than the line it points at.
     fn line(&self, n: usize) -> Result<Option<(u64, Vec<u8>)>, String> {
+        const BLOCK: u64 = 4096;
         let start = self.start(n)?;
         let end = match n + 1 < self.posts() {
             true => self.start(n + 1)?,
@@ -280,23 +283,49 @@ impl Log {
         if start >= end || end > self.head.bytes {
             return Ok(None);
         }
-        // The line and the end of the one before it.
-        let from = start.saturating_sub(1);
-        let mut line = vec![0; (end - from) as usize];
         let file = opened(&self.file, &self.path)?;
-        (file.read_exact_at(&mut line, from)).map_err(failed(&self.path))?;
-        let line = match start {
-            0 => line,
-            _ if line[0] == b'\n' => line.split_off(1),
-            _ => return Ok(None),
+        let mut block = [0; BLOCK as usize];
+        // The bytes from `at`, a block at most, never past the span.
+        let read = |at: u64, block: &mut [u8; BLOCK as usize]| -> Result<usize, String> {
+            let len = BLOCK.min(end - at) as usize;
+            (file.read_exact_at(&mut block[..len], at)).map_err(failed(&self.path))?;
+            Ok(len)
         };
-        // One line, and any blank ones after it, ending in a newline.
-        let one = line.last() == Some(&b'\n')
-            && line
-                .iter()
-                .position(|&byte| byte == b'\n')
-                .is_some_and(|first| line[first..].iter().all(u8::is_ascii_whitespace));
-        Ok(one.then_some((start, line)))
+        if start > 0 {
+            let mut before = [0];
+            (file.read_exact_at(&mut before, start - 1)).map_err(failed(&self.path))?;
+            if before[0] != b'\n' {
+                return Ok(None);
+            }
+        }
+        // The line, to its newline.
+        let (mut line, mut at) = (Vec::new(), start);
+        while at < end {
+            let len = read(at, &mut block)?;
+            let bytes = &block[..len];
+            match bytes.iter().position(|&byte| byte == b'\n') {
+                Some(last) => {
+                    line.extend_from_slice(&bytes[..=last]);
+                    break;
+                }
+                None => line.extend_from_slice(bytes),
+            }
+            at += bytes.len() as u64;
+        }
+        // Then only blank lines to the next post.
+        let mut at = start + line.len() as u64;
+        if line.last() != Some(&b'\n') {
+            return Ok(None);
+        }
+        while at < end {
+            let len = read(at, &mut block)?;
+            let bytes = &block[..len];
+            if !bytes.iter().all(u8::is_ascii_whitespace) {
+                return Ok(None);
+            }
+            at += bytes.len() as u64;
+        }
+        Ok(Some((start, line)))
     }
 
     /// [`Log::line`], from the log read whole when the index is astray.
@@ -366,7 +395,10 @@ impl Log {
         let end = super::append(&self.path, post)?;
         self.tail.push(end - post.to_string().len() as u64 - 1);
         self.head.step(post, end);
-        self.write()
+        // The post is in: sidecars not written now are made good from the
+        // log by the next read.
+        let _ = self.write();
+        Ok(())
     }
 
     /// The starts past `.idx`'s written there, then the head: the index
@@ -716,6 +748,34 @@ mod tests {
             }
             assert_eq!(std::fs::read(&index).unwrap(), good, "astray {n} made good");
         }
+        // An index pointing one post's line across most of a long thread
+        // costs the reader that line, not the span.
+        let long = path.with_file_name("long.jsonl");
+        let mut log = Log::new(&long);
+        let text = "x".repeat(2000);
+        for at in 0..2000 {
+            log.append(&json!({"by": "a.x", "at": at, "text": text}))
+                .unwrap();
+        }
+        let long_index = long.with_extension("idx");
+        let mut bytes = std::fs::read(&long_index).unwrap();
+        let far = bytes[1999 * 8..2000 * 8].to_vec();
+        bytes[8..16].copy_from_slice(&far);
+        std::fs::write(&long_index, &bytes).unwrap();
+        let log = Log::open(&long).unwrap();
+        #[cfg(target_os = "linux")]
+        let read = || -> u64 {
+            let io = std::fs::read_to_string("/proc/thread-self/io").unwrap();
+            let rchar = io.lines().find_map(|line| line.strip_prefix("rchar: "));
+            rchar.unwrap().parse().unwrap()
+        };
+        #[cfg(target_os = "linux")]
+        let before = read();
+        assert_eq!(log.line(0).unwrap(), None);
+        #[cfg(target_os = "linux")]
+        assert!(read() - before < 3 * 4096, "read {}", read() - before);
+        assert_eq!(log.post(0).unwrap()["at"], 0);
+        assert_eq!(log.post(1).unwrap()["at"], 1);
         // Blank lines after a post are its own, not an index astray.
         std::io::Write::write_all(
             &mut std::fs::OpenOptions::new()
