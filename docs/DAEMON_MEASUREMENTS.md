@@ -19238,3 +19238,31 @@ of 8.6 to 15.3 ms on main and 9.2 to 14.6 ms with the change, medians 9.7
 and 10.2; nothing on that path changed) and idle RSS (21.5 against 25.1
 MiB, then 24.8 against 21.5 with the same main binary and a rebuilt
 change, so the host's, not the binary's).
+
+## A kind's events of some bots, and the ready pick past held turns (schema 132)
+
+Schema 132 replaces `events_kind_cursor(kind, id)` with
+`events_kind_bot_cursor(kind, id, bot)`, so a follow of some bots' events
+of a kind (`bot GLOB` with `kinds`) tests each event's bot inside the index
+instead of reading its row; and adds `messages_unheld_ready`, so the next
+ready turn is found without stepping past held turns that are not due. The
+pick reads the oldest message not held, then up to 65 held ones that are due
+(`messages_held`, by due time); when more than 64 are due at once, as after a
+retry of every held turn, the oldest of them is found in id order instead.
+
+`Database::events_matching` and `Database::next_ready` on a synthetic store,
+release build, two rounds alternating main 4b603c4 and this change, Linux
+x86_64: 25,000 bots in 25 projects (1 in 40 open), 100,000 events with
+500-byte payloads, a quarter of them `done`, and 500 held turns not due
+ahead of one that is not held. The follow pages `p0024.*`'s `done` events
+(1,000, 64 a page) from the start, 15 times; the pick runs 501 times.
+
+| Measure | Main | Change |
+| --- | ---: | ---: |
+| follow `p0024.*` `done` from the start, median ms | 42.6 / 38.7 | 5.3 / 5.1 |
+| `next_ready` past 500 held turns, median µs | 34.2 / 34.3 | 3.3 / 3.3 |
+| store size, MiB | 143.4 | 144.8 |
+| kind index size, MiB | 2.30 | 3.68 |
+
+The kind index is 1.4 MiB larger per 100,000 events, as each entry now
+carries its bot. The Perf workflow's screen covers the write path.

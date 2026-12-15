@@ -4953,12 +4953,12 @@ pub const EVENT_PAGE_KINDS: usize = 64;
 /// Every bot's next events of one kind (`?3`) after `?1`, at most `?2`,
 /// from the kind's place in the index.
 const KINDS_PAGE: &str = "SELECT id,turn,kind,data,bot,written_ms,message FROM events WHERE id IN
-    (SELECT id FROM events INDEXED BY events_kind_cursor WHERE kind=?3 AND id>?1 ORDER BY id LIMIT ?2)
+    (SELECT id FROM events INDEXED BY events_kind_bot_cursor WHERE kind=?3 AND id>?1 ORDER BY id LIMIT ?2)
     ORDER BY id LIMIT ?2";
-const KIND_CURSORS: &str = "SELECT id FROM events INDEXED BY events_kind_cursor WHERE kind=?3 AND id>?1 ORDER BY id LIMIT ?2";
+const KIND_CURSORS: &str = "SELECT id FROM events INDEXED BY events_kind_bot_cursor WHERE kind=?3 AND id>?1 ORDER BY id LIMIT ?2";
 /// One kind's cursors as an arm of a compound, which takes no `LIMIT` of
 /// its own unless wrapped (SQLite flattens the wrapper).
-const KIND_ARM: &str = "SELECT * FROM (SELECT id FROM events INDEXED BY events_kind_cursor
+const KIND_ARM: &str = "SELECT * FROM (SELECT id FROM events INDEXED BY events_kind_bot_cursor
     WHERE kind=?3 AND id>?1 ORDER BY id LIMIT ?2)";
 /// A kind's cursors of the bots a pattern matches, up to the newest
 /// event when the page started, in place of `id>?1`.
@@ -5146,7 +5146,7 @@ impl Database {
     /// before versioning, stores at versions 1 to 5 and stores from newer
     /// binaries are rejected; an older store from version 6 on is migrated
     /// forward, one version at a time, at open.
-    pub const SCHEMA: i32 = 131;
+    pub const SCHEMA: i32 = 132;
     /// The person's messages a compaction keeps verbatim, newest first:
     /// per-message text, and the total text plus `(ordinal, String)` entry
     /// metadata. Empty entries cost space too, so the retained list cannot
@@ -5597,6 +5597,7 @@ impl Database {
             CREATE INDEX IF NOT EXISTS messages_due ON messages(due_ms) WHERE status='attached' AND due_ms IS NOT NULL;
             CREATE INDEX IF NOT EXISTS messages_held ON messages(due_ms) WHERE status='ready' AND held IS NOT NULL;
             CREATE INDEX IF NOT EXISTS messages_ready ON messages(id) WHERE status='ready';
+            CREATE INDEX IF NOT EXISTS messages_unheld_ready ON messages(id) WHERE status='ready' AND held IS NULL;
             CREATE INDEX IF NOT EXISTS messages_ready_bot ON messages(bot) WHERE status='ready';
             CREATE TABLE IF NOT EXISTS message_sequence(singleton INTEGER PRIMARY KEY CHECK(singleton=1),
                 last_id INTEGER NOT NULL CHECK(last_id>=0));
@@ -5681,7 +5682,7 @@ impl Database {
             INSERT OR IGNORE INTO event_retention VALUES (1,0);
             CREATE INDEX IF NOT EXISTS events_bot_cursor ON events(bot,id);
             CREATE INDEX IF NOT EXISTS events_turn_kind_cursor ON events(turn,kind,id);
-            CREATE INDEX IF NOT EXISTS events_kind_cursor ON events(kind,id);
+            CREATE INDEX IF NOT EXISTS events_kind_bot_cursor ON events(kind,id,bot);
             CREATE INDEX IF NOT EXISTS events_message ON events(message) WHERE message IS NOT NULL;
             CREATE INDEX IF NOT EXISTS events_in_line ON events(bot,message)
                 WHERE turn IS NULL AND message IS NOT NULL;
@@ -12192,6 +12193,44 @@ impl Database {
         self.start_loaded(turn, queued, false, validate)?
             .ok_or(Error::new("stale_turn"))
     }
+    /// The oldest ready message that may start now: one not held, or one
+    /// held whose next try is due. Each kind is read from its own index,
+    /// so held messages that are not due yet cost nothing. When more than
+    /// [`Self::DUE_HELD`] held ones are due at once (as after a retry of
+    /// every held message), the oldest of them is found in id order
+    /// instead of reading them all.
+    fn next_ready_id(&self) -> Result<Option<i64>> {
+        let now = epoch_ms();
+        let unheld: Option<i64> = self
+            .conn
+            .prepare_cached(Self::UNHELD_READY)?
+            .query_row([], |r| r.get(0))
+            .optional()?;
+        let due: Vec<i64> = self
+            .conn
+            .prepare_cached(Self::DUE_HELD_READY)?
+            .query_map(params![now, Self::DUE_HELD as i64 + 1], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let oldest = unheld.into_iter().chain(due.iter().copied()).min();
+        if due.len() > Self::DUE_HELD
+            && let Some(oldest) = oldest
+        {
+            let earlier: Option<i64> = self
+                .conn
+                .prepare_cached(Self::DUE_HELD_BEFORE)?
+                .query_row(params![now, oldest], |r| r.get(0))
+                .optional()?;
+            return Ok(earlier.or(Some(oldest)));
+        }
+        Ok(oldest)
+    }
+    const DUE_HELD: usize = 64;
+    const UNHELD_READY: &str = "SELECT id FROM messages INDEXED BY messages_unheld_ready
+         WHERE status='ready' AND held IS NULL ORDER BY id LIMIT 1";
+    const DUE_HELD_READY: &str = "SELECT id FROM messages INDEXED BY messages_held
+         WHERE status='ready' AND held IS NOT NULL AND due_ms<=?1 LIMIT ?2";
+    const DUE_HELD_BEFORE: &str = "SELECT id FROM messages INDEXED BY messages_ready
+         WHERE status='ready' AND held IS NOT NULL AND due_ms<=?1 AND id<?2 ORDER BY id LIMIT 1";
     /// Find the oldest due ready message and start it in one writer job,
     /// deferring to the service only when the bot has a pending `configure`
     /// that must be taken before the turn begins.
@@ -12199,20 +12238,21 @@ impl Database {
         &mut self,
         validate: impl FnOnce(&Bot, Option<&str>) -> Result<()>,
     ) -> Result<NextReady> {
-        let Some((turn, queued, due_ms, sent_ms)) = self
+        let Some(turn) = self.next_ready_id()? else {
+            return Ok(NextReady::None);
+        };
+        let Some((queued, due_ms, sent_ms)) = self
             .conn
             .prepare_cached(
-                "SELECT id,bot,request_id,text,status,workspace,model,expected_turn IS NOT NULL,reasoning,
+                "SELECT bot,request_id,text,status,workspace,model,expected_turn IS NOT NULL,reasoning,
                     length(CAST(text AS BLOB))+COALESCE(length(CAST(quotes AS BLOB)),0),speed,due_ms,sent_ms
-                 FROM messages WHERE status='ready' AND (held IS NULL OR due_ms<=?)
-                 ORDER BY id LIMIT 1",
+                 FROM messages WHERE id=?",
             )?
-            .query_row([epoch_ms()], |r| {
+            .query_row([turn], |r| {
                 Ok((
-                    r.get::<_, i64>(0)?,
-                    QueuedStart::from_row(r, 1)?,
+                    QueuedStart::from_row(r, 0)?,
+                    r.get::<_, Option<i64>>(10)?,
                     r.get::<_, Option<i64>>(11)?,
-                    r.get::<_, Option<i64>>(12)?,
                 ))
             })
             .optional()?
@@ -12324,13 +12364,13 @@ impl Database {
     /// The oldest message waiting only for an active slot to open its
     /// turn: one held on a cause (`hold`) once its next try is due.
     pub fn next_ready(&self) -> Result<Option<(String, i64)>> {
+        let Some(id) = self.next_ready_id()? else {
+            return Ok(None);
+        };
         Ok(self
             .conn
-            .prepare_cached(
-                "SELECT bot,id FROM messages WHERE status='ready' AND (held IS NULL OR due_ms<=?)
-                 ORDER BY id LIMIT 1",
-            )?
-            .query_row([epoch_ms()], |r| Ok((r.get(0)?, r.get(1)?)))
+            .prepare_cached("SELECT bot FROM messages WHERE id=?")?
+            .query_row([id], |r| Ok((r.get(0)?, id)))
             .optional()?)
     }
     /// Hold a ready message its start refused for a cause a person can
@@ -20649,7 +20689,7 @@ impl Database {
         self.event_page(None, Some(pattern), kinds, after, limit)
     }
     /// [`Self::events_after`], only of `kinds`. Each kind's next events
-    /// come from its own place in the `events_kind_cursor` index, in one
+    /// come from its own place in the `events_kind_bot_cursor` index, in one
     /// statement and so one snapshot, so a page costs the events it
     /// returns, not every event written between them.
     pub fn events_of_kinds(&self, kinds: &[&str], after: i64, limit: usize) -> Result<Value> {
@@ -25208,7 +25248,7 @@ fn store_size(bytes: u64) -> String {
 /// here by whoever writes it, as it is written; a step not named here is
 /// copied before, as every step was.
 const ADDS_ONLY: &[i32] = &[
-    110, 112, 115, 116, 117, 118, 119, 120, 121, 123, 124, 125, 126, 127, 128, 129, 130, 131,
+    110, 112, 115, 116, 117, 118, 119, 120, 121, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132,
 ];
 
 /// Whether every step from `from` to [`Database::SCHEMA`] only adds.
@@ -27024,6 +27064,15 @@ fn migrate_since_73(conn: &Connection, from: i32) -> Result<()> {
             conn.execute_batch("ALTER TABLE messages ADD COLUMN as_person INTEGER;")?;
         }
     }
+
+    // 131 -> 132: the ready messages not held get an index of their own,
+    // and `events_kind_bot_cursor` (kind, id, bot) takes the place of
+    // `events_kind_cursor` (kind, id), so a kind's events of some bots are
+    // picked inside the index. Both new ones are in the common DDL.
+    if from < 132 {
+        conn.execute_batch("DROP INDEX IF EXISTS events_kind_cursor")?;
+    }
+
     Ok(())
 }
 
@@ -30614,5 +30663,52 @@ mod tests {
         assert!(steps_two > 0, "expected SQLite lookup for uninterned lists");
         // 20 bots sharing 2 digests execute the exact same tool_lists query work as 2 bots.
         assert_eq!(steps_twenty, steps_two);
+    }
+
+    #[test]
+    fn the_ready_pick_takes_the_same_few_steps_however_many_are_held() {
+        // The steps one pick takes with `held` messages held, due or not,
+        // ahead of one that is not held. Due ones are due in reverse, so
+        // the oldest is the last one their index reaches.
+        let steps = |held: i64, due: bool| {
+            let db = Database::initialize(Connection::open_in_memory().unwrap()).unwrap();
+            db.conn.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+            db.conn
+                .execute(
+                    "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<?1)
+                     INSERT INTO messages(id,bot,request_id,delivery,status,text,due_ms,held)
+                     SELECT i,'b',printf('r%d',i),'queue','ready','go',?2-i,'{}' FROM n",
+                    params![held, if due { 1_000_000 } else { i64::MAX }],
+                )
+                .unwrap();
+            db.conn
+                .execute(
+                    "INSERT INTO messages(id,bot,request_id,delivery,status,text)
+                     VALUES (?1,'b','last','queue','ready','go')",
+                    [held + 1],
+                )
+                .unwrap();
+            assert_eq!(
+                db.next_ready_id().unwrap(),
+                Some(if due { 1 } else { held + 1 })
+            );
+            [
+                Database::UNHELD_READY,
+                Database::DUE_HELD_READY,
+                Database::DUE_HELD_BEFORE,
+            ]
+            .map(|sql| {
+                (db.conn.prepare_cached(sql).unwrap()).get_status(rusqlite::StatementStatus::VmStep)
+            })
+            .iter()
+            .sum::<i32>()
+        };
+        for due in [false, true] {
+            let (few, many) = (steps(200, due), steps(10_000, due));
+            assert!(
+                many <= few + 32,
+                "due {due}: {few} steps with 200 held, {many} with 10,000"
+            );
+        }
     }
 }
