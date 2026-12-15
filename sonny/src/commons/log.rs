@@ -1,0 +1,563 @@
+//! A thread's file read and written as Kafka reads and writes a log
+//! segment. `NAME.jsonl` holds the posts, one a line, append only, and is
+//! the only truth. Beside it `NAME.idx` holds where each post starts, 8
+//! bytes a post, and `NAME.head` what a listing, a post or a step on work
+//! needs of the whole thread, so each costs the same in a thread of ten
+//! posts as in one of a million: a page of posts is one seek and the page.
+//!
+//! Both are written under the commons lock with every post. One missing,
+//! or saying less than the log holds (posts an older Sonny wrote, or a
+//! write cut short), is made good from the log once, as Kafka rebuilds an
+//! index: by whoever reads it first while nobody holds the lock, else in
+//! memory until the next post writes it.
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::io::{BufRead, Read, Seek};
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+
+/// What the whole thread says, as of its first `bytes` of whole lines.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Head {
+    pub bytes: u64,
+    pub posts: usize,
+    /// The first post but its text.
+    pub opening: Value,
+    pub last_by: Value,
+    /// When the last post was written.
+    pub at: Value,
+    /// Where its work stands, as [`crate::board::standing`] reads its
+    /// posts; none for a thread no `open` made work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work: Option<Value>,
+    /// When the work's holder last wrote there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder_at: Option<i64>,
+    /// How many posts took its work.
+    #[serde(default)]
+    pub takes: usize,
+}
+
+impl Head {
+    /// The head with `post`, which ends at byte `bytes`, added.
+    fn step(&mut self, post: &Value, bytes: u64) {
+        let first = self.posts == 0;
+        if first {
+            let mut opening = post.clone();
+            opening.as_object_mut().map(|post| post.remove("text"));
+            self.opening = opening;
+        }
+        crate::board::step(&mut self.work, post, first);
+        if post["do"] == "take" {
+            self.takes += 1;
+        }
+        let holder = self.work.as_ref().map(|work| &work["holder"]);
+        self.holder_at = match holder {
+            Some(holder) if holder.is_string() && post["by"] == *holder => post["at"].as_i64(),
+            Some(holder) if holder.is_string() => self.holder_at,
+            _ => None,
+        };
+        self.posts += 1;
+        self.last_by = post["by"].clone();
+        self.at = post["at"].clone();
+        self.bytes = bytes;
+    }
+
+    pub fn title(&self) -> &Value {
+        &self.opening["title"]
+    }
+
+    /// The board the thread is on: its work's, or a plain thread's.
+    pub fn board(&self) -> Option<&str> {
+        (self.work.as_ref().and_then(|work| work["board"].as_str()))
+            .or(self.opening["board"].as_str())
+    }
+
+    /// The thread's line in a listing ([`super::summary`]).
+    pub fn summary(&self, name: &str) -> Value {
+        let mut summary = json!({
+            "thread": name,
+            "title": self.title(),
+            "started_by": self.opening["by"],
+            "posts": self.posts,
+            "last_by": self.last_by,
+            "at": self.at,
+        });
+        // A thread is the project's its first post was written in.
+        if self.opening["project"].is_string() {
+            summary["project"] = self.opening["project"].clone();
+        }
+        // A plain thread on a board is listed beside its work.
+        if self.opening["board"].is_string() && self.opening["do"].is_null() {
+            summary["board"] = self.opening["board"].clone();
+        }
+        if let Some(work) = &self.work {
+            let mut work = work.clone();
+            // When its holder last wrote there, which its board shows.
+            if let Some(at) = self.holder_at.filter(|_| work["holder"].is_string()) {
+                work["holder_at"] = json!(at);
+            }
+            summary["work"] = work;
+        }
+        summary[super::OPENING] = self.opening.clone();
+        summary
+    }
+}
+
+/// A thread's log, its head and where its posts start.
+pub(crate) struct Log {
+    path: PathBuf,
+    pub head: Head,
+    /// How many posts' starts `.idx` holds that the head agrees with.
+    indexed: usize,
+    /// Where each post past those starts, read from the log.
+    tail: Vec<u64>,
+}
+
+fn failed(path: &Path) -> impl Fn(std::io::Error) -> String + '_ {
+    move |e| format!("commons_failed: {}: {e}", path.display())
+}
+
+impl Log {
+    /// The log of the thread at `path`, its `.jsonl`: `commons_not_found`
+    /// when there is none. A line still being written waits for its end.
+    /// Sidecars it had to make good are written while nobody holds the
+    /// lock, under it.
+    pub fn open(path: &Path) -> Result<Self, String> {
+        let log = Self::read(path)?;
+        if !log.tail.is_empty()
+            && let Some(dir) = path.parent()
+            && let Ok(held) = std::fs::OpenOptions::new()
+                .write(true)
+                .open(dir.join(".lock"))
+            && held.try_lock().is_ok()
+            && let Ok(mut fresh) = Self::read(path)
+        {
+            let _ = fresh.write();
+        }
+        Ok(log)
+    }
+
+    /// [`Log::open`], writing nothing.
+    fn read(path: &Path) -> Result<Self, String> {
+        // The head before the log's length, so a head written meanwhile
+        // never says more than the length read.
+        let head = std::fs::read(path.with_extension("head"))
+            .ok()
+            .and_then(|text| serde_json::from_slice::<Head>(&text).ok());
+        let len = match std::fs::metadata(path) {
+            Ok(meta) => meta.len(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(format!(
+                    "commons_not_found: no thread {}",
+                    path.file_stem().unwrap_or_default().to_string_lossy()
+                ));
+            }
+            Err(e) => return Err(failed(path)(e)),
+        };
+        let starts = std::fs::metadata(path.with_extension("idx")).map_or(0, |m| m.len() / 8);
+        let head = head.filter(|head| head.bytes <= len && head.posts as u64 <= starts);
+        let mut log = Log {
+            path: path.to_owned(),
+            indexed: head.as_ref().map_or(0, |head| head.posts),
+            head: head.unwrap_or_default(),
+            tail: Vec::new(),
+        };
+        if log.head.bytes < len {
+            log.catch_up(len)?;
+        }
+        Ok(log)
+    }
+
+    /// A thread not yet written, at `path`.
+    pub fn new(path: &Path) -> Self {
+        Log {
+            path: path.to_owned(),
+            head: Head::default(),
+            indexed: 0,
+            tail: Vec::new(),
+        }
+    }
+
+    /// The whole lines past the head, up to `len`, added to it.
+    fn catch_up(&mut self, len: u64) -> Result<(), String> {
+        let mut file = std::fs::File::open(&self.path).map_err(failed(&self.path))?;
+        file.seek(std::io::SeekFrom::Start(self.head.bytes))
+            .map_err(failed(&self.path))?;
+        let mut lines = std::io::BufReader::new(file.take(len - self.head.bytes));
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            let read = (lines.read_until(b'\n', &mut line)).map_err(failed(&self.path))?;
+            if read == 0 || line.last() != Some(&b'\n') {
+                return Ok(());
+            }
+            let start = self.head.bytes;
+            let end = start + read as u64;
+            if line.iter().all(u8::is_ascii_whitespace) {
+                self.head.bytes = end;
+                continue;
+            }
+            let post: Value = serde_json::from_slice(&line)
+                .map_err(|e| format!("commons_failed: {}: {e}", self.path.display()))?;
+            self.tail.push(start);
+            self.head.step(&post, end);
+        }
+    }
+
+    pub fn posts(&self) -> usize {
+        self.head.posts
+    }
+
+    /// Where post `n` starts.
+    fn start(&self, n: usize) -> Result<u64, String> {
+        if n >= self.indexed {
+            return Ok(self.tail[n - self.indexed]);
+        }
+        let index = self.path.with_extension("idx");
+        let file = std::fs::File::open(&index).map_err(failed(&index))?;
+        let mut start = [0; 8];
+        (file.read_exact_at(&mut start, n as u64 * 8)).map_err(failed(&index))?;
+        Ok(u64::from_le_bytes(start))
+    }
+
+    /// Post `n`, from 0.
+    pub fn post(&self, n: usize) -> Result<Value, String> {
+        let start = self.start(n)?;
+        let end = match n + 1 < self.posts() {
+            true => self.start(n + 1)?,
+            false => self.head.bytes,
+        };
+        let file = std::fs::File::open(&self.path).map_err(failed(&self.path))?;
+        let mut line = vec![0; (end - start) as usize];
+        (file.read_exact_at(&mut line, start)).map_err(failed(&self.path))?;
+        serde_json::from_slice(&line)
+            .map_err(|e| format!("commons_failed: {}: {e}", self.path.display()))
+    }
+
+    /// The lines of the posts from `from` on, read as they are taken.
+    pub fn lines(
+        &self,
+        from: usize,
+    ) -> Result<impl Iterator<Item = Result<Vec<u8>, String>>, String> {
+        let start = match from < self.posts() {
+            true => self.start(from)?,
+            false => self.head.bytes,
+        };
+        let mut file = std::fs::File::open(&self.path).map_err(failed(&self.path))?;
+        file.seek(std::io::SeekFrom::Start(start))
+            .map_err(failed(&self.path))?;
+        let path = self.path.clone();
+        let lines = std::io::BufReader::new(file.take(self.head.bytes - start)).split(b'\n');
+        Ok(lines
+            .map(move |line| line.map_err(failed(&path)))
+            .filter(|line| {
+                !line
+                    .as_ref()
+                    .is_ok_and(|line| line.iter().all(u8::is_ascii_whitespace))
+            }))
+    }
+
+    /// The posts from `from` on, read as they are taken.
+    pub fn from(&self, from: usize) -> Result<impl Iterator<Item = Result<Value, String>>, String> {
+        let path = self.path.clone();
+        Ok(self.lines(from)?.map(move |line| {
+            serde_json::from_slice(&line?)
+                .map_err(|e| format!("commons_failed: {}: {e}", path.display()))
+        }))
+    }
+
+    /// `post` added to the thread, its start to `.idx` and the head
+    /// rewritten, under the lock the caller holds.
+    pub fn append(&mut self, post: &Value) -> Result<(), String> {
+        let end = super::append(&self.path, post)?;
+        self.tail.push(end - post.to_string().len() as u64 - 1);
+        self.head.step(post, end);
+        self.write()
+    }
+
+    /// The starts past `.idx`'s written there, then the head: the index
+    /// in place, or anew when it held none the head agreed with, so a
+    /// reader never finds it emptied.
+    fn write(&mut self) -> Result<(), String> {
+        let index = self.path.with_extension("idx");
+        let starts: Vec<u8> = (self.tail.iter())
+            .flat_map(|start| start.to_le_bytes())
+            .collect();
+        if self.indexed == 0 {
+            replace(&index, &starts)?;
+        } else {
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .mode(0o600)
+                .open(&index)
+                .map_err(failed(&index))?;
+            let at = self.indexed as u64 * 8;
+            (file.write_all_at(&starts, at)).map_err(failed(&index))?;
+            (file.set_len(at + starts.len() as u64)).map_err(failed(&index))?;
+        }
+        self.indexed += self.tail.len();
+        self.tail.clear();
+        let head = serde_json::to_vec(&self.head).unwrap_or_default();
+        replace(&self.path.with_extension("head"), &head)
+    }
+}
+
+/// `path` written anew as `bytes`, by rename, so a reader finds the old
+/// or the new whole; not synced, since the log makes either good again.
+fn replace(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let temporary = path.with_extension(format!(
+        "{}.{}",
+        path.extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or_default(),
+        std::process::id()
+    ));
+    let written = (|| {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&temporary)?;
+        std::io::Write::write_all(&mut file, bytes)?;
+        std::fs::rename(&temporary, path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    written.map_err(failed(path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn thread(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("sonny-log-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("t.jsonl")
+    }
+
+    /// A thread's line in a listing as Sonny read it before the head: its
+    /// whole file, the work from its marked lines, the holder's last post
+    /// found by its `"by":` in the text.
+    fn summary_of(name: &str, text: &[u8]) -> Option<Value> {
+        let all: Vec<&[u8]> = (text.split(|b| *b == b'\n'))
+            .filter(|line| !line.iter().all(u8::is_ascii_whitespace))
+            .collect();
+        let first: Value = serde_json::from_slice(all.first()?).ok()?;
+        let last: Value = serde_json::from_slice(all.last()?).ok()?;
+        let posts: Vec<Value> = (all.iter())
+            .map(|line| serde_json::from_slice(line).unwrap())
+            .collect();
+        let mut summary = json!({"thread": name, "title": first["title"],
+            "started_by": first["by"], "posts": all.len(), "last_by": last["by"], "at": last["at"]});
+        if first["project"].is_string() {
+            summary["project"] = first["project"].clone();
+        }
+        if first["board"].is_string() && first["do"].is_null() {
+            summary["board"] = first["board"].clone();
+        }
+        if let Some(mut item) = crate::board::standing(&posts) {
+            if let Some(holder) = item["holder"].as_str() {
+                let by = format!("\"by\":{}", json!(holder));
+                let wrote = (all.iter().rev())
+                    .find(|line| line.windows(by.len()).any(|w| w == by.as_bytes()))
+                    .and_then(|line| serde_json::from_slice::<Value>(line).ok());
+                if let Some(at) = wrote.as_ref().and_then(|post| post["at"].as_i64()) {
+                    item["holder_at"] = json!(at);
+                }
+            }
+            summary["work"] = item;
+        }
+        let mut opening = first;
+        opening.as_object_mut().map(|post| post.remove("text"));
+        summary[super::super::OPENING] = opening;
+        Some(summary)
+    }
+
+    /// Posts of every kind a thread holds, from `seed`: talk, and every
+    /// step on work with the fields that change it.
+    fn posts(seed: u64, count: usize) -> Vec<Value> {
+        let mut state = seed | 1;
+        let mut next = |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        let by = ["a.x", "a.y", "b.z"];
+        let verbs = ["open", "take", "drop", "done", "pause", "fail", "set"];
+        (0..count)
+            .map(|n| {
+                let mut post = json!({"by": by[next(3) as usize], "at": n as i64 + 1});
+                if next(4) > 0 {
+                    post["text"] = json!(format!("post {n} says \"by\": and \\n {}", next(1000)));
+                }
+                if n == 0 {
+                    post["title"] = json!("A thread");
+                    post["project"] = json!("a");
+                }
+                if next(2) == 0 {
+                    let verb = verbs[next(verbs.len() as u64) as usize];
+                    post["do"] = json!(verb);
+                    if verb == "open" {
+                        post["board"] = json!("a/b");
+                        if next(2) == 0 {
+                            post["title"] = json!(format!("Short {n}"));
+                        }
+                    }
+                    if next(3) == 0 {
+                        let value = match next(2) {
+                            0 => Value::Null,
+                            _ => json!(format!("v{n}")),
+                        };
+                        post["labels"] = json!({"area": value});
+                    }
+                    if next(4) == 0 {
+                        post["needs"] = json!([format!("t{}", next(3))]);
+                    }
+                    if next(4) == 0 {
+                        post["for"] = match next(2) {
+                            0 => json!([]),
+                            _ => json!(["a.x"]),
+                        };
+                    }
+                    if verb == "done" && next(2) == 0 {
+                        post["commit"] = json!("abc");
+                    }
+                    if next(3) == 0 {
+                        post["by_id"] = json!(next(5) as i64);
+                    }
+                } else if n == 0 && next(2) == 0 {
+                    post["board"] = json!("a/b");
+                }
+                post
+            })
+            .collect()
+    }
+
+    fn read_all(log: &Log) -> Vec<Value> {
+        log.from(0).unwrap().map(Result::unwrap).collect()
+    }
+
+    #[test]
+    fn the_head_and_index_say_what_reading_the_whole_thread_says() {
+        for seed in 1..=60 {
+            let path = thread(&format!("property-{seed}"));
+            let posts = posts(seed, 1 + seed as usize % 40);
+            let mut log = Log::new(&path);
+            for (n, post) in posts.iter().enumerate() {
+                log.append(post).unwrap();
+                let opened = Log::open(&path).unwrap();
+                assert_eq!(opened.head, log.head, "seed {seed} post {n}");
+                let text = std::fs::read(&path).unwrap();
+                assert_eq!(
+                    Some(opened.head.summary("t")),
+                    summary_of("t", &text),
+                    "seed {seed} post {n}"
+                );
+                assert_eq!(opened.head.work, crate::board::standing(&posts[..=n]));
+            }
+            let opened = Log::open(&path).unwrap();
+            assert_eq!(read_all(&opened), posts);
+            for n in 0..posts.len() {
+                assert_eq!(opened.post(n).unwrap(), posts[n], "seed {seed} post {n}");
+                let from: Vec<Value> = opened.from(n).unwrap().map(Result::unwrap).collect();
+                assert_eq!(from, posts[n..], "seed {seed} from {n}");
+            }
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        }
+    }
+
+    #[test]
+    fn a_head_or_index_lost_or_behind_is_made_good_from_the_log() {
+        let path = thread("recovery");
+        let posts = posts(7, 30);
+        let mut log = Log::new(&path);
+        for post in &posts[..20] {
+            log.append(post).unwrap();
+        }
+        let whole = |path: &Path| {
+            let log = Log::open(path).unwrap();
+            let posts: Vec<Value> = (0..log.posts()).map(|n| log.post(n).unwrap()).collect();
+            (log.head.clone(), posts, read_all(&log))
+        };
+        let good = whole(&path);
+        let (head, index) = (path.with_extension("head"), path.with_extension("idx"));
+        let breaks: [&dyn Fn(); 5] = [
+            &|| std::fs::remove_file(&head).unwrap(),
+            &|| std::fs::remove_file(&index).unwrap(),
+            &|| std::fs::write(&head, b"{not json").unwrap(),
+            &|| {
+                let len = std::fs::metadata(&index).unwrap().len();
+                let file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&index)
+                    .unwrap();
+                file.set_len(len / 2).unwrap();
+            },
+            // An index longer than the head says: written, the head not.
+            &|| {
+                let mut file = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&index)
+                    .unwrap();
+                std::io::Write::write_all(&mut file, &999u64.to_le_bytes()).unwrap();
+            },
+        ];
+        for (n, broken) in breaks.iter().enumerate() {
+            let saved = (
+                std::fs::read(&head).unwrap(),
+                std::fs::read(&index).unwrap(),
+            );
+            broken();
+            assert_eq!(whole(&path), good, "break {n}");
+            // The next post writes both good again.
+            let mut log = Log::open(&path).unwrap();
+            log.append(&json!({"by": "a.x", "at": 99, "text": "after"}))
+                .unwrap();
+            let after = whole(&path);
+            assert_eq!(after.0.posts, good.0.posts + 1, "break {n}");
+            assert_eq!(after.1[..good.1.len()], good.1[..], "break {n}");
+            assert_eq!(after.1, after.2, "break {n}");
+            assert_eq!(
+                Log::open(&path).unwrap().indexed,
+                after.0.posts,
+                "break {n}"
+            );
+            // Back to the twenty posts, sidecars and all.
+            let text = std::fs::read(&path).unwrap();
+            let cut =
+                text.len() - format!("{}\n", json!({"by": "a.x", "at": 99, "text": "after"})).len();
+            std::fs::write(&path, &text[..cut]).unwrap();
+            std::fs::write(&head, &saved.0).unwrap();
+            std::fs::write(&index, &saved.1).unwrap();
+            assert_eq!(whole(&path), good, "break {n} restored");
+        }
+        // Posts written past the head, as an older Sonny writes them, and
+        // half a line still being written, which waits for its end.
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        for post in &posts[20..] {
+            std::io::Write::write_all(&mut file, format!("{post}\n").as_bytes()).unwrap();
+        }
+        std::io::Write::write_all(&mut file, br#"{"by":"a.x","at":1,"te"#).unwrap();
+        let log = Log::open(&path).unwrap();
+        assert_eq!(read_all(&log), posts);
+        assert_eq!(log.head.work, crate::board::standing(&posts));
+        assert_eq!(log.post(25).unwrap(), posts[25]);
+        assert_eq!(
+            Some(log.head.summary("t")),
+            summary_of(
+                "t",
+                &std::fs::read(&path).unwrap()[..log.head.bytes as usize]
+            )
+        );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+}

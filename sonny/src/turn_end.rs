@@ -247,8 +247,6 @@ fn listing(dir: &Path) -> Option<Vec<(String, Stamp)>> {
     Some(here.collect())
 }
 
-/// How a take is written in a thread's file.
-const TAKE: &[u8] = br#""do":"take""#;
 /// Where a thread as kept here counts its takes.
 const TAKES: &str = "takes";
 
@@ -258,14 +256,10 @@ const TAKES: &str = "takes";
 fn reread(dir: &Path, stale: Vec<(String, Stamp)>) -> Vec<(String, Stamp, Option<Value>)> {
     (stale.into_iter())
         .filter_map(|(name, stamp)| {
-            let text = std::fs::read(dir.join(format!("{name}.jsonl"))).ok()?;
-            let mut thread = crate::commons::summary_of(&name, &text)?;
-            // Which take it is: the takes so far, each a line marked so,
-            // as a post's text holds its quotes escaped.
-            let takes = (text.split(|b| *b == b'\n'))
-                .filter(|line| line.windows(TAKE.len()).any(|w| w == TAKE))
-                .count();
-            thread[TAKES] = json!(takes);
+            let log = crate::commons::Log::open(&dir.join(format!("{name}.jsonl"))).ok()?;
+            let mut thread = (log.posts() > 0).then(|| log.head.summary(&name))?;
+            // Which take it is: the takes so far.
+            thread[TAKES] = json!(log.head.takes);
             let work = thread["work"].is_object().then_some(thread);
             Some((name, stamp, work))
         })
