@@ -138,23 +138,48 @@ impl Log {
     /// this thread holds, else one nobody holds.
     pub fn open(path: &Path) -> Result<Self, String> {
         let mut log = Self::read(path)?;
-        if log.tail.is_empty() {
-            return Ok(log);
+        if !log.tail.is_empty() {
+            log.keep(Self::read);
         }
-        let Some(dir) = path.parent() else {
-            return Ok(log);
+        Ok(log)
+    }
+
+    /// The log read whole from its first line, its sidecars made anew and
+    /// kept as [`Log::open`] keeps them: what a read the index sent astray
+    /// reads instead.
+    fn whole(&self) -> Result<Self, String> {
+        let log = Self::rebuilt(&self.path)?;
+        // Kept apart: what it says is read from memory, never the index.
+        if let Ok(mut kept) = Self::rebuilt(&self.path) {
+            kept.keep(Self::rebuilt);
+        }
+        Ok(log)
+    }
+
+    /// [`Log::whole`], writing nothing.
+    fn rebuilt(path: &Path) -> Result<Self, String> {
+        let len = std::fs::metadata(path).map_err(failed(path))?.len();
+        let mut log = Self::new(path);
+        log.catch_up(len)?;
+        Ok(log)
+    }
+
+    /// What this read folded in written for the next, under the lock this
+    /// thread holds, else one nobody holds, read `again` under it.
+    fn keep(&mut self, again: fn(&Path) -> Result<Self, String>) {
+        let Some(dir) = self.path.parent() else {
+            return;
         };
         if super::held(dir) {
-            let _ = log.write();
+            let _ = self.write();
         } else if let Ok(lock) = std::fs::OpenOptions::new()
             .write(true)
             .open(dir.join(".lock"))
             && lock.try_lock().is_ok()
-            && let Ok(mut fresh) = Self::read(path)
+            && let Ok(mut fresh) = again(&self.path)
         {
             let _ = fresh.write();
         }
-        Ok(log)
     }
 
     /// [`Log::open`], writing nothing.
@@ -244,18 +269,57 @@ impl Log {
         Ok(u64::from_le_bytes(start))
     }
 
-    /// Post `n`, from 0.
-    pub fn post(&self, n: usize) -> Result<Value, String> {
+    /// Where post `n` starts and its line, if the index points at one
+    /// whole line inside the log: none when it points anywhere else.
+    fn line(&self, n: usize) -> Result<Option<(u64, Vec<u8>)>, String> {
         let start = self.start(n)?;
         let end = match n + 1 < self.posts() {
             true => self.start(n + 1)?,
             false => self.head.bytes,
         };
+        if start >= end || end > self.head.bytes {
+            return Ok(None);
+        }
+        // The line and the end of the one before it.
+        let from = start.saturating_sub(1);
+        let mut line = vec![0; (end - from) as usize];
         let file = opened(&self.file, &self.path)?;
-        let mut line = vec![0; (end - start) as usize];
-        (file.read_exact_at(&mut line, start)).map_err(failed(&self.path))?;
-        serde_json::from_slice(&line)
-            .map_err(|e| format!("commons_failed: {}: {e}", self.path.display()))
+        (file.read_exact_at(&mut line, from)).map_err(failed(&self.path))?;
+        let line = match start {
+            0 => line,
+            _ if line[0] == b'\n' => line.split_off(1),
+            _ => return Ok(None),
+        };
+        // One line, and any blank ones after it, ending in a newline.
+        let one = line.last() == Some(&b'\n')
+            && line
+                .iter()
+                .position(|&byte| byte == b'\n')
+                .is_some_and(|first| line[first..].iter().all(u8::is_ascii_whitespace));
+        Ok(one.then_some((start, line)))
+    }
+
+    /// [`Log::line`], from the log read whole when the index is astray.
+    fn checked(&self, n: usize) -> Result<(u64, Vec<u8>), String> {
+        match self.line(n)? {
+            Some(line) => Ok(line),
+            None if self.indexed > 0 => self.whole()?.checked(n),
+            None => Err(format!(
+                "commons_failed: {}: no post {n}",
+                self.path.display()
+            )),
+        }
+    }
+
+    /// Post `n`, from 0.
+    pub fn post(&self, n: usize) -> Result<Value, String> {
+        let (_, line) = self.checked(n)?;
+        match serde_json::from_slice(&line) {
+            Ok(post) => Ok(post),
+            // One whole line, but not a post's.
+            Err(_) if self.indexed > 0 => self.whole()?.post(n),
+            Err(e) => Err(format!("commons_failed: {}: {e}", self.path.display())),
+        }
     }
 
     /// The lines of the posts from `from` on, read as they are taken.
@@ -264,7 +328,7 @@ impl Log {
         from: usize,
     ) -> Result<impl Iterator<Item = Result<Vec<u8>, String>>, String> {
         let start = match from < self.posts() {
-            true => self.start(from)?,
+            true => self.checked(from)?.0,
             false => self.head.bytes,
         };
         let mut file = std::fs::File::open(&self.path).map_err(failed(&self.path))?;
@@ -608,5 +672,64 @@ mod tests {
         let log = Log::open(&path).unwrap();
         assert_eq!(read_all(&log), [&posts[..], &[after]].concat());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_index_of_the_right_length_but_astray_is_made_good_from_the_log() {
+        let path = thread("astray");
+        drop(super::super::lock(path.parent().unwrap()).unwrap()); // as a commons has
+        let posts = posts(11, 20);
+        let mut log = Log::new(&path);
+        for post in &posts {
+            log.append(post).unwrap();
+        }
+        let index = path.with_extension("idx");
+        let good = std::fs::read(&index).unwrap();
+        let entry = |n: usize| u64::from_le_bytes(good[n * 8..n * 8 + 8].try_into().unwrap());
+        let set = |bytes: &mut Vec<u8>, n: usize, at: u64| {
+            bytes[n * 8..n * 8 + 8].copy_from_slice(&at.to_le_bytes());
+        };
+        let astray: [&dyn Fn(&mut Vec<u8>); 5] = [
+            &|bytes| bytes.fill(0xff),
+            &|bytes| bytes.fill(0),
+            &|bytes| set(bytes, 5, entry(5) + 3),
+            &|bytes| {
+                set(bytes, 3, entry(4));
+                set(bytes, 4, entry(3));
+            },
+            &|bytes| set(bytes, 7, entry(9)),
+        ];
+        for (n, astray) in astray.iter().enumerate() {
+            let mut bytes = good.clone();
+            astray(&mut bytes);
+            std::fs::write(&index, &bytes).unwrap();
+            let log = Log::open(&path).unwrap();
+            for k in 0..posts.len() {
+                assert_eq!(log.post(k).unwrap(), posts[k], "astray {n}, post {k}");
+            }
+            std::fs::write(&index, &bytes).unwrap();
+            let log = Log::open(&path).unwrap();
+            for from in [0, 3, 5, 7, 19] {
+                let read: Vec<Value> = log.from(from).unwrap().map(Result::unwrap).collect();
+                assert_eq!(read, posts[from..], "astray {n}, from {from}");
+            }
+            assert_eq!(std::fs::read(&index).unwrap(), good, "astray {n} made good");
+        }
+        // Blank lines after a post are its own, not an index astray.
+        std::io::Write::write_all(
+            &mut std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap(),
+            b"\n \n",
+        )
+        .unwrap();
+        let after = json!({"by": "a.x", "at": 100, "text": "after blank lines"});
+        Log::open(&path).unwrap().append(&after).unwrap();
+        let log = Log::open(&path).unwrap();
+        assert!(log.line(19).unwrap().is_some());
+        assert_eq!(log.post(19).unwrap(), posts[19]);
+        assert_eq!(log.post(20).unwrap(), after);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }
