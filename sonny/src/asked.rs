@@ -106,7 +106,7 @@ async fn list(caller: Option<&str>, asking: &Asking) -> Result<(Vec<Found>, Opti
     };
     match (caller, asking.all) {
         (Some(caller), false) => {
-            let tree = names(&tree(&client, caller).await?);
+            let tree = tree(&client, caller).await?;
             newest(&client, |bot| tree.contains(bot), asking.before, kept).await
         }
         _ => newest(&client, |_| true, asking.before, kept).await,
@@ -149,7 +149,7 @@ pub async fn served(client: &Client, caller: &str, arguments: &Value) -> Result<
             .ok_or_else(|| format!("no question {id} by your lead's agents"))?;
         return Ok(to_json(&found));
     }
-    let tree = names(&tree(client, caller).await?);
+    let tree = tree(client, caller).await?;
     let kept = match arguments["open"] == true {
         true => Kept::OPEN,
         false => Kept::EVERY,
@@ -246,7 +246,7 @@ pub(crate) async fn lead(client: &Client, caller: &str) -> Result<Value, String>
 
 /// The agents of `caller`'s lead's tree: the lead its line leads to, or
 /// the caller when none does, and every agent made under it.
-async fn tree(client: &Client, caller: &str) -> Result<Vec<Value>, String> {
+async fn tree(client: &Client, caller: &str) -> Result<HashSet<String>, String> {
     let failed = |e: agent_client::Error| format!("ask_list_unread: {e}");
     let root = lead(client, caller).await?;
     let mut bots = vec![root];
@@ -273,14 +273,9 @@ async fn tree(client: &Client, caller: &str) -> Result<Vec<Value>, String> {
         }
         at += 1;
     }
-    Ok(bots)
-}
-
-/// The names of `bots`, as the daemon lists them.
-fn names(bots: &[Value]) -> HashSet<String> {
-    (bots.iter())
+    Ok((bots.iter())
         .filter_map(|bot| bot["name"].as_str().map(str::to_owned))
-        .collect()
+        .collect())
 }
 
 /// The questions the agents `wanted` keeps put this week before node
@@ -609,8 +604,10 @@ mod tests {
             }
         })
         .await;
-        let mut names: Vec<String> = (tree(&client, "shop.check").await.unwrap().iter())
-            .filter_map(|bot| bot["name"].as_str().map(str::to_owned))
+        let mut names: Vec<String> = tree(&client, "shop.check")
+            .await
+            .unwrap()
+            .into_iter()
             .collect();
         names.sort();
         assert_eq!(names, ["shop.check", "shop.docs", "shop.fix", "shop.lead"]);
@@ -988,7 +985,7 @@ mod tests {
     /// A lead and its task: the task asked 22 questions lately, each
     /// answered; the lead one it withdrew and, before them all, one still
     /// open.
-    async fn a_busy_tree() -> (std::sync::Arc<Client>, Vec<Value>) {
+    async fn a_busy_tree() -> std::sync::Arc<Client> {
         let mut task = Vec::new();
         for n in (0..22).rev() {
             let (node, turn) = (200 + 3 * n, 200 + n);
@@ -1012,20 +1009,17 @@ mod tests {
         ];
         lead.extend(asking(50, 50, "w"));
         lead.extend(asking(10, 10, "o"));
-        let bots = vec![
-            json!({"name": "calc.lead", "bot_id": 1, "head": 53}),
-            json!({"name": "calc.fix", "bot_id": 2, "head": 265, "created_by": "calc.lead",
-                "created_by_id": 1}),
-        ];
-        let histories = vec![(bots[0].clone(), lead), (bots[1].clone(), task)];
-        (daemon_holding(histories).await, bots)
+        let fix = json!({"name": "calc.fix", "bot_id": 2, "head": 265,
+            "created_by": "calc.lead", "created_by_id": 1});
+        let lead_record = json!({"name": "calc.lead", "bot_id": 1, "head": 53});
+        daemon_holding(vec![(lead_record, lead), (fix, task)]).await
     }
 
     /// Past the newest 20, an old question still open is listed by a list
     /// of the open ones, all at once; those answered or withdrawn are not.
     #[tokio::test]
     async fn open_lists_every_open_question_of_the_week_at_once() {
-        let (client, _) = a_busy_tree().await;
+        let client = a_busy_tree().await;
         let (found, next) = newest(&client, |_| true, None, Kept::NEWEST).await.unwrap();
         assert_eq!((found.len(), next.is_some()), (20, true));
         assert!(found.iter().all(|found| found.ask.id != "ask:10/o"));
@@ -1085,7 +1079,7 @@ mod tests {
     /// the open ones and read shows one whole.
     #[tokio::test]
     async fn the_ask_tool_with_no_question_lists_what_was_asked() {
-        let (client, _) = a_busy_tree().await;
+        let client = a_busy_tree().await;
         let listed = served(&client, "calc.fix", &json!({})).await.unwrap();
         let asks = listed["asks"].as_array().unwrap();
         assert_eq!((asks.len(), &listed["next"]), (24, &Value::Null));
