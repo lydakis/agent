@@ -2745,6 +2745,7 @@ mod tests {
         use crate::status::{Agents, Counts, Group, Listed};
         let mut margin = margin();
         let agent = |name: &str, title: &str, state: &str, group| Listed {
+            page: Default::default(),
             bot: format!("calc.{name}"),
             name: name.into(),
             title: title.into(),

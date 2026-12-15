@@ -1531,16 +1531,21 @@ async fn a_read_only_sandbox_writes_nothing() {
     // The write a confined write tool runs is held by the kernel as well,
     // whatever the daemon checked before it.
     let target = dir.join(&marker);
-    let (mut write, _) = agent_runtime::sandbox::command(
+    let (mut write, _, handed) = agent_runtime::sandbox::command(
         &policy,
         env!("CARGO_BIN_EXE_agent"),
         &[agent_runtime::sandbox::WRITE, target.to_str().unwrap()],
         false,
     )
     .unwrap();
-    let written = write
+    write
         .stdin(std::process::Stdio::null())
-        .output()
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let written = handed
+        .spawn(&mut write)
+        .unwrap()
+        .wait_with_output()
         .await
         .unwrap();
     assert!(!written.status.success());

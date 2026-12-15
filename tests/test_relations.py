@@ -163,7 +163,7 @@ class RelationTests(ModelFixture):
         self.assertEqual(client.request('relations', bot='Nobody*', kinds=kinds)['result'],
                          {'relations': [], 'next_before': None})
         # An entry is one bot's.
-        refused = client.request('relations', bot='*', kinds=kinds, node=call['node'])
+        refused = client.request('relations', bot='*', kinds=kinds, nodes=[call['node']])
         self.assertEqual(refused['error'], 'invalid_relation_page', refused)
         # A pattern's page may look at more than one bot's.
         for bot, limit, ok in (('*', 1024, True), ('*', 1025, False), ('Lead', 257, False)):
@@ -210,9 +210,9 @@ class RelationTests(ModelFixture):
         call = call_entry(client, 'Lead', 'script-0')
         self.assertEqual((len(call['relations']), call.get('relations_more')), (64, True))
         # Its own, newest first, a page at a time, and no other entry's.
-        page = client.request('relations', bot='Lead', kinds=['note', 'opened'], node=call['node'],
+        page = client.request('relations', bot='Lead', kinds=['note', 'opened'], nodes=[call['node']],
                               limit=40)['result']
-        rest = client.request('relations', bot='Lead', kinds=['note', 'opened'], node=call['node'],
+        rest = client.request('relations', bot='Lead', kinds=['note', 'opened'], nodes=[call['node']],
                               before=page['next_before'], limit=40)['result']
         listed = page['relations'] + rest['relations']
         self.assertIsNone(rest['next_before'])
@@ -232,13 +232,47 @@ class RelationTests(ModelFixture):
                 self.assertIn('result', write)
         item = client.request('history_items', bot='Lead', nodes=[node])['result']['items'][0]
         self.assertTrue(item['relations_more'])
-        query = dict(bot='Lead', kinds=['reaction'], node=node, limit=64)
+        query = dict(bot='Lead', kinds=['reaction'], nodes=[node], limit=64)
         page = client.request('relations', **query)['result']
         rest = client.request('relations', before=page['next_before'], **query)['result']
         self.assertEqual([len(page['relations']), len(rest['relations'])], [64, 1])
         self.assertIsNone(rest['next_before'])
         self.assertEqual([(r['node'], r['body']['key']) for r in page['relations'] + rest['relations']],
                          [(node, str(n)) for n in reversed(range(65))])
+        # Several entries' at once, newest first, each named by its entry.
+        both = dict(bot='Lead', kinds=['reaction'], nodes=[node, other], limit=256)
+        listed = client.request('relations', **both)['result']
+        self.assertIsNone(listed['next_before'])
+        self.assertEqual([(r['node'], r['body']['key']) for r in listed['relations']],
+                         [(other, str(n)) for n in reversed(range(80))] + [(node, str(n)) for n in reversed(range(65))])
+        for nodes in ([], list(range(1, 402))):
+            refused = client.request('relations', bot='Lead', kinds=['reaction'], nodes=nodes)
+            self.assertEqual(refused['error'], 'invalid_relation_page', refused)
+
+    def test_an_entry_asked_for_twice_gets_each_relation_once_and_pages_stop_at_half_a_response(self):
+        client, _, call = self.asked()
+        node = call['node']
+        # Each body near the most a relation may say: together more than
+        # half a response.
+        count = 250
+        for n in range(count):
+            write = client.request('relate', bot='Lead', at=node, kind='reaction', target={'node': node},
+                                   request_id=f'big-{n}', body={'key': str(n), 'pad': '"' * 1000})
+            self.assertIn('result', write, write)
+        query = dict(bot='Lead', kinds=['reaction'], nodes=[node, node, node], limit=256)
+        listed, before = [], None
+        while True:
+            page = client.request('relations', before=before, **query) if before else \
+                client.request('relations', **query)
+            self.assertIn('result', page, page)
+            self.assertLess(len(json.dumps(page)), 1024 * 1024)
+            listed.append(page['result']['relations'])
+            before = page['result']['next_before']
+            if before is None:
+                break
+        self.assertGreater(len(listed), 1)
+        self.assertEqual([(r['node'], r['body']['key']) for page in listed for r in page],
+                         [(node, str(n)) for n in reversed(range(count))])
 
     def test_a_message_no_turn_took_in_relates_nothing(self):
         client, turn, call = self.asked()
@@ -587,7 +621,8 @@ class RelationSwitchTests(unittest.TestCase):
             listed = client.request('relations', bot='Bob', kinds=['reaction'])['result']['relations']
             self.assertEqual(len(listed), 1, model)
             # Listed by the entry as this side holds it, too.
-            by_node = client.request('relations', bot='Bob', kinds=['reaction'], node=first['node'])
+            by_node = client.request('relations', bot='Bob', kinds=['reaction'],
+                                     nodes=[first['node'], first['node']])
             self.assertEqual(by_node['result']['relations'], listed, model)
             # Each names the entry as this side of the switch holds it.
             [bundled] = [r for r in first['relations'] if r['kind'] == 'reaction']

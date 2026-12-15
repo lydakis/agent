@@ -75,8 +75,13 @@ pub struct Agent {
     /// The profile it was made in, which the daemon keeps on it.
     pub profile: Option<String>,
     /// Whether it is closed (its `closed_ms` set): done, which a window
-    /// lists under Done.
-    #[serde(rename = "closed_ms", deserialize_with = "is_set")]
+    /// lists under Done. When one window tells another, leave it out
+    /// for open agents: even a false value would be a set field.
+    #[serde(
+        rename = "closed_ms",
+        deserialize_with = "is_set",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
     pub closed: bool,
 }
 
@@ -206,6 +211,17 @@ pub async fn missing<'a>(
 /// count or its size, whichever comes first.
 pub async fn every(client: &Client, ask: Value) -> agent_client::Result<Vec<Agent>> {
     let mut rows = Vec::new();
+    pages(client, ask, |page| rows.extend(page)).await?;
+    Ok(rows)
+}
+
+/// Visit one typed page at a time. The caller publishes its snapshot only
+/// on success: a stalled cursor is not the end of a complete listing.
+pub(crate) async fn pages(
+    client: &Client,
+    ask: Value,
+    mut take: impl FnMut(Vec<Agent>),
+) -> agent_client::Result<()> {
     let mut after: Option<String> = None;
     loop {
         let mut ask = ask.clone();
@@ -213,10 +229,11 @@ pub async fn every(client: &Client, ask: Value) -> agent_client::Result<Vec<Agen
             ask["after"] = json!(after);
         }
         let page: Page = client.request_as("bots", ask).await?;
-        rows.extend(page.bots);
+        take(page.bots);
         match page.next_after {
-            Some(next) if after.as_ref() != Some(&next) => after = Some(next),
-            _ => return Ok(rows),
+            Some(next) if next.as_str() > after.as_deref().unwrap_or("") => after = Some(next),
+            Some(_) => return Err(agent_client::Error::new("stalled_bot_page")),
+            None => return Ok(()),
         }
     }
 }
@@ -670,6 +687,30 @@ mod tests {
         let open = row(json!({"name": "shop.fix", "head": 4, "closed_ms": null, "unread": 2}));
         assert!(!open.closed);
         assert_eq!(open, agent("shop.fix", 4));
+    }
+
+    #[tokio::test]
+    async fn a_short_page_is_handed_off_before_the_next_is_requested() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let seen = Arc::new(AtomicUsize::new(0));
+        let handed = seen.clone();
+        let client = crate::tests::daemon_answering(move |request| {
+            if request["after"].is_null() {
+                json!({"bots":[{"name":"shop.a","bot_id":1}], "next_after":"shop.a"})
+            } else {
+                assert_eq!(request["after"], "shop.a");
+                assert_eq!(handed.load(Ordering::SeqCst), 1);
+                json!({"bots":[{"name":"shop.b","bot_id":2}], "next_after":null})
+            }
+        })
+        .await;
+        pages(&client, json!({"name":"*.*","limit":256}), |page| {
+            assert_eq!(page.len(), 1);
+            seen.fetch_add(1, Ordering::SeqCst);
+        })
+        .await
+        .unwrap();
+        assert_eq!(seen.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

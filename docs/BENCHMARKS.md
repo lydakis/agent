@@ -628,6 +628,63 @@ the Python interpreter's SQLite version, which can differ from the daemon's
 bundled SQLite. This is a plan check, not a runtime timing benchmark. Open a
 copy of a store once with the current binary to migrate it before auditing.
 
+## The quiet window's socket
+
+In `bench.sonny_screen`, “quiet” means the fleet's turns belong to other
+agents. The screen still counts **all** requests and socket bytes from
+after the opening CPU lull, two seconds and the window check (O) through the
+check after the load and sampler (E). Neither check proves the window has
+finished opening. The existing Perf comparison still uses those full counts
+and the sampler's duration. Keep both rounds, including unmatched workloads,
+warnings and incomplete diagnostics.
+
+The additional `window.socket` record uses the same Tap. These are bytes of
+lines intercepted at the proxy, including LF, before forwarding, not disk I/O
+or evidence that the client consumed them. A line belongs to the interval
+in which the proxy counted it, not when its first byte arrived. Marks and
+lines are ordered by the proxy loop, even when timestamps tie. Each link
+matches its own request IDs. The record separates replies (including errors)
+to earlier and new requests from notifications. A follow response does not
+mean its stream is live. Categories use only fixed labels, never the names,
+IDs or message contents. Successful replies over 16 KiB are counted by the
+daemon's canonical envelope prefix and line ending, not by decoding their
+bodies; `prefix_only` counts these from launch. This assumes the daemon's
+own encoding (one field per key), not arbitrary input or body validation.
+Event labels describe explicit `following` or, absent that, the marker or
+source bot; a source alone does not identify a subscription.
+For decoded `related` notifications, the fixed `related.margin_ready` bucket
+counts `data.kind == "sonny.margin.ready"`; the mutually exclusive
+`related` bucket counts the rest. The host can write this marker even on
+histories with no margin calls. Count each delivery, not distinct relations.
+Neither a marker nor a `relate` or `relations` reply proves which process
+originated a change or whether the indirect work is over. Large events
+outside the decode limit remain unclassified and invalidate the split.
+
+`to_drain` ends **after** the final reply to requests outstanding at O (D).
+If there were none, D is O. `after_drain` is the remainder through E, not
+a new run or an idle guarantee. Later traffic, including events and further
+requests, counts wherever it falls. Missing or ambiguous matches, invalid
+framing, a tracking overflow (4,096 pending), failed count reconciliation
+or no remaining interval leave the split unavailable. Retain the original
+totals, reasons and pending counts at both ends; an outstanding opening
+request is censored at E, not assigned a zero wait.
+
+Compare totals alongside elapsed times. Later D selects a shorter, different
+mix of work. Each batch spans the existing submission through the paged poll
+that saw no running or queued tasks, or timed out. `past_idle_poll` counts
+accepted submissions that passed this observation, not individual successful
+turns. Compare offered, accepted and observed work; never assign batches
+crossing D to either side. Above 1,024 batches only totals are kept.
+Derive request and sent-byte rates from each interval's totals and elapsed
+nanoseconds. The socket and CPU sampler have different boundaries. Report
+Sonny CPU and RSS for the full sample only. Observer thread CPU and total
+and maximum hook wall time include launch through E, excluding ordinary
+Tap request parsing and forwarding. Inspect these and both mark queue
+delays: classification can delay forwarding
+and shift both the opening boundary and fleet throughput. These costs do not
+bound indirect scheduling effects. Do not infer a timing change from the
+diagnostic without a matched observer-on/off calibration.
+
 ## Store growth
 
 A plan check cannot see a read that is indexed and still walks more rows as
@@ -691,6 +748,48 @@ still counts every request through the end of the step; the diagnostic
 never subtracts a call or raises a bound. This is not proof of quiescence
 of every background task. The separate timed run retains its original
 display boundary.
+
+[One counted run](https://github.com/lydakis/agent/actions/runs/49073642163/job/150952628649)
+still failed at 6→15. All five warmups and seed walks completed. Six extra
+fleet pages were expected; the rest were two project requests and one
+named read. The original cut saw 6→13, before the large window's idle
+bar was observed. These totals cannot distinguish a full project listing
+from checking which agents still run, or tell when the submitted turn ended.
+
+The optional `startup.trace` splits only project and named reads. Each
+`reads` row counts **[through original, later, before idle, at/after idle]**:
+two views of the same calls, not four disjoint buckets. A link is labelled
+by an observed project follow or seed walk, not a caller identity. The
+idle observation is the terminal's monotonic chunk timestamp, or the
+initial screen check's time if it already shows idle. The tap on another
+thread uses the same monotonic clock at the trace hook: after decoding a
+request and before decoding a reply, before forwarding either. `submit`
+groups wire origins into fixed labels, never inferred from prompt text.
+`arrival` compares the observed submit request with idle. `finish` compares
+the first matching terminal event on that link with idle, requiring a
+fresh submit reply opening that turn for the fixture lead. Either can be
+unknown. `idle` distinguishes `pre_submit`, `between`, `post_terminal` and
+`unknown` (including timestamp ties). This is observation order, not daemon
+time, successful completion or proof the frame reflected the event.
+`answers` counts observed active and named page results.
+`active_after_idle_lead` counts the next project
+active request after a named reply containing only the lead with no
+running turn, by response, on that link. Even an empty result does not
+prove a request was redundant.
+
+`unknown` lists diagnostic gaps, **not product failures**. For example,
+an unobserved finish may be outside the interval or a queued submission
+may have opened no turn. The trace records at most 128 requests and 128
+distinct terminal turns; it skips decoding replies over 16 KiB, using
+only a standard success header to recognize an oversized reply. These
+limits never cap the tap or the required walk checks. `hooks` reports
+calls, total and maximum elapsed ns and total thread CPU ns inside the
+added request/reply callbacks. This includes some clock work, excludes
+the outer dispatch, original snapshot marker and final report, and is
+not the difference from an uninstrumented run. The trace may itself move
+work across a cut; subtract nothing. No new wait, probe, store or
+measurement step is added. All original readiness checks and gates
+remain in force even if the trace is incomplete.
 
 The stores come from `bench.store_gen`: a seed grown by the daemon itself
 (projects with a lead and tasks, the synthetic model's replies, asks

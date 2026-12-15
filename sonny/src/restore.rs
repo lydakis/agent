@@ -314,7 +314,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_maker_given_a_removed_one_s_name_is_not_looked_in() {
-        let dir = std::env::temp_dir().join(format!("sonny-above-{}", std::process::id()));
+        let (fixture, dir) = crate::testing::fixture();
         std::fs::create_dir_all(&dir).unwrap();
         let there = dir.to_string_lossy().into_owned();
         let client = crate::tests::daemon_answering(move |asked| match asked["name"].as_str() {
@@ -331,7 +331,7 @@ mod tests {
         // Made by a shop.lead removed since: the one of that name now is not
         // its maker.
         assert_eq!(above(&client, &task(9)).await, Vec::<PathBuf>::new());
-        std::fs::remove_dir_all(&dir).unwrap();
+        crate::testing::cleaned(fixture, &dir);
     }
 
     #[test]

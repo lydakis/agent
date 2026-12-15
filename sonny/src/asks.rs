@@ -55,7 +55,7 @@ pub const FLAG: &str = "sonny.ask";
 const OPTIONS: usize = 9;
 /// The mark a decision starts with, and the bar down its left side.
 const GLYPH: &str = "? ";
-const BAR: &str = "┃ ";
+pub const BAR: &str = "┃ ";
 /// The marks an answered question, one whose answer waits unread, and a
 /// withdrawn one start with.
 const TICK: &str = "✓ ";
@@ -3025,7 +3025,7 @@ pub async fn settles(
     node: i64,
     call: &str,
 ) -> Option<bool> {
-    let mut asked = json!({"bot": bot, "kinds": [ANSWERED, CLOSED], "node": node, "limit": 256});
+    let mut asked = json!({"bot": bot, "kinds": [ANSWERED, CLOSED], "nodes": [node], "limit": 256});
     loop {
         let page = client.request("relations", asked.clone()).await.ok()?;
         if let Some(settling) =
@@ -5078,7 +5078,7 @@ mod tests {
             Some("history_nodes") => json!({"nodes": [{"node": 1, "turn": 4}], "next_from": null}),
             Some("history_items") => json!({"items": [call.clone()]}),
             Some("relations") => {
-                assert_eq!(asked["node"], 1);
+                assert_eq!(asked["nodes"], json!([1]));
                 json!({"relations": [{"id": 65, "kind": ANSWERED, "node": 1, "call_id": "c1",
                     "at": 3, "body": {"words": "Yes"}}], "next_before": null})
             }

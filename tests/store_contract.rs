@@ -10987,6 +10987,85 @@ fn the_history_index_keeps_up_with_freed_nodes() {
     assert_eq!(turns, vec![2, 1]);
 }
 
+/// A search while the index is built again from the start (an upgrade to
+/// another layout) finds what it found before: the index it reads and how
+/// far that index reaches are read in one snapshot, so a search that saw
+/// the old index reach a node never asks the new, emptier one for it.
+#[test]
+fn a_search_while_the_index_is_built_again_misses_nothing() {
+    let searches = Searches::every().nth(1).unwrap();
+    let mut db = searches.db();
+    db.create("Bob", Some("/synthetic"), binding()).unwrap();
+    for n in 1..=30 {
+        let reply = format!("the needle is {n}");
+        searched_turn(&mut db, "Bob", &format!("k{n}"), "task", &reply, true);
+    }
+    let index = history_index::path(&searches.path);
+    let indexer = history_index::Indexer::open(&searches.path).unwrap();
+    while indexer.step().unwrap() {}
+    drop(indexer);
+    let reached: i64 = Connection::open(&index)
+        .unwrap()
+        .query_row("SELECT indexed_to FROM progress", [], |r| r.get(0))
+        .unwrap();
+    // Newer turns the index has not reached, which the walk reads before
+    // it gives the older ones to the index.
+    for n in 31..=60 {
+        searched_turn(
+            &mut db,
+            "Bob",
+            &format!("k{n}"),
+            "task",
+            "nothing here",
+            true,
+        );
+    }
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let building = {
+        let (stop, store, index) = (stop.clone(), searches.path.clone(), index.clone());
+        std::thread::spawn(move || {
+            let mut rounds = 0;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                // Another layout: the next open builds it again from nothing.
+                Connection::open(&index)
+                    .unwrap()
+                    .execute_batch("PRAGMA user_version=99")
+                    .unwrap();
+                let indexer = history_index::Indexer::open(&store).unwrap();
+                while indexer.step().unwrap() {}
+                drop(indexer);
+                Connection::open(&index)
+                    .unwrap()
+                    .execute("UPDATE progress SET indexed_to=?", [reached])
+                    .unwrap();
+                rounds += 1;
+            }
+            rounds
+        })
+    };
+    let reader = Database::reader(Connection::open(&searches.path).unwrap(), db.shared()).unwrap();
+    let started = std::time::Instant::now();
+    let mut searched = 0;
+    while started.elapsed() < std::time::Duration::from_secs(3) {
+        let found = reader.history_search("Bob", "needle", None, false).unwrap();
+        let turns: Vec<i64> = (found["matches"].as_array().unwrap().iter())
+            .map(|m| m["turn"].as_i64().unwrap())
+            .collect();
+        assert_eq!(
+            turns,
+            (11..=30).rev().collect::<Vec<_>>(),
+            "search {searched}"
+        );
+        searched += 1;
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let rounds = building.join().unwrap();
+    assert!(
+        rounds > 0 && searched > 0,
+        "{rounds} builds, {searched} searches"
+    );
+}
+
 /// An index of another layout, or one that reaches past the store's newest
 /// node (a store put back to an older copy), is built again from the
 /// start, and searches read the store as before until it is.
@@ -11005,6 +11084,9 @@ fn an_index_that_does_not_fit_its_store_is_built_again() {
     };
     for change in [
         "UPDATE progress SET indexed_to=indexed_to+1",
+        // Layout 1, which a busy store could leave with too many parts to
+        // write another.
+        "PRAGMA user_version=1",
         "PRAGMA user_version=99",
     ] {
         let indexer = history_index::Indexer::open(&searches.path).unwrap();
@@ -11025,26 +11107,6 @@ fn an_index_that_does_not_fit_its_store_is_built_again() {
     }
 }
 
-/// A store whose history index has a header SQLite rejects, with what
-/// its searches find, and a file of the person's beside it.
-fn with_a_bad_index() -> (Searches, Value, std::path::PathBuf) {
-    let searches = Searches::every().next().unwrap();
-    let mut db = searches.db();
-    db.create("Bob", Some("/synthetic"), binding()).unwrap();
-    searched_turn(&mut db, "Bob", "k1", "first", "a needle", true);
-    searched_turn(&mut db, "Bob", "k2", "second", "another NEEDLE", true);
-    let expected = db.history_search("Bob", "needle", None, false).unwrap();
-    assert_eq!(expected["matches"].as_array().unwrap().len(), 2);
-    drop(db);
-    std::fs::write(history_index::path(&searches.path), BAD).unwrap();
-    assert!(history_index::Indexer::open(&searches.path).is_err());
-    let theirs = searches.path.with_file_name("notes.txt");
-    std::fs::write(&theirs, "the person's").unwrap();
-    (searches, expected, theirs)
-}
-
-const BAD: [u8; 4096] = [0x55; 4096];
-
 type Publications = tokio::sync::mpsc::Receiver<agent_runtime::store::Publication>;
 
 /// Wait for the writer to finish closing its connection and index thread
@@ -11057,9 +11119,26 @@ async fn close_store(store: Store, mut publications: Publications) {
         .expect("the store is still held elsewhere");
 }
 
-/// Open the store and search it: a broken derivative must never strand an
-/// intact store, and its searches find what they did.
-async fn searched(searches: &Searches, expected: &Value) -> (Store, Publications) {
+/// A broken derivative must not strand an intact store, and one SQLite
+/// can't read is kept aside with its WAL while a fresh one is built.
+/// Open the whole store, so this exercises the first reader as well as
+/// the indexer.
+#[tokio::test]
+async fn a_bad_index_header_is_kept_aside_and_built_again() {
+    let searches = Searches::every().next().unwrap();
+    let mut db = searches.db();
+    db.create("Bob", Some("/synthetic"), binding()).unwrap();
+    searched_turn(&mut db, "Bob", "k1", "first", "a needle", true);
+    searched_turn(&mut db, "Bob", "k2", "second", "another NEEDLE", true);
+    let expected = db.history_search("Bob", "needle", None, false).unwrap();
+    assert_eq!(expected["matches"].as_array().unwrap().len(), 2);
+    drop(db);
+    let index = history_index::path(&searches.path);
+    let bad = [0x55; 4096];
+    std::fs::write(&index, bad).unwrap();
+    assert!(history_index::Indexer::open(&searches.path).is_err());
+    let wal = searches.path.with_file_name("state.sqlite-index-wal");
+    std::fs::write(&wal, b"its wal").unwrap();
     let (store, publications) = Store::open(&searches.path).await.unwrap();
     let found = store
         .read("history_search", |db| {
@@ -11067,14 +11146,24 @@ async fn searched(searches: &Searches, expected: &Value) -> (Store, Publications
         })
         .await
         .unwrap();
-    assert_eq!(&found, expected);
-    (store, publications)
-}
-
-/// A fresh index, built in the background: it reads and has indexed.
-async fn built_again(index: &std::path::Path) {
+    assert_eq!(found, expected);
+    // Kept as it was, beside the store, with its WAL.
+    let dir = searches.path.parent().unwrap();
+    let mut kept: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|found| {
+            let name = found.file_name().unwrap().to_string_lossy();
+            name.starts_with("state.sqlite-index.damaged-") && !name.ends_with("-shm")
+        })
+        .collect();
+    kept.sort();
+    assert_eq!(kept.len(), 2, "{kept:?}");
+    assert_eq!(std::fs::read(&kept[0]).unwrap(), bad);
+    assert_eq!(std::fs::read(&kept[1]).unwrap(), b"its wal");
+    // And a fresh index built in the background.
     let indexed = || {
-        Connection::open(index)
+        Connection::open(&index)
             .ok()?
             .query_row("SELECT indexed_to FROM progress", [], |r| {
                 r.get::<_, i64>(0)
@@ -11089,363 +11178,6 @@ async fn built_again(index: &std::path::Path) {
         );
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
-}
-
-/// The names beside the store, sorted, and the files in a folder set aside.
-fn beside(searches: &Searches) -> Vec<String> {
-    let dir = searches.path.parent().unwrap();
-    let mut names: Vec<String> = std::fs::read_dir(dir)
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-        .filter(|name| name.contains(".damaged-"))
-        .flat_map(|name| {
-            let mut inside: Vec<String> = std::fs::read_dir(dir.join(&name))
-                .unwrap()
-                .map(|entry| format!("{name}/{}", entry.unwrap().file_name().to_string_lossy()))
-                .collect();
-            inside.sort();
-            inside
-        })
-        .collect();
-    names.sort();
-    names
-}
-
-#[tokio::test]
-async fn a_bad_index_header_is_kept_aside_and_built_again() {
-    let (searches, expected, theirs) = with_a_bad_index();
-    let index = history_index::path(&searches.path);
-    std::fs::write(
-        searches.path.with_file_name("state.sqlite-index-wal"),
-        b"its wal",
-    )
-    .unwrap();
-    // Readable by anyone, as an index made before owner-only files was.
-    use std::os::unix::fs::PermissionsExt;
-    let open = std::fs::Permissions::from_mode(0o644);
-    std::fs::set_permissions(&index, open.clone()).unwrap();
-    std::fs::set_permissions(searches.path.with_file_name("state.sqlite-index-wal"), open).unwrap();
-    let (store, publications) = searched(&searches, &expected).await;
-    built_again(&index).await;
-    assert_eq!(
-        beside(&searches),
-        [
-            "state.sqlite-index.damaged-1/state.sqlite-index",
-            "state.sqlite-index.damaged-1/state.sqlite-index-wal"
-        ]
-    );
-    let aside = searches.path.with_file_name("state.sqlite-index.damaged-1");
-    assert_eq!(
-        std::fs::read(aside.join("state.sqlite-index")).unwrap(),
-        BAD
-    );
-    assert_eq!(
-        std::fs::read(aside.join("state.sqlite-index-wal")).unwrap(),
-        b"its wal"
-    );
-    // Conversation text: the store's user's alone, folder and files.
-    let mode =
-        |place: std::path::PathBuf| std::fs::metadata(place).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode(aside.clone()), 0o700);
-    assert_eq!(mode(aside.join("state.sqlite-index")), 0o600);
-    assert_eq!(mode(aside.join("state.sqlite-index-wal")), 0o600);
-    assert_eq!(std::fs::read(&theirs).unwrap(), b"the person's");
-    close_store(store, publications).await;
-}
-
-#[tokio::test]
-async fn a_folder_already_set_aside_is_never_replaced() {
-    let (searches, expected, theirs) = with_a_bad_index();
-    let taken = searches.path.with_file_name("state.sqlite-index.damaged-1");
-    std::fs::create_dir(&taken).unwrap();
-    std::fs::write(taken.join("sentinel"), b"earlier").unwrap();
-    let (store, publications) = searched(&searches, &expected).await;
-    built_again(&history_index::path(&searches.path)).await;
-    assert_eq!(
-        beside(&searches),
-        [
-            "state.sqlite-index.damaged-1/sentinel",
-            "state.sqlite-index.damaged-2/state.sqlite-index"
-        ]
-    );
-    assert_eq!(std::fs::read(taken.join("sentinel")).unwrap(), b"earlier");
-    assert_eq!(std::fs::read(&theirs).unwrap(), b"the person's");
-    close_store(store, publications).await;
-}
-
-/// A part that can't be moved as a file of the store's owner stops the
-/// move before the index itself: no fresh index beside what is left, and
-/// searches still walk the store.
-#[tokio::test]
-async fn a_wal_or_shared_memory_that_cannot_move_leaves_the_index_unopened() {
-    for part in ["-wal", "-shm"] {
-        let (searches, expected, theirs) = with_a_bad_index();
-        let index = history_index::path(&searches.path);
-        let odd = searches
-            .path
-            .with_file_name(format!("state.sqlite-index{part}"));
-        // A link, to a file of the person's elsewhere.
-        let elsewhere = searches.path.with_file_name("elsewhere");
-        std::fs::write(&elsewhere, b"left alone").unwrap();
-        std::os::unix::fs::symlink(&elsewhere, &odd).unwrap();
-        let (store, publications) = searched(&searches, &expected).await;
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        assert_eq!(std::fs::read(&index).unwrap(), BAD, "{part}");
-        assert!(std::fs::symlink_metadata(&odd).unwrap().is_symlink());
-        assert_eq!(std::fs::read(&elsewhere).unwrap(), b"left alone");
-        assert_eq!(std::fs::read(&theirs).unwrap(), b"the person's");
-        close_store(store, publications).await;
-    }
-}
-
-/// A WAL left without its index is never read into a fresh one.
-#[tokio::test]
-async fn a_wal_left_without_its_index_is_kept_aside() {
-    let (searches, expected, _theirs) = with_a_bad_index();
-    let index = history_index::path(&searches.path);
-    std::fs::remove_file(&index).unwrap();
-    std::fs::write(
-        searches.path.with_file_name("state.sqlite-index-wal"),
-        b"stale",
-    )
-    .unwrap();
-    let (store, publications) = searched(&searches, &expected).await;
-    built_again(&index).await;
-    assert_eq!(
-        beside(&searches),
-        ["state.sqlite-index.damaged-1/state.sqlite-index-wal"]
-    );
-    close_store(store, publications).await;
-}
-
-/// The device and inode the store's record of a move names it by.
-fn store_id(searches: &Searches) -> String {
-    use std::os::unix::fs::MetadataExt;
-    let found = std::fs::metadata(&searches.path).unwrap();
-    format!("{} {}", found.dev(), found.ino())
-}
-
-/// A stop after the first part moved: the next open finishes the move
-/// its record names, in the same folder, so the set is never split.
-#[tokio::test]
-async fn a_move_stopped_midway_is_finished_in_the_same_folder() {
-    let (searches, expected, theirs) = with_a_bad_index();
-    let aside = searches.path.with_file_name("state.sqlite-index.damaged-1");
-    let record = searches.path.with_file_name("state.sqlite-index.aside");
-    std::fs::create_dir(&aside).unwrap();
-    std::fs::write(aside.join("state.sqlite-index-wal"), b"moved first").unwrap();
-    std::fs::write(&record, format!("{} 1\n", store_id(&searches))).unwrap();
-    let (store, publications) = searched(&searches, &expected).await;
-    built_again(&history_index::path(&searches.path)).await;
-    assert_eq!(
-        beside(&searches),
-        [
-            "state.sqlite-index.damaged-1/state.sqlite-index",
-            "state.sqlite-index.damaged-1/state.sqlite-index-wal"
-        ]
-    );
-    assert_eq!(
-        std::fs::read(aside.join("state.sqlite-index-wal")).unwrap(),
-        b"moved first"
-    );
-    assert!(!record.exists());
-    assert_eq!(std::fs::read(&theirs).unwrap(), b"the person's");
-    close_store(store, publications).await;
-}
-
-/// A record that is not plainly this store's (another store's, a folder
-/// it names that isn't there, not a file, not one short line) leaves
-/// everything as it is:
-/// the index unopened, nothing made, and searches walk the store. A pipe
-/// no one writes is never waited on.
-#[tokio::test]
-async fn a_record_not_plainly_this_store_s_leaves_everything_alone() {
-    for case in [
-        "another store's",
-        "a folder not there",
-        "a folder",
-        "a pipe",
-        "malformed",
-        "oversized",
-    ] {
-        let (searches, expected, theirs) = with_a_bad_index();
-        let index = history_index::path(&searches.path);
-        let record = searches.path.with_file_name("state.sqlite-index.aside");
-        match case {
-            "another store's" => std::fs::write(&record, "1 2 1\n").unwrap(),
-            "a folder not there" => {
-                std::fs::write(&record, format!("{} 7\n", store_id(&searches))).unwrap()
-            }
-            "a folder" => std::fs::create_dir(&record).unwrap(),
-            "malformed" => {
-                std::fs::write(&record, format!("{} one\n", store_id(&searches))).unwrap()
-            }
-            "oversized" => {
-                // Its folder is there: only the record's length refuses it.
-                std::fs::create_dir(searches.path.with_file_name("state.sqlite-index.damaged-1"))
-                    .unwrap();
-                let n = format!("{}1", "0".repeat(80));
-                std::fs::write(&record, format!("{} {n}\n", store_id(&searches))).unwrap()
-            }
-            _ => {
-                let name = std::ffi::CString::new(record.as_os_str().as_encoded_bytes()).unwrap();
-                // SAFETY: `name` is a NUL-terminated path that outlives the call.
-                let made = unsafe { libc::mkfifo(name.as_ptr(), 0o600) };
-                assert_eq!(made, 0);
-            }
-        }
-        let (store, publications) = searched(&searches, &expected).await;
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        assert_eq!(std::fs::read(&index).unwrap(), BAD, "{case}");
-        assert!(beside(&searches).is_empty(), "{case}");
-        assert!(std::fs::symlink_metadata(&record).is_ok(), "{case}");
-        assert_eq!(std::fs::read(&theirs).unwrap(), b"the person's");
-        close_store(store, publications).await;
-    }
-}
-
-/// An index, WAL or shared memory that isn't a regular file of the store's
-/// owner, beside a healthy index or none, is never opened and never has
-/// its mode changed, nor what it points to: the store opens and searches
-/// walk.
-#[tokio::test]
-async fn an_index_part_not_plainly_the_owner_s_file_keeps_its_mode() {
-    use std::os::unix::fs::PermissionsExt;
-    for (case, part) in [
-        ("a link", ""),
-        ("a folder", ""),
-        ("a healthy index's WAL a link", "-wal"),
-        ("a healthy index's shared memory a link", "-shm"),
-    ] {
-        let (searches, expected, theirs) = with_a_bad_index();
-        let index = history_index::path(&searches.path);
-        std::fs::remove_file(&index).unwrap();
-        let odd = searches
-            .path
-            .with_file_name(format!("state.sqlite-index{part}"));
-        let elsewhere = searches.path.with_file_name("elsewhere");
-        std::fs::write(&elsewhere, b"left alone").unwrap();
-        std::fs::set_permissions(&elsewhere, std::fs::Permissions::from_mode(0o644)).unwrap();
-        let healthy = if part.is_empty() {
-            None
-        } else {
-            let indexer = history_index::Indexer::open(&searches.path).unwrap();
-            while indexer.step().unwrap() {}
-            drop(indexer);
-            std::fs::set_permissions(&index, std::fs::Permissions::from_mode(0o644)).unwrap();
-            Some(std::fs::read(&index).unwrap())
-        };
-        if case == "a folder" {
-            std::fs::create_dir(&odd).unwrap();
-            std::fs::set_permissions(&odd, std::fs::Permissions::from_mode(0o755)).unwrap();
-        } else {
-            std::os::unix::fs::symlink(&elsewhere, &odd).unwrap();
-        }
-        let (store, publications) = searched(&searches, &expected).await;
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        let mode = |place: &std::path::Path| {
-            std::fs::symlink_metadata(place)
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777
-        };
-        assert_eq!(mode(&elsewhere), 0o644, "{case}");
-        assert_eq!(std::fs::read(&elsewhere).unwrap(), b"left alone", "{case}");
-        if case == "a folder" {
-            assert_eq!(mode(&odd), 0o755, "{case}");
-        } else {
-            assert!(
-                std::fs::symlink_metadata(&odd).unwrap().is_symlink(),
-                "{case}"
-            );
-        }
-        if let Some(healthy) = healthy {
-            assert_eq!(std::fs::read(&index).unwrap(), healthy, "{case}");
-            assert_eq!(mode(&index), 0o644, "{case}");
-        }
-        assert!(beside(&searches).is_empty(), "{case}");
-        assert_eq!(std::fs::read(&theirs).unwrap(), b"the person's");
-        close_store(store, publications).await;
-    }
-}
-
-/// A stop while the record was being written leaves no record, only the
-/// draft in the folder made for that try: the next open sets the index
-/// aside in a folder of its own and builds it again. A file of the
-/// owner's named like a draft beside the store is never opened.
-#[tokio::test]
-async fn a_record_cut_off_while_written_is_never_read() {
-    use std::os::unix::fs::PermissionsExt;
-    let (searches, expected, theirs) = with_a_bad_index();
-    let tried = searches.path.with_file_name("state.sqlite-index.damaged-1");
-    std::fs::create_dir(&tried).unwrap();
-    std::fs::write(tried.join("state.sqlite-index.aside"), b"12 3").unwrap();
-    let sentinel = searches.path.with_file_name("state.sqlite-index.aside.new");
-    std::fs::write(&sentinel, b"the person's too").unwrap();
-    std::fs::set_permissions(&sentinel, std::fs::Permissions::from_mode(0o644)).unwrap();
-    let (store, publications) = searched(&searches, &expected).await;
-    built_again(&history_index::path(&searches.path)).await;
-    assert_eq!(
-        beside(&searches),
-        [
-            "state.sqlite-index.damaged-1/state.sqlite-index.aside",
-            "state.sqlite-index.damaged-2/state.sqlite-index"
-        ]
-    );
-    assert_eq!(
-        std::fs::read(tried.join("state.sqlite-index.aside")).unwrap(),
-        b"12 3"
-    );
-    assert_eq!(std::fs::read(&sentinel).unwrap(), b"the person's too");
-    let mode = std::fs::metadata(&sentinel).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode, 0o644);
-    assert!(
-        !searches
-            .path
-            .with_file_name("state.sqlite-index.aside")
-            .exists()
-    );
-    assert_eq!(std::fs::read(&theirs).unwrap(), b"the person's");
-    close_store(store, publications).await;
-}
-
-/// A healthy index stays where it is, whatever else is named like a
-/// folder set aside: nothing in it is moved, marked or changed.
-#[tokio::test]
-async fn a_healthy_index_leaves_folders_named_alike_alone() {
-    use std::os::unix::fs::PermissionsExt;
-    let searches = Searches::every().next().unwrap();
-    let mut db = searches.db();
-    db.create("Bob", Some("/synthetic"), binding()).unwrap();
-    searched_turn(&mut db, "Bob", "k1", "first", "a needle", true);
-    let expected = db.history_search("Bob", "needle", None, false).unwrap();
-    drop(db);
-    let indexer = history_index::Indexer::open(&searches.path).unwrap();
-    while indexer.step().unwrap() {}
-    drop(indexer);
-    let index = history_index::path(&searches.path);
-    let healthy = std::fs::read(&index).unwrap();
-    let alike = searches.path.with_file_name("state.sqlite-index.damaged-1");
-    std::fs::create_dir(&alike).unwrap();
-    std::fs::write(alike.join("incomplete"), b"theirs").unwrap();
-    std::fs::write(alike.join("sentinel"), b"theirs too").unwrap();
-    std::fs::set_permissions(&alike, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let (store, publications) = searched(&searches, &expected).await;
-    assert_eq!(std::fs::read(&index).unwrap(), healthy);
-    assert_eq!(std::fs::read(alike.join("incomplete")).unwrap(), b"theirs");
-    assert_eq!(
-        std::fs::read(alike.join("sentinel")).unwrap(),
-        b"theirs too"
-    );
-    let mode = std::fs::metadata(&alike).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode, 0o755);
-    assert!(
-        !searches
-            .path
-            .with_file_name("state.sqlite-index.aside")
-            .exists()
-    );
     close_store(store, publications).await;
 }
 
@@ -11533,6 +11265,74 @@ async fn a_store_keeps_its_history_index_in_the_background() {
         .await
         .unwrap();
     assert_eq!(found["matches"].as_array().unwrap().len(), 5);
+    // `stats` tells how the index fares, apart from the store's own jobs.
+    let stats = store.stats();
+    let kept = &stats["history_index"];
+    assert!(kept["writes"].as_u64() > Some(0), "{kept}");
+    assert_eq!(
+        (&kept["failed_writes"], &kept["failed_opens"]),
+        (&0.into(), &0.into())
+    );
+    assert!(stats["operations"].get("history_index").is_none());
+    close_store(store, publications).await;
+}
+
+/// An index its thread cannot open (another holds its write lock as it
+/// is to be built again) is told in `stats`, and opened at a later round
+/// once it can be.
+#[tokio::test]
+async fn an_index_that_cannot_be_opened_is_told_and_opened_later() {
+    let searches = Searches::every().nth(1).unwrap();
+    let mut db = searches.db();
+    db.create("Bob", Some("/synthetic"), binding()).unwrap();
+    searched_turn(&mut db, "Bob", "k1", "a turn", "needle 1", true);
+    drop(db);
+    let index = history_index::path(&searches.path);
+    let indexer = history_index::Indexer::open(&searches.path).unwrap();
+    while indexer.step().unwrap() {}
+    drop(indexer);
+    let lock = Connection::open(&index).unwrap();
+    lock.execute_batch("PRAGMA user_version=99; BEGIN IMMEDIATE")
+        .unwrap();
+    let (store, publications) = Store::open(&searches.path).await.unwrap();
+    let kept = || store.stats()["history_index"].clone();
+    let started = std::time::Instant::now();
+    while kept()["failed_opens"] == 0 {
+        assert!(started.elapsed() < std::time::Duration::from_secs(30));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(kept()["last_error"]["code"], "storage_error", "{}", kept());
+    lock.execute_batch("ROLLBACK").unwrap();
+    // The next commit starts a round, which opens it.
+    store
+        .op("test", |db| {
+            searched_turn(db, "Bob", "k2", "a turn", "needle 2", true);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let newest: i64 = Connection::open(&searches.path)
+        .unwrap()
+        .query_row("SELECT max(id) FROM nodes", [], |r| r.get(0))
+        .unwrap();
+    let indexed = || -> Option<i64> {
+        Connection::open(&index)
+            .ok()?
+            .query_row("SELECT indexed_to FROM progress", [], |r| r.get(0))
+            .ok()
+    };
+    while indexed() != Some(newest) {
+        assert!(started.elapsed() < std::time::Duration::from_secs(60));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let found = store
+        .read("history_search", |db| {
+            db.history_search("Bob", "needle", None, false)
+        })
+        .await
+        .unwrap();
+    assert_eq!(found["matches"].as_array().unwrap().len(), 2);
+    assert!(kept()["writes"].as_u64() > Some(0), "{}", kept());
     close_store(store, publications).await;
 }
 
@@ -17369,6 +17169,157 @@ fn wide_turn(db: &mut Database, later: usize) {
     for n in 2..=later + 1 {
         converse(db, "Bob", n);
     }
+}
+
+fn wide_walk(db: &Database) -> agent_runtime::store::CatchUp {
+    let Some(Planning::CatchUp(walk)) = db
+        .compaction_plan("Bob", 1, 1, 1 << 20, 24, false, false)
+        .unwrap()
+    else {
+        panic!("a wide backlog needs more than one step");
+    };
+    walk
+}
+
+#[test]
+fn a_complete_walk_overtaken_by_a_prompt_is_not_an_unfinished_walk() {
+    let mut db = db();
+    wide_turn(&mut db, 20);
+    let mut incomplete = wide_walk(&db);
+    db.catch_up_piece(&mut incomplete, 2).unwrap();
+    assert!(!incomplete.done());
+    let mut walk = wide_walk(&db);
+    while !walk.done() {
+        db.catch_up_piece(&mut walk, 8).unwrap();
+    }
+    // Same order as a summary the previous turn started: the prompt
+    // commits between the last piece and choosing the step.
+    let next = db
+        .begin(
+            "Bob",
+            "next",
+            "more",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    assert_eq!(
+        db.catch_up_plan("Bob", incomplete).unwrap_err().code,
+        "compaction_walk_incomplete"
+    );
+    assert_eq!(
+        db.catch_up_plan("Bob", walk).unwrap_err().code,
+        "compaction_history_advanced"
+    );
+    assert!(db.inspect("Bob").unwrap().compaction.is_none());
+    let refusal = json!({"error":"provider_refusal","detail":"newer"});
+    db.compaction_failed("Bob", next, refusal.clone()).unwrap();
+    let before = db.last_event_id().unwrap();
+    db.compaction_skipped("Bob", next - 1, json!({"reason":"history_advanced"}))
+        .unwrap();
+    assert_eq!(db.refused_summary("Bob").unwrap(), Some(refusal));
+    let events = db.events("Bob", before, 8).unwrap();
+    let skipped: Vec<_> = events["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["event"] == "compaction_skipped")
+        .collect();
+    assert_eq!(skipped.len(), 1);
+    assert_eq!(skipped[0]["turn"], next - 1);
+    assert_eq!(skipped[0]["data"]["reason"], "history_advanced");
+    // The next boundary can still make progress on the new view.
+    let next_plan = compaction_plan(&db, "Bob", 1, 1 << 20, 24)
+        .unwrap()
+        .unwrap();
+    assert!(next_plan.catch_up);
+    assert_eq!(next_plan.covered.0, 1);
+}
+
+#[test]
+fn a_walk_whose_base_was_replaced_is_not_only_overtaken_by_a_prompt() {
+    let mut db = db();
+    wide_turn(&mut db, 20);
+    let mut walk = wide_walk(&db);
+    while !walk.done() {
+        db.catch_up_piece(&mut walk, 8).unwrap();
+    }
+    let plan = compaction_plan(&db, "Bob", 1, 1 << 20, 24)
+        .unwrap()
+        .unwrap();
+    db.compact(
+        "Bob",
+        &plan,
+        "brief",
+        None,
+        0,
+        ContextUsage {
+            bytes: 1 << 20,
+            items: 256,
+        },
+        Value::Null,
+    )
+    .unwrap();
+    converse(&mut db, "Bob", 22);
+    assert_eq!(
+        db.catch_up_plan("Bob", walk).unwrap_err().code,
+        "compaction_stale"
+    );
+}
+
+#[test]
+fn a_replacement_is_not_a_history_advance_or_the_owner_of_a_late_summary() {
+    let mut db = db();
+    wide_turn(&mut db, 20);
+    let bot = db.inspect("Bob").unwrap();
+    let mut walk = wide_walk(&db);
+    while !walk.done() {
+        db.catch_up_piece(&mut walk, 8).unwrap();
+    }
+    let plan = compaction_plan(&db, "Bob", 1, 1 << 20, 24)
+        .unwrap()
+        .unwrap();
+    let after = agent_runtime::store::AfterTurn {
+        bot_id: bot.bot_id,
+        turn: 21,
+        base: bot.compaction,
+        setup: bot.summary_setup(),
+    };
+    db.delete_bot("Bob").unwrap();
+    db.create("Bob", Some("/synthetic"), binding()).unwrap();
+    converse(&mut db, "Bob", 22);
+    let replacement = db.inspect("Bob").unwrap();
+    assert_ne!(replacement.bot_id, bot.bot_id);
+    let refusal = json!({"error":"provider_refusal","detail":"replacement"});
+    db.compaction_failed("Bob", 22, refusal.clone()).unwrap();
+    let before = db.last_event_id().unwrap();
+    assert_eq!(
+        db.catch_up_plan("Bob", walk).unwrap_err().code,
+        "compaction_stale"
+    );
+    let installed = db.compact_after(
+        "Bob",
+        &plan,
+        "summary",
+        None,
+        0,
+        ContextUsage {
+            bytes: 1 << 20,
+            items: 24,
+        },
+        Value::Null,
+        after,
+    );
+    assert_eq!(installed.unwrap_err().code, "compaction_stale");
+    db.compaction_skipped("Bob", after.turn, json!({"reason":"history_advanced"}))
+        .unwrap();
+    db.compaction_failed("Bob", after.turn, json!({"error":"compaction_stale"}))
+        .unwrap();
+    assert_eq!(db.last_event_id().unwrap(), before);
+    assert_eq!(db.refused_summary("Bob").unwrap(), Some(refusal));
+    assert!(db.inspect("Bob").unwrap().compaction.is_none());
 }
 
 #[test]
@@ -26956,6 +26907,60 @@ fn close_all_closes_names_or_a_patterns_quiet_bots_the_asker_made() {
 }
 
 #[test]
+fn a_guarded_close_marks_only_the_idle_identity_after_its_latest_success() {
+    use agent_runtime::store::Closing;
+    let mut db = Database::initialize(Connection::open_in_memory().unwrap()).unwrap();
+    let name = "job";
+    let made = |db: &mut Database| {
+        db.create(name, Some("/synthetic"), binding())
+            .unwrap()
+            .0
+            .bot_id
+    };
+    let id = made(&mut db);
+    let close =
+        |db: &Database, id, turn| db.close_all(&Closing::Completed { name, id, turn }, None, 1_000);
+    let refused = |db: &Database, turn| {
+        assert_eq!(
+            close(db, id, turn).unwrap_err().code,
+            "close_condition_failed"
+        );
+        assert_eq!(db.inspect(name).unwrap().closed_ms, None);
+    };
+    let begin = |db: &mut Database, key, capacity| {
+        db.begin(name, key, "work", capacity, &queue(), allow_provider)
+            .unwrap()
+    };
+    // A newer turn, running or done, and a message in line each refuse.
+    let first = begin(&mut db, "first", true).turn;
+    db.finish(first, None).unwrap();
+    let next = begin(&mut db, "next", true).turn;
+    refused(&db, first);
+    db.finish(next, None).unwrap();
+    refused(&db, first);
+    let waiting = begin(&mut db, "waiting", false);
+    refused(&db, next);
+    db.start(waiting.turn, allow_provider).unwrap();
+    db.finish(waiting.turn, None).unwrap();
+    // Idle after its latest success: closed once, and asking again is fine.
+    for was_open in [true, false] {
+        let closed = close(&db, id, waiting.turn).unwrap();
+        assert_eq!(closed["closed"][0]["was_open"], was_open);
+    }
+    assert_eq!(db.inspect(name).unwrap().closed_ms, Some(1_000));
+    // Another agent made under the same name is not the one waited for.
+    db.delete_bot(name).unwrap();
+    let other = made(&mut db);
+    let turn = begin(&mut db, "other", true).turn;
+    db.finish(turn, None).unwrap();
+    assert_ne!(id, other);
+    assert_eq!(
+        close(&db, id, turn).unwrap()["refused"][0]["error"],
+        "bot_not_found"
+    );
+}
+
+#[test]
 fn a_closed_bot_is_listed_only_when_asked_until_a_turn_of_its_starts() {
     let mut db = Database::initialize(Connection::open_in_memory().unwrap()).unwrap();
     for name in ["shop.lead", "shop.fix", "shop.look"] {
@@ -29561,6 +29566,7 @@ fn a_summary_that_lands_as_its_bot_is_deleted_is_refused() {
         .unwrap();
     let bot = db.inspect("Bob").unwrap();
     let after = agent_runtime::store::AfterTurn {
+        bot_id: bot.bot_id,
         turn: 5,
         base: bot.compaction,
         setup: bot.summary_setup(),

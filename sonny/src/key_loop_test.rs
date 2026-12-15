@@ -131,7 +131,7 @@ fn kept(reply: &str) -> Value {
 /// items are `items`, its nodes as `history_nodes` lists them `nodes`.
 /// A window that connects again is answered the same way, its follow
 /// live at once. What it was asked is in the list.
-async fn held_daemon(
+pub(super) async fn held_daemon(
     held: Duration,
     items: Value,
     nodes: Value,
@@ -159,21 +159,14 @@ async fn held_daemon_for(
     Arc<Mutex<Vec<(Instant, Value)>>>,
     PathBuf,
 ) {
-    static STARTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "sonny-held-{}-{}",
-        std::process::id(),
-        STARTED.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let socket = dir.join("agent.sock");
-    // One left by an earlier run under the same process id.
-    let _ = std::fs::remove_file(&socket);
+    let (fixture, socket) = crate::testing::fixture();
     let listener = tokio::net::UnixListener::bind(&socket).unwrap();
     let (tell, told) = tokio::sync::mpsc::unbounded_channel::<Value>();
     let asked = Arc::new(Mutex::new(Vec::new()));
     let log = asked.clone();
     tokio::spawn(async move {
+        // Keep the socket and its siblings for as long as the window can reconnect.
+        let _fixture = fixture;
         let mut told = Some(told);
         let message = Arc::new(std::sync::atomic::AtomicI64::new(1));
         while let Ok((stream, _)) = listener.accept().await {
@@ -239,7 +232,7 @@ async fn held_daemon_for(
     (client, events, tell, asked, socket)
 }
 
-fn window(client: Arc<Client>, socket: PathBuf) -> App {
+pub(super) fn window(client: Arc<Client>, socket: PathBuf) -> App {
     let options = Options {
         store: PathBuf::new(),
         socket,
@@ -264,7 +257,29 @@ fn window(client: Arc<Client>, socket: PathBuf) -> App {
         before: None,
         by_setting: false,
     };
-    App::new(client, "b", &json!({"name": "b"}), options)
+    let mut app = App::new(client, "b", options);
+    app.inspected(&json!({"name": "b"}));
+    app
+}
+
+/// The actual frame, cells and styles, without a terminal.
+pub(super) fn frame(app: &mut App, width: u16, height: u16) -> ratatui::buffer::Buffer {
+    frame_in(app, width, height, look::Look::now())
+}
+
+pub(super) fn frame_in(
+    app: &mut App,
+    width: u16,
+    height: u16,
+    look: look::Look,
+) -> ratatui::buffer::Buffer {
+    let probe = Probe {
+        screen: ratatui::backend::TestBackend::new(width, height),
+        frames: Default::default(),
+    };
+    let mut terminal = Terminal::new(probe).unwrap();
+    app.draw_in(&mut terminal, look).unwrap();
+    terminal.backend().screen.buffer().clone()
 }
 
 fn key(code: KeyCode) -> Event {
@@ -1263,9 +1278,9 @@ fn screen_now(frames: &Mutex<Vec<(Instant, String, String)>>) -> String {
         .unwrap_or_default()
 }
 
-/// The keys that take the window to another agent: the window stays cell
-/// for cell as it was until the next one replaces it (the Rulebook's
-/// Reading, A chat that loads). A click on an agent's name opens it in the
+/// The keys that take the window to another agent. The source must
+/// not paint a transition before handing off to the new window.
+/// A click on an agent's name opens it in the
 /// pane or its tab, never in this window, so it is not one of them.
 const GOES: &[&str] = &[
     "/switch other",
@@ -1598,8 +1613,304 @@ async fn typing_never_waits_on_a_row_changed_far_up_a_busy_tab() {
     );
 }
 
-/// Going to another agent, the window's first frame waits only on the
-/// agent and its newest page (the Rulebook's Reading, A chat that loads):
+/// A window as it starts, at its start or on a switch: made before its
+/// agent's record is read, its folder known, the follow asked
+/// ([`Arriving`]).
+fn starting(client: Arc<Client>, socket: PathBuf) -> App {
+    let mut app = App::new(client.clone(), "b", window(client.clone(), socket).options);
+    app.set_workspace("/tmp/tally");
+    let begun = Begun {
+        fresh: false,
+        moving: None,
+    };
+    app.arriving = Some(Arriving::start(&client, &app.woken, "b", 0, 0, begun));
+    app
+}
+
+/// The row of `whole` that holds `words`, from the top.
+fn row_of(whole: &str, words: &str) -> Option<usize> {
+    whole.lines().position(|row| row.contains(words))
+}
+
+/// A window never draws a reading screen, at its start or on a switch
+/// (George, 13 and 14 Dec; the Rulebook's Reading, A chat that loads):
+/// with every answer of the daemon held, its first frame is the window
+/// itself, its composer and its footer with the folder and nothing
+/// unread; the conversation stays empty for half a second, then says
+/// `reading…` on its last row and counts its time, never on the row above
+/// the composer; a message typed, edited and sent meanwhile goes to the
+/// agent at once and shows under the sign, the composer free again with
+/// the message in its history; and once the reads land the newest
+/// messages draw, the sign gone, and the older page draws above them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_window_starts_whole_and_sends_while_its_conversation_is_read() {
+    for switched in [false, true] {
+        let answer = |node: i64, words: &str| {
+            json!({"node": node, "item": {"type": "message", "role": "assistant",
+            "content": [{"type": "output_text", "text": words}]}})
+        };
+        let items = json!([
+            answer(1, "An earlier reply"),
+            answer(2, "The tallies are counted")
+        ]);
+        let nodes = json!([{"node": 1, "turn": 1}, {"node": 2, "turn": 2}]);
+        let (client, mut events, _tell, asked, socket) = held_daemon(HELD, items, nodes).await;
+        let began = Instant::now();
+        let mut app = starting(client, socket);
+        app.options.before = switched.then(|| "previous".into());
+        let frames = Arc::new(Mutex::new(Vec::new()));
+        let probe = Probe {
+            screen: ratatui::backend::TestBackend::new(100, 30),
+            frames: frames.clone(),
+        };
+        let mut terminal = Terminal::new(probe).unwrap();
+        let (keys, taken) = tokio::sync::mpsc::unbounded_channel();
+        let last = || frames.lock().unwrap().last().cloned().expect("a frame");
+        let drive = async {
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            // The sign's frame, which a busy machine may draw late.
+            let mut signed = last();
+            for _ in 0..100 {
+                if signed.2.contains("reading…") {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                signed = last();
+            }
+            keys.send(Event::Paste("Did the tests pazz".into()))
+                .unwrap();
+            for _ in 0..2 {
+                keys.send(key(KeyCode::Backspace)).unwrap();
+            }
+            for c in "ss?".chars() {
+                keys.send(key(KeyCode::Char(c))).unwrap();
+            }
+            let entered = press(&keys, key(KeyCode::Enter));
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let sent = last();
+            keys.send(key(KeyCode::Up)).unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let recalled = last();
+            keys.send(key(KeyCode::Down)).unwrap();
+            tokio::time::sleep(Duration::from_millis(1_800)).await;
+            let timed = last();
+            tokio::time::sleep(HELD * 5).await;
+            let read = last();
+            for c in "/quit".chars() {
+                keys.send(key(KeyCode::Char(c))).unwrap();
+            }
+            keys.send(key(KeyCode::Enter)).unwrap();
+            (signed, entered, sent, recalled, timed, read)
+        };
+        let (ran, (signed, entered, sent, recalled, timed, read)) =
+            tokio::time::timeout(Duration::from_secs(90), async {
+                tokio::join!(app.run(&mut terminal, &mut events, taken), drive)
+            })
+            .await
+            .expect("the window quit");
+        ran.unwrap();
+        assert!(!app.cancelled);
+        let frames = frames.lock().unwrap().clone();
+        // 1, 2: the first frame is the window's own, at once: the
+        // composer, the footer naming the folder and nothing it has not
+        // read.
+        let (at, _, first) = frames.first().expect("a frame");
+        assert!(
+            *at - began < Duration::from_millis(300),
+            "{:?}",
+            *at - began
+        );
+        assert!(first.contains("› Message b"), "{first}");
+        let footer = first.lines().last().unwrap().trim();
+        assert_eq!(footer, "/tmp/tally", "{first}");
+        // 4: nothing in the conversation for its first half second.
+        for (drawn, _, whole) in &frames {
+            if *drawn - began < reading::SHOW_AFTER - Duration::from_millis(50) {
+                assert!(!whole.contains("reading"), "{whole}");
+            }
+        }
+        assert!(signed.2.contains("reading…"), "{}", signed.2);
+        // 3: sent at once, every answer still held, and drawn under the
+        // sign, the composer empty and its history holding the message.
+        let asked = asked.lock().unwrap().clone();
+        let submit = (asked.iter())
+            .find(|(_, asked)| asked["op"] == "submit")
+            .expect("sent");
+        assert_eq!(submit.1["prompt"], "Did the tests pass?");
+        // Written once the agent's record is read, its sandbox and
+        // approvals set first; drawn as sent at once.
+        assert!(
+            submit.0 > entered && submit.0 >= began + HELD,
+            "{:?}",
+            submit.0 - began
+        );
+        let whole = &sent.2;
+        let (sign, message) = (
+            row_of(whole, "reading…"),
+            row_of(whole, "Did the tests pass?"),
+        );
+        let rows: Vec<&str> = whole.lines().collect();
+        let composer = rows.iter().rposition(|row| row.contains("› ")).unwrap();
+        assert!(
+            sign.unwrap() < message.unwrap() && message.unwrap() < composer,
+            "{whole}"
+        );
+        assert!(!rows[composer - 1].contains("reading"), "{whole}");
+        assert_eq!(sent.1, "  › ", "the composer is free again");
+        assert!(
+            recalled.1.ends_with("Did the tests pass?"),
+            "{:?}",
+            recalled.1
+        );
+        // Past two seconds the sign counts its time, still on the
+        // conversation's last row, never the composer's.
+        let timed_sign = row_of(&timed.2, "reading… ").map(|row| timed.2.lines().nth(row).unwrap());
+        assert!(
+            timed_sign.is_some_and(|row| row.trim_end().ends_with('s')),
+            "{}",
+            timed.2
+        );
+        // 5: the reads in, the newest messages drawn and the sign gone,
+        // the older page above them.
+        let read = &read.2;
+        assert_eq!(read.matches("The tallies are counted").count(), 1, "{read}");
+        assert!(!read.contains("reading"), "{read}");
+        let earlier = row_of(read, "An earlier reply");
+        assert!(
+            earlier.is_none_or(|row| Some(row) < row_of(read, "The tallies")),
+            "{read}"
+        );
+    }
+}
+
+/// Esc on a switch whose destination is not read yet goes back to the
+/// window it left, with the draft it carried and none of the edits made
+/// here, and sends nothing; once something is sent there it has landed,
+/// and a window reopened after an upgrade is no switch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn esc_leaves_a_switch_not_read_yet_until_something_is_sent() {
+    for (reopened, sends) in [(false, false), (false, true), (true, false)] {
+        let (client, mut events, _tell, asked, socket) =
+            held_daemon(HELD, kept("Not seen"), json!([])).await;
+        let mut app = starting(client, socket);
+        app.options.before = Some("previous".into());
+        app.options.reopened = reopened;
+        let (_dir, file) = crate::testing::fixture();
+        let carried = drafted(
+            "original",
+            &[],
+            &[Quote {
+                said: "quoted".into(),
+            }],
+        );
+        std::fs::write(&file, &carried).unwrap();
+        app.options.draft = Some(file.clone());
+        app.restore_draft();
+        let mut terminal = Terminal::new(Probe {
+            screen: ratatui::backend::TestBackend::new(36, 16),
+            frames: Default::default(),
+        })
+        .unwrap();
+        let (keys, taken) = tokio::sync::mpsc::unbounded_channel();
+        let drive = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            keys.send(Event::Paste(" only for b".into())).unwrap();
+            if sends {
+                keys.send(key(KeyCode::Enter)).unwrap();
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            keys.send(key(KeyCode::Esc)).unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            if !app_quits(reopened, sends) {
+                let clear = event::KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL);
+                keys.send(Event::Key(clear)).unwrap();
+                for c in "/quit".chars() {
+                    keys.send(key(KeyCode::Char(c))).unwrap();
+                }
+                keys.send(key(KeyCode::Enter)).unwrap();
+            }
+        };
+        let (ran, ()) = tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(app.run(&mut terminal, &mut events, taken), drive)
+        })
+        .await
+        .expect("the window quit");
+        ran.unwrap();
+        assert_eq!(app.cancelled, app_quits(reopened, sends));
+        let submitted = (asked.lock().unwrap().iter()).any(|(_, q)| q["op"] == "submit");
+        assert_eq!(submitted, sends);
+        if app.cancelled {
+            let command = app.cancelled_switch(&["sonny".into(), "--agent".into(), "b".into()]);
+            assert!(
+                command
+                    .windows(2)
+                    .any(|pair| pair == ["--agent", "previous"])
+            );
+            assert!(
+                command
+                    .windows(2)
+                    .any(|pair| pair == ["--draft-file", file.to_str().unwrap()])
+            );
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), carried);
+        }
+    }
+}
+
+/// Whether Esc takes the switch in [`esc_leaves_a_switch_not_read_yet_until_something_is_sent`] back.
+fn app_quits(reopened: bool, sends: bool) -> bool {
+    !reopened && !sends
+}
+
+/// A reply that ends before a starting window's reads land, as one to a
+/// message sent as it started can: drawn once, from the page, though
+/// what it streamed comes after the follow went live.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reply_that_ends_while_a_window_starts_is_drawn_once() {
+    let nodes = json!([{"node": 0, "turn": 0}, {"node": 1, "turn": 1}, {"node": 2, "turn": 1}]);
+    let reads = |op: &str| matches!(op, "inspect" | "history_nodes" | "history_items");
+    let (client, mut events, tell, _asked, socket) =
+        held_daemon_for(HELD, kept("The tallies are counted"), nodes, reads).await;
+    let mut app = starting(client, socket);
+    let frames = Arc::new(Mutex::new(Vec::new()));
+    let probe = Probe {
+        screen: ratatui::backend::TestBackend::new(100, 30),
+        frames: frames.clone(),
+    };
+    let mut terminal = Terminal::new(probe).unwrap();
+    let (keys, taken) = tokio::sync::mpsc::unbounded_channel();
+    let drive = async {
+        // The follow is live; the turn runs and ends before the page is read.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        tell.send(json!({"event": "accepted", "bot": "b", "turn": 1, "data": {"node": 1}}))
+            .unwrap();
+        tell.send(
+            json!({"event": "text_delta", "bot": "b", "turn": 1, "item": 0,
+            "text": "The tallies are counted"}),
+        )
+        .unwrap();
+        tell.send(json!({"event": "message", "bot": "b", "turn": 1, "data": {"node": 2}}))
+            .unwrap();
+        tell.send(json!({"event": "turn_finished", "bot": "b", "turn": 1,
+            "data": {"status": "completed"}}))
+            .unwrap();
+        tokio::time::sleep(HELD * 4).await;
+        for c in "/quit".chars() {
+            keys.send(key(KeyCode::Char(c))).unwrap();
+        }
+        keys.send(key(KeyCode::Enter)).unwrap();
+    };
+    let (ran, ()) = tokio::time::timeout(Duration::from_secs(60), async {
+        tokio::join!(app.run(&mut terminal, &mut events, taken), drive)
+    })
+    .await
+    .expect("the window quit");
+    ran.unwrap();
+    let (_, _, read) = frames.lock().unwrap().last().cloned().expect("a frame");
+    assert_eq!(read.matches("The tallies are counted").count(), 1, "{read}");
+}
+
+/// After the window has drawn, its first messages wait only on the
+/// agent and its newest page:
 /// with what waits in its line, the calls that wait on the person and
 /// its last turn held back, the conversation draws at once. The daemon's
 /// events wait until those are in, so one that came meanwhile is drawn

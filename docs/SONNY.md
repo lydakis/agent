@@ -731,12 +731,14 @@ of the person's automations, as Codex runs its memory consolidation itself.
 run`: at 03:30 by default (`--cron` moves it), when `changed` says there is
 work (which Sonny answers true also when the person wrote to any agent since
 the last finished cleanup started), it starts a new agent,
-`memory-cleanup-N`, in `~/.agents/memory` on the model given, as `start_task`
+`.memory-cleanup-N`, in `~/.agents/memory` on the model given, as `start_task`
 makes one, sends it "Clean up memory as the memory-cleanup skill says.",
-waits for its turn to end, and deletes the night before's agent. So a night
-after nothing was saved or removed and nothing said costs no turn, and no
-night reads another's conversation; one night's is there to read until the
-next ends. No token budget caps its turn. What its nights did, and the agent
+waits for its turn to end, and closes the agent when that turn completed and
+nothing came for it since (`if_completed_turn`). Its name is one of Sonny's
+own, with a leading dot, so the sky, `/switch` and Projects leave it out;
+one that failed stays open. So a night after nothing was saved or removed
+and nothing said costs no turn, and no night reads another's conversation;
+each night's stays there to read. No token budget caps its turn. What its nights did, and the agent
 under way, is `~/.agent/sonny/memory-cleanup.json`, written before each step,
 so a night cut short is carried on by the next, under the same request ids,
 which the daemon takes once. A memory tool call in a night's turn, and a
@@ -2146,10 +2148,9 @@ pages, an open card's refresh and the reads Sonny repeats every few seconds
 too, as Codex's TUI sends its ops and hears back as events. A reconnect's
 read (what came since the last item drawn, the turn still running, its
 approvals and companions) is read beside the loop too, and drawn when it has
-all come. Going to another agent, a window's start and drawing the conversation
-again (`/verbose`, a theme) show at once and say `reading…` until their read
-comes ([below](#what-a-read-shows)); `/commons` and `/status` read beside the
-loop too.
+all come. A window opens on its agent with the composer ready before the
+first page of messages. A slow read can say `reading…` inline
+([below](#what-a-read-shows)); `/commons` and `/status` read beside the loop too.
 
 The window holds only the event it is showing, as Codex's TUI takes one at a
 time. The rest wait in the connection's own queue (4,096 events or 8 MiB), so a fast
@@ -2176,32 +2177,37 @@ second as the running row counts a turn. A read that answers sooner shows
 nothing, so at normal speed the sign is rare (George, 28 Nov). No spinner. One function, `reading.rs`, draws it, and the empty sentence and
 the failure (`✗ could not read usage: why`) that can take its place.
 
-- Going to another agent (`/switch NAME`, Projects, alt+arrows, alt+n,
-  ctrl+g, ctrl+6) leaves the screen as it is, cell for cell, until
-  the new one draws whole over it in one update (the Rulebook's Reading, A
-  chat that loads). While `/switch NAME` asks which agent it names, the
+- Opening a chat or switching agents (`/switch NAME`, Projects, alt+arrows,
+  alt+n, ctrl+g, ctrl+6) draws the whole window as soon as the agent's name
+  is known: its composer, and its footer with the folder where it is known,
+  the model, counts and context left out until read. The conversation is
+  empty for half a second, then says `reading…` on its last row, above
+  anything sent meanwhile, never on the row above the composer. No
+  separate loading screen, and no previous conversation left up while the
+  new one loads.
+- While `/switch NAME` asks which agent it names, the
   window stays on and live, drawing what comes as it would, and Esc there
   stays on this one. What is typed meanwhile is typed in the
   new window, in order; after Esc it is dropped, and where `/switch NAME`
   finds no such agent it is typed here. In a pane the agent opens in the
-  window the pane is drawn in, and what was typed meanwhile is dropped. A switch that takes past half a
-  second says nothing yet: the new window drawn early, with a sign above
-  its composer, is still to be built.
-- The new window reads only what its first frame draws before drawing it:
-  it follows the agent, then reads the agent and its newest page of
-  conversation together (the page's items and the prompts of its turns
-  together too), and draws. The rest is read beside the loop once it has
-  drawn: messages sent and still waiting, a running turn's start and the
-  calls it waits on, the last turn's end, the project's companions, the
-  window's marker, the reviewer, upgrade and folder notes. The agent's
-  events wait until those reads are in, so none is lost or drawn twice, and
-  the person is told they are back beside the new window, not before the
-  old one goes. `bench/lead_switch.py` times it from Enter in Projects to
-  the conversation drawn: 28 ms at 50 agents, 35 at 5,000 and 36 at 10,000
-  (main: 36, 38, 44), and 133 ms (main: 344) behind a daemon that answers
-  every read 25 ms late.
-- A window's start draws at once: its composer, and `reading…` where the
-  conversation will be.
+  window the pane is drawn in, and what was typed meanwhile is dropped.
+- The composer works from the first frame: typing, editing, history and
+  Enter. Enter sends: the message shows under the conversation at once, as
+  any sent message does, and is written to the agent the moment its record
+  (`inspect`) is read, so no turn starts before the window has set the
+  agent's sandbox and approvals as the record says. The record is read
+  after the newest page, so a turn of the page it does not say runs has
+  ended. Esc while a switch's destination is read returns to the previous
+  chat, with only the original draft if the switch carried one, until
+  something is sent there.
+- After the first draw the window follows the agent, then reads its record
+  and newest page together. The most recent messages appear first, with
+  older pages added above as they come. Messages still waiting, approvals,
+  the last turn's end, companions and notes are read beside the loop. Live
+  events wait for those reads so nothing is lost or drawn twice; a turn
+  the page drew ended is not streamed again. The reads are asked as the
+  window is made, before its first frame, and the conversation draws the
+  moment they land, not at the next frame the cap allows.
 - `/verbose` and a theme draw the cleared window with `reading…` on its first
   row, and read the conversation beside the loop.
 - Read back to the first row while older rows are read, a blank row above
@@ -2219,18 +2225,10 @@ the failure (`✗ could not read usage: why`) that can take its place.
   and a reply `/react` picks in the composer's hint.
 
 Reads the person did not ask for (a card's refresh, the reads repeated every
-few seconds) show nothing. A test walks every command and every key that goes
-to another agent with the daemon's every reply held, and fails on a command
-that draws nothing new, a key that goes to another agent and changes a cell
-of the window it leaves, or anything that says none before its read.
-
-![Before and after, dark: /switch p1.lead with every reply held 1.5 s, at 0.3 s, at 0.8 s and once p1.lead draws](sonny/reading-switch.png)
-
-![Before and after, light: the same](sonny/reading-switch-light.png)
-
-![Before and after, NO_COLOR: the same](sonny/reading-switch-nocolor.png)
-
-![Before and after, dark, light and NO_COLOR: a window starting with every reply held 4 s, past two seconds](sonny/reading-start-3s.png)
+few seconds) show nothing. The [key-loop tests](../sonny/src/key_loop_test.rs)
+hold a chat's first page back on open and switch, check the actual screen
+cells before and after typing, then check that the newest reply appears
+before the older reply and the draft stays in place.
 
 ![Before and after: Page Up to the first row read while the older page is out](sonny/reading-scroll.png)
 
