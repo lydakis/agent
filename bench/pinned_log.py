@@ -74,6 +74,8 @@ def run(binary, agents, active, prompt_kb, steady, pin, after, history):
     store, sock = work / 'state.sqlite', work / 'd.sock'
     process, control = daemon(binary, store, url, sock, clean_env())
     stop = threading.Event()
+    failures = []
+    active = min(active, agents)
     try:
         for i in range(agents):
             assert 'result' in control.request('create', bot=f'b{i}', workspace=str(work)), i
@@ -98,8 +100,10 @@ def run(binary, agents, active, prompt_kb, steady, pin, after, history):
                         read_nodes += len(page['nodes'])
                         if not page.get('next_from'):
                             break
-                except (AssertionError, OSError):
-                    assert stop.is_set()
+                except (AssertionError, OSError) as error:
+                    if not stop.is_set():
+                        failures.append(f'reader: {error!r}')
+                        stop.set()
                     break
                 reads.append((began, (time.monotonic() - began) * 1000))
             reader.close()
@@ -109,9 +113,11 @@ def run(binary, agents, active, prompt_kb, steady, pin, after, history):
             while not stop.is_set():
                 try:
                     finish(own, bot, prompt)
-                except (AssertionError, KeyError, OSError):
+                except (AssertionError, KeyError, OSError) as error:
                     # The daemon is stopped at the end mid-turn.
-                    assert stop.is_set()
+                    if not stop.is_set():
+                        failures.append(f'{bot}: {error!r}')
+                        stop.set()
             own.close()
         threading.Thread(target=read, daemon=True).start()
         for i in range(active):
@@ -128,6 +134,8 @@ def run(binary, agents, active, prompt_kb, steady, pin, after, history):
 
         def sample_until(end):
             while time.monotonic() < end:
+                if failures:
+                    raise RuntimeError('workers failed: ' + '; '.join(failures))
                 found = stats()
                 samples.append((time.monotonic() - began, found['wal_bytes'], found['checkpoints']))
                 time.sleep(.5)
@@ -147,6 +155,8 @@ def run(binary, agents, active, prompt_kb, steady, pin, after, history):
         sample_until(released + after)
         marks['end'] = (time.monotonic(), stats())
         stop.set()
+        if failures:
+            raise RuntimeError('workers failed: ' + '; '.join(failures))
     finally:
         stop.set()
         process.kill()
