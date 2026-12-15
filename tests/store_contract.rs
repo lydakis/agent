@@ -8079,6 +8079,103 @@ fn bot_pages_filter_by_name_pattern_and_activity() {
 }
 
 #[test]
+fn open_pages_follow_close_and_reopen_without_losing_a_makers_closed_children() {
+    let mut db = db();
+    let lead = db
+        .create("lead", Some("/synthetic"), binding())
+        .unwrap()
+        .0
+        .bot_id;
+    for name in ["lead.a", "lead.b", "lead.c", "lead.d"] {
+        let mut made = binding();
+        made.created_by = Some("lead");
+        made.created_by_id = Some(lead);
+        db.create(name, Some("/synthetic"), made).unwrap();
+    }
+    db.close("lead.a", 11).unwrap();
+    db.close("lead.c", 12).unwrap();
+    let first = db
+        .list(None, 1, None, false, Some(lead), true, None)
+        .unwrap();
+    assert_eq!(first["bots"][0]["name"], "lead.b");
+    assert_eq!(first["next_after"], "lead.b");
+    let rest = db
+        .list(Some("lead.b"), 1, Some("lead.*"), false, None, true, None)
+        .unwrap();
+    assert_eq!(rest["bots"][0]["name"], "lead.d");
+    assert!(rest["next_after"].is_null());
+    db.close("lead.d", 13).unwrap();
+    let empty = db
+        .list(Some("lead.b"), 1, None, false, Some(lead), true, None)
+        .unwrap();
+    assert_eq!(empty["bots"], json!([]));
+    db.begin(
+        "lead.c",
+        "r1",
+        "work",
+        true,
+        &TurnOptions::default(),
+        allow_provider,
+    )
+    .unwrap();
+    for active in [true, false] {
+        let page = db
+            .list(Some("lead.b"), 1, None, active, Some(lead), true, None)
+            .unwrap();
+        assert_eq!(page["bots"][0]["name"], "lead.c");
+        assert!(page["next_after"].is_null());
+    }
+    // The recent-turn predicate includes an open bot whose turn ended,
+    // but not one that closed, and is distinct from the active filter.
+    let done = db
+        .begin(
+            "lead.b",
+            "r2",
+            "done",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    db.finish(done, None).unwrap();
+    let recent = |db: &Database, active| {
+        let reply = db
+            .list_json(
+                None,
+                8,
+                Some("lead.*"),
+                active,
+                Some(lead),
+                true,
+                Some(0),
+                None,
+            )
+            .unwrap();
+        let page = match reply {
+            agent_runtime::output::Reply::Json(json) => {
+                serde_json::from_slice::<Value>(&json).unwrap()
+            }
+            agent_runtime::output::Reply::Value(value) => value,
+        };
+        page["bots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|bot| bot["name"].clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(recent(&db, false), ["lead.b", "lead.c"]);
+    assert_eq!(recent(&db, true), ["lead.c"]);
+    db.close("lead.b", 14).unwrap();
+    assert_eq!(recent(&db, false), ["lead.c"]);
+    let all = db
+        .list(None, 8, None, false, Some(lead), false, None)
+        .unwrap();
+    assert_eq!(all["bots"].as_array().unwrap().len(), 4);
+}
+
+#[test]
 fn bot_pages_filter_by_maker_from_its_own_index() {
     let mut db = db();
     let lead = db
@@ -17537,6 +17634,7 @@ fn merged_schema_preserves_stores_from_both_published_branches() {
                     .unwrap();
                 conn.older(
                     "DROP INDEX bots_maker;
+                    DROP INDEX bots_open_maker;
                     ALTER TABLE bots DROP COLUMN created_by;
                     ALTER TABLE bots DROP COLUMN created_by_id;
                     PRAGMA user_version=24;",
@@ -21423,6 +21521,73 @@ fn usage_keeps_one_snapshot_through_the_model_and_timing_reads() {
     assert_eq!(next["models"][0]["input_tokens"], 17);
     assert_eq!(next["time"]["turns"], 1);
     drop(reader);
+}
+
+#[test]
+fn usage_clocks_only_finished_timed_turns_across_buckets_and_origins() {
+    let (_root, path, mut db) = file_db();
+    db.create("a", Some("/synthetic"), binding()).unwrap();
+    db.create("b", Some("/synthetic"), binding()).unwrap();
+    let t1 = begun(&mut db, "a", "a1");
+    db.finish(t1, None).unwrap();
+    let t2 = begun(&mut db, "a", "a2");
+    db.finish(t2, None).unwrap();
+    // Still running: counts as a turn, but not on the clock.
+    let t3 = begun(&mut db, "b", "b1");
+    let raw = Connection::open(&path).unwrap();
+    raw.execute_batch(&format!(
+        "UPDATE messages SET origin='cli' WHERE id={t1};
+         UPDATE messages SET origin='hook' WHERE id={t2};
+         UPDATE turns SET started_ms=1000, finished_ms=1500, tool_calls=2, tool_ms=80,
+            paced_ms=10, summary_ms=5, daemon_ms=15, timed_rounds=1, timed_output_tokens=40,
+            model_ms=300, first_token_ms=50 WHERE id={t1};
+         UPDATE turns SET started_ms=2000, finished_ms=2800, tool_calls=3, tool_ms=120,
+            paced_ms=20, summary_ms=15, daemon_ms=25, timed_rounds=2, timed_output_tokens=60,
+            model_ms=500, first_token_ms=70 WHERE id={t2};
+         UPDATE turns SET started_ms=2100, finished_ms=NULL, daemon_ms=9, timed_rounds=1,
+            model_ms=999 WHERE id={t3};"
+    ))
+    .unwrap();
+
+    let report = db
+        .usage(&agent_runtime::store::UsageQuery {
+            name: None,
+            names: None,
+            since_ms: 500,
+            until_ms: Some(4000),
+            bucket_ms: Some(1000),
+            limit: 64,
+        })
+        .unwrap();
+    assert_eq!(report["turns"], 3);
+    assert_eq!(report["daemon_ms"], 15 + 25 + 9);
+    assert_eq!(
+        report["time"],
+        json!({
+            "turns": 2,
+            "turn_ms": 500 + 800,
+            "tool_calls": 5,
+            "tool_ms": 200,
+            "paced_ms": 30,
+            "summary_ms": 20,
+            "daemon_ms": 40,
+            "timed_rounds": 3,
+            "timed_output_tokens": 100,
+            "model_ms": 800,
+            "first_token_ms": 120,
+        })
+    );
+    let bot = |name: &str| {
+        report["bots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["bot"] == name)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(bot("a")["time"], report["time"]);
+    assert_eq!(bot("b")["time"]["turns"], 0);
 }
 
 #[test]
@@ -27053,7 +27218,9 @@ fn schema_105_bots_that_message_with_tools_make_and_close_agents_too() {
     // the store was already at 104.
     let old = Connection::open(&path).unwrap();
     old.before_107(
-        "ALTER TABLE bots DROP COLUMN closed_ms;
+        "DROP INDEX bots_open;
+         DROP INDEX bots_open_maker;
+         ALTER TABLE bots DROP COLUMN closed_ms;
          UPDATE bots SET tools='shell,wait,history,send_message,list_agents,pause_agents' WHERE name='Bob';
          UPDATE bots SET tools='shell,read' WHERE name='Carol';
          PRAGMA user_version=104;",
