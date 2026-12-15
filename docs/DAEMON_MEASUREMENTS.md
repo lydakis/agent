@@ -18192,6 +18192,41 @@ failed on store startup: 6 to 14 `bots` requests, past 1.86 × 1.25.
 The aggregate cannot identify which calls varied. #1851 adds evidence
 for that boundary without changing the threshold.
 
+## Open-bot indexes, schema 129 (#1817, 2026-12-12)
+
+[Hosted Linux release screen](https://github.com/lydakis/agent/actions/runs/49032193486/job/150818565772):
+main `b96e3809` with the activity filter against `127574f8`, the pull
+request merge with the same tree as `fb7a9ed5`. Medians from two alternating
+base/head rounds on one runner: five admission and completion bursts each,
+two footprint runs and one 32-bot socket echo lifecycle per side per round.
+
+| Measure | Base | Open-bot indexes |
+| --- | ---: | ---: |
+| Admission lone submit CPU, ms | 44.301 | 44.425 |
+| Admission burst submit p99, ms | 5.218 | 5.366 |
+| Completion release to terminal p99, ms | 12.132 | 12.085 |
+| Footprint idle RSS, MiB | 21.301 | 21.309 |
+| Footprint per idle bot, KiB | 2.330 | 2.212 |
+| Footprint RSS after a turn each, MiB | 39.494 | 39.062 |
+| Footprint CPU per turn, ms | 1.084 | 1.081 |
+| Footprint written per turn, KiB | 44.984 | 43.828 |
+| Lifecycle CPU, s | 0.695 | 0.700 |
+| Lifecycle turn p95, ms | 577.803 | 577.145 |
+| Lifecycle peak RSS, MiB | 32.557 | 32.824 |
+
+The store-work gate passed. This is a regression screen, not an estimate
+of listing speed. It does not isolate sparse, dense or empty open ranges,
+the cost of creating and reopening bots, or the time and disk space needed
+to add both indexes to an existing store.
+
+The separate [counted growth check](https://github.com/lydakis/agent/actions/runs/49032193486/job/150818566083)
+on that tree failed because a known growth disappeared. With four times as
+many agents (extra agents closed), the Projects open-name query
+(`66206750`) took at most 1,061 SQLite VM steps per execution at both
+sizes. With four times as many projects, that query still grew from 1,061
+to 4,157. The lead suffix query (`6be63958`) still grew on both axes.
+Only the first exception was removed: growth there is now a failure.
+
 ## A daemon step outlives the session that asked for it (protocol 132), 2026-12-12
 
 Linux container (4 cores), release builds of main dd542b2 and this branch
@@ -18879,3 +18914,31 @@ The Perf workflow's benches (`bench.perf_gate`), base main (v0.12.14,
 Counted store work per turn was the same, and the screen warned on
 nothing. These benches make direct calls, not steps; the step path's own
 cost is the table above.
+
+## A kind's events of some bots, and the ready pick past held turns (schema 130)
+
+Schema 130 replaces `events_kind_cursor(kind, id)` with
+`events_kind_bot_cursor(kind, id, bot)`, so a follow of some bots' events
+of a kind (`bot GLOB` with `kinds`) tests each event's bot inside the index
+instead of reading its row; and adds `messages_unheld_ready`, so the next
+ready turn is found without stepping past held turns that are not due. The
+pick reads the oldest message not held, then up to 65 held ones that are due
+(`messages_held`, by due time); when more than 64 are due at once, as after a
+retry of every held turn, the oldest of them is found in id order instead.
+
+`Database::events_matching` and `Database::next_ready` on a synthetic store,
+release build, two rounds alternating main 4b603c4 and this change, Linux
+x86_64: 25,000 bots in 25 projects (1 in 40 open), 100,000 events with
+500-byte payloads, a quarter of them `done`, and 500 held turns not due
+ahead of one that is not held. The follow pages `p0024.*`'s `done` events
+(1,000, 64 a page) from the start, 15 times; the pick runs 501 times.
+
+| Measure | Main | Change |
+| --- | ---: | ---: |
+| follow `p0024.*` `done` from the start, median ms | 42.6 / 38.7 | 5.3 / 5.1 |
+| `next_ready` past 500 held turns, median µs | 34.2 / 34.3 | 3.3 / 3.3 |
+| store size, MiB | 143.4 | 144.8 |
+| kind index size, MiB | 2.30 | 3.68 |
+
+The kind index is 1.4 MiB larger per 100,000 events, as each entry now
+carries its bot. The Perf workflow's screen covers the write path.

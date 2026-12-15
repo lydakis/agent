@@ -8079,6 +8079,103 @@ fn bot_pages_filter_by_name_pattern_and_activity() {
 }
 
 #[test]
+fn open_pages_follow_close_and_reopen_without_losing_a_makers_closed_children() {
+    let mut db = db();
+    let lead = db
+        .create("lead", Some("/synthetic"), binding())
+        .unwrap()
+        .0
+        .bot_id;
+    for name in ["lead.a", "lead.b", "lead.c", "lead.d"] {
+        let mut made = binding();
+        made.created_by = Some("lead");
+        made.created_by_id = Some(lead);
+        db.create(name, Some("/synthetic"), made).unwrap();
+    }
+    db.close("lead.a", 11).unwrap();
+    db.close("lead.c", 12).unwrap();
+    let first = db
+        .list(None, 1, None, false, Some(lead), true, None)
+        .unwrap();
+    assert_eq!(first["bots"][0]["name"], "lead.b");
+    assert_eq!(first["next_after"], "lead.b");
+    let rest = db
+        .list(Some("lead.b"), 1, Some("lead.*"), false, None, true, None)
+        .unwrap();
+    assert_eq!(rest["bots"][0]["name"], "lead.d");
+    assert!(rest["next_after"].is_null());
+    db.close("lead.d", 13).unwrap();
+    let empty = db
+        .list(Some("lead.b"), 1, None, false, Some(lead), true, None)
+        .unwrap();
+    assert_eq!(empty["bots"], json!([]));
+    db.begin(
+        "lead.c",
+        "r1",
+        "work",
+        true,
+        &TurnOptions::default(),
+        allow_provider,
+    )
+    .unwrap();
+    for active in [true, false] {
+        let page = db
+            .list(Some("lead.b"), 1, None, active, Some(lead), true, None)
+            .unwrap();
+        assert_eq!(page["bots"][0]["name"], "lead.c");
+        assert!(page["next_after"].is_null());
+    }
+    // The recent-turn predicate includes an open bot whose turn ended,
+    // but not one that closed, and is distinct from the active filter.
+    let done = db
+        .begin(
+            "lead.b",
+            "r2",
+            "done",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    db.finish(done, None).unwrap();
+    let recent = |db: &Database, active| {
+        let reply = db
+            .list_json(
+                None,
+                8,
+                Some("lead.*"),
+                active,
+                Some(lead),
+                true,
+                Some(0),
+                None,
+            )
+            .unwrap();
+        let page = match reply {
+            agent_runtime::output::Reply::Json(json) => {
+                serde_json::from_slice::<Value>(&json).unwrap()
+            }
+            agent_runtime::output::Reply::Value(value) => value,
+        };
+        page["bots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|bot| bot["name"].clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(recent(&db, false), ["lead.b", "lead.c"]);
+    assert_eq!(recent(&db, true), ["lead.c"]);
+    db.close("lead.b", 14).unwrap();
+    assert_eq!(recent(&db, false), ["lead.c"]);
+    let all = db
+        .list(None, 8, None, false, Some(lead), false, None)
+        .unwrap();
+    assert_eq!(all["bots"].as_array().unwrap().len(), 4);
+}
+
+#[test]
 fn bot_pages_filter_by_maker_from_its_own_index() {
     let mut db = db();
     let lead = db
@@ -12288,6 +12385,67 @@ fn global_gap_migration_finds_interior_holes_but_not_contiguous_events() {
         }
     }
     std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn the_oldest_ready_message_not_held_or_held_and_due_starts_first() {
+    let (_root, path, mut db) = file_db();
+    let make = |db: &mut Database, name: &str, held: bool| {
+        db.create(name, Some("/synthetic"), binding()).unwrap();
+        let turn = db
+            .begin(name, "r", "go", false, &queue(), allow_provider)
+            .unwrap()
+            .turn;
+        if held {
+            db.hold(turn, &Error::new("provider_unavailable")).unwrap();
+        }
+        (name.to_owned(), turn)
+    };
+    let started = |db: &mut Database| match db.start_next_ready(allow_provider).unwrap() {
+        agent_runtime::store::NextReady::Started { bot, turn, .. } => (bot, turn),
+        _ => panic!("nothing started"),
+    };
+    // Held messages not due yet wait behind the one that is not held.
+    let early: Vec<_> = (0..180)
+        .map(|i| make(&mut db, &format!("e{i:03}"), true))
+        .collect();
+    let free = make(&mut db, "free", false);
+    let late: Vec<_> = (0..70)
+        .map(|i| make(&mut db, &format!("l{i:03}"), true))
+        .collect();
+    assert_eq!(db.next_ready().unwrap(), Some(free.clone()));
+    let raw = Connection::open(&path).unwrap();
+    let due = |rows: &[(String, i64)], at: i64| {
+        for (_, id) in rows {
+            raw.execute("UPDATE messages SET due_ms=?1 WHERE id=?2", [at, *id])
+                .unwrap();
+        }
+    };
+    // More than 64 due at once, all newer: the older free one still wins.
+    due(&late, 10);
+    assert_eq!(db.next_ready().unwrap(), Some(free.clone()));
+    due(&late, i64::MAX);
+    // 64 due, the oldest due last: it wins over the free one.
+    for (offset, (_, id)) in early[80..144].iter().enumerate() {
+        raw.execute(
+            "UPDATE messages SET due_ms=?1 WHERE id=?2",
+            [200 - offset as i64, *id],
+        )
+        .unwrap();
+    }
+    assert_eq!(db.next_ready().unwrap(), Some(early[80].clone()));
+    // A 65th, older still, comes past the first 64 of their index.
+    due(&early[25..26], 500);
+    assert_eq!(db.next_ready().unwrap(), Some(early[25].clone()));
+    assert_eq!(started(&mut db), early[25]);
+    assert_eq!(db.next_ready().unwrap(), Some(early[80].clone()));
+    // Every held one let go at once starts oldest first.
+    db.retry_held(None).unwrap();
+    for want in &early[..3] {
+        if *want != early[25] {
+            assert_eq!(started(&mut db), *want);
+        }
+    }
 }
 
 #[test]
@@ -17537,6 +17695,7 @@ fn merged_schema_preserves_stores_from_both_published_branches() {
                     .unwrap();
                 conn.older(
                     "DROP INDEX bots_maker;
+                    DROP INDEX bots_open_maker;
                     ALTER TABLE bots DROP COLUMN created_by;
                     ALTER TABLE bots DROP COLUMN created_by_id;
                     PRAGMA user_version=24;",
@@ -27053,7 +27212,9 @@ fn schema_105_bots_that_message_with_tools_make_and_close_agents_too() {
     // the store was already at 104.
     let old = Connection::open(&path).unwrap();
     old.before_107(
-        "ALTER TABLE bots DROP COLUMN closed_ms;
+        "DROP INDEX bots_open;
+         DROP INDEX bots_open_maker;
+         ALTER TABLE bots DROP COLUMN closed_ms;
          UPDATE bots SET tools='shell,wait,history,send_message,list_agents,pause_agents' WHERE name='Bob';
          UPDATE bots SET tools='shell,read' WHERE name='Carol';
          PRAGMA user_version=104;",
