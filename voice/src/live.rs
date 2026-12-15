@@ -6,8 +6,9 @@
 //! request to the agent: each `session.delegation.created` is the window's
 //! `send`, told after the person's words that led to it. It takes no tools
 //! of its own. What the window says back goes to the delegation as
-//! commentary (said aloud) and a call's result as thinking (not said).
-//! Screen data is thinking without a delegation, 500 bytes an append.
+//! commentary (said aloud), a call's result as thinking (not said) and
+//! screen text as thinking on no delegation, 500 bytes an append as Codex
+//! chunks them.
 //!
 //! The mic comes at 16 kHz and speech is played at 24 kHz, and GPT-Live
 //! takes one rate both ways, so the mic is resampled to 24 kHz here and
@@ -16,7 +17,7 @@
 //! engine as its context fills.
 use crate::audio::{self, AudioLink, FromAudio, SPEAK_RATE, ToAudio};
 use crate::devices::Rate;
-use crate::frames::{Admission, CallIds, Ended, FromWindow, Start, State, ToWindow};
+use crate::frames::{Ended, FromWindow, Start, State, ToWindow};
 use crate::levels::Meter;
 use crate::log::{note, took};
 use crate::session::{Outcome, open};
@@ -174,64 +175,19 @@ pub fn session_start(start: &Start, model: &str) -> Value {
     })
 }
 
-/// One unsplit update in arrival order. Expand no JSON until a writer
-/// seat is available, including when context arrives during setup.
-enum Update {
-    Control(Value),
-    Append {
-        kind: &'static str,
-        reply: bool,
-        delegation: Option<String>,
-        text: String,
-        at: usize,
-    },
-}
-
-impl Update {
-    fn append(kind: &'static str, delegation: Option<String>, text: String) -> Self {
-        Self::Append {
-            kind,
-            reply: false,
-            delegation,
-            text,
-            at: 0,
+/// `text` in pieces of at most [`APPEND_BYTES`], cut at a character.
+pub fn chunks(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        let mut end = rest.len().min(APPEND_BYTES);
+        while !rest.is_char_boundary(end) {
+            end -= 1;
         }
+        out.push(&rest[..end]);
+        rest = &rest[end..];
     }
-
-    fn bytes(&self) -> usize {
-        match self {
-            Self::Control(_) => 0,
-            Self::Append {
-                text, delegation, ..
-            } => text.len() + delegation.as_ref().map_or(0, String::len),
-        }
-    }
-
-    fn piece(&mut self, event_id: String) -> (Value, bool) {
-        match self {
-            Self::Control(event) => (event.take(), true),
-            Self::Append {
-                kind,
-                delegation,
-                text,
-                at,
-                ..
-            } => {
-                let end = text.floor_char_boundary((*at + APPEND_BYTES).min(text.len()));
-                let content = &text[*at..end];
-                *at = end;
-                (
-                    json!({
-                        "type": format!("session.{kind}.append"),
-                        "event_id": event_id,
-                        "delegation_id": delegation,
-                        "content": content,
-                    }),
-                    end == text.len(),
-                )
-            }
-        }
-    }
+    out
 }
 
 /// What the person said, as GPT-Live transcribed it, piece by piece.
@@ -253,14 +209,8 @@ pub struct Live {
     saying: String,
     /// The delegation the window's words answer: the latest.
     delegation: Option<String>,
-    /// Delegations are unique in the session, not per spoken turn.
-    delegated: CallIds,
-    /// Input offsets are approximate. A cut requires both a new mic
-    /// frame and a fragment no earlier than the old timeline.
-    floor: Option<u64>,
-    end_ms: u64,
-    samples: u64,
-    wait_mic: bool,
+    /// Text from the window before the session started.
+    queued: Vec<Value>,
     /// The mic heard before the session started.
     opening: VecDeque<Vec<i16>>,
     rate: Rate,
@@ -298,11 +248,7 @@ impl Live {
             words: VecDeque::new(),
             saying: String::new(),
             delegation: None,
-            delegated: Default::default(),
-            floor: None,
-            end_ms: 0,
-            samples: 0,
-            wait_mic: false,
+            queued: Vec::new(),
             opening: VecDeque::new(),
             rate: Rate::new(audio::MIC_RATE, SPEAK_RATE),
             mic_floats: Vec::new(),
@@ -341,24 +287,21 @@ impl Live {
         format!("e{}", self.events)
     }
 
-    fn cut(&mut self) {
-        self.words.clear();
-        self.opening.clear();
-        self.wait_mic = true;
-        self.floor = Some(
-            self.floor
-                .unwrap_or_default()
-                .max(self.end_ms)
-                .max(self.samples * 1000 / SPEAK_RATE as u64),
-        );
-        self.rate.reset();
-    }
-
-    fn admitted(&mut self, samples: &[i16]) {
-        self.samples += samples.len() as u64;
-        if self.wait_mic && samples.iter().any(|s| s.unsigned_abs() > 512) {
-            self.wait_mic = false;
-        }
+    /// An append of `kind` (`commentary` or `thinking`) to `delegation`,
+    /// in pieces.
+    fn appends(&mut self, kind: &str, delegation: Option<String>, text: &str) -> Vec<Value> {
+        let pieces: Vec<String> = chunks(text).into_iter().map(str::to_owned).collect();
+        pieces
+            .into_iter()
+            .map(|content| {
+                json!({
+                    "type": format!("session.{kind}.append"),
+                    "event_id": self.event_id(),
+                    "delegation_id": delegation,
+                    "content": content,
+                })
+            })
+            .collect()
     }
 
     fn connect(&self) -> Connecting {
@@ -406,38 +349,8 @@ impl Live {
         let starting = tokio::time::sleep(Duration::MAX);
         tokio::pin!(starting);
         let mut tick = tokio::time::interval(Duration::from_millis(50));
-        let mut updates = VecDeque::<Update>::new();
-        let mut queued_bytes = 0;
-        let mut capture = audio::Capture::default();
         loop {
-            if capture.expired() {
-                return self.fail(Failure::new("catch_up", audio::UNCONFIRMED));
-            }
-            // The uplink is FIFO. Never await a seat inside a window
-            // command: Typed, Stop, barge-in and the mic stay live at 64.
-            let seats = conn
-                .as_ref()
-                .filter(|_| !updates.is_empty() || !self.opening.is_empty())
-                .map(|c| c.events.clone());
             tokio::select! {
-                Ok(seat) = async { seats.unwrap().acquire_owned().await },
-                    if started && (!updates.is_empty() || !self.opening.is_empty()) => {
-                    let event = if let Some(update) = updates.front_mut() {
-                        let (event, done) = update.piece(self.event_id());
-                        if done {
-                            queued_bytes -= update.bytes();
-                            updates.pop_front();
-                        }
-                        event
-                    } else {
-                        let samples = self.opening.pop_front().unwrap();
-                        self.admitted(&samples);
-                        mic_event(&samples)
-                    };
-                    if !conn.as_ref().unwrap().write(&event, seat) {
-                        return self.fail(Failure::new("network", "the connection closed"));
-                    }
-                }
                 connected = async { connecting.as_mut().unwrap().await }, if connecting.is_some() => {
                     connecting = None;
                     let ws = match connected {
@@ -465,7 +378,7 @@ impl Live {
                     return self.fail(Failure::new("network", "the session didn't start"));
                 }
                 Some(frame) = window.recv() => {
-                    let update = match frame {
+                    let sends = match frame {
                         FromWindow::Stop | FromWindow::InputError(_) => {
                             if let Some(live_conn) = conn.take() {
                                 live_conn.close(started).await;
@@ -476,12 +389,8 @@ impl Live {
                             return Outcome::Stopped;
                         }
                         FromWindow::Mute { on } => {
-                            self.cut();
                             self.muted = on;
                             let _ = self.audio.to.send(ToAudio::Mute(on));
-                            if !on {
-                                capture.cut(&self.audio);
-                            }
                             let kind = if on { "mute" } else { "unmute" };
                             let event = json!({
                                 "type": format!("session.input_audio.{kind}"),
@@ -490,81 +399,65 @@ impl Live {
                             if started {
                                 self.show();
                             }
-                            Update::Control(event)
+                            vec![event]
                         }
-                        FromWindow::Inject { text, reply } => Update::Append {
-                            kind: "commentary", reply, delegation: self.delegation.clone(), text, at: 0
-                        },
+                        FromWindow::Inject { text, .. } => {
+                            let delegation = self.delegation.clone();
+                            self.appends("commentary", delegation, &text)
+                        }
                         FromWindow::ToolResult { id, content } => {
-                            Update::append("thinking", Some(id), content)
+                            self.appends("thinking", Some(id), &content)
                         }
-                        FromWindow::Screen { text, serial, .. } => {
-                            if let Some(serial) = capture.ready(serial) {
-                                self.tell(ToWindow::ScreenReady { serial });
-                            }
-                            Update::append("thinking", None, text)
-                        }
-                        FromWindow::Fence { serial } => {
-                            if let Some(serial) = capture.ready(serial) {
-                                self.tell(ToWindow::ScreenReady { serial });
-                            }
-                            continue;
-                        }
-                        FromWindow::ScreenOverflow => return self.fail(Failure::new(
-                            "catch_up", "voice fell behind; restart /voice and repeat")),
-                        // Typing interrupts playback, independently of the
-                        // later receipt and its silent context.
-                        FromWindow::Typed { .. } => {
+                        FromWindow::Screen { text } => self.appends("thinking", None, &text),
+                        // Typing supersedes what the voice says, as Codex's:
+                        // its speech is cut off and nothing it goes on to
+                        // say is played until it hears the person, even what
+                        // it is told meanwhile. Codex tells GPT-Live nothing of
+                        // it, and neither does this.
+                        FromWindow::Typed => {
                             self.hushed = true;
-                            self.cut();
                             self.saying.clear();
                             self.barge_in();
-                            for update in &mut updates {
-                                if let Update::Append { kind, reply: true, delegation, .. } = update {
-                                    *kind = "thinking";
-                                    if let Some(id) = delegation.take() {
-                                        queued_bytes -= id.len();
-                                    }
-                                }
-                            }
-                            continue;
+                            vec![]
                         }
                         FromWindow::Start(_) => {
                             note!("the window sent start again");
                             self.tell(ToWindow::error("skipped", "a second start from this window"));
-                            continue;
+                            vec![]
                         }
-                        // The window name is Sonny's instruction. The
-                        // destination's transcript is background data.
+                        // The window went to another agent: the talk goes
+                        // on, what the window says from now on answering no
+                        // delegation made before. GPT-Live is told who it
+                        // talks with, as Sonny's own word rather than the
+                        // agent's, with that agent's conversation as the
+                        // background; a session not asked for yet takes it
+                        // in its instructions as it starts.
                         FromWindow::Name { name, context } => {
-                            capture.cut(&self.audio);
-                            self.cut();
                             self.delegation = None;
-                            if conn.is_none() {
-                                self.start.context.clear();
+                            let mut told = crate::frames::window_line(&name);
+                            if conn.is_some() && !context.is_empty() {
+                                told = format!("{told}\n\n{context}");
                             }
-                            let name = Update::append("instructions", None, crate::frames::window_line(&name));
-                            queued_bytes += name.bytes();
-                            updates.push_back(name);
-                            Update::append("thinking", None, context)
+                            self.start.context = context;
+                            self.appends("instructions", None, &told)
                         }
-                        FromWindow::Background { .. } | FromWindow::Unknown => continue,
+                        // GPT-Live keeps its session: it never asks.
+                        FromWindow::Background { .. } | FromWindow::Unknown => vec![],
                     };
-                    queued_bytes += update.bytes();
-                    if queued_bytes > 256 * 1024 || updates.len() >= 128 {
-                        return self.fail(Failure::new("catch_up", "voice fell behind; restart /voice and repeat"));
-                    }
-                    if !matches!(&update, Update::Append { text, .. } if text.is_empty()) {
-                        updates.push_back(update);
+                    match (conn.as_ref(), started) {
+                        (Some(live_conn), true) => {
+                            for event in sends {
+                                if !live_conn.send(&event).await {
+                                    return self.fail(Failure::new("network", "the connection closed"));
+                                }
+                            }
+                        }
+                        // Mute and unmute before the start are the mic's
+                        // own: GPT-Live starts unmuted and is told then.
+                        _ => self.queued.extend(sends),
                     }
                 }
                 heard = self.audio.from.recv() => match heard {
-                    Some(FromAudio::Captured(epoch)) => {
-                        if let Some(serial) = capture.captured(epoch) {
-                            self.tell(ToWindow::ScreenReady { serial });
-                        }
-                    }
-                    Some(FromAudio::Mic(_)) if capture.waiting() => {}
                     Some(FromAudio::Mic(frame)) => {
                         if !heard_mic {
                             heard_mic = true;
@@ -596,18 +489,16 @@ impl Live {
                             .map(|&s| (s * 32768.0).clamp(-32768.0, 32767.0) as i16)
                             .collect();
                         match (conn.as_ref(), started) {
-                            (Some(live_conn), true) if self.opening.is_empty() && updates.is_empty() => {
-                                match live_conn.send_mic(&samples) {
-                                    Ok(true) => self.admitted(&samples),
-                                    Ok(false) => {}
-                                    Err(()) => return self.fail(Failure::new("network", "the connection closed")),
+                            (Some(live_conn), true) => {
+                                if !live_conn.send_mic(&samples) {
+                                    return self.fail(Failure::new("network", "the connection closed"));
                                 }
                             }
                             _ => {
                                 self.opening.push_back(samples);
                                 let most = OPENING_SECONDS * SPEAK_RATE as usize;
-                                if self.opening.iter().map(Vec::len).sum::<usize>() > most {
-                                    return self.fail(Failure::new("catch_up", "voice fell behind; restart /voice and repeat"));
+                                while self.opening.iter().map(Vec::len).sum::<usize>() > most {
+                                    self.opening.pop_front();
                                 }
                             }
                         }
@@ -656,6 +547,19 @@ impl Live {
                         Next::Started => {
                             note!("session started after {}", took(since.elapsed()));
                             started = true;
+                            let live_conn = conn.as_ref().unwrap();
+                            let opening = std::mem::take(&mut self.opening);
+                            let queued = std::mem::take(&mut self.queued);
+                            for samples in opening {
+                                if !live_conn.send(&mic_event(&samples)).await {
+                                    return self.fail(Failure::new("network", "the connection closed"));
+                                }
+                            }
+                            for event in queued {
+                                if !live_conn.send(&event).await {
+                                    return self.fail(Failure::new("network", "the connection closed"));
+                                }
+                            }
                             self.show();
                         }
                         Next::Failed(failure) => return self.fail(failure),
@@ -719,18 +623,6 @@ impl Live {
                 }
             }
             "session.input_transcript.delta" => {
-                let start = event["start_ms"].as_u64();
-                self.end_ms = self
-                    .end_ms
-                    .max(event["end_ms"].as_u64().or(start).unwrap_or(0));
-                if self.wait_mic
-                    || self.muted
-                    || self
-                        .floor
-                        .is_some_and(|floor| start.is_none_or(|ms| ms < floor))
-                {
-                    return Next::Go;
-                }
                 let delta = text("delta");
                 // GPT-Live is full-duplex and emits no separate turn-interrupted
                 // event; non-empty input transcript while speech is playing
@@ -743,7 +635,7 @@ impl Live {
                     }
                 }
                 self.words.push_back(Words {
-                    start_ms: start.unwrap_or(0),
+                    start_ms: event["start_ms"].as_u64().unwrap_or(0),
                     text: delta.to_owned(),
                 });
             }
@@ -756,40 +648,19 @@ impl Live {
                 if delegation["target"].as_str().is_some_and(|t| t != "client") {
                     return Next::Go;
                 }
-                match self.delegated.admit(id) {
-                    Admission::Ignore => return Next::Go,
-                    Admission::Full => {
-                        return Next::Failed(Failure::new("catch_up", CallIds::FULL));
-                    }
-                    Admission::New => {}
-                }
                 // The words said before the delegation, told first: the
                 // ordering the window counts on.
                 let offset = event["offset_ms"].as_u64().unwrap_or(u64::MAX);
-                if self.muted
-                    || self.wait_mic
-                    || self
-                        .floor
-                        .is_some_and(|floor| offset <= floor || offset == u64::MAX)
-                {
-                    return Next::Go;
-                }
                 let mut heard = String::new();
                 while self.words.front().is_some_and(|w| w.start_ms < offset) {
                     heard.push_str(&self.words.pop_front().unwrap().text);
                 }
                 let heard = heard.trim();
-                if heard.is_empty() {
-                    return Next::Go;
+                if !heard.is_empty() {
+                    self.tell(ToWindow::Heard {
+                        text: heard.to_owned(),
+                    });
                 }
-                // No transcript interval already used for one delegation
-                // may authorize a later one with a different call ID.
-                if offset != u64::MAX {
-                    self.floor = Some(offset);
-                }
-                self.tell(ToWindow::Heard {
-                    text: heard.to_owned(),
-                });
                 self.delegation = Some(id.to_owned());
                 self.tell(ToWindow::Tool {
                     id: id.to_owned(),
@@ -933,27 +804,19 @@ impl LiveConn {
         let Ok(seat) = self.events.clone().acquire_owned().await else {
             return false;
         };
-        self.write(event, seat)
-    }
-
-    fn write(&self, event: &Value, seat: OwnedSemaphorePermit) -> bool {
         let text = event.to_string();
         self.up.send(LiveUp::Event { text, seat }).is_ok()
     }
 
     // Match the device queue: drop a live frame when the writer falls
     // behind, keeping downlink speech and window commands responsive.
-    fn send_mic(&self, samples: &[i16]) -> Result<bool, ()> {
+    fn send_mic(&self, samples: &[i16]) -> bool {
         match self.mic.clone().try_acquire_owned() {
             Ok(seat) => {
                 let text = mic_event(samples).to_string();
-                self.up
-                    .send(LiveUp::Event { text, seat })
-                    .map(|_| true)
-                    .map_err(|_| ())
+                self.up.send(LiveUp::Event { text, seat }).is_ok()
             }
-            Err(_) if self.up.is_closed() => Err(()),
-            Err(_) => Ok(false),
+            Err(_) => !self.up.is_closed(),
         }
     }
 

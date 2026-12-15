@@ -18880,6 +18880,33 @@ Counted store work per turn was the same, and the screen warned on
 nothing. These benches make direct calls, not steps; the step path's own
 cost is the table above.
 
+## `usage` reads each turn once (2026-12-15)
+
+`usage` read the window's turns twice: once grouped by bot, bucket and
+origin in SQLite (a temporary B-tree to sort them), and once more for the
+clocks of finished turns. It now reads each turn once and adds it up in
+Rust, looking up a bot or origin it has seen without copying its name.
+With a name pattern or a list of names, the read keeps to those bots' turns
+by name, in name order, as the grouped read did: without the order, SQLite
+walked every bot's turns in the window instead (one project of 100, 13.5
+against 4.5 ms in plain SQLite).
+
+`Database::usage` on a synthetic store (bots copied from one made through
+the store, a turn per message, a third of them each origin, 1 in 7 not
+finished, 1 in 5 untimed), each read 15 times after one warm read, median
+of the 15, two rounds alternating main 4b603c4 and this change, release
+build, Linux x86_64:
+
+| Store | Read | Main, ms | Change, ms |
+| --- | --- | ---: | ---: |
+| 2,000 bots, 25,000 turns | every bot, whole store | 33.1 / 41.7 | 23.4 / 26.5 |
+| 2,000 bots, 25,000 turns | one project, minute buckets | 2.7 / 3.3 | 2.9 / 2.9 |
+| 5,000 bots, 100,000 turns | every bot, whole store | 252.1 / 252.8 | 103.2 / 99.7 |
+| 5,000 bots, 100,000 turns | one project, minute buckets | 14.8 / 14.5 | 13.5 / 12.1 |
+
+Nothing on the turn path changes, so the Perf workflow's screen is the
+check there.
+
 ## Stats beside the loop, its telemetry, lazy transport shards, 2026-12-15
 
 `stats` read its counts on the storage worker and the loop waited for the

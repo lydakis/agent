@@ -8494,7 +8494,7 @@ struct App {
     voice: Option<voice::Voice>,
     /// The conversation being read for the voice model, beside the
     /// window, as voice starts here or comes here ([`App::voice_seeded`]).
-    voice_seed: Option<tokio::task::JoinHandle<String>>,
+    voice_seed: Option<tokio::task::JoinHandle<Vec<Value>>>,
     /// The voice model's calls to send, each with its words, held while
     /// the window before went here: sent to this window's agent.
     voice_landed: Option<VoiceLanding>,
@@ -16727,9 +16727,6 @@ impl App {
             self.discard_suggestion();
         }
         self.staged = staged;
-        if let Some(voice) = &mut self.voice {
-            voice.restaged(&self.staged);
-        }
         let staged = &self.staged;
         let waiting = |sent: &i64| staged.iter().any(|(turn, _)| turn == sent);
         self.queued.retain(waiting);
@@ -16746,13 +16743,6 @@ impl App {
         };
         self.discard_suggestion();
         if let Some(prompt) = prompt {
-            if let Some(voice) = &mut self.voice
-                && data["spoken"] != true
-                && data["attached"] != true
-                && !quiet_message(&prompt)
-            {
-                voice.typed_elsewhere(Some(message), &prompt);
-            }
             self.staged.push((message, prompt));
             self.waits_as(message, data["delivery"].as_str());
         }
@@ -17279,18 +17269,13 @@ impl App {
         if kind == "queued" {
             wants.prompt = self.sent_elsewhere(event);
         }
-        // A repaint can have drawn a new screen item before its event.
-        let share = self.voice.as_ref().is_some_and(|voice| {
-            matches!(kind, "accepted" | "steered" | "message")
-                && node.is_some_and(|node| node > voice.screen_node)
-        });
-        if drawn && !share && matches!(kind, "steered" | "message" | "tool_completed") {
+        if drawn && matches!(kind, "steered" | "message" | "tool_completed") {
             return wants;
         }
         let id = data["call_id"].as_str().unwrap_or("");
         match kind {
             "configured" => wants.record = true,
-            "accepted" if !drawn || share => wants.node = node,
+            "accepted" if !drawn => wants.node = node,
             "steered" | "message" => wants.node = node,
             "tool_started"
                 if data["name"] != reactions::TOOL && data["arguments_truncated"] == true =>
@@ -17362,53 +17347,11 @@ impl App {
         let drawn = data["node"]
             .as_i64()
             .is_some_and(|node| node <= self.seen_node);
-        // Text is context even when it should not be spoken. The send
-        // receipt or queued event may already have shared a prompt.
-        let shared = matches!(kind, "accepted" | "steered")
-            && data["message"]
-                .as_i64()
-                .or(turn)
-                .is_some_and(|id| self.voice.as_mut().is_some_and(|v| v.taken(id)));
-        if matches!(kind, "accepted" | "steered" | "message")
-            && let Some(node) = data["node"].as_i64()
-            && self.voice.as_ref().is_some_and(|v| node > v.screen_node)
-        {
-            let hidden = kind == "message" && self.zen_hides();
-            let voice = self.voice.as_mut().unwrap();
-            if shared {
-                voice.screen_node = node;
-            } else if let Some(item) = read.items.first() {
-                voice.screen_node = node;
-                if kind == "message" && !hidden && item["role"] == "assistant" {
-                    let reply = text(item);
-                    if !reply.is_empty() {
-                        voice.answer(turn, &reply);
-                    }
-                } else if kind != "message"
-                    && item["role"] == "user"
-                    && data["spoken"] != true
-                    && item["spoken"] != true
-                    && data["attached"] != true
-                    && needs::from_person(data)
-                {
-                    let prompt = text(item);
-                    if !quiet_message(&prompt) {
-                        voice.typed_elsewhere(None, &prompt);
-                    }
-                }
-            } else if read.short {
-                self.notice =
-                    Some("voice context is incomplete: a message couldn't be read".into());
-            }
-        }
         // A message taken in is out of line, its node drawn or not: one
         // staged from a `queued` event heard after history drew it too.
         if kind == "steered" {
-            let message = data["message"].as_i64();
-            self.staged.retain(|(staged, _)| Some(*staged) != message);
-            if let Some(voice) = &mut self.voice {
-                voice.steered(data, turn);
-            }
+            self.staged
+                .retain(|(staged, _)| Some(*staged) != data["message"].as_i64());
         }
         // So is a message waiting for its own turn: the line is kept
         // whether or not the node is drawn again.
@@ -17484,9 +17427,6 @@ impl App {
                 // A turn of its own opens it again.
                 self.own_closed = false;
                 self.closed_unpinned = false;
-                if let Some(voice) = &mut self.voice {
-                    voice.takes(turn, turn);
-                }
                 self.staged.retain(|(staged, _)| Some(*staged) != turn);
                 self.end_live(Words::Reply);
                 self.live_item = None;
@@ -17561,6 +17501,18 @@ impl App {
                 let joined = data["message"].as_i64().filter(|_| turn.is_some());
                 if joined.is_some() && self.yours == joined {
                     self.yours = turn;
+                }
+                // What the person said goes to the turn it joined. A reply
+                // written before it joined a turn nobody spoke to answers
+                // typed words, not these.
+                if let Some(voice) = &mut self.voice
+                    && joined.is_some()
+                    && voice.spoken == joined
+                {
+                    if voice.speaks != turn {
+                        voice.keep_reply();
+                    }
+                    voice.speaks = turn;
                 }
                 // A reply that called nothing would have ended the turn but
                 // for this steer: it is the answer, told now, not once the
@@ -17720,6 +17672,11 @@ impl App {
                     // last reply stays, as when history is read.
                     let reply = text(item);
                     if !reply.is_empty() {
+                        if let Some(voice) = &mut self.voice {
+                            voice.keep_reply();
+                            voice.reply = Some(reply.clone());
+                            voice.called = false;
+                        }
                         self.keep_reply(reply);
                     }
                     if let Some(node) = data["node"].as_i64() {
@@ -18087,9 +18044,6 @@ impl App {
             // with why, so they can be sent again.
             "message_ended" => {
                 let ended = event["message"].as_i64();
-                if let (Some(id), Some(voice)) = (ended, &mut self.voice) {
-                    voice.taken(id);
-                }
                 let Some(at) = (self.staged.iter()).position(|(staged, _)| Some(*staged) == ended)
                 else {
                     return;
@@ -23578,7 +23532,7 @@ impl App {
         };
         // An answer to a task's question goes to the task, alone.
         if let Some(ask) = answering.clone().filter(|ask| ask.task.is_some()) {
-            self.voice_typed(None);
+            self.voice_typed();
             let pictures = self.placed(&prompt);
             let typed = (*self.input).to_owned();
             let quotes = std::mem::take(&mut self.quotes);
@@ -23599,6 +23553,7 @@ impl App {
         }
         // Words are a message, whatever reply `/react` picked.
         self.react_to = None;
+        self.voice_typed();
         // What the person ran and the agent could not be given yet goes
         // first, each on its own, and this message joins the turn they start;
         // queued, each waits its turn too.
@@ -23719,9 +23674,6 @@ impl App {
         // Shown where it will land while it goes, under a number of its own.
         self.unsent_rows += 1;
         let sending = -self.unsent_rows;
-        if matches!(then, Then::Composed { .. }) {
-            self.voice_typed(Some(sending));
-        }
         self.discard_suggestion();
         self.staged.push((sending, prompt.clone()));
         Sent {
@@ -23834,21 +23786,14 @@ impl App {
         } = message;
         self.sending = self.sending.saturating_sub(1);
         let at = (self.staged.iter()).position(|(staged, _)| *staged == sending);
-        if matches!(then, Then::Composed { .. })
-            && let Some(talking) = &mut self.voice
-        {
-            let sent = reply.as_ref().ok().and_then(|r| r["message"].as_i64());
-            talking.submitted(sending, sent.map(|id| (id, prompt.as_str())));
-        }
         // The voice model is told what came of its call, as the person
         // would see it: sent, or not and why.
-        let mut narrate = false;
         if let (Some(call), Some(talking)) = (voice, &mut self.voice) {
             let done = match pick.is_some() {
                 true => "answered",
                 false => "sent",
             };
-            narrate = talking.settle(&call, &voice::outcome(done, reply.as_ref().err()));
+            talking.settle(&call, &voice::outcome(done, reply.as_ref().err()));
         }
         let reply = match reply {
             Ok(reply) => reply,
@@ -23886,14 +23831,21 @@ impl App {
                     // Only the turn that what the person last said went to
                     // is told its answer, as Codex speaks only the answer
                     // to the latest voice input: typed words take that away.
-                    if narrate
-                        && matches!(then, Then::Spoken { .. })
-                        && let Some(voice) = &mut self.voice
-                    {
-                        // Its turn is the one the daemon says it opened
-                        // or the one its steer later names.
-                        voice.spoken = Some(turn);
-                        voice.takes(Some(turn), reply["turn"].as_i64());
+                    if let Some(voice) = &mut self.voice {
+                        match &then {
+                            // Its turn is the one the daemon says it
+                            // opened, or, as it joins one, the one its
+                            // steer names: never a guess that may be stale.
+                            Then::Spoken { .. } => {
+                                voice.speaks = reply["turn"].as_i64();
+                                voice.spoken = Some(turn);
+                            }
+                            Then::Composed { .. } => {
+                                (voice.speaks, voice.spoken) = (None, None);
+                                voice.screen("typed", &prompt);
+                            }
+                            _ => {}
+                        }
                     }
                 }
                 match at {
@@ -24853,19 +24805,29 @@ impl App {
 
     /// The turn's reply not yet told, for the voice to say the gist of:
     /// only in the turn what the person last said went to, and only one
-    /// short enough to say, as Codex speaks a turn's final answer.
+    /// short enough to say, as Codex speaks a turn's final answer. Any
+    /// other goes as screen text.
     fn voice_reply(&mut self, turn: Option<i64>) {
         let Some(voice) = &mut self.voice else {
             return;
         };
-        voice.finish(turn);
+        // A spoken message that waited in line opens a turn of its own,
+        // numbered as the message is.
+        let spoken = turn == voice.speaks || turn == voice.spoken;
+        match voice.reply.take() {
+            Some(reply) if turn.is_some() && spoken && voice::speakable(&reply) => {
+                voice.inject(format!("[agent] {reply}"), true);
+            }
+            Some(reply) => voice.screen("agent", &reply),
+            None => {}
+        }
     }
 
     /// The person typed a message: the voice stops talking at once, as
     /// Codex's does.
-    fn voice_typed(&mut self, ticket: Option<i64>) {
+    fn voice_typed(&mut self) {
         if let Some(voice) = &mut self.voice {
-            voice.hush(ticket);
+            voice.hush();
         }
     }
 
@@ -24908,25 +24870,10 @@ impl App {
     /// This window's conversation read beside it for the voice model.
     fn voice_seed(&mut self) {
         let (client, bot, woken) = (self.client.clone(), self.bot.clone(), self.woken.clone());
-        let through = self.seen_node;
-        let waiting = self
-            .voice
-            .as_ref()
-            .filter(|v| v.renewing)
-            .map(|voice| voice.waiting_context(&self.staged))
-            .unwrap_or_default();
-        if let Some(voice) = &mut self.voice
-            && !voice.renewing
-        {
-            voice.screen_node = through;
-        }
         self.voice_seed = Some(tokio::spawn(async move {
-            let mut entries = read_voice_history(&client, &bot).await;
-            entries.retain(|item| item["node"].as_i64().is_some_and(|id| id <= through));
-            let mut context = voice::context(&entries);
-            context.push_str(&waiting);
+            let entries = read_voice_history(&client, &bot).await;
             woken.notify_one();
-            context
+            entries
         }));
     }
 
@@ -24939,7 +24886,7 @@ impl App {
         let Some(job) = self.voice_seed.take_if(|job| job.is_finished()) else {
             return;
         };
-        let context = job.await.unwrap_or_default();
+        let context = voice::context(&job.await.unwrap_or_default());
         let name = spoken(&self.bot);
         let Some(mut voice) = self.voice.take() else {
             return;
@@ -24985,19 +24932,10 @@ impl App {
                 }
             }
             voice::Came::Heard(text) => {
-                if let Some(voice) = &mut self.voice
-                    && voice.accepts_input()
-                {
+                if let Some(voice) = &mut self.voice {
                     voice.heard(text);
                 }
             }
-            voice::Came::ScreenReady(serial) => {
-                if let Some(voice) = &mut self.voice {
-                    voice.ready(serial);
-                }
-            }
-            voice::Came::Tool { .. }
-                if !self.voice.as_ref().is_some_and(voice::Voice::accepts_input) => {}
             voice::Came::Said => {}
             // A read already under way, for a start or a switch here,
             // gives the helper the conversation as it stands.
@@ -57851,7 +57789,6 @@ mod tests {
         app.bot = "b".into();
         let (voice, mut hears, mut says) = mock_voice();
         app.voice = Some(voice);
-        app.seen_node = 2;
         helper_says(&mut app, &mut says, &[json!({"type": "background"})]).await;
         while !app.voice_seed.as_ref().unwrap().is_finished() {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -58001,7 +57938,6 @@ mod tests {
         ];
         let (voice, mut hears, _says) = mock_voice();
         app.voice = Some(voice.starting_with(json!({"type": "start"})));
-        app.seen_node = 3;
         app.voice_seed();
         // While the conversation is read, what waits is not told live.
         app.voice_tell();
@@ -58210,142 +58146,21 @@ mod tests {
         .await;
     }
 
-    async fn screen_context(hears: &mut std::os::unix::net::UnixStream, expected: &str) {
-        let event = told(hears).await;
-        assert_eq!(event["type"], "screen", "{event}");
-        assert_eq!(event["text"], expected);
-        assert_eq!(event["pending"], false);
-    }
-
     #[tokio::test]
-    async fn voice_tracks_only_current_submissions_and_never_copies_dropped_prompts() {
-        let mut app = app(replying("unused").await);
-        let (mut voice, mut hears, _says) = mock_voice();
-        // Each helper credit returns, but more than 256 submissions can
-        // still be waiting. Only the daemon controls the size of the line.
-        for id in 1..=300 {
-            voice.typed_elsewhere(Some(id), "Queued.");
-            assert_eq!(told(&mut hears).await["type"], "typed");
-            let frame = told(&mut hears).await;
-            assert_eq!(frame["text"], "[typed] Queued.");
-            voice.ready(frame["serial"].as_u64().unwrap());
-            app.staged.push((id, "Queued.".into()));
-        }
-        app.voice = Some(voice);
-        app.heard(
-            json!({"bot":"b","event":"message_ended","message":1,
-            "data":{"status":"cancelled"}}),
-            Read::default(),
-        );
-        assert!(!app.voice.as_mut().unwrap().taken(1));
-        app.restaged(
-            vec![json!({"message":3,"status":"queued"})],
-            HashMap::new(),
-            &HashMap::new(),
-        );
-        let voice = app.voice.as_mut().unwrap();
-        assert!(!voice.taken(2));
-        assert!(voice.taken(3));
-        assert!(!voice.taken(300));
-        voice.inject("done".into(), false);
-        assert_eq!(told(&mut hears).await["text"], "done");
-    }
-
-    #[tokio::test]
-    async fn a_staged_prompt_from_before_voice_is_shared_when_taken() {
-        let mut app = app(replying("unused").await);
-        app.staged.push((7, "Waiting.".into()));
-        let (voice, mut hears, _says) = mock_voice();
-        app.voice = Some(voice);
-        let event = turn_event("accepted", 7, json!({"node":3}));
-        assert_eq!(app.wants(&event).node, Some(3));
-        app.heard(
-            event,
-            Read {
-                items: vec![json!({"role":"user","content":[{"text":"Waiting."}]})],
-                ..Read::default()
-            },
-        );
-        assert_eq!(told(&mut hears).await["type"], "typed");
-        screen_context(&mut hears, "[typed] Waiting.").await;
-    }
-
-    #[tokio::test]
-    async fn a_short_read_warns_without_waiting_for_a_replay_that_may_never_come() {
-        let mut app = app(daemon_answering(|_| json!({"items":[]})).await);
-        let (voice, _hears, _says) = mock_voice();
-        app.voice = Some(voice);
-        app.unheard = Some(turn_event("accepted", 7, json!({"node":3})));
-        app.hear();
-        assert!(app.hearing.is_some());
-        while app.hearing.is_some() {
-            tokio::task::yield_now().await;
-            app.hear();
-        }
-        assert!(
-            app.notice
-                .as_deref()
-                .is_some_and(|s| s.contains("voice context is incomplete"))
-        );
-    }
-
-    #[tokio::test]
-    async fn a_receipt_from_before_voice_cannot_release_a_newer_submission() {
-        let mut app = app(daemon_answering(|_| json!({})).await);
-        let compose = |app: &mut App, prompt: &str| {
-            app.message(
-                prompt.into(),
-                None,
-                (false, false),
-                &[],
-                Then::Composed {
-                    typed: prompt.into(),
-                    pictures: Vec::new(),
-                    answering: None,
-                    quotes: Vec::new(),
-                },
-            )
-        };
-        let a = compose(&mut app, "Before.");
-        let (voice, mut hears, mut says) = mock_voice();
-        app.voice = Some(voice);
-        let b = compose(&mut app, "Waiting.");
-        assert_eq!(told(&mut hears).await["type"], "typed");
-        assert_eq!(told(&mut hears).await["pending"], true);
-        app.sent(a, Ok(json!({"message":6,"turn":6})));
-        app.voice.as_mut().unwrap().answer(None, "Still pending.");
-        let kept = told(&mut hears).await;
-        assert_eq!(kept["text"], "[agent] Still pending.");
-        assert_eq!(kept["pending"], true);
-        app.sent(b, Ok(json!({"message":7,"turn":null})));
-        screen_context(&mut hears, "[typed] Waiting.").await;
-        // The queued prompt has no history node yet, even if taken
-        // between the renewal's snapshot and its eventual reply.
-        helper_says(&mut app, &mut says, &[json!({"type":"background"})]).await;
-        assert!(app.voice.as_mut().unwrap().taken(7));
-        while !app.voice_seed.as_ref().unwrap().is_finished() {
-            tokio::task::yield_now().await;
-        }
-        app.voice_seeded().await;
-        assert!(
-            told(&mut hears).await["context"]
-                .as_str()
-                .unwrap()
-                .contains("[typed] Waiting.")
-        );
-    }
-
-    #[tokio::test]
-    async fn both_replies_reach_the_voice_but_only_the_spoken_one_asks_for_speech() {
+    async fn only_the_answer_to_what_the_person_said_is_told_to_the_voice_as_codex() {
         let mut app = app(replying("All 40 tests pass.").await);
         app.width = 80;
         let (voice, mut hears, _says) = mock_voice();
         app.voice = Some(voice);
-        // A turn nothing spoken went to is available without narration.
+        // A turn nothing spoken went to is screen text; the one the person
+        // last spoke to is told, as it ends.
         app.voice.as_mut().unwrap().speaks = Some(2);
         reply_and_end(&mut app, 1, 4).await;
-        screen_context(&mut hears, "[agent] All 40 tests pass.").await;
         reply_and_end(&mut app, 2, 5).await;
+        assert_eq!(
+            told(&mut hears).await,
+            json!({"type": "screen", "text": "[agent] All 40 tests pass."})
+        );
         assert_eq!(
             told(&mut hears).await,
             json!({"type": "inject", "reply": true, "text": "[agent] All 40 tests pass."})
@@ -58353,7 +58168,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_answer_too_long_to_say_is_still_context() {
+    async fn an_answer_too_long_to_say_is_screen_text_as_codex_says_none() {
         let mut app = app(replying("unused").await);
         let (voice, mut hears, _says) = mock_voice();
         app.voice = Some(voice);
@@ -58369,9 +58184,10 @@ mod tests {
             json!({"status": "completed"}),
         ))
         .await;
-        app.voice.as_mut().unwrap().inject("next".into(), false);
-        screen_context(&mut hears, &format!("[agent] {long}a")).await;
-        assert_eq!(told(&mut hears).await["text"], "next");
+        assert_eq!(
+            told(&mut hears).await,
+            json!({"type": "screen", "text": format!("[agent] {long}a")})
+        );
     }
 
     #[tokio::test]
@@ -58382,21 +58198,15 @@ mod tests {
         app.voice = Some(voice);
         app.voice.as_mut().unwrap().speaks = Some(1);
         app.daemon(turn_event("accepted", 1, json!({}))).await;
-        // Another agent's steer isn't the person typing.
-        let note = |id| {
-            turn_event(
-                "steered",
-                1,
-                json!({"message": id, "node": id, "from": {"bot": "shop.fix", "turn": 2}}),
-            )
-        };
         // One that joins before any reply tells nothing.
-        app.daemon(note(3)).await;
+        app.daemon(turn_event("steered", 1, json!({"message": 3})))
+            .await;
         app.daemon(turn_event("message", 1, json!({"node": 4})))
             .await;
         // A steer joins after a reply that called nothing: the reply is
         // the answer, told now.
-        app.daemon(note(5)).await;
+        app.daemon(turn_event("steered", 1, json!({"message": 5})))
+            .await;
         assert_eq!(
             told(&mut hears).await,
             json!({"type": "inject", "reply": true, "text": "[agent] All 40 tests pass."})
@@ -58411,7 +58221,8 @@ mod tests {
             json!({"call_id": "c1", "name": "shell"}),
         ))
         .await;
-        app.daemon(note(8)).await;
+        app.daemon(turn_event("steered", 1, json!({"message": 8})))
+            .await;
         app.daemon(turn_event(
             "turn_finished",
             1,
@@ -58425,7 +58236,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn typing_stops_speech_but_the_exchange_is_available_before_another_word() {
+    async fn typing_stops_the_voice_and_shares_the_exchange_without_telling_it() {
         let client =
             daemon_answering(|_| json!({"message": 7, "turn": 7, "status": "accepted"})).await;
         let mut app = app(client);
@@ -58437,82 +58248,20 @@ mod tests {
         app.input.set("Run the tests");
         app.submit().await;
         // The voice stops talking as the person sends, before the daemon
-        // has the message. The prompt is not shared until accepted.
+        // has the message; the reply it was to tell becomes screen text,
+        // and so do the person's words once the daemon has them.
+        assert_eq!(told(&mut hears).await, json!({"type": "typed"}));
         assert_eq!(
             told(&mut hears).await,
-            json!({"type": "typed", "screen": true})
+            json!({"type": "screen", "text": "[agent] Looking at the logs."})
         );
-        let pending = told(&mut hears).await;
-        assert_eq!(pending["type"], "screen");
-        assert_eq!(pending["pending"], true);
-        assert_eq!(pending["text"], "");
-        let kept = told(&mut hears).await;
-        assert_eq!(kept["pending"], true);
-        assert_eq!(kept["text"], "[agent] Looking at the logs.");
         assert_eq!(app.voice.as_ref().unwrap().reply, None);
         app.beside_done().await;
-        screen_context(&mut hears, "[typed] Run the tests").await;
+        assert_eq!(
+            told(&mut hears).await,
+            json!({"type": "screen", "text": "[typed] Run the tests"})
+        );
         assert_eq!(app.voice.as_ref().unwrap().speaks, None);
-        let prompt = turn_event("accepted", 7, json!({"node": 3}));
-        app.heard(
-            prompt,
-            Read {
-                items: vec![json!({"role":"user","content":[{"text":"Run the tests"}]})],
-                ..Read::default()
-            },
-        );
-        let answer = turn_event("message", 7, json!({"node": 4}));
-        app.heard(
-            answer.clone(),
-            Read {
-                items: vec![json!({"role":"assistant","content":[{"text":"All pass."}]})],
-                ..Read::default()
-            },
-        );
-        app.daemon(answer).await;
-        app.daemon(turn_event(
-            "turn_finished",
-            7,
-            json!({"status":"completed"}),
-        ))
-        .await;
-        app.voice.as_mut().unwrap().inject("next".into(), false);
-        screen_context(&mut hears, "[agent] All pass.").await;
-        assert_eq!(told(&mut hears).await["text"], "next");
-    }
-
-    #[tokio::test]
-    async fn rejected_text_does_not_reach_voice_or_admit_a_stale_send() {
-        let mut app =
-            app(daemon_answering(|_| json!({"error":"bot_not_found","detail":"gone"})).await);
-        let (voice, mut hears, mut says) = mock_voice();
-        app.voice = Some(voice);
-        app.input.set("A private draft");
-        app.submit().await;
-        assert_eq!(told(&mut hears).await["type"], "typed");
-        let start = told(&mut hears).await;
-        assert_eq!(start["pending"], true);
-        assert_eq!(start["text"], "");
-        app.beside_done().await;
-        let end = told(&mut hears).await;
-        assert_eq!(end["text"], "");
-        assert_eq!(end["pending"], false);
-        assert!(app.voice.as_ref().unwrap().catching_up());
-        helper_says(
-            &mut app,
-            &mut says,
-            &[
-                json!({"type":"screen_ready","serial":start["serial"]}),
-                json!({"type":"heard","text":"Old words."}),
-                json!({"type":"tool","id":"old","name":"send"}),
-                json!({"type":"screen_ready","serial":end["serial"]}),
-            ],
-        )
-        .await;
-        assert_eq!(app.sending, 0);
-        let voice = app.voice.as_mut().unwrap();
-        assert!(!voice.catching_up());
-        assert_eq!(voice.take_heard(), "");
     }
 
     #[tokio::test]
@@ -58547,14 +58296,6 @@ mod tests {
         assert_eq!(app.voice.as_ref().unwrap().speaks, Some(5));
     }
 
-    fn spoken_joined(turn: i64, node: i64) -> Value {
-        turn_event(
-            "steered",
-            turn,
-            json!({"message": 5, "node": node, "spoken": true}),
-        )
-    }
-
     #[tokio::test]
     async fn a_spoken_message_that_joined_a_turn_not_yet_heard_is_told_that_turn() {
         // Nothing ran as far as the window knew, but another client had
@@ -58577,7 +58318,8 @@ mod tests {
         )
         .await;
         app.beside_done().await;
-        app.daemon(spoken_joined(3, 5)).await;
+        app.daemon(turn_event("steered", 3, json!({"message": 5})))
+            .await;
         assert_eq!(app.yours, Some(3));
         assert_eq!(app.voice.as_ref().unwrap().speaks, Some(3));
     }
@@ -58613,13 +58355,15 @@ mod tests {
         )
         .await;
         app.beside_done().await;
-        app.daemon(spoken_joined(4, 5)).await;
+        app.daemon(turn_event("steered", 4, json!({"message": 5})))
+            .await;
         assert_eq!(app.voice.as_ref().unwrap().speaks, Some(4));
     }
 
-    /// While turn 1 runs, spoken message 5 goes out. The window learns
-    /// where it went only after reading the answer already written at 4.
-    async fn pending_spoken_steer(first_spoken: bool) -> (App, std::os::unix::net::UnixStream) {
+    #[tokio::test]
+    async fn the_typed_turn_a_spoken_steer_was_guessed_to_join_is_not_told() {
+        // The window still saw typed turn 1 run; it ended in the daemon and
+        // turn 4 started before the words went, joining 4.
         let client = daemon_answering(|asked| match asked["op"].as_str() {
             Some("submit") => json!({"message": 5, "turn": null, "status": "accepted"}),
             _ => {
@@ -58630,8 +58374,6 @@ mod tests {
                 json!({"items": asked["nodes"].as_array().into_iter().flatten()
                     .map(|node| json!({"node": node, "item": match node.as_i64() {
                         Some(4) => said("Turn one's answer."),
-                        Some(5) => json!({"role": "user", "content": [
-                            {"type": "input_text", "text": "Ship it."}]}),
                         _ => said("Shipped."),
                     }}))
                     .collect::<Vec<_>>()})
@@ -58649,8 +58391,7 @@ mod tests {
             acted: false,
             paced: None,
         });
-        let (mut voice, mut hears, mut says) = mock_voice();
-        voice.speaks = first_spoken.then_some(1);
+        let (voice, mut hears, mut says) = mock_voice();
         app.voice = Some(voice);
         helper_says(
             &mut app,
@@ -58668,157 +58409,19 @@ mod tests {
         );
         app.daemon(turn_event("message", 1, json!({"node": 4})))
             .await;
-        if !first_spoken {
-            screen_context(&mut hears, "[agent] Turn one's answer.").await;
-        }
-        (app, hears)
-    }
-
-    #[tokio::test]
-    async fn a_spoken_steer_does_not_make_an_earlier_typed_answer_spoken() {
-        for (first_spoken, drawn) in [(false, false), (false, true), (true, false)] {
-            let (mut app, mut hears) = pending_spoken_steer(first_spoken).await;
-            let steer = spoken_joined(1, 5);
-            // A repaint can draw the steer before the window hears it.
-            if drawn {
-                app.seen_node = 5;
-            }
-            app.daemon(steer.clone()).await;
-            assert!(app.voice.as_ref().unwrap().reply.is_none());
-            if first_spoken {
-                assert_eq!(told(&mut hears).await["text"], "[agent] Turn one's answer.");
-            }
-            app.daemon(turn_event("message", 1, json!({"node": 6})))
-                .await;
-            app.daemon(steer).await;
-            assert!(app.voice.as_ref().unwrap().reply.is_some(), "replay");
-            app.daemon(turn_event(
-                "turn_finished",
-                1,
-                json!({"status": "completed"}),
-            ))
-            .await;
-            assert_eq!(
-                told(&mut hears).await,
-                json!({"type": "inject", "reply": true, "text": "[agent] Shipped."})
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn a_typed_update_before_a_tool_is_not_a_spoken_steers_empty_answer() {
-        let (mut app, mut hears) = pending_spoken_steer(false).await;
-        app.daemon(turn_event(
-            "tool_started",
-            1,
-            json!({"call_id": "c1", "name": "shell"}),
-        ))
-        .await;
-        app.daemon(spoken_joined(1, 5)).await;
         app.daemon(turn_event(
             "turn_finished",
             1,
             json!({"status": "completed"}),
         ))
         .await;
-        app.voice.as_mut().unwrap().inject("next".into(), false);
-        assert_eq!(told(&mut hears).await["text"], "next");
-    }
-
-    #[tokio::test]
-    async fn typing_elsewhere_ends_spoken_replies_in_the_same_turn() {
-        for drawn in [false, true] {
-            let (mut app, mut hears) = pending_spoken_steer(false).await;
-            app.daemon(spoken_joined(1, 5)).await;
-            assert_eq!(app.voice.as_ref().unwrap().speaks, Some(1));
-            if drawn {
-                app.seen_node = 6;
-            }
-            // A person's typed steer has no sender or spoken marker.
-            let steer = turn_event("steered", 1, json!({"message": 6, "node": 6}));
-            assert_eq!(app.wants(&steer).node, Some(6));
-            app.heard(
-                steer.clone(),
-                Read {
-                    items: vec![json!({"role":"user","content":[{"text":"Check first."}]})],
-                    ..Read::default()
-                },
-            );
-            app.daemon(steer).await;
-            assert_eq!(told(&mut hears).await["type"], "typed");
-            screen_context(&mut hears, "[typed] Check first.").await;
-            app.daemon(turn_event("message", 1, json!({"node": 7})))
-                .await;
-            app.daemon(turn_event(
-                "turn_finished",
-                1,
-                json!({"status": "completed"}),
-            ))
-            .await;
-            app.voice.as_mut().unwrap().inject("next".into(), false);
-            screen_context(&mut hears, "[agent] Shipped.").await;
-            assert_eq!(told(&mut hears).await["text"], "next");
-        }
-    }
-
-    #[tokio::test]
-    async fn typing_between_spoken_messages_does_not_cancel_the_later_one() {
-        let (mut app, mut hears) = pending_spoken_steer(true).await;
-        let typed = turn_event("steered", 1, json!({"message": 3, "node": 6}));
-        app.daemon(typed.clone()).await;
-        let voice = app.voice.as_ref().unwrap();
-        assert_eq!((voice.speaks, voice.spoken), (None, Some(5)));
-        app.daemon(turn_event("message", 1, json!({"node": 7})))
-            .await;
-        app.daemon(turn_event(
-            "tool_started",
-            1,
-            json!({"call_id": "c1", "name": "shell"}),
-        ))
-        .await;
-        app.daemon(spoken_joined(1, 8)).await;
-        assert!(app.voice.as_ref().unwrap().reply.is_none());
-        app.daemon(typed).await;
-        app.daemon(turn_event("message", 1, json!({"node": 9})))
-            .await;
-        app.daemon(turn_event(
-            "turn_finished",
-            1,
-            json!({"status": "completed"}),
-        ))
-        .await;
-        screen_context(&mut hears, "[agent] Turn one's answer.").await;
-        screen_context(&mut hears, "[agent] Shipped.").await;
-        assert_eq!(told(&mut hears).await["text"], "[agent] Shipped.");
-    }
-
-    #[tokio::test]
-    async fn pending_speech_can_open_its_own_turn_without_telling_the_previous_one() {
-        let (mut app, mut hears) = pending_spoken_steer(true).await;
-        app.daemon(turn_event(
-            "turn_finished",
-            1,
-            json!({"status": "completed"}),
-        ))
-        .await;
-        reply_and_end(&mut app, 5, 6).await;
-        screen_context(&mut hears, "[agent] Turn one's answer.").await;
-        assert_eq!(told(&mut hears).await["text"], "[agent] Shipped.");
-    }
-
-    #[tokio::test]
-    async fn the_typed_turn_a_spoken_steer_was_guessed_to_join_is_not_told() {
-        // The window still saw typed turn 1 run; it ended in the daemon and
-        // turn 4 started before the words went, joining 4.
-        let (mut app, mut hears) = pending_spoken_steer(false).await;
-        app.daemon(turn_event(
-            "turn_finished",
-            1,
-            json!({"status": "completed"}),
-        ))
-        .await;
+        assert_eq!(
+            told(&mut hears).await,
+            json!({"type": "screen", "text": "[agent] Turn one's answer."})
+        );
         app.daemon(turn_event("accepted", 4, json!({}))).await;
-        app.daemon(spoken_joined(4, 5)).await;
+        app.daemon(turn_event("steered", 4, json!({"message": 5})))
+            .await;
         app.daemon(turn_event("message", 4, json!({"node": 6})))
             .await;
         app.daemon(turn_event(
@@ -58835,44 +58438,72 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mute_and_a_new_destination_require_a_matching_receipt_for_fresh_words() {
-        let mut app = app(daemon_answering(|_| json!({})).await);
-        let (mut voice, mut hears, mut says) = mock_voice();
-        voice.heard("Before mute.".into());
-        voice.mute(true);
-        assert_eq!(told(&mut hears).await["on"], true);
+    async fn a_spoken_steer_does_not_make_an_earlier_typed_answer_spoken() {
+        // Typed turn 1 wrote an answer, then spoken words joined it: that
+        // answer is screen text, and only one written after is told.
+        let client = daemon_answering(|asked| match asked["op"].as_str() {
+            Some("submit") => json!({"message": 5, "turn": null, "status": "accepted"}),
+            _ => {
+                let said = |text: &str| {
+                    json!({"type": "message", "role": "assistant",
+                    "content": [{"type": "output_text", "text": text}]})
+                };
+                json!({"items": asked["nodes"].as_array().into_iter().flatten()
+                    .map(|node| json!({"node": node, "item": match node.as_i64() {
+                        Some(4) => said("Turn one's answer."),
+                        _ => said("Shipped."),
+                    }}))
+                    .collect::<Vec<_>>()})
+            }
+        })
+        .await;
+        let mut app = app(client);
+        app.width = 80;
+        app.running = Some(Running {
+            turn: 1,
+            started: Instant::now(),
+            phase: "Working".into(),
+            note: false,
+            effort: None,
+            acted: false,
+            paced: None,
+        });
+        let (voice, mut hears, mut says) = mock_voice();
         app.voice = Some(voice);
         helper_says(
             &mut app,
             &mut says,
             &[
-                json!({"type":"heard","text":"While muted."}),
-                json!({"type":"tool","id":"muted","name":"send","input":{}}),
+                json!({"type": "heard", "text": "Ship it."}),
+                json!({"type": "tool", "id": "t1", "name": "send", "input": {}}),
             ],
         )
         .await;
-        let voice = app.voice.as_mut().unwrap();
-        assert!(voice.take_heard().is_empty());
-        voice.mute(false);
-        assert_eq!(told(&mut hears).await["on"], false);
-        let old = told(&mut hears).await;
-        voice.name("another", "New.".into());
-        assert_eq!(told(&mut hears).await["type"], "name");
-        let new = told(&mut hears).await;
-        helper_says(
-            &mut app,
-            &mut says,
-            &[
-                json!({"type":"screen_ready","serial":old["serial"]}),
-                json!({"type":"heard","text":"Old."}),
-                json!({"type":"tool","id":"late","name":"send","input":{}}),
-                json!({"type":"screen_ready","serial":new["serial"]}),
-                json!({"type":"heard","text":"Fresh."}),
-            ],
-        )
+        app.beside_done().await;
+        assert_eq!(
+            told(&mut hears).await,
+            json!({"type": "tool_result", "id": "t1", "content": "sent"})
+        );
+        app.daemon(turn_event("message", 1, json!({"node": 4})))
+            .await;
+        app.daemon(turn_event("steered", 1, json!({"message": 5})))
+            .await;
+        assert_eq!(
+            told(&mut hears).await,
+            json!({"type": "screen", "text": "[agent] Turn one's answer."})
+        );
+        app.daemon(turn_event("message", 1, json!({"node": 6})))
+            .await;
+        app.daemon(turn_event(
+            "turn_finished",
+            1,
+            json!({"status": "completed"}),
+        ))
         .await;
-        assert_eq!(app.sending, 0);
-        assert_eq!(app.voice.as_mut().unwrap().take_heard(), "Fresh.");
+        assert_eq!(
+            told(&mut hears).await,
+            json!({"type": "inject", "reply": true, "text": "[agent] Shipped."})
+        );
     }
 
     #[tokio::test]
@@ -58895,7 +58526,6 @@ mod tests {
         app.switching_to = Some(("shop.fix".into(), Instant::now()));
         app.key(f9()).await;
         assert_eq!(told(&mut hears).await, json!({"type": "mute", "on": false}));
-        assert_eq!(told(&mut hears).await["type"], "fence");
         assert!(app.typed_ahead.is_empty());
         app.key(f9()).await;
         assert_eq!(told(&mut hears).await, json!({"type": "mute", "on": true}));
@@ -58903,7 +58533,6 @@ mod tests {
         app.input.set("/voice mute");
         app.submit().await;
         assert_eq!(told(&mut hears).await, json!({"type": "mute", "on": false}));
-        assert_eq!(told(&mut hears).await["type"], "fence");
         // A click on the footer's part does what f9 does.
         app.press("voice").await;
         assert_eq!(told(&mut hears).await, json!({"type": "mute", "on": true}));
@@ -59277,12 +58906,7 @@ mod tests {
         next.bot = "shop.fix".into();
         next.voice_comes();
         assert!(next.voice.is_some());
-        assert!(
-            next.footer_line(80)
-                .to_string()
-                .starts_with("voice catching up")
-        );
-        assert!(!next.voice.as_ref().unwrap().accepts_input());
+        assert!(next.footer_line(80).to_string().starts_with("voice "));
         // The voice model is told who it talks with now, once this
         // agent's conversation is read for it.
         while !next.voice_seed.as_ref().unwrap().is_finished() {
@@ -59293,7 +58917,6 @@ mod tests {
             told(&mut hears).await,
             json!({"type": "name", "name": spoken("shop.fix"), "context": ""})
         );
-        assert_eq!(told(&mut hears).await["type"], "fence");
         // A fork keeps its source's question IDs and takes its own
         // answers: its question is told anew, and the words held for it
         // answer it, as words typed here would.
