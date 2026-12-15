@@ -434,9 +434,25 @@ pub fn sweep(folder: &Path, waiting: &HashSet<(i64, String)>) {
             started.insert(name);
         }
     }
-    // A journal begun meanwhile, or not yet started when read, may name
-    // tools too: read once more with no script beginning.
+    // Journals begun meanwhile name tools too: read them while scripts
+    // still begin, then the last few with none beginning, and remove the
+    // tools no journal names.
+    read_starts(folder, &mut started, &mut named);
     let _alone = sweeping_alone();
+    for (name, path) in read_starts(folder, &mut started, &mut named) {
+        if !named.contains(&name) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Read into `named` the tools named by each journal in `folder` not
+/// `started` yet, marking those that are. The tools kept in `folder`.
+fn read_starts(
+    folder: &Path,
+    started: &mut HashSet<String>,
+    named: &mut HashSet<String>,
+) -> Vec<(String, PathBuf)> {
     let mut tools = Vec::new();
     for (name, path) in listed(folder) {
         if name.starts_with("tools-") {
@@ -447,13 +463,10 @@ pub fn sweep(folder: &Path, waiting: &HashSet<(i64, String)>) {
             && let Some(start) = start_of(&file)
         {
             named.extend(tools_named(&start));
+            started.insert(name);
         }
     }
-    for (name, path) in tools {
-        if !named.contains(&name) {
-            let _ = std::fs::remove_file(path);
-        }
-    }
+    tools
 }
 
 /// What is in `folder`, by name.
