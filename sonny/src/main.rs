@@ -9,7 +9,6 @@
 //! short `└` look at the result, and a status row says how long the turn
 //! has run and how to stop it.
 mod acp;
-mod agent_page;
 mod answered;
 mod approvals;
 mod asked;
@@ -902,7 +901,6 @@ impl App {
     /// on the footer's `← ? N`. Every agent's row is asked of the store's
     /// one follow while it is open.
     async fn open_projects(&mut self) {
-        self.agent_page = None;
         let here = self.scope().lead;
         let mut view = projects::View::new(&here).showing(&self.bot);
         // The pins as this window knows them, so a number goes at once;
@@ -974,7 +972,6 @@ impl App {
     /// opens, its read under way let finish; every agent's row is asked
     /// for no more.
     fn close_projects(&mut self) {
-        self.agent_page = None;
         let Some(mut open) = self.projects.take() else {
             return;
         };
@@ -1380,15 +1377,6 @@ impl App {
         let Some(open) = &mut self.projects else {
             return;
         };
-        if let Event::Key(key) = &event
-            && key.kind != KeyEventKind::Release
-            && key.modifiers.is_empty()
-            && key.code == KeyCode::Char('i')
-            && let Some(row) = open.view.inspected()
-        {
-            self.inspect_agent(agent_page::From::Projects, row);
-            return;
-        }
         let act = match event {
             Event::Resize(width, _) => {
                 self.width = width as usize;
@@ -1745,7 +1733,6 @@ async fn read_projects(
         let pinned = (read.rows.iter())
             .filter(|row| row.run.is_none() && pinned.contains(&row.bot.as_str()))
             .map(|row| projects::Pin {
-                page: agent_page::Origin::of(row),
                 bot: row.bot.clone(),
                 title: row.title.clone(),
                 state: row.state.clone(),
@@ -2348,7 +2335,6 @@ async fn read_status_of(
         }
         .unwrap_or_default();
         rows.push(status::Row {
-            head: bot.head,
             name: short(name, &project, &lead),
             bot: name.to_owned(),
             title: title.unwrap_or_default(),
@@ -8047,7 +8033,6 @@ struct App {
     /// The slash command picked in the menu.
     pick: usize,
     watch: Option<Watch>,
-    agent_page: Option<Box<agent_page::Pages>>,
     /// What `/status` read of each idle agent's history: its last turn
     /// then, and the question left open.
     asks_seen: HashMap<String, (i64, Seen)>,
@@ -10494,7 +10479,6 @@ impl App {
             turn_model: None,
             pick: 0,
             watch: None,
-            agent_page: None,
             behind_read: None,
             behind: None,
             temp_read: None,
@@ -11286,7 +11270,6 @@ impl App {
             self.count_agents().await;
             changed |= self.pins_tick();
             changed |= self.projects_tick().await;
-            changed |= self.page_tick();
             self.elsewhere_tick();
             changed |= self.problems_reported();
             self.read_references().await;
@@ -20619,47 +20602,6 @@ impl App {
                 None => {}
             }
         }
-        if self.pane_keys
-            && self.finding.is_none()
-            && !view_finding
-            && key.modifiers.is_empty()
-            && key.code == KeyCode::Char('i')
-            && let Some(pane) = &self.pane
-            && !pane.sheet
-        {
-            if pane.is_margin()
-                && let Some(bot) = pane
-                    .screen
-                    .picked_link()
-                    .and_then(|link| link.strip_prefix(screen::BUTTON))
-                    .and_then(|s| s.strip_prefix("task/"))
-            {
-                let row = self
-                    .margin
-                    .agents()
-                    .steps()
-                    .find(|a| a.bot == bot)
-                    .map(status::Listed::page_row);
-                if let Some(row) = row {
-                    self.inspect_agent(agent_page::From::List, row);
-                    return true;
-                }
-            }
-            if pane.is_card()
-                && let Some(watch) = self.watch.as_ref().filter(|w| w.rows_shown())
-                && let Some(pick) = watch.pick
-                && let Some(Picked::Agent(bot) | Picked::Task(_, bot)) =
-                    card_picks(watch, self.width.max(40)).get(pick)
-                && let Some(row) = watch
-                    .rows
-                    .iter()
-                    .find(|r| r.run.is_none() && r.bot == *bot)
-                    .cloned()
-            {
-                self.inspect_agent(agent_page::From::Status, row);
-                return true;
-            }
-        }
         // `/status` picks an agent from the keys and opens it, as a click
         // on it does.
         if self.finding.is_none()
@@ -21413,7 +21355,6 @@ impl App {
     /// the pane already holds, stepped back or forward through or opened
     /// again, stays reachable after the window narrows.
     fn show_pane(&mut self, mut pane: pane::Pane) {
-        self.agent_page = None;
         self.closed = None;
         // Over the margin, kept under it to go back to; what else was
         // open goes.
@@ -21437,7 +21378,6 @@ impl App {
     /// keys stay there, and is put aside for Ctrl+]; the margin itself
     /// stays closed until asked for.
     fn close_pane(&mut self, keep: bool) {
-        self.agent_page = None;
         self.keep_asked();
         match self.pane.take() {
             Some(open) if open.is_margin() => {
@@ -21512,7 +21452,6 @@ impl App {
         self.margin.close(shown);
         if shown {
             if self.pane.as_ref().is_some_and(pane::Pane::is_margin) {
-                self.agent_page = None;
                 self.pane = None;
                 self.pane_keys = false;
             }
@@ -22369,9 +22308,6 @@ impl App {
         {
             key.code = code;
             key.modifiers -= KeyModifiers::CONTROL;
-        }
-        if self.page_event(&event) {
-            return;
         }
         // **Projects** has the keys, the mouse and the wheel while open.
         if self.projects.is_some() {
@@ -28185,14 +28121,6 @@ impl App {
     /// (cleared first); every frame shown whole, or not written at all
     /// when it changes nothing ([`frames`]).
     fn draw(&mut self, terminal: &mut Terminal<impl Drawn>) -> std::io::Result<()> {
-        self.draw_in(terminal, look::Look::now())
-    }
-
-    fn draw_in(
-        &mut self,
-        terminal: &mut Terminal<impl Drawn>,
-        look: look::Look,
-    ) -> std::io::Result<()> {
         // Do not draw another source frame over the destination.
         if self.switch_to.is_some() {
             return Ok(());
@@ -28203,11 +28131,10 @@ impl App {
                 self.links_written.forget();
                 wipe(terminal)?;
             }
-            self.frame(terminal, look)
+            self.frame(terminal)
         });
         if let Some(watch) = &mut self.watch {
             watch.drawn.get_mut().visible = result.is_ok()
-                && self.agent_page.is_none()
                 && self.pane_keys
                 && self.projects.is_none()
                 && watch.finding.is_none()
@@ -28220,11 +28147,7 @@ impl App {
         result
     }
 
-    fn frame(
-        &mut self,
-        terminal: &mut Terminal<impl Drawn>,
-        look: look::Look,
-    ) -> std::io::Result<()> {
+    fn frame(&mut self, terminal: &mut Terminal<impl Drawn>) -> std::io::Result<()> {
         // A question open here holds this window's place in its lead's
         // multiplexer, as the person still has it to answer.
         used::asking(&self.bot, !self.asks.is_empty());
@@ -28240,15 +28163,6 @@ impl App {
         // The conversation's width, the pane's taken off: the window's
         // while the pane has all of a narrow one, as it gets back after.
         let size = terminal.size()?;
-        if self.projects.is_some()
-            && self.agent_page.is_some()
-            && self
-                .projects_split(Rect::new(0, 0, size.width, size.height))
-                .1
-                .is_none()
-        {
-            self.agent_page = None;
-        }
         self.full_width = size.width;
         let (chat, shown) = self.split(Rect::new(0, 0, size.width, size.height));
         // A pane a narrow window hides takes no clicks.
@@ -28814,14 +28728,9 @@ impl App {
             if let (Some(at), Some(open)) = (side, &mut self.projects) {
                 open.side = at;
                 let width = (pane::margin_room(at.width).saturating_sub(1) as usize).min(measure());
-                let drawn = if let Some(pages) = &mut self.agent_page {
-                    pages.draw(at, frame.buffer_mut(), &self.bot, None);
-                    Vec::new()
-                } else {
-                    (open.view.picked())
-                        .map(|project| status::agents_drawn(&project.agents, None, width))
-                        .unwrap_or_default()
-                };
+                let drawn = (open.view.picked())
+                    .map(|project| status::agents_drawn(&project.agents, None, width))
+                    .unwrap_or_default();
                 for (row, (line, goes)) in drawn.into_iter().enumerate() {
                     let y = at.y + row as u16;
                     if y >= at.bottom() {
@@ -28861,18 +28770,8 @@ impl App {
                         .or_else(|| self.names.borrow_mut().link(word))
                 };
                 open.alone = area.width == 0;
-                if let Some(pages) = &mut self.agent_page {
-                    open.area = at;
-                    pages.draw(
-                        at,
-                        frame.buffer_mut(),
-                        &self.bot,
-                        (!self.pane_keys).then_some(switch),
-                    );
-                } else {
-                    pane_cursor = open.render(at, frame.buffer_mut(), self.pane_keys, switch, file);
-                    linked.extend(open.screen.link_cells(frame.buffer_mut()));
-                }
+                pane_cursor = open.render(at, frame.buffer_mut(), self.pane_keys, switch, file);
+                linked.extend(open.screen.link_cells(frame.buffer_mut()));
                 // The line between them, as a split's.
                 if area.width > 0 {
                     let line = Rect {
@@ -28907,10 +28806,6 @@ impl App {
             if let Some(open) = &mut self.projects {
                 let page = history;
                 open.page = page;
-                open.view.beside = side.is_some();
-                if side.is_none() {
-                    open.side = Rect::default();
-                }
                 let lines = open
                     .view
                     .lines(page.width as usize, page.height as usize, now_ms());
@@ -29520,6 +29415,7 @@ impl App {
                 (footer.y, footer.x + at.start..footer.x + at.end, link)
             }));
         };
+        let look = look::Look::now();
         let drawn = terminal.draw(|frame| {
             paint(frame, &mut linked);
             // A link something was drawn over since, as a list over the
@@ -31111,7 +31007,7 @@ fn status_keys_for(watch: &Watch, folding: bool, picked: Option<&Picked>) -> Str
         true => "less",
         false => "more",
     };
-    said.key("m", more).inspect().esc(hint::Esc::Close).text()
+    said.key("m", more).esc(hint::Esc::Close).text()
 }
 
 #[cfg(test)]
@@ -37919,7 +37815,6 @@ mod tests {
         use crate::status::{Agents, Group, Listed};
         let client = calc_daemon().await;
         let listed = ["lead", "readme", "halves", "divide"].map(|name| Listed {
-            page: Default::default(),
             bot: format!("calc.{name}"),
             name: name.into(),
             title: String::new(),
@@ -48516,7 +48411,7 @@ mod tests {
         let watch = app.watch.as_ref().unwrap();
         assert_eq!(
             status_keys(watch, true, 80),
-            "↑↓ pick · enter open · 1–2 answer · →← fold · ctrl+f find · m more · i inspect · esc close"
+            "↑↓ pick · enter open · 1–2 answer · →← fold · ctrl+f find · m more · esc close"
         );
         // A number past its options answers nothing.
         app.key(key(KeyCode::Char('3'))).await;
@@ -52202,7 +52097,7 @@ mod tests {
         let watch = app.watch.as_ref().unwrap();
         assert_eq!(
             status_keys(watch, true, 80),
-            "↑↓ pick · enter open · →← fold · ctrl+f find · m more · i inspect · esc close"
+            "↑↓ pick · enter open · →← fold · ctrl+f find · m more · esc close"
         );
         let before = asked.load(Ordering::SeqCst);
         app.key(ctrl_f.clone()).await;
@@ -52490,7 +52385,7 @@ mod tests {
         assert!(app.pane.is_some() && !app.pane_keys);
         assert_eq!(
             status_keys(app.watch.as_ref().unwrap(), true, 80),
-            "↑↓ pick · enter open · →← fold · ctrl+f find · m more · i inspect · esc close"
+            "↑↓ pick · enter open · →← fold · ctrl+f find · m more · esc close"
         );
     }
 
@@ -54512,6 +54407,112 @@ mod tests {
                 .filter(|row| row.contains("find"))
                 .count();
             assert_eq!(composer, 1, "{at}: one field");
+        }
+    }
+
+    /// `i` does nothing in `/status`, in the pane's list of the project's
+    /// agents or in Projects, and no key row offers it: the agent's page it
+    /// opened is gone (George, 12-14). Projects keeps the keys after it.
+    #[tokio::test]
+    async fn i_does_nothing_in_status_the_pane_list_or_projects() {
+        let window_of = app;
+        let (width, height) = (166, 24);
+        let screen = |terminal: &mut Terminal<Shot>| -> Vec<String> {
+            (0..height)
+                .map(|y| drawn_row(terminal, Rect::new(0, 0, width, height), y).0)
+                .collect()
+        };
+        let i = Event::Key(event::KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
+        let lead = status_row("calc.lead", "Calc", status::Group::Idle, "");
+        let task = status_row("calc.fix", "Fix the totals", status::Group::Working, "");
+        let mut views = Vec::new();
+        // `/status`, an agent picked.
+        let mut app = window_of(daemon_answering(|_| json!({})).await);
+        let mut watch = watch_of("calc");
+        watch.rows = vec![task.clone()];
+        watch.pick = (card_picks(&watch, 60).iter())
+            .position(|pick| matches!(pick, Picked::Agent(bot) if bot == "calc.fix"));
+        assert!(watch.pick.is_some());
+        app.watch = Some(watch);
+        app.open_pane(pane::Pane::card("status", PICK_KEYS));
+        app.pane_keys = true;
+        views.push(("status", app));
+        // The pane's list of the project's agents, the task picked.
+        let mut app = window_of(daemon_answering(|_| json!({})).await);
+        (app.margin).set_agents(
+            status::agents("Calc", &[lead.clone(), task.clone()]),
+            "calc.lead",
+        );
+        app.open_pane(pane::Pane::margin());
+        app.pane_keys = true;
+        views.push(("the pane's list", app));
+        // Projects, beside the pane listing the picked project's agents.
+        let mut app = window_of(daemon_answering(|_| json!({})).await);
+        let now = now_ms();
+        let listed = ["calc", "shop"]
+            .iter()
+            .map(|name| projects::Project {
+                lead: format!("{name}.lead"),
+                name: (*name).into(),
+                title: name.to_uppercase(),
+                folder: format!("/work/{name}"),
+                state: "working".into(),
+                last: now,
+                agents: status::agents(name, &[lead.clone(), task.clone()]),
+                ..Default::default()
+            })
+            .collect();
+        let mut view = projects::View::new("calc.lead");
+        view.set(listed, now);
+        app.projects = Some(Box::new(ProjectsOpen {
+            view,
+            job: None,
+            read_at: Some(Instant::now()),
+            state: ProjectsState::default(),
+            whole: true,
+            waiting: Default::default(),
+            version: None,
+            base: Vec::new(),
+            told: None,
+            pins: Vec::new(),
+            page: Rect::default(),
+            side: Rect::default(),
+        }));
+        views.push(("projects", app));
+        for (name, mut app) in views {
+            let mut terminal =
+                Terminal::new(Shot(ratatui::backend::TestBackend::new(width, height))).unwrap();
+            app.draw(&mut terminal).unwrap();
+            if let Some(pane) = app.pane.as_mut().filter(|pane| pane.is_margin()) {
+                // The task's row: the lead's, this window's, is no link.
+                assert!(pane.screen.pick_link(true, true));
+                let picked = pane.screen.picked_link().unwrap_or_default();
+                assert!(picked.ends_with("task/calc.fix"), "{picked}");
+                app.draw(&mut terminal).unwrap();
+            }
+            let before = screen(&mut terminal);
+            assert!(
+                before.iter().all(|row| !row.contains("inspect")),
+                "{name}: {before:#?}"
+            );
+            let keys = app.pane_keys;
+            app.key(i.clone()).await;
+            app.draw(&mut terminal).unwrap();
+            assert_eq!(screen(&mut terminal), before, "{name}: i did something");
+            assert_eq!(app.pane_keys, keys, "{name}");
+            if let Some(open) = &app.projects {
+                // Projects has the keys: the pane gets none, and ↓ moves
+                // its pick.
+                assert!(!app.pane_keys);
+                assert_eq!(open.view.picked().map(|p| p.name.as_str()), Some("calc"));
+                app.key(Event::Key(event::KeyEvent::new(
+                    KeyCode::Down,
+                    KeyModifiers::NONE,
+                )))
+                .await;
+                let open = app.projects.as_ref().unwrap();
+                assert_eq!(open.view.picked().map(|p| p.name.as_str()), Some("shop"));
+            }
         }
     }
 

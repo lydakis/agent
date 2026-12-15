@@ -131,7 +131,7 @@ fn kept(reply: &str) -> Value {
 /// items are `items`, its nodes as `history_nodes` lists them `nodes`.
 /// A window that connects again is answered the same way, its follow
 /// live at once. What it was asked is in the list.
-pub(super) async fn held_daemon(
+async fn held_daemon(
     held: Duration,
     items: Value,
     nodes: Value,
@@ -232,7 +232,7 @@ async fn held_daemon_for(
     (client, events, tell, asked, socket)
 }
 
-pub(super) fn window(client: Arc<Client>, socket: PathBuf) -> App {
+fn window(client: Arc<Client>, socket: PathBuf) -> App {
     let options = Options {
         store: PathBuf::new(),
         socket,
@@ -260,26 +260,6 @@ pub(super) fn window(client: Arc<Client>, socket: PathBuf) -> App {
     let mut app = App::new(client, "b", options);
     app.inspected(&json!({"name": "b"}));
     app
-}
-
-/// The actual frame, cells and styles, without a terminal.
-pub(super) fn frame(app: &mut App, width: u16, height: u16) -> ratatui::buffer::Buffer {
-    frame_in(app, width, height, look::Look::now())
-}
-
-pub(super) fn frame_in(
-    app: &mut App,
-    width: u16,
-    height: u16,
-    look: look::Look,
-) -> ratatui::buffer::Buffer {
-    let probe = Probe {
-        screen: ratatui::backend::TestBackend::new(width, height),
-        frames: Default::default(),
-    };
-    let mut terminal = Terminal::new(probe).unwrap();
-    app.draw_in(&mut terminal, look).unwrap();
-    terminal.backend().screen.buffer().clone()
 }
 
 fn key(code: KeyCode) -> Event {
