@@ -1014,7 +1014,7 @@ impl Session {
                         if !text.is_empty() {
                             self.hushed = false;
                             self.remember("USER", text);
-                            self.said.push("user", &text);
+                            self.said.push("user", text);
                             self.tell(ToWindow::Heard {
                                 text: text.to_owned(),
                             });
@@ -1023,7 +1023,7 @@ impl Session {
                     }
                     ("ASSISTANT", "TEXT", true) if !text.is_empty() => {
                         self.remember("ASSISTANT", text);
-                        self.said.push("assistant", &text);
+                        self.said.push("assistant", text);
                         self.last_said = Instant::now();
                         self.tell(ToWindow::Said {
                             text: text.to_owned(),
