@@ -49,6 +49,8 @@ When Sonny opens a project, it adds the lead's `tasks` follow, unless the lead's
 
 That is the folder's first lead's. Another lead of the folder, `shop.lead.billing`, gets `tasks_of` alone, so it hears only of its own tasks; the first lead's `shop.*` in its `tasks` follow skips the other leads and every bot they or theirs made. Any other follow hears another lead as it names it, by name or by a glob, as the person asks a lead to watch another: then it is a task here in all but what it makes, which stays its own, and the turns its own lookout's notes start. The `tasks` follow lasts while its lead is closed: a lead whose tasks still work is not done, and their news opens it again, however it was opened before. Removing `tasks` stops a lead's lookout until Sonny next opens its project.
 
+Any agent that makes another, with `spawn_agent`, `start_task` or a fork that is no side chat, gets the same `tasks` follow over what it made, written by the tool host when it sees the agent made, unless the maker's file already holds one by that name: `{"name": "tasks", "tasks_of": ["shop.fix"], "outlives_close": true}`. So a task hears its helpers' turn ends, questions and approvals as a lead hears its tasks, and an idle one is woken. A workflow's workers make no follow: the run tells its caller once. An agent that made another before this follow came gets it once, when the tool host first starts on the upgraded store (migration `maker-follows`).
+
 Every follow hears exactly what it names, nothing more or less: a lead and its task following the same topic both hear it. A lead tells a task in its brief which topics to follow, as `NAME:TOPIC`; a lead that wants to stop hearing a topic narrows its own follow, with a narrower `sources` or a filter.
 
 ### `follows` tool operations
@@ -341,13 +343,13 @@ The lookout makes one choice: when. It used to ask a judge model whether an even
 
 ### Bounced messages
 
-The lookout also hands back what a turn never carried out, as mail returns a letter it could not deliver. It notes which bots sent each message (an `accepted`, `queued`, or `steered` event's `from`), and when that turn ends `failed` or `interrupted` it steers a note to each sender, waking it when idle, timed like any message:
+The lookout also hands back a message that ended in line, failed, interrupted or withdrawn before any turn took it in, as mail returns a letter it could not deliver. It notes which bots sent each message waiting in line (a `queued` event's `from`), and when it ends there it steers a note to each sender, waking it when idle, timed like any message:
 
 ```text
 [your message to BOT was not carried out: turn N ended CODE]
 ```
 
-The sender knows what the message was for, so it decides whether to send again, wait, or tell the person. A sender that already hears the bot, such as a lead with its own task, gets the turn's end from the tasks source instead, and a bot's own messages never bounce. Fixable causes (like expired logins) are [held](RUST_PROTOTYPE.md#held-turns) for the bot's `hold_ms` (default 5 days) rather than failing immediately, so what bounces is final, or was held that long.
+The sender knows what the message was for, so it decides whether to send again, wait, or tell the person. A turn's end is no bounce: who follows the bot, as its maker does, or waits on the message's handle hears it. A bot's own messages never bounce. Fixable causes (like expired logins) are [held](RUST_PROTOTYPE.md#held-turns) for the bot's `hold_ms` (default 5 days) rather than failing immediately, so what bounces is final, or was held that long.
 
 ## Digests and steers
 
