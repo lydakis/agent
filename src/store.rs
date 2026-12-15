@@ -896,8 +896,8 @@ impl From<rusqlite::Error> for Error {
                 "storage_error",
                 format!(
                     "sqlite_primary={} sqlite_extended={}",
-                    code.extended_code & 255,
-                    code.extended_code
+                    code.extended_code.get() & 255,
+                    code.extended_code.get()
                 ),
             ),
             _ => Self::new("storage_error"),
