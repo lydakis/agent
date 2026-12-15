@@ -18879,3 +18879,47 @@ The Perf workflow's benches (`bench.perf_gate`), base main (v0.12.14,
 Counted store work per turn was the same, and the screen warned on
 nothing. These benches make direct calls, not steps; the step path's own
 cost is the table above.
+
+## The log copied back soon after a long read, 2026-12-15
+
+`bench.pinned_log` (4 CPUs, 30 bots taking 16 KiB turns back to back, a
+2,000-node history read whole one read after another), main 4b603c4
+against this change. A reader outside the daemon holds one snapshot for
+120 s, as a backup does, then lets go:
+
+| Agents | Measure | Main | Change |
+| ---: | --- | ---: | ---: |
+| 50 | first checkpoint that copies, after the release | 105 s | 23 s |
+| 50 | log starts over, after the release | 110 s | 24 s |
+| 50 | peak log | 2,026 MiB | 1,509 MiB |
+| 5,000 | first checkpoint that copies, after the release | 121 s | 4.4 s |
+| 5,000 | log starts over, after the release | 125 s | 6.7 s |
+| 5,000 | peak log | 2,025 MiB | 1,272 MiB |
+
+With nothing held the two run the same: readers' checkpoints 444 and 468
+a minute at 50 agents (main, change), 429 and 423 at 5,000; the writer's
+own 120 and 114, 130 and 99; commits p50 1 ms, p99 5 ms, p999 10 ms on
+both but 25 ms on the change at 5,000 (one bucket); a history read p50
+355 and 323 ms, p99 917 and 926 ms at 50, p50 371 and 374 ms, p99 1,141
+and 896 ms at 5,000. In the last 70 s, once both logs had started over,
+reads at 5,000 took 1.0 to 1.5 s on both. While the log is held the
+writer tries 9 times in 2 minutes on main and 11 on the change; a try
+that finds the log still held takes 0.1 ms (p50), 2.5 ms at most, and
+writes nothing.
+
+The copy itself is the same work whenever it comes: the writer copies the
+rest of the log back in one go, so commits wait for it once (p999 250 ms
+in the 40 s after the release, on a 1.5 GiB log). Main does the same
+later, on a longer log.
+
+`agent start --replace` while the daemon it replaces copies a 16 GiB log
+back as it closes (60 turns held mid-stream, so its last commits copy the
+log): the old daemon took 54 s to exit, its socket silent throughout. On
+main the replacing start failed at 30 s (`daemon_shutdown_timeout`) and its
+new daemon gave up waiting at 40 s, leaving no daemon running. On the
+change it waited the 54 s and its daemon answered; a second `start
+--replace` begun 1 s later and a plain `start` begun 3 s later waited for
+it too and connected to the new daemon. With nothing held, the same log
+is copied back by the new daemon while it says it starts, which clients
+already wait for.
+

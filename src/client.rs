@@ -1144,7 +1144,12 @@ fn replace(pid: i32, options: &Options, start: &Start) -> Result<Connection> {
     // Its wait outlasts this one's, so it still takes the store when the
     // older daemon exits just as this agent stops waiting.
     let mut started = spawn_daemon(options, start, Some(SHUTDOWN_TIMEOUT + STARTUP_TIMEOUT))?;
-    await_exit_while(pid, SHUTDOWN_TIMEOUT, &mut started)?;
+    await_exit_while(pid, SHUTDOWN_TIMEOUT, &mut started, &options.store)?;
+    // One that gave up waiting before the older one had closed left the
+    // store to no one: another starts now.
+    if started.child.try_wait()?.is_some() {
+        started = spawn_daemon(options, start, None)?;
+    }
     started.ready(options, Instant::now() + STARTUP_TIMEOUT)
 }
 
@@ -1186,26 +1191,37 @@ pub fn lend(flags: &[String], bot: &str, bot_id: Option<i64>) -> Result<Lent> {
 }
 
 /// The daemon answering on `options`' socket by `deadline`, if one does.
-fn answering(options: &Options, deadline: Instant) -> Result<Option<Connection>> {
-    match Connection::connect_until(&options.socket, deadline) {
-        Ok(connection) => {
-            check_daemon(options, &connection.ready)?;
-            Ok(Some(connection))
-        }
-        // A daemon that answers with another protocol is running; starting
-        // a second one for the same socket would not replace it.
-        Err(error)
-            if error.code == "daemon_start_timeout" || error.code == "daemon_protocol_mismatch" =>
-        {
+/// One that stays silent but still writes the store, as one does while it
+/// copies a long log back as it closes, moves `deadline` on: it is at
+/// work, not gone.
+fn answering(options: &Options, deadline: &mut Instant) -> Result<Option<Connection>> {
+    loop {
+        match Connection::connect_until(&options.socket, *deadline) {
+            Ok(connection) => {
+                check_daemon(options, &connection.ready)?;
+                return Ok(Some(connection));
+            }
             Err(error)
+                if error.code == "daemon_start_timeout" && written_lately(&options.store) =>
+            {
+                *deadline = Instant::now() + STARTUP_TIMEOUT;
+            }
+            // A daemon that answers with another protocol is running; starting
+            // a second one for the same socket would not replace it.
+            Err(error)
+                if error.code == "daemon_start_timeout"
+                    || error.code == "daemon_protocol_mismatch" =>
+            {
+                return Err(error);
+            }
+            Err(_) => return Ok(None),
         }
-        Err(_) => Ok(None),
     }
 }
 
 fn connect_or_start(options: &Options) -> Result<Connection> {
-    let deadline = Instant::now() + STARTUP_TIMEOUT;
-    if let Some(connection) = answering(options, deadline)? {
+    let mut deadline = Instant::now() + STARTUP_TIMEOUT;
+    if let Some(connection) = answering(options, &mut deadline)? {
         return Ok(connection);
     }
     startup_remaining(deadline)?;
@@ -1415,14 +1431,14 @@ impl Started {
     /// A connection to the daemon on `options`' socket once one of this
     /// agent's protocol answers there by `deadline`: this one, or the one
     /// that took the store before it.
-    fn ready(mut self, options: &Options, deadline: Instant) -> Result<Connection> {
+    fn ready(mut self, options: &Options, mut deadline: Instant) -> Result<Connection> {
         // A child that lost the store said who holds it.
         let timed_out = |started: &mut Self, error: Error| match error.code.as_str() {
             "daemon_start_timeout" => started.failure().unwrap_or(error),
             _ => error,
         };
         loop {
-            match answering(options, deadline) {
+            match answering(options, &mut deadline) {
                 Ok(Some(connection)) => return Ok(connection),
                 Ok(None) => {}
                 Err(error) => return Err(timed_out(&mut self, error)),
@@ -1431,7 +1447,7 @@ impl Started {
                 && status.code() != Some(crate::DAEMON_OWNERSHIP_CONFLICT)
             {
                 // The owner might have become ready while our child exited.
-                if let Ok(Some(connection)) = answering(options, deadline) {
+                if let Ok(Some(connection)) = answering(options, &mut deadline) {
                     return Ok(connection);
                 }
                 // The child reports its failure as the CLI does, one JSON
@@ -1976,9 +1992,29 @@ fn await_exit(pid: i32, timeout: Duration) -> Result<()> {
     Ok(())
 }
 
+/// Whether the store at `store`, or its log, was written in the last
+/// `STARTUP_TIMEOUT`: the daemon holding it still works on it, however
+/// long it says nothing.
+fn written_lately(store: &Path) -> bool {
+    let mut log = store.as_os_str().to_owned();
+    log.push("-wal");
+    [store, Path::new(&log)].into_iter().any(|path| {
+        std::fs::metadata(path)
+            .and_then(|found| found.modified())
+            .is_ok_and(|at| at.elapsed().map_or(true, |ago| ago < STARTUP_TIMEOUT))
+    })
+}
+
 /// [`await_exit`], while `started` waits to take the store from it: a
-/// start that fails for another reason fails this at once.
-fn await_exit_while(pid: i32, timeout: Duration, started: &mut Started) -> Result<()> {
+/// start that fails for another reason fails this at once. Past `timeout`
+/// the daemon is waited for as long as it still writes `store`: copying a
+/// long log back as it closes takes as long as the log is long.
+fn await_exit_while(
+    pid: i32,
+    timeout: Duration,
+    started: &mut Started,
+    store: &Path,
+) -> Result<()> {
     let deadline = Instant::now() + timeout;
     while alive(pid) {
         if let Some(status) = started.child.try_wait()?
@@ -1991,7 +2027,7 @@ fn await_exit_while(pid: i32, timeout: Duration, started: &mut Started) -> Resul
                 )
             }));
         }
-        if Instant::now() >= deadline {
+        if Instant::now() >= deadline && !written_lately(store) {
             return fail_with("daemon_shutdown_timeout", pid.to_string());
         }
         std::thread::sleep(Duration::from_millis(10));

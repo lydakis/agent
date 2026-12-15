@@ -2724,11 +2724,20 @@ pressure, not a bound: a reader keeps every frame after its snapshot in
 the log, however long it grows. A checkpoint that copies nothing new while
 frames are left found the log pinned by such a reader, and none gets
 further until it moves on, so the asks and the writer's own tries then
-wait for twice the growth each time, back to every 1,000 pages once one
-moves. `stats` reports `checkpoints`: `log_frames` and `copied_frames` at
-the last checkpoint, and how many found the log `pinned`; the readers'
-checkpoints are the `checkpoint` operation and the writer's own
-`writer_checkpoint`, each with its time.
+wait for twice the growth each time, up to 64,000 pages, back to every
+1,000 pages once one moves. The most keeps the first try after a long read,
+such as a backup's, within about 256 MiB of its end: a try that finds the
+log still pinned copies and syncs nothing. Each side counts as pinned only
+against its own last checkpoint, since one slow read can stand across a
+reader's and the writer's a second apart. `stats` reports `checkpoints`:
+`log_frames` and `copied_frames` at the last checkpoint, how many found the
+log `pinned`, and `whole_at_ms`, when one last copied back the whole log;
+the readers' checkpoints are the `checkpoint` operation and the writer's
+own `writer_checkpoint`, each with its time.
+
+A daemon that copies a long log back as it closes is waited for, by the
+start that replaces it and by any other start meanwhile, for as long as it
+still writes the store, rather than for a fixed time.
 
 The writer sets
 `temp_store=MEMORY`: a job's savepoint journal (the pages it changed, kept so

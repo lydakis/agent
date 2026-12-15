@@ -2477,6 +2477,8 @@ mod tests {
             );
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
+        // `stats` says when.
+        assert!(store.stats()["checkpoints"]["whole_at_ms"].as_i64() > Some(0));
         // All of the log is copied back, so the next commit starts it over
         // and the log holds that commit alone.
         (store.call(|db| Ok(db.connection().execute("INSERT INTO t VALUES (1)", [])?)))
