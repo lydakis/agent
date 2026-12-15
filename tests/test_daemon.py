@@ -480,27 +480,25 @@ class DaemonTests(ModelFixture):
                                                   request=approval['request'], decision='allow', by='test'))
         time.sleep(.2)
         # An interrupt looks at every running turn: it waits for the claim,
-        # and so does the read its session sent behind it, and `stats`,
-        # which also looks at every turn, from a session sent after it.
+        # and so does the read its session sent behind it.
         sent = time.monotonic()
         stopping.socket.sendall((line(1, op='interrupt', bot='Bob', turn=turn)
                                  + line(2, op='inspect', bot='Bob')).encode())
         time.sleep(.1)
-        behind.socket.sendall(line(1, op='stats').encode())
-        time.sleep(.1)
-        # Every other session is answered meanwhile.
+        # Every other session is answered meanwhile, `stats` too, from what
+        # the store has committed: the turn still waits there.
         began = time.monotonic()
         self.assertIn('result', reading.request('inspect', bot='Ann'))
         self.assertIn('result', reading.request('turns', bot='Bob'))
+        self.assertEqual(behind.request('stats')['result']['waiting_turns'], 1)
         self.assertLess(time.monotonic() - began, sync_ms / 2000)
         replies = []
-        for n, (connection, ids) in enumerate(((stopping, 2), (behind, 1))):
-            for _ in range(ids):
-                reply = connection.receive(lambda e: 'id' in e and 'event' not in e, timeout=4 * sync_ms / 1000)
-                replies.append((connection, reply['id'], reply, time.monotonic()))
+        for _ in range(2):
+            reply = stopping.receive(lambda e: 'id' in e and 'event' not in e, timeout=4 * sync_ms / 1000)
+            replies.append((stopping, reply['id'], reply, time.monotonic()))
         held.write_text('0')
-        [(_, _, interrupted, _), (_, _, inspected, _), (_, _, counted, _)] = replies
-        self.assertEqual([r[1] for r in replies], [1, 2, 1])
+        [(_, _, interrupted, _), (_, _, inspected, _)] = replies
+        self.assertEqual([r[1] for r in replies], [1, 2])
         # The interrupt found the claimed turn running, as when the claim
         # held the loop: it stopped it, and the read behind it saw that.
         self.assertIn('result', interrupted, interrupted)
@@ -510,10 +508,7 @@ class DaemonTests(ModelFixture):
         self.assertEqual(len([e for e in events if e['event'] == 'turn_resumed' and e['turn'] == turn]), 1)
         self.assertIn('result', inspected, inspected)
         self.assertNotEqual(inspected['result']['status'], 'waiting')
-        # `stats` came after the interrupt and was answered after it.
-        self.assertIn('result', counted, counted)
-        self.assertLessEqual(replies[0][3], replies[2][3])
-        self.assertEqual(counted['result']['waiting_turns'], 0)
+        self.assertEqual(behind.request('stats')['result']['waiting_turns'], 0)
 
     def test_work_set_aside_for_a_claim_never_strands_behind_the_admissions_it_waited_on(self):
         held, env = self.slow_sync()
@@ -612,6 +607,22 @@ class DaemonTests(ModelFixture):
         for reply in replies[:1] + replies[2:-1]:
             self.assertEqual(reply['result']['instructions'], text)
         self.assertIn('result', replies[-1])
+
+    def test_stats_answer_while_the_storage_worker_is_stuck(self):
+        # Another connection holds the store's write lock, as a stuck write
+        # would: `stats` still answers at once, and so does the loop.
+        client = SocketClient(self.binary, self.path/'state.db', self.url, 'echo')
+        self.addCleanup(client.close)
+        client.request('create', bot='Bob', workspace=str(self.path))
+        lock = sqlite3.connect(self.path/'state.db', isolation_level=None)
+        self.addCleanup(lock.close)
+        lock.execute('BEGIN IMMEDIATE')
+        started = time.monotonic()
+        stats = client.request('stats')['result']
+        self.assertLess(time.monotonic() - started, 1)
+        self.assertEqual((stats['queued_turns'], stats['store']['writer_queued']), (0, 0))
+        self.assertIn('result', client.request('tools'))
+        lock.execute('COMMIT')
 
     def test_stats_count_shared_transport_once_across_providers(self):
         self.model.release_headers = threading.Event()
