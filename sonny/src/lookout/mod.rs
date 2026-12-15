@@ -193,40 +193,23 @@ fn cut(text: &str, max: usize) -> String {
     )
 }
 
-/// An agent whose message a turn carries, by name and id when known.
+/// An agent whose message waits in line, by name and id when known.
 type Sender = (String, Option<i64>);
-/// A sender a failed turn's message goes back to, and the turn.
+/// A sender whose message ended in line goes back to, and the message.
 struct Sent {
     from: String,
     id: Option<i64>,
     bot: String,
     turn: i64,
-    status: String,
     error: String,
-    /// Who asked for the turn, as its start named them: the sender's
-    /// filters hear its end with the asker the end's event carries.
-    asker: Option<Asked>,
-    /// Whether a turn took the message in: one that ended in line is no
-    /// event of the tasks source, so only its bounce tells its sender.
-    taken: bool,
-}
-
-/// Who a message that started a turn came from: a bot, the origin it
-/// went with, and whether it was a note ([`activity::note`]: a lookout
-/// note or a commons invite), whose turn's end is no event.
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
-struct Asked {
-    from: Option<String>,
-    origin: Option<String>,
-    note: bool,
 }
 
 /// A bounce: the agent and turn that did not carry a message out, and who
 /// sent it.
 type Bounce = (String, i64, String);
 
-/// The origin of a note telling an agent that a turn its message started
-/// or joined ended without being carried out.
+/// The origin of a note telling an agent that its message ended in line
+/// without being carried out.
 pub const BOUNCE_ORIGIN: &str = "lookout.bounce";
 
 /// FNV-1a, 64-bit: the same note twice is one submit.
@@ -238,8 +221,8 @@ fn digest(text: &str) -> String {
     format!("{hash:016x}")
 }
 
-/// Tell `to` that `bot`'s turn its message started or joined ended
-/// without being carried out (`error`): a steer, read in its next model
+/// Tell `to` that its message to `bot` ended in line without being
+/// carried out (`error`): a steer, read in its next model
 /// call or waking it when idle, as a trigger's failure is told. Its
 /// request id names the turn and who is told, so it is told once. A
 /// sender the daemon lists closed right before is told nothing: a message
@@ -826,7 +809,6 @@ async fn serve(settings: Settings) -> Result<(), String> {
         restored: HashMap::new(),
         restored_bounces: None,
         senders: Default::default(),
-        askers: Default::default(),
         resume,
         read: None,
         replay,
@@ -1080,11 +1062,9 @@ struct Service {
     /// Each subscriber's own mark, as the last lookout kept it, until its
     /// lookout is seated (`mark_told`).
     kept: HashMap<String, i64>,
-    /// The agents whose messages started or joined each turn, by bot and
-    /// turn, for whom a turn that fails is a note (`bounced`).
+    /// The agents whose messages wait in line, by bot and message, for
+    /// whom one that ends there is a note (`sent`).
     senders: pending::Pending<(String, i64), Vec<Sender>>,
-    /// Who asked for each turn whose senders wait on its end.
-    askers: pending::Pending<(String, i64), Asked>,
     /// Bounces under way, by agent, turn and who is told: held so a restart
     /// or a reconnect before the daemon takes the note replays the turn and
     /// tells it again, not never.
@@ -1548,9 +1528,8 @@ impl Service {
                     {
                         self.reread();
                     }
-                    // The senders of a turn that failed, or of a message
-                    // that ended in line, kept to bounce it back once the
-                    // lookouts hear its end.
+                    // The senders of a message that ended in line, to
+                    // bounce it back.
                     let began = self.began(&event);
                     let bounces = self.sent(&event, live);
                     // Each event goes to the lookouts that hear its bot,
@@ -1572,10 +1551,9 @@ impl Service {
                     {
                         self.index_bot(bot);
                     }
-                    // A message another agent sent that a failed turn
-                    // never carried out goes back to it, as a bounce: to
-                    // each sender whose lookout did not just hear it end.
-                    for (to, to_id, bot, turn, error) in self.unheard(bounces) {
+                    // A message another agent sent that ended in line
+                    // goes back to it, as a bounce.
+                    for Sent { from: to, id: to_id, bot, turn, error } in bounces {
                         let (client, told, lost) = (notes.clone(), bounce_told.clone(), notes_lost.clone());
                         let key = (bot.clone(), turn, to.clone());
                         let note = tokio::spawn(async move {
@@ -1809,10 +1787,10 @@ impl Service {
     }
 
     /// Note where each turn or message whose end is still owed began, so
-    /// a restart reads again from there: one a lookout hears, and one
-    /// carrying another agent's message, so a restart still sees
-    /// it end and can bounce it. A message taken into a running turn ends
-    /// in line there: its own number has no end of its own to wait for.
+    /// a restart reads again from there: one a lookout hears, and another
+    /// agent's message waiting in line, so a restart still sees it end and
+    /// can bounce it. A message taken into a running turn ends in line
+    /// there: its own number has no end of its own to wait for.
     fn track(&mut self, event: &Value, heard: bool, cursor: Option<i64>) {
         let (Some(bot), Some(turn)) = (event["bot"].as_str(), number(event)) else {
             return;
@@ -1822,11 +1800,6 @@ impl Service {
             Some("steered") => {
                 if let Some(message) = event["message"].as_i64() {
                     self.in_flight.remove(&(bot.to_owned(), message));
-                }
-                if self.senders.contains_key(&key)
-                    && let Some(at) = cursor
-                {
-                    self.in_flight.entry(key).or_insert(at);
                 }
             }
             Some("accepted" | "queued") if heard || self.senders.contains_key(&key) => {
@@ -1841,61 +1814,52 @@ impl Service {
         }
     }
 
-    /// Who to tell that a turn their message started or joined ended
-    /// failed or interrupted: each agent whose message it carried, other
-    /// than the bot itself and any whose lookout hears the bot already
-    /// (a lead hears its task's turn end). Told only of what happens
-    /// live; a turn whose start was never seen tells no one.
+    /// Who to tell that their message ended in line, failed, interrupted
+    /// or withdrawn before any turn took it: each agent that sent it, other
+    /// than the bot itself. A turn's end is told only to who follows or
+    /// waits on it; a message that ended in line has no turn to tell of.
+    /// Told only of what happens live.
     fn sent(&mut self, event: &Value, live: bool) -> Vec<Sent> {
-        let (Some(bot), Some(turn)) = (event["bot"].as_str(), number(event)) else {
+        let (Some(bot), Some(n)) = (event["bot"].as_str(), number(event)) else {
             return Vec::new();
         };
-        // A workflow's worker tells no one how its turn went: its run tells
-        // its caller once, at its end, a failed worker among its counts.
+        // A workflow's worker tells no one how it went: its run tells its
+        // caller once, at its end.
         if crate::workflow::is_worker(bot) {
             return Vec::new();
         }
+        let key = (bot.to_owned(), n);
         let data = &event["data"];
         match event["event"].as_str() {
-            // A steer's event comes on the turn it joins: its message
-            // reached that turn, so what waited on the message's own end
-            // goes with it, and the turn's end now tells its sender.
-            Some(kind @ ("accepted" | "queued" | "steered")) => {
-                if kind == "steered"
-                    && let Some(message) = event["message"].as_i64()
-                {
-                    self.senders.remove(&(bot.to_owned(), message));
-                    self.askers.remove(&(bot.to_owned(), message));
-                }
-                // The message that starts a turn names who asked for it.
-                if kind != "steered" {
-                    let text = |value: &Value| value.as_str().map(str::to_owned);
-                    let note = activity::note(data);
-                    let origin = text(&data["origin"]).or(text(&data["person"]));
-                    let from = text(&data["from"]["bot"]);
-                    let asked = Asked { from, origin, note };
-                    self.askers.insert((bot.to_owned(), turn), asked);
-                }
-                let Some(from) = data["from"]["bot"].as_str().filter(|from| *from != bot) else {
-                    return Vec::new();
-                };
-                let senders = self.senders.get_or_insert_default((bot.to_owned(), turn));
-                if !senders.iter().any(|(known, _)| known == from) {
-                    senders.push((from.to_owned(), data["from"]["bot_id"].as_i64()));
+            // A message waiting in line names who sent it.
+            Some("queued") => {
+                if let Some(from) = data["from"]["bot"].as_str().filter(|from| *from != bot) {
+                    let senders = self.senders.get_or_insert_default(key);
+                    if !senders.iter().any(|(known, _)| known == from) {
+                        senders.push((from.to_owned(), data["from"]["bot_id"].as_i64()));
+                    }
                 }
                 Vec::new()
             }
-            Some("turn_finished" | "message_ended") => {
-                let asker = self.askers.remove(&(bot.to_owned(), turn));
-                let Some(senders) = self.senders.remove(&(bot.to_owned(), turn)) else {
+            // Taken in by a running turn, or started as its own: it no
+            // longer ends in line.
+            Some("steered") => {
+                if let Some(message) = event["message"].as_i64() {
+                    self.senders.remove(&(bot.to_owned(), message));
+                }
+                Vec::new()
+            }
+            Some("turn_finished") => {
+                self.senders.remove(&key);
+                Vec::new()
+            }
+            Some("message_ended") => {
+                let Some(senders) = self.senders.remove(&key) else {
                     return Vec::new();
                 };
                 let status = data["status"].as_str().unwrap_or("");
                 let error = data["error"].as_str().unwrap_or(status);
-                if !live
-                    || !matches!(status, "failed" | "interrupted" | "withdrawn")
-                    || error == "empty_completion"
-                {
+                if !live || !matches!(status, "failed" | "interrupted" | "withdrawn") {
                     return Vec::new();
                 }
                 (senders.into_iter())
@@ -1903,43 +1867,13 @@ impl Service {
                         from,
                         id,
                         bot: bot.to_owned(),
-                        turn,
-                        status: status.to_owned(),
+                        turn: n,
                         error: error.to_owned(),
-                        asker: asker.clone(),
-                        taken: event["event"] == "turn_finished",
                     })
                     .collect()
             }
             _ => Vec::new(),
         }
-    }
-
-    /// The senders to tell, of those `sent` named, once the lookouts have
-    /// the turn's end: each but those whose lookout hears it as news, as
-    /// a subscription whose filters let this end through tells it. One
-    /// that hears only what went well bounces.
-    fn unheard(&self, sent: Vec<Sent>) -> Vec<(String, Option<i64>, String, i64, String)> {
-        let hears = |sent: &Sent| {
-            (self.watchers.get(&sent.bot)).is_some_and(|names| names.contains(&sent.from))
-                && (self.lookouts.get(&sent.from)).is_none_or(|lookout| lookout.hears_end(sent))
-        };
-        (sent.into_iter())
-            .filter(|sent| !hears(sent))
-            .map(|sent| (sent.from, sent.id, sent.bot, sent.turn, sent.error))
-            .collect()
-    }
-
-    /// `sent` and `unheard` together, as the event loop runs them around
-    /// the lookouts hearing the event.
-    #[cfg(test)]
-    fn bounced(
-        &mut self,
-        event: &Value,
-        live: bool,
-    ) -> Vec<(String, Option<i64>, String, i64, String)> {
-        let sent = self.sent(event, live);
-        self.unheard(sent)
     }
 
     /// The lookouts an event reaches: those that hear its bot, or every
@@ -2632,7 +2566,6 @@ impl Service {
             bounces: self.all_bounces_floor(),
             in_flight: self.in_flight.clone(),
             senders: self.senders.clone(),
-            askers: self.askers.clone(),
             lookouts,
         }
     }
@@ -2649,7 +2582,6 @@ impl Service {
         self.restored_bounces = checkpoint.bounces;
         self.in_flight = checkpoint.in_flight;
         self.senders = checkpoint.senders;
-        self.askers = checkpoint.askers;
         self.restored = checkpoint.lookouts;
         self.read
     }
@@ -2697,7 +2629,6 @@ struct Checkpoint {
     #[serde(with = "pairs")]
     in_flight: HashMap<(String, i64), i64>,
     senders: pending::Pending<(String, i64), Vec<Sender>>,
-    askers: pending::Pending<(String, i64), Asked>,
     /// By subscriber name.
     lookouts: HashMap<String, Seat>,
 }
@@ -3575,30 +3506,6 @@ impl Lookout {
             Some(details) => format!("{details}\n{said}"),
             None => said,
         });
-    }
-
-    /// Whether the end of a turn the subscriber sent a message into
-    /// reaches it, as its subscriptions' filters hear that end, asked for
-    /// by whom its start named. A turn a lookout note started ends with
-    /// no event, and one whose start was not seen names no asker.
-    fn hears_end(&self, sent: &Sent) -> bool {
-        let bot = sent.bot.as_str();
-        if !sent.taken
-            || !self.watched.contains(bot)
-            || sent.asker.as_ref().is_some_and(|asked| asked.note)
-        {
-            return false;
-        }
-        let mut fields = json!({"type": "turn.ended", "bot": bot, "from": bot, "turn": sent.turn,
-            "status": sent.status, "done": false});
-        if let Some(asked) = &sent.asker {
-            let by = activity::by(&self.lead, asked.from.as_deref(), asked.origin.as_deref());
-            fields["asked_by"] = json!(by);
-        }
-        (self.subs.iter()).any(|sub| {
-            self.sub_watches(sub, bot)
-                && (sub.filter.as_ref()).is_none_or(|filter| pattern::matches(filter, &fields))
-        })
     }
 
     /// A read that started at `started` is done: the event it builds, if
@@ -5450,8 +5357,8 @@ mod tests {
         let from = json!({"from": {"bot": "other", "turn": 1, "bot_id": 3}});
         let events = vec![
             json!({"event": "follow_live"}),
-            json!({"event": "accepted", "bot": "calc.fix", "turn": 4, "data": from}),
-            json!({"event": "turn_finished", "bot": "calc.fix", "turn": 4,
+            json!({"event": "queued", "bot": "calc.fix", "turn": null, "message": 4, "data": from}),
+            json!({"event": "message_ended", "bot": "calc.fix", "turn": null, "message": 4,
                 "data": {"status": "failed", "error": "provider_http_400"}}),
         ];
         streaming(&stream, fleet_bots(), events, closed);
@@ -5569,13 +5476,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let mut service = service(dir.join("state.sqlite"), &[]);
-        // The last lookout told news up to 500; calc.fix's turn 7, which
-        // calc.lead's message started at 101, is still under way.
+        // The last lookout told news up to 500; calc.lead's message 7 to
+        // calc.fix, queued at 101, still waits in line.
         (service.live, service.replay_over) = (false, false);
         (service.resume, service.replay) = (Some(500), Some(100));
         let bots = json!([{"name": "calc.lead", "bot_id": 1},
-            {"name": "calc.fix", "bot_id": 2, "created_by": "calc.lead", "running_turn": 7}]);
-        let started = json!({"event": "accepted", "bot": "calc.fix", "turn": 7,
+            {"name": "calc.fix", "bot_id": 2, "created_by": "calc.lead", "running_turn": 6}]);
+        let started = json!({"event": "queued", "bot": "calc.fix", "turn": null, "message": 7,
             "data": {"from": {"bot": "calc.lead", "turn": 1, "bot_id": 1}}});
         let filler = |n: i64| {
             json!({"event": "turn_finished", "bot": "other", "turn": n,
@@ -5720,8 +5627,7 @@ mod tests {
         };
         calc.reading.push((Instant::now(), owed));
         first.lookouts.insert("calc.lead".into(), calc);
-        first.track(&at(started.clone(), 101), true, Some(101));
-        first.sent(&at(started, 101), true);
+        first.track(&at(started, 101), true, Some(101));
         (first.cursor, first.read) = (Some(500), Some(500));
         first.save_cursor();
         held::written();
@@ -5743,14 +5649,6 @@ mod tests {
         assert_eq!(
             kept.in_flight,
             HashMap::from([(("calc.fix".to_owned(), 7), 101)])
-        );
-        assert_eq!(
-            kept.senders[&("calc.fix".to_owned(), 7)],
-            vec![("shop.lead".to_owned(), Some(3))]
-        );
-        assert_eq!(
-            kept.askers[&("calc.fix".to_owned(), 7)].from.as_deref(),
-            Some("shop.lead")
         );
         assert_eq!(kept.lookouts["calc.lead"].bot_id, Some(1));
         assert_eq!(kept.lookouts["calc.lead"].reads.len(), 1);
@@ -5784,7 +5682,7 @@ mod tests {
         let first = text.lines().next().unwrap();
         for last in [
             "{\"offset\":",
-            "{\"offset\":400,\"bounces\":null,\"in_flight\":[],\"senders\":[],\"askers\":[],\"lookouts\":{}}",
+            "{\"offset\":400,\"bounces\":null,\"in_flight\":[],\"senders\":[],\"lookouts\":{}}",
         ] {
             std::fs::write(cursor_path(&store), format!("{first}\n{last}\n")).unwrap();
             let mut fallback = service(store.clone(), &[]);
@@ -5804,7 +5702,7 @@ mod tests {
     /// that turn's start, every event since history to replay before any
     /// news: on George's machine, half a million. From a checkpoint it
     /// goes on after the event the checkpoint reflects, and still knows
-    /// who asked for the turn, and that a sender waits on its end.
+    /// who asked for the turn.
     #[tokio::test]
     async fn a_restart_from_a_checkpoint_goes_on_after_it_not_from_the_turn_under_way() {
         let (_fixture, dir) = crate::testing::fixture();
@@ -5832,11 +5730,10 @@ mod tests {
         let (client, events) = replaying(bots.clone(), vec![failed], asked.clone()).await;
         service.watch(client, events, &mut from_sources).await;
         assert_eq!(afters.recv().await, Some(500));
-        // The turn's end, at 501, is news: its sender is told, and the
-        // lead reads its reply knowing who asked, from what was kept.
+        // The turn's end, at 501, is news: the lead reads its reply
+        // knowing who asked, from what was kept.
         assert!(service.live);
         assert!(!service.in_flight.contains_key(&("calc.fix".to_owned(), 7)));
-        assert!(!service.senders.contains_key(&("calc.fix".to_owned(), 7)));
         let calc = &service.lookouts["calc.lead"];
         let owed: Vec<&activity::Pending> = (calc.reading.iter().map(|(_, p)| p))
             .chain(&calc.cut_short)
@@ -6424,63 +6321,94 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_lead_whose_filter_hears_no_failure_still_gets_its_bounce() {
+    async fn a_failed_turn_tells_no_sender_it_is_for_follows_and_waits() {
         let mut service = service(PathBuf::from("/nonexistent"), &[]);
-        service
-            .watchers
-            .insert("calc.fix".into(), vec!["calc.lead".into()]);
-        let from = json!({"from": {"bot": "calc.lead", "turn": 1, "bot_id": 1}});
+        let from = |bot: &str| json!({"from": {"bot": bot, "turn": 1, "bot_id": 7}});
         let failed = json!({"status": "failed", "error": "provider_http_400"});
-        // Its filter hears the end as the agent source tells it, with who
-        // asked: the lead, as `you`.
-        for (filter, bounces) in [
-            (
-                json!({"type": ["turn.ended"], "status": ["completed"]}),
-                true,
-            ),
-            (json!({"type": ["turn.ended"], "status": ["failed"]}), false),
-            (json!({"type": ["turn.ended"], "asked_by": ["you"]}), false),
-            (
-                json!({"type": ["turn.ended"], "asked_by": ["the person"]}),
-                true,
-            ),
-            (json!({"type": ["turn.ended"], "done": [false]}), false),
-        ] {
-            let mut lookout = seated();
-            lookout.subs[0].filter = Some(filter);
-            let accepted = ev("calc.fix", 4, "accepted", from.clone());
-            let finished = ev("calc.fix", 4, "turn_finished", failed.clone());
-            service.lookouts.insert("calc.lead".into(), lookout);
-            service.bounced(&accepted, true);
-            let told = service.bounced(&finished, true);
-            assert_eq!(told.len(), usize::from(bounces));
-        }
+        // A message starts the turn, one more waits in line and is taken
+        // in: neither sender is told of the turn's end, whatever it is.
+        service.sent(&ev("docs", 4, "accepted", from("api.lead")), true);
+        service.sent(&in_line("docs", 5, "queued", from("web.lead")), true);
+        let mut steered = json!({"bot": "docs", "turn": 4, "message": 5, "event": "steered",
+            "data": {"message": 5, "node": 9}});
+        steered["data"]["from"] = from("web.lead")["from"].clone();
+        service.sent(&steered, true);
+        assert!(service.senders.is_empty());
+        assert!(
+            service
+                .sent(&ev("docs", 4, "turn_finished", failed.clone()), true)
+                .is_empty()
+        );
+        // One that waited in line and then ran as its own turn, the same.
+        service.sent(&ev("docs", 6, "queued", from("api.lead")), true);
+        assert!(
+            service
+                .sent(&ev("docs", 6, "turn_finished", failed), true)
+                .is_empty()
+        );
+        assert!(service.senders.is_empty());
     }
 
     #[tokio::test]
-    async fn a_workflow_workers_failed_turn_reaches_its_caller_only_through_the_run() {
+    async fn a_message_that_ends_in_line_goes_back_to_each_sender() {
         let mut service = service(PathBuf::from("/nonexistent"), &[]);
-        // The run's host submits each worker's prompt from its caller.
-        let from = json!({"from": {"bot": "calc.lead", "turn": 7, "bot_id": 1}});
+        // The sender's lookout hears the bot: no matter, no turn's end
+        // tells of a message that ended in line.
+        service
+            .watchers
+            .insert("docs".into(), vec!["api.lead".into()]);
+        let from = |bot: &str| json!({"from": {"bot": bot, "turn": 1, "bot_id": 7}});
+        let ended = |n: i64, end: Value| in_line("docs", n, "message_ended", end);
         let failed = json!({"status": "failed", "error": "provider_http_400"});
-        let worker = "calc.wf-18097bfc-8dc30c0d0fb6";
-        let queued = ev(worker, 8, "queued", from.clone());
-        service.bounced(&queued, true);
-        service.track(&queued, false, Some(40));
-        let told = service.bounced(&ev(worker, 8, "turn_finished", failed.clone()), true);
-        assert!(told.is_empty());
-        assert!(service.senders.is_empty() && service.in_flight.is_empty());
-        // Any other agent's message still goes back to its sender.
-        service.bounced(&ev("calc.fix", 4, "accepted", from), true);
-        let told = service.bounced(&ev("calc.fix", 4, "turn_finished", failed), true);
-        assert_eq!(told.len(), 1);
+        service.sent(&in_line("docs", 5, "queued", from("api.lead")), true);
+        let told: Vec<(String, Option<i64>, i64, String)> = (service
+            .sent(&ended(5, failed.clone()), true))
+        .into_iter()
+        .map(|sent| (sent.from, sent.id, sent.turn, sent.error))
+        .collect();
+        assert_eq!(
+            told,
+            [(
+                "api.lead".to_owned(),
+                Some(7),
+                5,
+                "provider_http_400".to_owned()
+            )]
+        );
+        assert!(service.sent(&ended(5, failed.clone()), true).is_empty());
+        // Not one that went well, the replay's, the bot's own, nor a
+        // workflow worker's, whose run tells its caller.
+        for (bot, n, end, live, sender) in [
+            ("docs", 6, json!({"status": "completed"}), true, "api.lead"),
+            ("docs", 7, failed.clone(), false, "api.lead"),
+            ("docs", 8, failed.clone(), true, "docs"),
+            (
+                "calc.wf-18097bfc-8dc30c0d0fb6",
+                9,
+                failed.clone(),
+                true,
+                "api.lead",
+            ),
+        ] {
+            service.sent(&in_line(bot, n, "queued", from(sender)), live);
+            assert!(
+                service
+                    .sent(&in_line(bot, n, "message_ended", end), live)
+                    .is_empty()
+            );
+        }
+        assert!(service.senders.is_empty());
+        assert_eq!(
+            bounce_note("docs", 4, "provider_http_400"),
+            "[your message to docs was not carried out: turn 4 ended provider_http_400]"
+        );
     }
 
     #[tokio::test]
     async fn a_reconnect_keeps_the_start_of_a_message_still_waiting_in_line() {
         let mut service = service(PathBuf::from("/nonexistent"), &[]);
         let from = json!({"from": {"bot": "calc.lead", "turn": 1, "bot_id": 1}});
-        service.bounced(&ev("calc.fix", 4, "queued", from), true);
+        service.sent(&ev("calc.fix", 4, "queued", from), true);
         for key in [
             ("calc.fix", 4),
             ("calc.docs", 2),
@@ -6502,29 +6430,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_message_taken_into_a_running_turn_is_tracked_by_that_turn() {
+    async fn a_message_taken_into_a_running_turn_is_no_longer_tracked() {
         let mut service = service(PathBuf::from("/nonexistent"), &[]);
         let from = json!({"from": {"bot": "api.lead", "turn": 1, "bot_id": 7}});
         // Another agent's message waits in line for docs's running turn 3.
         let queued = in_line("docs", 5, "queued", from.clone());
-        service.bounced(&queued, true);
+        service.sent(&queued, true);
         service.track(&queued, false, Some(40));
         assert!(service.in_flight.contains_key(&("docs".into(), 5)));
-        // Turn 3 takes it in: nothing waits on message 5 any more, and
-        // turn 3's end is what tells its sender.
+        // Turn 3 takes it in: nothing waits on message 5 any more.
         let mut steered = json!({"bot": "docs", "turn": 3, "message": 5, "event": "steered",
             "data": {"message": 5, "node": 9}});
         steered["data"]["from"] = from["from"].clone();
-        service.bounced(&steered, true);
+        service.sent(&steered, true);
         service.track(&steered, false, Some(41));
-        assert!(!service.in_flight.contains_key(&("docs".into(), 5)));
-        assert!(!service.senders.contains_key(&("docs".into(), 5)));
-        assert_eq!(service.in_flight.get(&("docs".into(), 3)), Some(&41));
-        let failed = json!({"status": "failed", "error": "provider_http_400"});
-        let told = service.bounced(&ev("docs", 3, "turn_finished", failed.clone()), true);
-        assert_eq!(told.len(), 1);
-        service.track(&ev("docs", 3, "turn_finished", failed), false, Some(42));
-        assert!(service.in_flight.is_empty() && service.replay_floor().is_none());
+        assert!(service.in_flight.is_empty() && service.senders.is_empty());
+        assert!(service.replay_floor().is_none());
     }
 
     #[tokio::test]
@@ -6532,7 +6453,7 @@ mod tests {
         let mut service = service(PathBuf::from("/nonexistent"), &[]);
         let from = json!({"from": {"bot": "api.lead", "turn": 1, "bot_id": 7}});
         let queued = in_line("docs", 5, "queued", from.clone());
-        service.bounced(&queued, true);
+        service.sent(&queued, true);
         service.track(&queued, false, Some(40));
         // It fails before any turn takes it: its bounce restarts from where
         // it was queued, not from its end.
@@ -6544,125 +6465,7 @@ mod tests {
         );
         ended["data"]["from"] = from["from"].clone();
         assert_eq!(service.began(&ended), Some(40));
-        assert_eq!(service.bounced(&ended, true).len(), 1);
-    }
-
-    #[tokio::test]
-    async fn a_message_that_ends_in_line_bounces_though_its_sender_hears_every_end() {
-        let mut service = service(PathBuf::from("/nonexistent"), &[]);
-        service
-            .watchers
-            .insert("calc.fix".into(), vec!["calc.lead".into()]);
-        service.lookouts.insert("calc.lead".into(), seated());
-        let from = json!({"from": {"bot": "calc.lead", "turn": 1, "bot_id": 1}});
-        let failed = json!({"status": "failed", "error": "provider_http_400"});
-        // A turn that ends is told by the tasks source: no bounce.
-        service.bounced(&ev("calc.fix", 4, "accepted", from.clone()), true);
-        let told = service.bounced(&ev("calc.fix", 4, "turn_finished", failed.clone()), true);
-        assert!(told.is_empty());
-        // A message that fails before any turn takes it is no event there,
-        // so only its bounce tells its sender.
-        let queued = in_line("calc.fix", 5, "queued", from.clone());
-        service.bounced(&queued, true);
-        let mut ended = in_line("calc.fix", 5, "message_ended", failed);
-        ended["data"]["from"] = from["from"].clone();
-        assert_eq!(service.bounced(&ended, true).len(), 1);
-    }
-
-    #[tokio::test]
-    async fn a_message_steered_into_a_commons_invite_s_failed_turn_bounces() {
-        let mut service = service(PathBuf::from("/nonexistent"), &[]);
-        service
-            .watchers
-            .insert("calc.fix".into(), vec!["calc.lead".into()]);
-        service.lookouts.insert("calc.lead".into(), seated());
-        let from = json!({"from": {"bot": "calc.lead", "turn": 1, "bot_id": 1}});
-        let failed = json!({"status": "failed", "error": "provider_http_400"});
-        // The lead steers into a turn: the person's turn ends as the tasks
-        // source tells it, but an invite's ends with no event, so the lead
-        // hears it fail only by its bounce, as for a lookout note's turn.
-        for (turn, started, bounces) in [
-            (4, json!({"node": 2}), false),
-            (
-                6,
-                json!({"origin": "commons", "request_id": "commons.invite.t"}),
-                true,
-            ),
-            (8, json!({"request_id": "lookout-abc"}), true),
-        ] {
-            service.bounced(&ev("calc.fix", turn, "accepted", started), true);
-            let mut steered = json!({"bot": "calc.fix", "turn": turn, "message": turn + 1,
-                "event": "steered", "data": {"message": turn + 1, "node": 9}});
-            steered["data"]["from"] = from["from"].clone();
-            service.bounced(&steered, true);
-            let ended = ev("calc.fix", turn, "turn_finished", failed.clone());
-            assert_eq!(service.bounced(&ended, true).len(), usize::from(bounces));
-        }
-    }
-
-    #[tokio::test]
-    async fn a_message_a_failed_turn_never_carried_out_goes_back_to_its_sender() {
-        let mut service = service(PathBuf::from("/nonexistent"), &[]);
-        let from = |bot: &str| json!({"from": {"bot": bot, "turn": 1, "bot_id": 7}});
-        let failed = json!({"status": "failed", "error": "provider_http_400"});
-        // A message from another agent starts the turn; one more joins it.
-        assert!(
-            service
-                .bounced(&ev("docs", 4, "accepted", from("api.lead")), true)
-                .is_empty()
-        );
-        service.bounced(&ev("docs", 4, "steered", from("web.lead")), true);
-        service.bounced(&ev("docs", 4, "steered", from("api.lead")), true);
-        let told = service.bounced(&ev("docs", 4, "turn_finished", failed.clone()), true);
-        let to: Vec<(&str, Option<i64>, i64, &str)> = (told.iter())
-            .map(|(to, id, _, turn, error)| (to.as_str(), *id, *turn, error.as_str()))
-            .collect();
-        assert_eq!(
-            to,
-            [
-                ("api.lead", Some(7), 4, "provider_http_400"),
-                ("web.lead", Some(7), 4, "provider_http_400")
-            ]
-        );
-        assert!(
-            service
-                .bounced(&ev("docs", 4, "turn_finished", failed.clone()), true)
-                .is_empty()
-        );
-        // Not a completed turn, one that said nothing, the replay's, nor a
-        // message the bot sent itself.
-        for (turn, end, live, sender) in [
-            (5, json!({"status": "completed"}), true, "api.lead"),
-            (
-                6,
-                json!({"status": "failed", "error": "empty_completion"}),
-                true,
-                "api.lead",
-            ),
-            (7, failed.clone(), false, "api.lead"),
-            (8, failed.clone(), true, "docs"),
-        ] {
-            service.bounced(&ev("docs", turn, "queued", from(sender)), live);
-            assert!(
-                service
-                    .bounced(&ev("docs", turn, "turn_finished", end), live)
-                    .is_empty()
-            );
-        }
-        // Nor a lead whose lookout hears the bot: its task's end reaches it.
-        service
-            .watchers
-            .insert("docs".into(), vec!["api.lead".into()]);
-        service.bounced(&ev("docs", 9, "accepted", from("api.lead")), true);
-        assert!(
-            service
-                .bounced(&ev("docs", 9, "turn_finished", failed), true)
-                .is_empty()
-        );
-        assert_eq!(
-            bounce_note("docs", 4, "provider_http_400"),
-            "[your message to docs was not carried out: turn 4 ended provider_http_400]"
-        );
+        assert_eq!(service.sent(&ended, true).len(), 1);
     }
 
     fn service(store: PathBuf, records: &[Value]) -> Service {
@@ -6706,7 +6509,6 @@ mod tests {
             early: Vec::new(),
             agents_kept: None,
             senders: Default::default(),
-            askers: Default::default(),
         }
     }
 
@@ -7023,38 +6825,6 @@ mod tests {
             .map(|heard| heard.event.from.as_deref().unwrap())
             .collect();
         assert_eq!(told, ["calc.fix replied, failed"]);
-        // A turn it sent a message into ends for it as the filter hears
-        // it, asked for by whom the turn's start named.
-        let asked = |from: Option<&str>| Asked {
-            from: from.map(str::to_owned),
-            origin: None,
-            note: false,
-        };
-        let sent = |bot: &str, status: &str, asker: Option<Asked>| Sent {
-            from: "calc.lead".into(),
-            id: None,
-            bot: bot.into(),
-            turn: 7,
-            status: status.into(),
-            error: status.into(),
-            asker,
-            taken: true,
-        };
-        let you = Some(asked(Some("calc.lead")));
-        assert!(lookout.hears_end(&sent("calc.fix", "failed", you.clone())));
-        assert!(!lookout.hears_end(&sent("calc.fix", "completed", you.clone())));
-        assert!(!lookout.hears_end(&sent("calc.other", "failed", you.clone())));
-        // Asked for by the person, its end does not pass a filter for the
-        // subscriber's own turns: the message bounces.
-        lookout.subs[0].filter = Some(json!({"type": ["turn.ended"], "asked_by": ["you"]}));
-        assert!(lookout.hears_end(&sent("calc.fix", "failed", you)));
-        assert!(!lookout.hears_end(&sent("calc.fix", "failed", Some(asked(None)))));
-        // Nor does a turn a lookout note started, which ends with no event.
-        let note = Asked {
-            note: true,
-            ..asked(Some("calc.lead"))
-        };
-        assert!(!lookout.hears_end(&sent("calc.fix", "failed", Some(note))));
     }
 
     #[test]
@@ -9428,35 +9198,24 @@ mod tests {
     }
 
     #[test]
-    fn a_full_checkpoint_keeps_all_but_the_oldest_turn_on_overflow() {
+    fn a_full_checkpoint_keeps_all_but_the_oldest_message_on_overflow() {
         let mut service = service(PathBuf::new(), &[]);
-        let start = |turn| {
-            ev(
-                "worker",
-                turn,
-                "accepted",
-                json!({"from": {"bot": "caller"}}),
-            )
-        };
+        let queued = |n| in_line("worker", n, "queued", json!({"from": {"bot": "caller"}}));
         let limit = pending::LIMIT as i64;
-        for turn in 1..=limit {
-            service.sent(&start(turn), true);
+        for n in 1..=limit {
+            service.sent(&queued(n), true);
         }
-        // Replaying a start at capacity neither evicts nor refreshes it.
-        service.sent(&start(1), true);
+        // Replaying one at capacity neither evicts nor refreshes it.
+        service.sent(&queued(1), true);
         let json = serde_json::to_vec(&service.checkpoint(42)).unwrap();
         let kept: Checkpoint = serde_json::from_slice(&json).unwrap();
         service.senders = kept.senders;
-        service.askers = kept.askers;
-        service.sent(&start(limit + 1), true);
-        for turn in 1..=limit + 1 {
-            let key = ("worker".to_owned(), turn);
-            assert_eq!(service.senders.contains_key(&key), turn != 1);
-            assert_eq!(service.askers.contains_key(&key), turn != 1);
+        service.sent(&queued(limit + 1), true);
+        for n in 1..=limit + 1 {
+            let key = ("worker".to_owned(), n);
+            assert_eq!(service.senders.contains_key(&key), n != 1);
         }
-        // A person fills the asker list but has no sender to displace.
-        service.sent(&ev("other", 1, "accepted", json!({})), true);
-        let failed = ev("worker", 2, "turn_finished", json!({"status":"failed"}));
+        let failed = in_line("worker", 2, "message_ended", json!({"status":"failed"}));
         assert_eq!(service.sent(&failed, true)[0].from, "caller");
     }
 }

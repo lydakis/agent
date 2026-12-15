@@ -30,10 +30,13 @@ const GONE_AFTER: Duration = Duration::from_secs(30);
 
 /// The events that tell the host a call waits, that a turn whose calls
 /// it runs ended, that a script it runs is asked to yield, that a turn
-/// started, whose task's worktree it makes again if it was removed, or
-/// that an agent was closed, whose open questions it withdraws. The calls
-/// themselves it reads from the daemon.
-const KINDS: [&str; 7] = [
+/// started, whose task's worktree it makes again if it was removed, that
+/// an agent was closed, whose open questions it withdraws, or that an
+/// agent made another, whose maker it has follow it. The calls themselves
+/// it reads from the daemon.
+const KINDS: [&str; 9] = [
+    "created",
+    "forked",
     "accepted",
     "tool_started",
     "turn_finished",
@@ -138,6 +141,13 @@ async fn serve(store: PathBuf, socket: PathBuf) -> Result<(), String> {
                                         crate::asks::withdraw_closed(&client, &bot).await
                                     });
                                 }
+                                if let Some(maker) = maker(&event) {
+                                    let store = store.clone();
+                                    tokio::task::spawn_blocking(move || {
+                                        let sub = crate::lookout::subs::Sub::maker(&maker);
+                                        crate::lookout::subs::ensure(&store, &maker, sub)
+                                    });
+                                }
                                 if let Some(at) = event["cursor"].as_i64()
                                     && at > cursor
                                 {
@@ -166,6 +176,50 @@ async fn serve(store: PathBuf, socket: PathBuf) -> Result<(), String> {
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
+}
+
+/// The agent that made the bot an event says was made, to follow it as
+/// a lead follows its tasks: none for a side chat, which is no one's task,
+/// or a workflow's worker, whose run tells its caller once.
+fn maker(event: &Value) -> Option<String> {
+    let (Some("created" | "forked"), Some(bot)) = (event["event"].as_str(), event["bot"].as_str())
+    else {
+        return None;
+    };
+    made_by(bot, &event["data"])
+}
+
+/// Who made `bot`, by the event that made it or the daemon's row of it,
+/// for [`maker`].
+fn made_by(bot: &str, record: &Value) -> Option<String> {
+    let maker = record["created_by"].as_str()?;
+    (record["expire_ms"].is_null() && !crate::workflow::is_worker(bot)).then(|| maker.to_owned())
+}
+
+/// The one-time step that has each agent that made another before this
+/// build follow what it made ([`follow_made`]), once a store.
+pub const MAKERS_FOLLOW: &str = "maker-follows";
+
+/// Has every agent the daemon lists as another's maker follow it, as the
+/// host has each new maker since, reading the list a page at a time.
+/// Whether every page came and every follow was written.
+async fn follow_made(client: &Client, store: PathBuf) -> bool {
+    use crate::lookout::subs::{Sub, ensure};
+    let mut makers = std::collections::BTreeSet::new();
+    let mut pages = Pages::default();
+    loop {
+        match pages.next(client, None).await {
+            Ok(Some(rows)) => {
+                makers.extend((rows.iter()).filter_map(|bot| made_by(bot["name"].as_str()?, bot)))
+            }
+            Ok(None) => break,
+            Err(()) => return false,
+        }
+    }
+    let written = tokio::task::spawn_blocking(move || {
+        (makers.iter()).all(|maker| ensure(&store, maker, Sub::maker(maker)).is_ok())
+    });
+    matches!(written.await, Ok(true))
 }
 
 /// Flag questions after importing their relations. A closed agent's
@@ -303,6 +357,14 @@ async fn follow_config(client: Arc<Client>, store: PathBuf) {
     tokio::join!(
         histories(&client, &record, home.as_deref(), &store),
         watch(&client, &record, sets, declared),
+        // The agents that made others before this build follow them, once.
+        async {
+            if !crate::upgrade::done(&record, MAKERS_FOLLOW)
+                && follow_made(&client, store.clone()).await
+            {
+                crate::upgrade::add(&record, &[MAKERS_FOLLOW.to_owned()]);
+            }
+        },
     );
 }
 
@@ -712,6 +774,45 @@ mod tests {
     use super::*;
     use std::collections::HashSet;
     use std::sync::LazyLock;
+
+    #[test]
+    fn an_agent_that_makes_another_follows_it_but_a_side_chat_s_or_a_worker_s_maker() {
+        let made = |kind: &str, bot: &str, data: Value| {
+            maker(&json!({"event": kind, "bot": bot, "data": data}))
+        };
+        let by = json!({"created_by": "shop.fix"});
+        assert_eq!(
+            made("created", "shop.reader", by.clone()).as_deref(),
+            Some("shop.fix")
+        );
+        assert_eq!(
+            made("forked", "shop.fix-2", by.clone()).as_deref(),
+            Some("shop.fix")
+        );
+        assert_eq!(
+            made("created", "shop.wf-18097bfc-8dc30c0d0fb6", by.clone()),
+            None
+        );
+        assert_eq!(
+            made(
+                "forked",
+                "shop.side",
+                json!({"created_by": "shop.fix", "expire_ms": 60_000})
+            ),
+            None
+        );
+        assert_eq!(made("created", "shop.lead", json!({})), None);
+        assert_eq!(made("closed", "shop.reader", by), None);
+        // A lead's is its own `tasks` follow; anyone else's hears only what
+        // it made.
+        let fix = crate::lookout::subs::Sub::maker("shop.fix");
+        assert_eq!(
+            (fix.tasks_of, fix.agents, fix.outlives_close),
+            (vec!["shop.fix".to_owned()], vec![], true)
+        );
+        let lead = crate::lookout::subs::Sub::lead("shop.lead", "shop");
+        assert_eq!(crate::lookout::subs::Sub::maker("shop.lead"), lead);
+    }
 
     /// A close whose withdrawal was cut short, its event long past, is
     /// withdrawn at the next connect, the store's steps done before: once,
