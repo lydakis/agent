@@ -18274,9 +18274,22 @@ about 15 ms slower on both branch builds (also in an earlier two-way run:
 20.2 against 44.6 ms), later rounds even; at most a few tens of
 milliseconds, once.
 
-[Hosted Linux release screen](https://github.com/lydakis/agent/actions/runs/49456260720/job/152241924750) on `50099cb1`
-passed: footprint written per turn 41.184 KiB base, 41.636 head (+1.1%);
-idle RSS, CPU per turn and lifecycle even.
+[Hosted Linux release screen](https://github.com/lydakis/agent/actions/runs/49456260720/job/152241924750)
+on `50099cb1` (main `4b603c4a` merged in) against main, same runner, passed:
+
+| Measure | Base | Open-bot indexes |
+| --- | ---: | ---: |
+| Admission lone submit CPU, ms | 41.719 | 42.324 |
+| Admission burst submit p99, ms | 4.733 | 4.823 |
+| Completion release to terminal p99, ms | 11.624 | 10.413 |
+| Footprint idle RSS, MiB | 21.586 | 21.570 |
+| Footprint per idle bot, KiB | 2.182 | 2.182 |
+| Footprint RSS after a turn each, MiB | 39.633 | 39.633 |
+| Footprint CPU per turn, ms | 0.953 | 0.947 |
+| Footprint written per turn, KiB | 41.184 | 41.636 |
+| Lifecycle CPU, s | 0.615 | 0.605 |
+| Lifecycle turn p95, ms | 575.895 | 572.550 |
+| Lifecycle peak RSS, MiB | 32.600 | 32.029 |
 
 ## A daemon step outlives the session that asked for it (protocol 132), 2026-12-12
 
