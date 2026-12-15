@@ -2254,13 +2254,19 @@ pub enum Admitted {
     Wait(std::pin::Pin<Box<dyn std::future::Future<Output = Place> + Send>>),
 }
 
-/// Whether `call` runs a process, and so needs a place in the budget
-/// before it is taken: a start or a removal. The rest run in no place:
-/// those [`in_process`], a script the script host takes or refuses at
+/// Whether `call` runs a process, or [`in_process`] the programs it
+/// starts, and so needs a place in the budget before it is taken. The
+/// rest run in no place: a script the script host takes or refuses at
 /// once, and a browser command, which waits for its own place in the
 /// budget's queue, one command at a time.
 fn needs_place(call: &Value) -> bool {
-    matches!(call["name"].as_str(), Some(START | REMOVE))
+    match call["name"].as_str() {
+        Some(
+            EXEC | BROWSER | DESKTOP | WORKFLOW | crate::reactions::TOOL | crate::problems::TOOL,
+        ) => false,
+        Some(AUTOMATIONS) => looks(&call["arguments"]),
+        _ => true,
+    }
 }
 
 /// The place a call of `owner` that runs a process runs in, if there is
@@ -3500,12 +3506,27 @@ async fn answer(
             }
         }
     }
+    // A place among the processes Sonny runs for agents, within the call's
+    // time: held until the call is done, as the programs it starts run in
+    // it.
+    let _place = match place {
+        Place::Process(place) => place,
+        _ => tokio::time::timeout(
+            left(call),
+            crate::budget::processes().admit(&str_of(&caller["name"])),
+        )
+        .await
+        .map_err(|_| {
+            (
+                "tool_unserved",
+                "ran out of time waiting for one of Sonny's processes (sonny.tool_processes)"
+                    .to_owned(),
+            )
+        })?,
+    };
     let mut output = match in_process(name) {
         true => called_here(call, &invocation, &arguments).await?,
-        false => {
-            let owner = str_of(&caller["name"]);
-            spawned(call, me, &invocation, &arguments, &owner, place).await?
-        }
+        false => spawned(call, me, &invocation, &arguments).await?,
     };
     if name == COMMONS {
         output = invites_after(output, &invocation);
@@ -3608,16 +3629,8 @@ async fn called_here(call: &Value, invocation: &Invocation, arguments: &Value) -
 }
 
 /// Run `call` as `sonny tool NAME`, in a process of its own in the agent's
-/// folder, with its shell's variables, holding a place among the
-/// processes Sonny runs for agents.
-async fn spawned(
-    call: &Value,
-    me: &Path,
-    invocation: &Invocation,
-    arguments: &Value,
-    owner: &str,
-    place: Place,
-) -> Answer {
+/// folder, with its shell's variables.
+async fn spawned(call: &Value, me: &Path, invocation: &Invocation, arguments: &Value) -> Answer {
     let mut command = tokio::process::Command::new(me);
     command
         .arg("tool")
@@ -3639,20 +3652,6 @@ async fn spawned(
     if let Some(bin) = crate::agent_bin() {
         command.env("AGENT_BIN", bin);
     }
-    // A place among the processes Sonny runs for agents, within the call's
-    // time: held until its process is done.
-    let _place = match place {
-        Place::Process(place) => place,
-        _ => tokio::time::timeout(left(call), crate::budget::processes().admit(owner))
-            .await
-            .map_err(|_| {
-                (
-                    "tool_unserved",
-                    "ran out of time waiting for one of Sonny's processes (sonny.tool_processes)"
-                        .to_owned(),
-                )
-            })?,
-    };
     let mut child = agent_client::process::spawn_tokio(&mut command)
         .map_err(|e| ("tool_failed", format!("{}: {e}", me.display())))?;
     let group = child.id().map(Group::new);
@@ -3981,7 +3980,7 @@ mod tests {
                         .filter(|n| !answered.contains(&format!("c{n}")))
                         .take(limit as usize)
                         .map(|n| json!({"bot": "b", "turn": 1, "call_id": format!("c{n}"),
-                            "name": START, "id": n}))
+                            "name": "memory", "id": n}))
                         .collect();
                     most_listed.fetch_max(calls.len(), Ordering::SeqCst);
                     let last = calls.last().and_then(|call| call["id"].as_i64());
@@ -4093,7 +4092,7 @@ mod tests {
             .enumerate()
             .map(|(id, (bot, n))| {
                 json!({"bot": bot, "turn": 1, "call_id": format!("{bot}{n}"),
-                    "name": START, "id": id + 1})
+                    "name": "memory", "id": id + 1})
             })
             .collect();
         let taken = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -4205,9 +4204,9 @@ mod tests {
         // Two places, held by a and b. c waits for one; its browser call,
         // which waits for its own place one command at a time, is taken now.
         let listed = json!([
-            {"bot": "a", "turn": 1, "call_id": "a1", "name": START, "id": 1},
-            {"bot": "b", "turn": 1, "call_id": "b1", "name": START, "id": 2},
-            {"bot": "c", "turn": 1, "call_id": "c1", "name": START, "id": 3},
+            {"bot": "a", "turn": 1, "call_id": "a1", "name": "memory", "id": 1},
+            {"bot": "b", "turn": 1, "call_id": "b1", "name": "memory", "id": 2},
+            {"bot": "c", "turn": 1, "call_id": "c1", "name": "memory", "id": 3},
             {"bot": "c", "turn": 1, "call_id": "c2", "name": BROWSER, "id": 4},
         ]);
         let taken = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -5300,7 +5299,6 @@ mod tests {
         let store = dir.join("state.sqlite");
         let said = answer(&client, &call, &me, &store, &store, Place::Free).await;
         assert!(said.is_ok(), "{said:?}");
-        assert!(!needs_place(&call));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
