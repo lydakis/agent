@@ -22188,35 +22188,85 @@ impl Database {
             .map(|(key, value)| (*key, value.as_ref()))
             .collect();
         // A turn counts once in each grouping but by model, where it
-        // counts under every model that spent in it.
+        // counts under every model that spent in it. Each turn is read once
+        // and folded here: no sort in SQLite, and no second walk for the
+        // clocks of finished turns.
+        // Some bots' turns are read through their names, in name order, or
+        // SQLite would walk every bot's turns in the window instead.
+        let by_bot = match (name, names) {
+            (None, None) => "",
+            _ => " ORDER BY t.bot",
+        };
         let snapshot = self.conn.unchecked_transaction()?;
         let mut statement = snapshot.prepare_cached(&format!(
-            "SELECT t.bot,b.id,(t.started_ms-:since)/:width,COUNT(*),SUM(t.input_tokens),
-                    SUM(t.cached_input_tokens),SUM(t.output_tokens),m.origin,SUM(t.daemon_ms)
+            "SELECT t.bot,b.id,t.started_ms,t.input_tokens,t.cached_input_tokens,t.output_tokens,
+                    m.origin,t.daemon_ms,t.finished_ms,t.tool_calls,t.tool_ms,t.paced_ms,
+                    t.summary_ms,t.timed_rounds,t.timed_output_tokens,t.model_ms,t.first_token_ms
              FROM turns t JOIN bots b ON b.name=t.bot JOIN messages m ON m.id=t.id
-             WHERE t.started_ms>=:since{glob} GROUP BY 1,3,8"
+             WHERE t.started_ms>=:since{glob}{by_bot}"
         ))?;
-        let width = bucket_ms.unwrap_or(i64::MAX);
-        let mut rows = statement.query(&*[&picked[..], &[(":width", &width as _)]].concat())?;
+        let mut rows = statement.query(&*picked)?;
         let mut total = Spent::default();
-        let mut bots: HashMap<String, (i64, Spent)> = HashMap::new();
-        let mut origins: HashMap<Option<String>, Spent> = HashMap::new();
+        let mut clocked = Clock::default();
+        let mut bots: HashMap<String, (i64, Spent, Clock)> = HashMap::new();
+        let (mut unnamed, mut named) = (Spent::default(), HashMap::<String, Spent>::new());
         let mut series: BTreeMap<i64, Spent> = BTreeMap::new();
         while let Some(r) = rows.next()? {
+            let started: i64 = r.get(2)?;
+            let daemon_ms = r.get(7)?;
             let spent = Spent {
-                turns: r.get(3)?,
-                input_tokens: r.get(4)?,
-                cached_input_tokens: r.get(5)?,
-                output_tokens: r.get(6)?,
-                daemon_ms: r.get(8)?,
+                turns: 1,
+                input_tokens: r.get(3)?,
+                cached_input_tokens: r.get(4)?,
+                output_tokens: r.get(5)?,
+                daemon_ms,
             };
             total.add(&spent);
-            let bot = bots.entry(r.get(0)?).or_default();
+            // Most rows are a bot or origin already seen: look it up
+            // without copying the name.
+            let name = r.get_ref(0)?.as_str().map_err(rusqlite::Error::from)?;
+            let bot = match bots.get_mut(name) {
+                Some(bot) => bot,
+                None => bots.entry(name.to_owned()).or_default(),
+            };
             bot.0 = r.get(1)?;
             bot.1.add(&spent);
-            origins.entry(r.get(7)?).or_default().add(&spent);
-            if bucket_ms.is_some() {
-                series.entry(r.get(2)?).or_default().add(&spent);
+            match r
+                .get_ref(6)?
+                .as_str_or_null()
+                .map_err(rusqlite::Error::from)?
+            {
+                None => unnamed.add(&spent),
+                Some(origin) => match named.get_mut(origin) {
+                    Some(sum) => sum.add(&spent),
+                    None => named.entry(origin.to_owned()).or_default().add(&spent),
+                },
+            }
+            if let Some(bucket) = bucket_ms {
+                series
+                    .entry((started - since_ms) / bucket)
+                    .or_default()
+                    .add(&spent);
+            }
+            let (finished, timed_rounds): (Option<i64>, i64) = (r.get(8)?, r.get(13)?);
+            if let Some(finished) = finished
+                && timed_rounds > 0
+            {
+                let clock = Clock([
+                    1,
+                    finished - started,
+                    r.get(9)?,
+                    r.get(10)?,
+                    r.get(11)?,
+                    r.get(12)?,
+                    daemon_ms,
+                    timed_rounds,
+                    r.get(14)?,
+                    r.get(15)?,
+                    r.get(16)?,
+                ]);
+                clocked.add(&clock);
+                bot.2.add(&clock);
             }
         }
         drop(rows);
@@ -22254,31 +22304,7 @@ impl Database {
         }
         drop(rows);
         drop(statement);
-        // What the finished turns with timed calls took, by bot, from the
-        // turns' own rows.
-        let mut statement = snapshot.prepare_cached(&format!(
-            "SELECT t.bot,COUNT(*),SUM(t.finished_ms-t.started_ms),SUM(t.tool_calls),
-                    SUM(t.tool_ms),SUM(t.paced_ms),SUM(t.summary_ms),SUM(t.daemon_ms),
-                    SUM(t.timed_rounds),SUM(t.timed_output_tokens),SUM(t.model_ms),
-                    SUM(t.first_token_ms)
-             FROM turns t
-             WHERE t.started_ms>=:since AND t.finished_ms IS NOT NULL AND t.timed_rounds>0{glob}
-             GROUP BY t.bot"
-        ))?;
-        let mut rows = statement.query(&*picked)?;
-        let mut clocks: HashMap<String, Clock> = HashMap::new();
-        let mut clocked = Clock::default();
-        while let Some(r) = rows.next()? {
-            let mut clock = Clock::default();
-            for (i, part) in clock.0.iter_mut().enumerate() {
-                *part = r.get::<_, Option<i64>>(i + 1)?.unwrap_or(0);
-            }
-            clocked.add(&clock);
-            clocks.insert(r.get(0)?, clock);
-        }
-        drop(rows);
-        drop(statement);
-        // All three groups are in memory. Let checkpoints advance while
+        // Both groups are in memory. Let checkpoints advance while
         // we rank the bots and build the reply.
         snapshot.commit()?;
         debug_assert_eq!(
@@ -22288,10 +22314,7 @@ impl Database {
         );
         let mut bots: Vec<(String, i64, Spent, Clock)> = bots
             .into_iter()
-            .map(|(bot, (id, spent))| {
-                let clock = clocks.remove(&bot).unwrap_or_default();
-                (bot, id, spent, clock)
-            })
+            .map(|(bot, (id, spent, clock))| (bot, id, spent, clock))
             .collect();
         bots.sort_by(|a, b| b.2.tokens().cmp(&a.2.tokens()).then_with(|| a.0.cmp(&b.0)));
         let mut others = Spent::default();
@@ -22306,7 +22329,13 @@ impl Database {
                 .then_with(|| a.0.cmp(&b.0))
                 .then_with(|| a.4.cmp(&b.4))
         });
-        let mut origins: Vec<(Option<String>, Spent)> = origins.into_iter().collect();
+        let mut origins: Vec<(Option<String>, Spent)> = named
+            .into_iter()
+            .map(|(origin, spent)| (Some(origin), spent))
+            .collect();
+        if unnamed.turns > 0 {
+            origins.push((None, unnamed));
+        }
         origins.sort_by(|a, b| b.1.tokens().cmp(&a.1.tokens()).then_with(|| a.0.cmp(&b.0)));
         let mut out = total.json();
         timing(&mut out, timed);
