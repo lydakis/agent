@@ -654,6 +654,20 @@ the lead's role, not kept in the file.
 
 Sonny ships [lead](agents/lead.md), [task](agents/task.md), [superlead](agents/superlead.md) and [superfan](agents/superfan.md) in `~/.agents/agents/`.
 
+**Handing work on.** The shipped [coordination skill](skills/coordination/SKILL.md)
+and task role tell agents to keep the original request's message handle in
+the brief, follow-ups and evidence. For example, “`shop.lead/12` Check sums
+and tax on r1” might come back from a different worker as “`shop.lead/12`
+Sums passed on r2; tax still blocked.” A revision doesn't open another
+request, and one passing check doesn't settle both. For board work the
+[existing thread](skills/commons/SKILL.md#boards) holds the handoff.
+
+This is guidance, not automatic tracking. A handle points into the same
+store, not to a permanent copy. It grants no permission and copies no
+text; an explicit `quote` can copy nested quotes too. A handoff doesn't
+stop earlier work or prove a send succeeded. Check the current owner,
+revision and effects before trying again. Ordinary messages need no tag.
+
 - Project files in `.agents/agents/` take precedence over `~/.agents/agents/`.
 - Sonny preserves your edits to shipped profiles and skills and offers 3-way merges via your lead after upgrades ([docs/SONNY.md#skills](../docs/SONNY.md#skills)).
 - Build custom lead or task roles with `extends`:

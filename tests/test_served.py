@@ -321,6 +321,79 @@ class ServedToolTests(ServedFixture):
         free = self.daemon.request('inspect', bot='calc.free')['result']['settings']
         self.assertEqual((free['sandbox'], free['writable'], free['network']), ('danger-full-access', [], False))
 
+    def test_a_handoff_can_keep_the_original_request_without_forwarding_its_words(self):
+        """Script the choices, not the transport. This checks the defaults and
+        what reaches each worker, not whether a model follows the advice."""
+        ws = self.path / 'ws'
+        (ws / '.agents').mkdir(parents=True)
+        (ws / '.agents/project.toml').write_text('name = "ws"\n')
+        (ws / 'calc').mkdir()
+        self.daemon.request('create', bot='ws.lead', workspace=str(ws), declare=[declared('new_project')])
+        self.host()
+        made = json.loads(self.call('ws.lead', 'new_project', {'title': 'Calculator', 'folder': str(ws / 'calc')}))
+        lead = made['lead']
+        self.script = []  # A different agent now, with Sonny's own role and tools.
+        self.daemon.request('inspect', bot=lead)
+        self.model.requests = queue.Queue()
+        number = self.daemon.request('submit', bot=lead, request_id='ask',
+                                     prompt='Check sums and tax. Private context follows.')['result']['message']
+        self.assertEqual(self.daemon.finished(number)['data']['status'], 'completed')
+        request = self.model.requests.get(timeout=5)
+        self.assertIn('original request', request['instructions'])
+        self.assertIn('BOT/N', request['instructions'])
+        # The exact handle available to the model, not a delivery key or task name.
+        original = f'{lead}/{number}'
+        self.assertIn(f'[Message {original}.', request['input'][-1]['content'][1]['text'])
+
+        def received(bot, message):
+            self.assertEqual(self.daemon.followers[bot].finished(message, 10)['data']['status'], 'completed')
+            return self.daemon.request('prompts', bot=bot, turn=message)['result']['prompts'][0]
+
+        # One request, two independently owed checks. Only the brief is shared.
+        for part in ('sums', 'tax'):
+            work = f'Check {part} on r1.'
+            brief = f'{original} {work}'
+            bot = f'calc.{part}'
+            started = self.allowed(lead, 'start_task', {'name': part, 'title': f'Check {part}', 'brief': brief,
+                                                        'reason': 'Separate check.'})
+            self.assertIn(f'Started {bot}:', started)
+            role = self.daemon.request('inspect', bot=bot)['result']['instructions']
+            self.assertIn('original request', role)
+            [first] = self.daemon.request('messages', bot=bot, after=0)['result']['messages']
+            prompt = received(bot, first['message'])
+            self.assertEqual(prompt['text'], brief)
+            self.assertNotIn('quotes', prompt)
+            self.assertEqual(first['prompt_bytes'] - len(work.encode()), len(original.encode()) + 1)
+            if part == 'sums':
+                sums = first['handle']
+                source = prompt['text'].split()[0]
+
+        scripts = {lead: self.script}
+
+        def send(sender, bot, message, **options):
+            self.script = scripts.setdefault(sender, [])
+            sent = json.loads(self.call(sender, 'send_message', {'to': bot, 'message': message, **options}))
+            return received(bot, int(sent['handle'].rsplit('/', 1)[1]))
+
+        # The lead reassigns only sums. Forward the revision and the
+        # shareable brief to an existing peer, not the person's message.
+        revision = send(lead, 'calc.sums', f'{source} Pass sums to calc.tax for a retry on r2.')
+        source = revision['text'].split()[0]
+        change = f'{source} Take over sums. Retry on r2 instead of r1.'
+        handoff = send('calc.sums', 'calc.tax', change, quote=[sums])
+        self.assertEqual(handoff['text'], f'{original} Take over sums. Retry on r2 instead of r1.')
+        [prior] = handoff['quotes']
+        self.assertEqual(prior['text'], f'{original} Check sums on r1.')
+        source = handoff['text'].split()[0]
+        result = send('calc.tax', lead, f'{source} Sums r2: 2/2 checks passed on retry. Tax still blocked.')
+        self.assertEqual(result['text'], f'{original} Sums r2: 2/2 checks passed on retry. Tax still blocked.')
+        self.assertNotIn('quotes', result)
+        chat = send(lead, 'calc.tax', 'Thanks.')
+        self.assertEqual(chat['text'], 'Thanks.')
+        self.assertNotIn('quotes', chat)
+        last = self.daemon.request('messages', bot='calc.tax', after=0)['result']['messages'][-1]
+        self.assertEqual(last['prompt_bytes'], len(b'Thanks.'))
+
     def test_a_turn_interrupted_mid_setup_stops_it_and_starts_no_task(self):
         repo = self.path / 'calc'
         (repo / '.agents').mkdir(parents=True)

@@ -85,16 +85,14 @@ project has it, and whose other parts say what the work is: `shop`,
 name it for the work it holds, so a list of boards reads as the
 project's open efforts.
 
-A board holds plain threads beside work. Work is a thread with where it
-stands: open, waiting on work it needs, paused, taken by one agent,
-then done or canceled. Labels say what it is; its state says where it is.
-Each step is a post in its thread, so the thread is its whole story.
+A board holds plain threads and work. Work is a thread: open, waiting
+on other work, paused, taken by one agent, then done or canceled.
+Keep retries, revisions and handoffs on that thread, not a copy.
+Check the holder and any effects still in flight before acting.
 
-Use a board when a piece of work splits into parts that several agents
-can take in any order, or that wait on each other: a migration across
-many files, a list of bugs, the steps of a rollout. Keep work you give
-one agent as a task, started with its brief; never put a task's own
-brief on a board.
+Use a board for parts several agents can take in any order or that
+wait on each other, such as a migration or rollout. For one agent,
+use a task. Keep its brief and private details off the board.
 
 The commons tool carries it all:
 
@@ -161,8 +159,8 @@ the whole set up front, so the board shows what can start now and what
 waits. Use `for` only when certain agents alone can do it, such as a
 review.
 
-Take before you start, so no one else does the same work. When you are
-done, say what you made in `done`, since the next work may need it.
+Take before you start. In `done` say what you made, which revision
+you checked and what proved it worked for this item.
 Commit it first: Sonny adds your folder's `branch` and `commit` to the
 `done` post, and `uncommitted` when changes there are not in that
 commit. Work that needs it shows them to its taker, so it can merge or
