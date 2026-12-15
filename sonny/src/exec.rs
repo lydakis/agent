@@ -17,7 +17,7 @@ use agent_client::config::McpServer;
 use journal::{Claim, Given, Journal};
 use rquickjs::{Context, Function, Runtime};
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -125,7 +125,7 @@ const DESCRIPTION: &str = r#"Run JavaScript code to orchestrate/compose MCP tool
 - Evaluates the provided JavaScript code in a fresh QuickJS context as the body of an async function, so `await` works at the top level.
 - The tools of the MCP servers below are on the global `tools` object, as `await tools.mcp__<server>__<tool>(args)`. Tool names are exposed as normalized JavaScript identifiers.
 - A tool takes an object of arguments and resolves to its MCP `CallToolResult`; a call that fails rejects with an `Error` saying why. Run independent calls together with `Promise.all`.
-- Runs raw JavaScript -- no Node, no file system, no network access, no console, no timers.
+- Runs raw JavaScript -- no Node, no file system, no network access, no console.
 - Accepts raw JavaScript source text, not JSON, quoted strings, or markdown code fences.
 - Only what the script passes to `text()` and `image()` is returned to you.
 - You may optionally start the tool input with a first-line pragma like `// @exec: {"yield_time_ms": 10000, "max_output_tokens": 1000}`.
@@ -141,6 +141,8 @@ const DESCRIPTION: &str = r#"Run JavaScript code to orchestrate/compose MCP tool
 - `image(imageUrlOrItem: string | { image_url: string } | ImageContent)`: Appends an image item, which you see in order with the text. `image_url` should be a base64-encoded `data:` URL of a PNG, JPEG, GIF or WebP. To forward an MCP tool image, pass an individual `ImageContent` block from `result.content`, for example `image(result.content[0])`. A result holds up to 20 images, 5 MB together; one larger than 1568 pixels on its longest side is scaled down.
 - `store(key: string, value: any)`: stores a serializable value under a string key for later `exec` calls by the same agent.
 - `load(key: string)`: returns the stored value for a string key, or `undefined` if it is missing.
+- `setTimeout(callback: () => void, delayMs?: number)`: schedules a callback to run later and returns a timeout id. Pending timeouts do not keep `exec` alive by themselves; await an explicit promise if you need to wait for one.
+- `clearTimeout(timeoutId?: number)`: cancels a timeout created by `setTimeout`.
 - `ALL_TOOLS`: metadata for the enabled nested tools as `{ name, description }` entries.
 - `yield_control()`: yields the accumulated output to the model immediately while the script keeps running.
 
@@ -1890,6 +1892,7 @@ async fn run_keeping(
         shared: Arc::new(Shared {
             made: Mutex::default(),
             count: AtomicU64::new(0),
+            timed: Mutex::default(),
             now_ms: AtomicU64::new(now),
             seed,
             ended: Mutex::default(),
@@ -3042,6 +3045,8 @@ struct Shared {
     made: Mutex<Vec<(u64, String, String)>>,
     /// The calls it made in all.
     count: AtomicU64,
+    /// The timers it set and cleared since the host last looked, in order.
+    timed: Mutex<Vec<Timing>>,
     /// Its clock, in ms since the epoch: when it began, then when it was
     /// last given a result, never going back.
     now_ms: AtomicU64,
@@ -3049,6 +3054,12 @@ struct Shared {
     seed: u32,
     /// How it ended, once it did: an error, or none.
     ended: Mutex<Option<Option<String>>>,
+}
+
+/// A timer a script set, with its delay and when, or one it cleared.
+enum Timing {
+    Set { id: u64, delay: u64, at_ms: u64 },
+    Clear(u64),
 }
 
 /// Now, in ms since the epoch.
@@ -3262,8 +3273,8 @@ impl Drop for Stopped {
 /// (`journal`); and nothing the collector decides reaches it, as Pi's code
 /// mode leaves out `WeakRef`.
 const PRELUDE: &str = r#"(() => {
-  const host = { start: __start, search: __search, text: __text, image: __image, store: __store, load: __load, yield: __yield, now: __now, seed: __seed, tools: __tools };
-  for (const name of ["__start", "__search", "__text", "__image", "__store", "__load", "__yield", "__now", "__seed", "__tools"]) delete globalThis[name];
+  const host = { start: __start, search: __search, text: __text, image: __image, store: __store, load: __load, yield: __yield, now: __now, seed: __seed, tools: __tools, timer: __timer, clear: __clear };
+  for (const name of ["__start", "__search", "__text", "__image", "__store", "__load", "__yield", "__now", "__seed", "__tools", "__timer", "__clear"]) delete globalThis[name];
   // `ALL_TOOLS` is made the first time it is read, as Codex's catalog
   // globals are (#61845): most scripts never read it. Once read or set,
   // it is a plain property, as any global the script writes.
@@ -3297,6 +3308,29 @@ const PRELUDE: &str = r#"(() => {
   globalThis.load = (key) => { const kept = host.load(String(key)); return kept == null ? undefined : JSON.parse(kept); };
   globalThis.exit = () => { throw EXIT; };
   globalThis.yield_control = () => { host.yield(); };
+  // Timers as Codex's: a delay that is no positive finite number is 0,
+  // and the host fires each through `__fire` once it is due; an error in
+  // a callback ends the script, as one in its body does.
+  const timers = new Map();
+  const trunc = Math.trunc;
+  let timer = 0;
+  globalThis.setTimeout = (callback, delayMs) => {
+    if (typeof callback !== "function") throw new TypeError("setTimeout expects a function callback");
+    const delay = +delayMs;
+    const id = ++timer;
+    timers.set(id, callback);
+    host.timer(id, delay > 0 && delay !== Infinity ? trunc(delay) : 0);
+    return id;
+  };
+  globalThis.clearTimeout = (timeoutId) => {
+    const id = trunc(+timeoutId);
+    if (timers.delete(id)) host.clear(id);
+  };
+  Object.defineProperty(globalThis, "__fire", { value: (id) => {
+    const callback = timers.get(id);
+    timers.delete(id);
+    try { callback(); } catch (e) { __ended_with(__ended(e)); }
+  } });
   const RealDate = Date;
   function ScriptDate(...args) {
     if (new.target === undefined) return new RealDate(host.now()).toString();
@@ -3317,6 +3351,29 @@ const PRELUDE: &str = r#"(() => {
   };
   globalThis.__ended = (e) => e === EXIT ? null : (e instanceof Error ? `${e}${e.stack ? "\n" + e.stack.trimEnd() : ""}` : show(e));
 })();"#;
+
+/// The prelude, compiled once a process and loaded into each script's
+/// context as bytecode: parsing it anew took about 170 µs of every
+/// script's start, loading it about 30.
+static PRELUDE_CODE: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| {
+    let runtime = Runtime::new().expect("a runtime for the prelude");
+    let context = Context::full(&runtime).expect("a context for the prelude");
+    context.with(|ctx| {
+        let module =
+            rquickjs::Module::declare(ctx, "prelude", PRELUDE).expect("the prelude compiles");
+        module
+            .write(rquickjs::module::WriteOptions::default())
+            .expect("the prelude is written")
+    })
+});
+
+/// Run the prelude in `ctx`, whose globals hold the host's functions.
+fn prelude(ctx: &rquickjs::Ctx<'_>) -> rquickjs::Result<()> {
+    // SAFETY: the bytecode is the prelude's, written above by this
+    // process's own QuickJS.
+    let module = unsafe { rquickjs::Module::load(ctx.clone(), &PRELUDE_CODE) }?;
+    module.eval()?.1.finish()
+}
 
 /// What a script that was run again after the host restarted says when it
 /// took another path than the first time.
@@ -3429,9 +3486,11 @@ enum Job {
         queued: Stopped,
         reply: tokio::sync::oneshot::Sender<Result<Turn, String>>,
     },
+    /// A call's result, or a timer due (`timer`, `call` its id).
     Deliver {
         id: u64,
         call: u64,
+        timer: bool,
         raw: String,
         queued: Stopped,
         reply: tokio::sync::oneshot::Sender<Turn>,
@@ -3519,12 +3578,13 @@ impl JsPool {
             Job::Deliver {
                 id,
                 call,
+                timer,
                 raw,
                 queued,
                 reply,
             } => {
                 drop(queued);
-                let _ = reply.send(self.deliver(id, call, raw));
+                let _ = reply.send(self.deliver(id, call, timer, raw));
             }
             Job::Drop(id) => {
                 let cell = self.cells.lock().unwrap().remove(&id);
@@ -3556,7 +3616,7 @@ impl JsPool {
         let context = Context::full(&runtime).map_err(|e| e.to_string())?;
         let begun = context.with(|ctx| {
             install_globals(&init, &ctx)
-                .and_then(|()| ctx.eval::<(), _>(PRELUDE))
+                .and_then(|()| prelude(&ctx))
                 .map_err(|error| caught(&ctx, error))?;
             // The script on the wrapper's first line, so its line numbers hold.
             let wrapped = format!(
@@ -3581,7 +3641,7 @@ impl JsPool {
         Ok(Turn::Suspended)
     }
 
-    fn deliver(&self, id: u64, call: u64, raw: String) -> Turn {
+    fn deliver(&self, id: u64, call: u64, timer: bool, raw: String) -> Turn {
         let cell = self.cells.lock().unwrap().remove(&id);
         let Some(cell) = cell else {
             return Turn::Ended(Ended::Terminated("its turn ended".into()));
@@ -3593,13 +3653,13 @@ impl JsPool {
             return Turn::Ended(Ended::Terminated("it ran out of time".into()));
         }
         let step = cell.context.with(|ctx| {
-            let deliver: Function = ctx
-                .globals()
-                .get("__deliver")
-                .map_err(|error| caught(&ctx, error))?;
-            deliver
-                .call::<_, ()>((call as f64, raw))
-                .map_err(|error| caught(&ctx, error))?;
+            let handed = match timer {
+                true => (ctx.globals().get::<_, Function>("__fire"))
+                    .and_then(|fire| fire.call::<_, ()>((call as f64,))),
+                false => (ctx.globals().get::<_, Function>("__deliver"))
+                    .and_then(|deliver| deliver.call::<_, ()>((call as f64, raw))),
+            };
+            handed.map_err(|error| caught(&ctx, error))?;
             ctx.drain_jobs().map_err(|failed| job_failed(&ctx, &failed))
         });
         match finish_turn(step, &cell.shared, &cell.halt, &cell.clock) {
@@ -3684,7 +3744,9 @@ fn install_globals<'js>(init: &CellInit, ctx: &rquickjs::Ctx<'js>) -> rquickjs::
     globals.set(
         "__ended_with",
         Function::new(ctx.clone(), move |error: Option<String>| {
-            *shared.ended.lock().unwrap() = Some(error);
+            // The first way it ended holds: a timer's error, before
+            // the body it let on ends too.
+            shared.ended.lock().unwrap().get_or_insert(error);
         })?,
     )?;
     let said = Arc::clone(&init.said);
@@ -3718,6 +3780,21 @@ fn install_globals<'js>(init: &CellInit, ctx: &rquickjs::Ctx<'js>) -> rquickjs::
         "__now",
         Function::new(ctx.clone(), move || {
             shared.now_ms.load(Ordering::SeqCst) as f64
+        })?,
+    )?;
+    let shared = Arc::clone(&init.shared);
+    globals.set(
+        "__timer",
+        Function::new(ctx.clone(), move |id: f64, delay: f64| {
+            let (id, delay, at_ms) = (id as u64, delay as u64, now_ms());
+            (shared.timed.lock().unwrap()).push(Timing::Set { id, delay, at_ms });
+        })?,
+    )?;
+    let shared = Arc::clone(&init.shared);
+    globals.set(
+        "__clear",
+        Function::new(ctx.clone(), move |id: f64| {
+            shared.timed.lock().unwrap().push(Timing::Clear(id as u64));
         })?,
     )?;
     let seed = init.shared.seed;
@@ -3863,10 +3940,15 @@ impl Run {
         // The place of the call whose result is being handed over, so no
         // more results wait outside the script than calls may fly.
         let mut held: Option<Place> = None;
+        // The timers set and not yet fired nor cleared, by when they are
+        // due, and while there are any, the script's own time stopped, as
+        // for a server's tool: it waits on them.
+        let (mut due, mut timers) = (BTreeSet::new(), HashMap::new());
+        let mut waiting: Option<Stopped> = None;
         let ended = loop {
             let made = std::mem::take(&mut *self.shared.made.lock().unwrap());
             let (mut fresh, mut rejoined) = (Vec::new(), Vec::new());
-            let mut diverged_at = None;
+            let (mut diverged_at, mut set) = (None, Vec::new());
             {
                 let replay = self
                     .journal
@@ -3898,19 +3980,65 @@ impl Run {
                         None => fresh.push((n, tool, arguments, hash)),
                     }
                 }
+                // A timer run again is due when it first was.
+                let timed = std::mem::take(&mut *self.shared.timed.lock().unwrap());
+                for timing in timed.into_iter().take_while(|_| diverged_at.is_none()) {
+                    let (id, delay, at_ms) = match timing {
+                        Timing::Clear(id) => {
+                            if let Some(at) = timers.remove(&id) {
+                                due.remove(&(at, id));
+                            }
+                            continue;
+                        }
+                        Timing::Set { id, delay, at_ms } => (id, delay, at_ms),
+                    };
+                    let before = replay.as_ref().and_then(|r| r.timers.get(id as usize - 1));
+                    let at = match before {
+                        Some(&(was, at)) if was == delay => at,
+                        Some(_) => {
+                            diverged_at = Some("setTimeout".to_owned());
+                            break;
+                        }
+                        None if replay.as_ref().is_some_and(|r| !r.results.is_empty()) => {
+                            diverged_at = Some("setTimeout".to_owned());
+                            break;
+                        }
+                        None => {
+                            let at = at_ms.saturating_add(delay);
+                            set.push((id, delay, at));
+                            at
+                        }
+                    };
+                    timers.insert(id, at);
+                    due.insert((at, id));
+                }
+            }
+            match due.is_empty() {
+                true => waiting = None,
+                false => waiting = waiting.or_else(|| Some(self.clock.wait())),
             }
             if let Some(at) = diverged_at {
                 break diverged(&at);
             }
+            // Recorded before they start or fire, so a host that runs the
+            // script again knows every call and timer this one made.
+            if let Some(journal) = &self.journal
+                && !(fresh.is_empty() && set.is_empty())
+            {
+                let made: Vec<_> = (fresh.iter())
+                    .map(|(n, tool, _, hash)| (*n, tool.clone(), hash.clone()))
+                    .collect();
+                journaled(journal, move |journal| {
+                    for (id, delay, at) in set {
+                        journal.timer(id, delay, at);
+                    }
+                    if !made.is_empty() {
+                        journal.calls(&made);
+                    }
+                })
+                .await;
+            }
             if !fresh.is_empty() {
-                // Recorded before they start, so a host that runs the
-                // script again knows every call this one made.
-                if let Some(journal) = &self.journal {
-                    let made: Vec<_> = (fresh.iter())
-                        .map(|(n, tool, _, hash)| (*n, tool.clone(), hash.clone()))
-                        .collect();
-                    journaled(journal, move |journal| journal.calls(&made)).await;
-                }
                 for (n, tool, arguments, _) in fresh {
                     let (caller, given) = (self.caller(), given.clone());
                     let call = self.host.spawn(async move {
@@ -3942,6 +4070,13 @@ impl Run {
                             .into(),
                     );
                 }
+                Some(Some(given)) if given.timer => {
+                    let Some(at) = timers.remove(&given.call) else {
+                        break diverged(&format!("its timer {}", given.call));
+                    };
+                    due.remove(&(at, given.call));
+                    given
+                }
                 Some(Some(given)) => {
                     if given.call > self.shared.count.load(Ordering::SeqCst) {
                         break diverged(&format!("its call {}", given.call));
@@ -3960,6 +4095,7 @@ impl Run {
                     let given = match cut.pop_front() {
                         Some((call, tool)) => Given {
                             call,
+                            timer: false,
                             now_ms: now_ms(),
                             raw: cut_off(&tool),
                             counted: None,
@@ -3969,18 +4105,23 @@ impl Run {
                                 journal.caught_up();
                             }
                             let (halt, clock) = (&self.halt, &self.clock);
-                            let (call, raw, counted, place) = tokio::select! {
-                                Some(result) = results.recv(), if !flying.is_empty() => result,
+                            let first = due.first().copied();
+                            let wake = first.map_or(0, |(at, _)| at.saturating_sub(now_ms()));
+                            tokio::select! {
+                                Some((call, raw, counted, place)) = results.recv(), if !flying.is_empty() => {
+                                    flying.remove(&call);
+                                    held = place;
+                                    Given { call, timer: false, now_ms: now_ms(), raw, counted }
+                                }
+                                _ = tokio::time::sleep(Duration::from_millis(wake)), if first.is_some() => {
+                                    let (at, id) = due.pop_first().unwrap();
+                                    timers.remove(&id);
+                                    // Never sooner than it was due, as its clock says.
+                                    let now_ms = now_ms().max(at);
+                                    Given { call: id, timer: true, now_ms, raw: String::new(), counted: None }
+                                }
                                 _ = clock.run_out() => break Ended::Terminated("it ran out of time".into()),
                                 _ = halt.stopped() => break Ended::Terminated("its turn ended".into()),
-                            };
-                            flying.remove(&call);
-                            held = place;
-                            Given {
-                                call,
-                                now_ms: now_ms(),
-                                raw,
-                                counted,
                             }
                         }
                     };
@@ -4002,6 +4143,7 @@ impl Run {
             JS_POOL.send(Job::Deliver {
                 id,
                 call: next.call,
+                timer: next.timer,
                 raw: next.raw,
                 queued: self.clock.wait(),
                 reply,
@@ -6944,6 +7086,162 @@ text((await tools.mcp__test__echo({text: "two"})).content[0].text);"#;
         hub.stop().await;
     }
 
+    #[tokio::test]
+    async fn timers_fire_in_order_as_codex_s_do_and_never_keep_a_script_alive() {
+        let dir = scratch("timers");
+        let hub = hub(&dir).await;
+        // Codex's: Date.now() sees the delay waited; a cleared timer never
+        // fires, and one still pending when the script ends is dropped.
+        let said = ran(
+            &hub,
+            &dir,
+            r#"const start = Date.now();
+await new Promise((resolve) => setTimeout(resolve, 100));
+text(Date.now() - start >= 100);
+clearTimeout(setTimeout(() => text("cancelled"), 10));
+await new Promise((resolve) => setTimeout(resolve, 30));
+text("done");
+setTimeout(() => text("late"), 3_600_000);"#,
+        )
+        .await;
+        assert!(
+            said.starts_with("Script completed") && said.ends_with("Output:\ntrue\ndone"),
+            "{said}"
+        );
+        // Ids count from 1; a delay that is no positive finite number is
+        // 0; equal delays fire in the order set, a shorter one first; a
+        // callback may call tools; clearTimeout takes anything.
+        let order = ran(
+            &hub,
+            &dir,
+            r#"const ids = [
+  setTimeout(() => text("b"), 20),
+  setTimeout(() => text("a")),
+  setTimeout(() => text("a2"), -5),
+  setTimeout(() => text("a3"), NaN),
+  setTimeout(() => text("a4"), Infinity),
+  setTimeout(async () => text((await tools.mcp__test__echo({text: "c"})).content[0].text), 20.9),
+];
+text(ids.join(","));
+for (const id of [undefined, null, 99, -1, NaN, "x"]) text(String(clearTimeout(id)));
+clearTimeout();
+clearTimeout(String(ids[0] + 0.5));
+await new Promise((resolve) => setTimeout(resolve, 500));"#,
+        )
+        .await;
+        assert!(
+            order.ends_with(
+                "Output:\n1,2,3,4,5,6\nundefined\nundefined\nundefined\nundefined\nundefined\nundefined\na\na2\na3\na4\nc"
+            ),
+            "{order}"
+        );
+        let refused = ran(&hub, &dir, "setTimeout('text(1)', 0);").await;
+        assert!(
+            refused.contains("Script error:\nTypeError: setTimeout expects a function callback"),
+            "{refused}"
+        );
+        // An error in a callback ends the script, as one in its body does;
+        // exit() in one ends it as done.
+        let thrown = ran(
+            &hub,
+            &dir,
+            r#"setTimeout(() => { throw new Error("in a timer"); }, 0);
+await new Promise((resolve) => setTimeout(resolve, 50)); text("after");"#,
+        )
+        .await;
+        assert!(
+            thrown.starts_with("Script failed") && thrown.contains("Error: in a timer"),
+            "{thrown}"
+        );
+        let exited = ran(
+            &hub,
+            &dir,
+            "setTimeout(() => { text(1); exit(); }, 0); await new Promise(() => {});",
+        )
+        .await;
+        assert!(
+            exited.starts_with("Script completed") && exited.ends_with("Output:\n1"),
+            "{exited}"
+        );
+        // Awaiting a timer spends none of the script's time, as awaiting a
+        // tool does not.
+        let waited = ran(
+            &hub,
+            &dir,
+            "// @exec: {\"timeout_ms\": 200}\nawait new Promise((r) => setTimeout(r, 600)); text('waited');",
+        )
+        .await;
+        assert!(
+            waited.starts_with("Script completed") && waited.ends_with("Output:\nwaited"),
+            "{waited}"
+        );
+        hub.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_timer_run_again_fires_at_once_if_it_had_and_waits_only_what_is_left_if_not() {
+        let dir = scratch("replay-timers");
+        let hub = hub(&dir).await;
+        let at = journal::path(&dir.join("journals"), 7, "c1");
+        let script = r#"const start = Date.now();
+await new Promise((resolve) => setTimeout(resolve, 1000));
+text((await tools.mcp__test__echo({text: "after " + (Date.now() - start >= 1000)})).content[0].text);
+setTimeout(() => text("never"), 3_600_000);"#;
+        let first = journaled(&hub, &dir, script, &at, false).await;
+        assert!(printed(&first).ends_with("after true"), "{first}");
+        // The host stopped after the timer fired: it fires at once, as
+        // it did, its servers down.
+        rewrite(&at, |line| (line["t"] != "end").then(|| line.clone()));
+        let down = Hub::new(Some(dir.join("none")));
+        let began = Instant::now();
+        let again = journaled(&down, &dir, script, &at, true).await;
+        assert!(
+            began.elapsed() < Duration::from_millis(900),
+            "{:?}",
+            began.elapsed()
+        );
+        assert_eq!(printed(&again), printed(&first));
+        // It stopped before the timer fired, with 200 ms of it left: the
+        // script waits those, not the whole second.
+        let left = now_ms() + 200;
+        rewrite(&at, |line| match line["t"].as_str() {
+            Some("end" | "fired" | "result") => None,
+            Some("call") if line["n"] == 1 => None,
+            Some("timer") if line["id"] == 2 => None,
+            Some("timer") if line["id"] == 1 => {
+                let mut line = line.clone();
+                line["due_ms"] = json!(left);
+                Some(line)
+            }
+            _ => Some(line.clone()),
+        });
+        let began = Instant::now();
+        let waited = journaled(&hub, &dir, script, &at, true).await;
+        let took = began.elapsed();
+        assert!(
+            now_ms() >= left && took < Duration::from_millis(900),
+            "{took:?}"
+        );
+        assert_eq!(printed(&waited), printed(&first));
+        // A timer set with another delay than the first time is another
+        // path.
+        rewrite(&at, |line| match line["t"].as_str() {
+            Some("end") => None,
+            Some("timer") if line["id"] == 1 => {
+                let mut line = line.clone();
+                line["delay"] = json!(5);
+                Some(line)
+            }
+            _ => Some(line.clone()),
+        });
+        let diverged = journaled(&hub, &dir, script, &at, true).await;
+        assert!(
+            diverged.contains("took another path at setTimeout"),
+            "{diverged}"
+        );
+        hub.stop().await;
+    }
+
     /// The log server keeps each page's cursor in the session that was
     /// given it, as MCP lets a server keep state per session; started on
     /// a free port, which it prints.
@@ -7385,7 +7683,7 @@ text(pages.join(","));"#;
 
         // Fire-and-forget Work::Drop from aborted tasks drains promptly.
         let cleanup_deadline = Instant::now() + Duration::from_secs(5);
-        while JS_POOL.live_cells() >= N && Instant::now() < cleanup_deadline {
+        while JS_POOL.live_cells() >= 16 && Instant::now() < cleanup_deadline {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert!(

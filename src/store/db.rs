@@ -2782,14 +2782,20 @@ pub struct WindowStart {
 pub enum NextReady {
     /// No ready message is due.
     None,
-    /// Started `(bot, turn)`, with whether steers already wait for it.
+    /// Started `(bot, turn)`, with whether steers already wait for it and
+    /// how long it waited ready before starting.
     Started {
         bot: String,
         turn: i64,
         steers: bool,
+        ready_lag: std::time::Duration,
     },
     /// `(bot, turn)` has a pending `configure` the service must take first.
-    Configure { bot: String, turn: i64 },
+    Configure {
+        bot: String,
+        turn: i64,
+        ready_lag: std::time::Duration,
+    },
     /// `(bot, turn)` could not start for a non-storage cause.
     Failed {
         bot: String,
@@ -3543,6 +3549,10 @@ pub struct Database {
     /// The daemon steps of calls still running, as they were asked and
     /// how they ended, written to `step_calls` with their call's end.
     held_steps: HeldSteps,
+    /// Monotonic timestamps for messages that became `ready` in this process,
+    /// capped to bound memory; used to measure `ready_lag` without a schema
+    /// change.
+    ready_since: HashMap<i64, std::time::Instant>,
 }
 /// A savepoint whose statements are kept prepared, for the writes every
 /// daemon step makes: one rusqlite opens parses its SQL each time. Rolled
@@ -3831,6 +3841,15 @@ pub struct Shared {
     resolved: std::sync::Mutex<HashMap<Box<str>, ToolList>>,
     /// A turn of a bot with packed items ended: packing unpacks them.
     woken: tokio::sync::Notify,
+    /// Committed writer counts mirrored lock-free for `stats` reads on the
+    /// reader pool (`pending` turns/bytes, announced `approvals`, `held_steps`,
+    /// and the latest committed event `watermark`).
+    pending_turns: std::sync::atomic::AtomicI64,
+    pending_bytes: std::sync::atomic::AtomicI64,
+    approvals: std::sync::atomic::AtomicI64,
+    held_steps: std::sync::atomic::AtomicUsize,
+    held_step_bytes: std::sync::atomic::AtomicUsize,
+    watermark: std::sync::atomic::AtomicI64,
 }
 /// One running turn's verdicts and answers the worker holds, as `Live`
 /// keeps them.
@@ -3972,6 +3991,40 @@ impl Shared {
     /// since this was last awaited).
     pub async fn woken(&self) {
         self.woken.notified().await
+    }
+    fn publish_counts(&self, pending: (i64, i64), approvals: i64, held: (usize, usize)) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.pending_turns.store(pending.0, Relaxed);
+        self.pending_bytes.store(pending.1, Relaxed);
+        self.approvals.store(approvals, Relaxed);
+        self.held_steps.store(held.0, Relaxed);
+        self.held_step_bytes.store(held.1, Relaxed);
+    }
+    fn pending(&self) -> (i64, i64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        (
+            self.pending_turns.load(Relaxed),
+            self.pending_bytes.load(Relaxed),
+        )
+    }
+    fn approvals(&self) -> i64 {
+        self.approvals.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    fn held_steps(&self) -> (usize, usize) {
+        use std::sync::atomic::Ordering::Relaxed;
+        (
+            self.held_steps.load(Relaxed),
+            self.held_step_bytes.load(Relaxed),
+        )
+    }
+    /// Record the latest committed event cursor seen by the writer.
+    pub fn set_watermark(&self, cursor: i64) {
+        self.watermark
+            .store(cursor, std::sync::atomic::Ordering::Relaxed);
+    }
+    /// The latest committed event cursor seen by the writer, for `hub.publisher_lag`.
+    pub fn watermark(&self) -> i64 {
+        self.watermark.load(std::sync::atomic::Ordering::Relaxed)
     }
     /// The verdicts held as of the last commit.
     fn held(&self) -> Arc<HashMap<i64, Held>> {
@@ -5056,7 +5109,7 @@ impl Database {
     /// before versioning, stores at versions 1 to 5 and stores from newer
     /// binaries are rejected; an older store from version 6 on is migrated
     /// forward, one version at a time, at open.
-    pub const SCHEMA: i32 = 128;
+    pub const SCHEMA: i32 = 129;
     /// The person's messages a compaction keeps verbatim, newest first:
     /// per-message text, and the total text plus `(ordinal, String)` entry
     /// metadata. Empty entries cost space too, so the retained list cannot
@@ -5116,6 +5169,7 @@ impl Database {
             sets_changed: None,
             pins: HashMap::new(),
             pins_undo: Vec::new(),
+            ready_since: HashMap::new(),
         })
     }
 
@@ -5177,6 +5231,7 @@ impl Database {
         &mut self,
         running: Arc<std::sync::Mutex<()>>,
         log: Arc<LogState>,
+        wal_hook_ns: Arc<std::sync::atomic::AtomicU64>,
         mut ask: impl FnMut() + Send + 'static,
         mut own: impl FnMut(std::time::Instant, bool) + Send + 'static,
     ) -> Result<()> {
@@ -5195,6 +5250,7 @@ impl Database {
                 }
                 last = pages;
                 if pages >= own_at {
+                    let hook_started = std::time::Instant::now();
                     let _running = (pages >= CHECKPOINT_PRESSED)
                         .then(|| running.lock().unwrap_or_else(|e| e.into_inner()));
                     let started = std::time::Instant::now();
@@ -5226,6 +5282,10 @@ impl Database {
                             own_at = pages.saturating_add(own_step);
                         }
                     }
+                    wal_hook_ns.fetch_add(
+                        hook_started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
                 } else if pages >= asked.saturating_add(ask_step) {
                     ask_step = if log.pinned() {
                         ask_step.saturating_mul(2)
@@ -5597,6 +5657,9 @@ impl Database {
             CREATE INDEX IF NOT EXISTS bots_deleting ON bots(name) WHERE status='deleting';
             CREATE INDEX IF NOT EXISTS bots_running ON bots(name) WHERE running_turn IS NOT NULL;
             CREATE INDEX IF NOT EXISTS bots_maker ON bots(created_by_id, name) WHERE created_by_id IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS bots_open ON bots(name) WHERE closed_ms IS NULL;
+            CREATE INDEX IF NOT EXISTS bots_open_maker ON bots(created_by_id, name)
+                WHERE closed_ms IS NULL AND created_by_id IS NOT NULL;
             CREATE INDEX IF NOT EXISTS bots_expiring ON bots(expires_at) WHERE expires_at IS NOT NULL;")?;
         if version != Self::SCHEMA {
             tx.pragma_update(None, "user_version", Self::SCHEMA)?;
@@ -5695,6 +5758,7 @@ impl Database {
             sets_changed: None,
             pins: HashMap::new(),
             pins_undo: Vec::new(),
+            ready_since: HashMap::new(),
             lost,
         };
         // A switch a stop cut short is let go: what it wrote goes, and the
@@ -5783,6 +5847,31 @@ impl Database {
     pub fn shared(&self) -> Arc<Shared> {
         self.shared.clone()
     }
+    fn publish_counts(&self) {
+        self.shared.publish_counts(
+            self.pending,
+            self.approvals,
+            (self.held_steps.steps, self.held_steps.bytes),
+        );
+    }
+    fn note_ready(&mut self, id: i64) {
+        if self.ready_since.len() < 8192 {
+            self.ready_since.insert(id, std::time::Instant::now());
+        }
+    }
+    fn take_ready_lag(
+        &mut self,
+        id: i64,
+        due_ms: Option<i64>,
+        sent_ms: Option<i64>,
+    ) -> std::time::Duration {
+        if let Some(at) = self.ready_since.remove(&id) {
+            return at.elapsed();
+        }
+        let now = epoch_ms();
+        let since = due_ms.or(sent_ms).unwrap_or(now);
+        std::time::Duration::from_millis((now - since).max(0) as u64)
+    }
     /// Count the waiting turns from their rows: one pass over the queued
     /// and ready rows, through their partial indexes. The announced calls
     /// are counted with them.
@@ -5804,6 +5893,7 @@ impl Database {
             self.pending.1 += bytes;
         }
         self.pending_stale = false;
+        self.publish_counts();
         Ok(())
     }
     /// Open the transaction a group of jobs shares. Each job's own
@@ -5907,6 +5997,7 @@ impl Database {
             self.shared.sets_changed(sets);
         }
         self.shared.forget_changed();
+        self.publish_counts();
         self.live_before.clear();
         self.steps_gone.clear();
         self.held_steps.undo.clear();
@@ -6038,6 +6129,7 @@ impl Database {
             while let Some(row) = rows.next()? {
                 let (cursor, event) = stored_entry(&self.conn, row)?;
                 *watermark = cursor;
+                self.shared.set_watermark(cursor);
                 delivered += 1;
                 if !sink(Publication::Event(event)) {
                     self.outcomes.clear();
@@ -6058,6 +6150,7 @@ impl Database {
             .unwrap_or(0);
         if assigned > *watermark {
             *watermark = assigned;
+            self.shared.set_watermark(assigned);
             if !sink(Publication::Through(assigned)) {
                 self.outcomes.clear();
                 self.served.clear();
@@ -6885,9 +6978,11 @@ impl Database {
         let held = tx
             .prepare_cached("DELETE FROM translating WHERE bot_id=?")?
             .execute([id])?;
-        if held > 0 && !has_ready(&tx, name)? {
-            promote(&tx, name)?;
-        }
+        let promoted = if held > 0 && !has_ready(&tx, name)? {
+            promote(&tx, name)?
+        } else {
+            None
+        };
         let head = bot.head;
         let root = span.as_ref().and_then(|span| span.root);
         let state = match (&back, head) {
@@ -7056,6 +7151,9 @@ impl Database {
             epoch_ms()
         ])?;
         tx.commit()?;
+        if let Some(id) = promoted {
+            self.note_ready(id);
+        }
         // A summarizer or fallback of the family it left goes; the way back
         // brings it back.
         let changed: Vec<&str> = [
@@ -7777,18 +7875,19 @@ impl Database {
         if names.is_some() {
             values.push(&listed);
         }
-        let running = if active {
-            " AND running_turn IS NOT NULL"
-        } else {
-            ""
+        // Open pages seek just open names, within a maker when given.
+        // For active pages keep the running or maker index: unary + leaves
+        // the null test intact without offering SQLite the wider open range.
+        let activity = match (active, open) {
+            (false, false) => "",
+            (false, true) => " AND closed_ms IS NULL",
+            (true, false) => " AND running_turn IS NOT NULL",
+            (true, true) => " AND running_turn IS NOT NULL AND +closed_ms IS NULL",
         };
-        // Closed agents only when asked for: a filter on the rows the
-        // name's range reads, which no index needs.
-        let open = if open { " AND closed_ms IS NULL" } else { "" };
         // Those with a turn since: running, or their last turn ended (or,
         // ending, started) then or later. A filter on the rows the name's
-        // range reads, as `open` is: an index of turn times would have each
-        // page rebuild every recent name, which costs more than the walk.
+        // range reads: an index of turn times would have each page rebuild
+        // every recent name, which costs more than the walk.
         let ran = if turn_since.is_some() {
             while values.len() < 6 {
                 values.push(&rusqlite::types::Null);
@@ -7804,7 +7903,7 @@ impl Database {
                     work,budget_counts,depth,started_ms,waiting_on,last_turn,last_status,
                     last_started_ms,last_finished_ms,last_error,declared,closed_ms,profile,
                     tool_choice{record}
-             FROM bots WHERE {from}{maker}{running}{open}{ran} ORDER BY name LIMIT ?2",
+             FROM bots WHERE {from}{maker}{activity}{ran} ORDER BY name LIMIT ?2",
             record = if records { ",settings,fallback,compaction_model" } else { "" }
         ))?;
         let mut rows = statement.query(values.as_slice())?;
@@ -11392,6 +11491,9 @@ impl Database {
     /// Queued and ready turns and their bytes: their prompts and the words
     /// they quote, which wait with them until they start.
     pub fn pending(&self) -> Result<(i64, i64)> {
+        if self.reading {
+            return Ok(self.shared.pending());
+        }
         Ok(self.pending)
     }
     fn pending_left(&mut self, prompt_bytes: usize) {
@@ -11933,6 +12035,9 @@ impl Database {
             self.pending.0 += 1;
             self.pending.1 += waiting as i64;
         }
+        if status == "ready" {
+            self.note_ready(turn);
+        }
         let joins = options.delivery == Delivery::Steer
             && status == "queued"
             && self.joining_steer(name)?;
@@ -11981,16 +12086,21 @@ impl Database {
         &mut self,
         validate: impl FnOnce(&Bot, Option<&str>) -> Result<()>,
     ) -> Result<NextReady> {
-        let Some((turn, queued)) = self
+        let Some((turn, queued, due_ms, sent_ms)) = self
             .conn
             .prepare_cached(
                 "SELECT id,bot,request_id,text,status,workspace,model,expected_turn IS NOT NULL,reasoning,
-                    length(CAST(text AS BLOB))+COALESCE(length(CAST(quotes AS BLOB)),0),speed
+                    length(CAST(text AS BLOB))+COALESCE(length(CAST(quotes AS BLOB)),0),speed,due_ms,sent_ms
                  FROM messages WHERE status='ready' AND (held IS NULL OR due_ms<=?)
                  ORDER BY id LIMIT 1",
             )?
             .query_row([epoch_ms()], |r| {
-                Ok((r.get::<_, i64>(0)?, QueuedStart::from_row(r, 1)?))
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    QueuedStart::from_row(r, 1)?,
+                    r.get::<_, Option<i64>>(11)?,
+                    r.get::<_, Option<i64>>(12)?,
+                ))
             })
             .optional()?
         else {
@@ -11998,8 +12108,23 @@ impl Database {
         };
         let bot = queued.name.clone();
         match self.start_loaded(turn, queued, true, validate) {
-            Ok(Some((_, steers))) => Ok(NextReady::Started { bot, turn, steers }),
-            Ok(None) => Ok(NextReady::Configure { bot, turn }),
+            Ok(Some((_, steers))) => {
+                let ready_lag = self.take_ready_lag(turn, due_ms, sent_ms);
+                Ok(NextReady::Started {
+                    bot,
+                    turn,
+                    steers,
+                    ready_lag,
+                })
+            }
+            Ok(None) => {
+                let ready_lag = self.take_ready_lag(turn, due_ms, sent_ms);
+                Ok(NextReady::Configure {
+                    bot,
+                    turn,
+                    ready_lag,
+                })
+            }
             Err(error) if error.code == "storage_error" => Err(error),
             Err(error) => Ok(NextReady::Failed { bot, turn, error }),
         }
@@ -12146,6 +12271,7 @@ impl Database {
         let cursor = message_event(&tx, &name, None, Some(turn), "held", data.clone())?;
         let next = next_held(&tx, now as i64)?;
         tx.commit()?;
+        self.ready_since.remove(&turn);
         Ok(Some((
             vec![message_entry(cursor, &name, None, turn, "held", data)],
             next,
@@ -12303,13 +12429,19 @@ impl Database {
                 AND (status!='held' OR ?2)",
         )?
         .execute(params![&name, status == "ready"])?;
-        if status == "ready" {
-            promote(&tx, &name)?;
-        }
+        let promoted = if status == "ready" {
+            promote(&tx, &name)?
+        } else {
+            None
+        };
         let mut data = json!({"status":ended,"error":error.code,"detail":error.detail});
         with_facts(&mut data, Some(error));
         let cursor = message_event(&tx, &name, None, Some(turn), "message_ended", data.clone())?;
         tx.commit()?;
+        self.ready_since.remove(&turn);
+        if let Some(id) = promoted {
+            self.note_ready(id);
+        }
         if status != "attached" {
             self.pending_left(prompt_bytes as usize);
         }
@@ -17078,10 +17210,16 @@ impl Database {
     /// The daemon steps held for their calls' ends, and their bytes, for
     /// `stats`.
     pub fn held_steps(&self) -> (usize, usize) {
+        if self.reading {
+            return self.shared.held_steps();
+        }
         (self.held_steps.steps, self.held_steps.bytes)
     }
     /// Planned calls announced and not yet started or denied, for `stats`.
     pub fn approval_requests(&self) -> i64 {
+        if self.reading {
+            return self.shared.approvals();
+        }
         self.approvals
     }
     /// The workspace and model reference a running turn must use.
@@ -17536,7 +17674,7 @@ impl Database {
         if packed.is_some() {
             self.shared.woken.notify_one();
         }
-        promote(&tx, &bot.name)?;
+        let promoted = promote(&tx, &bot.name)?;
         if status == "completed" {
             tx.prepare_cached("INSERT INTO checkpoints VALUES (?,?)")?
                 .execute(params![bot.name, head])?;
@@ -17576,6 +17714,9 @@ impl Database {
             unpin(&tx, turn, sets.0.values().map(|set| set.tools.digest()))?;
         }
         tx.commit()?;
+        if let Some(id) = promoted {
+            self.note_ready(id);
+        }
         self.forget_files(outputs_gone);
         // Its answered calls end with it, but a lifted one's.
         for call in &calls {
@@ -22186,35 +22327,85 @@ impl Database {
             .map(|(key, value)| (*key, value.as_ref()))
             .collect();
         // A turn counts once in each grouping but by model, where it
-        // counts under every model that spent in it.
+        // counts under every model that spent in it. Each turn is read once
+        // and folded here: no sort in SQLite, and no second walk for the
+        // clocks of finished turns.
+        // Some bots' turns are read through their names, in name order, or
+        // SQLite would walk every bot's turns in the window instead.
+        let by_bot = match (name, names) {
+            (None, None) => "",
+            _ => " ORDER BY t.bot",
+        };
         let snapshot = self.conn.unchecked_transaction()?;
         let mut statement = snapshot.prepare_cached(&format!(
-            "SELECT t.bot,b.id,(t.started_ms-:since)/:width,COUNT(*),SUM(t.input_tokens),
-                    SUM(t.cached_input_tokens),SUM(t.output_tokens),m.origin,SUM(t.daemon_ms)
+            "SELECT t.bot,b.id,t.started_ms,t.input_tokens,t.cached_input_tokens,t.output_tokens,
+                    m.origin,t.daemon_ms,t.finished_ms,t.tool_calls,t.tool_ms,t.paced_ms,
+                    t.summary_ms,t.timed_rounds,t.timed_output_tokens,t.model_ms,t.first_token_ms
              FROM turns t JOIN bots b ON b.name=t.bot JOIN messages m ON m.id=t.id
-             WHERE t.started_ms>=:since{glob} GROUP BY 1,3,8"
+             WHERE t.started_ms>=:since{glob}{by_bot}"
         ))?;
-        let width = bucket_ms.unwrap_or(i64::MAX);
-        let mut rows = statement.query(&*[&picked[..], &[(":width", &width as _)]].concat())?;
+        let mut rows = statement.query(&*picked)?;
         let mut total = Spent::default();
-        let mut bots: HashMap<String, (i64, Spent)> = HashMap::new();
-        let mut origins: HashMap<Option<String>, Spent> = HashMap::new();
+        let mut clocked = Clock::default();
+        let mut bots: HashMap<String, (i64, Spent, Clock)> = HashMap::new();
+        let (mut unnamed, mut named) = (Spent::default(), HashMap::<String, Spent>::new());
         let mut series: BTreeMap<i64, Spent> = BTreeMap::new();
         while let Some(r) = rows.next()? {
+            let started: i64 = r.get(2)?;
+            let daemon_ms = r.get(7)?;
             let spent = Spent {
-                turns: r.get(3)?,
-                input_tokens: r.get(4)?,
-                cached_input_tokens: r.get(5)?,
-                output_tokens: r.get(6)?,
-                daemon_ms: r.get(8)?,
+                turns: 1,
+                input_tokens: r.get(3)?,
+                cached_input_tokens: r.get(4)?,
+                output_tokens: r.get(5)?,
+                daemon_ms,
             };
             total.add(&spent);
-            let bot = bots.entry(r.get(0)?).or_default();
+            // Most rows are a bot or origin already seen: look it up
+            // without copying the name.
+            let name = r.get_ref(0)?.as_str().map_err(rusqlite::Error::from)?;
+            let bot = match bots.get_mut(name) {
+                Some(bot) => bot,
+                None => bots.entry(name.to_owned()).or_default(),
+            };
             bot.0 = r.get(1)?;
             bot.1.add(&spent);
-            origins.entry(r.get(7)?).or_default().add(&spent);
-            if bucket_ms.is_some() {
-                series.entry(r.get(2)?).or_default().add(&spent);
+            match r
+                .get_ref(6)?
+                .as_str_or_null()
+                .map_err(rusqlite::Error::from)?
+            {
+                None => unnamed.add(&spent),
+                Some(origin) => match named.get_mut(origin) {
+                    Some(sum) => sum.add(&spent),
+                    None => named.entry(origin.to_owned()).or_default().add(&spent),
+                },
+            }
+            if let Some(bucket) = bucket_ms {
+                series
+                    .entry((started - since_ms) / bucket)
+                    .or_default()
+                    .add(&spent);
+            }
+            let (finished, timed_rounds): (Option<i64>, i64) = (r.get(8)?, r.get(13)?);
+            if let Some(finished) = finished
+                && timed_rounds > 0
+            {
+                let clock = Clock([
+                    1,
+                    finished - started,
+                    r.get(9)?,
+                    r.get(10)?,
+                    r.get(11)?,
+                    r.get(12)?,
+                    daemon_ms,
+                    timed_rounds,
+                    r.get(14)?,
+                    r.get(15)?,
+                    r.get(16)?,
+                ]);
+                clocked.add(&clock);
+                bot.2.add(&clock);
             }
         }
         drop(rows);
@@ -22252,31 +22443,7 @@ impl Database {
         }
         drop(rows);
         drop(statement);
-        // What the finished turns with timed calls took, by bot, from the
-        // turns' own rows.
-        let mut statement = snapshot.prepare_cached(&format!(
-            "SELECT t.bot,COUNT(*),SUM(t.finished_ms-t.started_ms),SUM(t.tool_calls),
-                    SUM(t.tool_ms),SUM(t.paced_ms),SUM(t.summary_ms),SUM(t.daemon_ms),
-                    SUM(t.timed_rounds),SUM(t.timed_output_tokens),SUM(t.model_ms),
-                    SUM(t.first_token_ms)
-             FROM turns t
-             WHERE t.started_ms>=:since AND t.finished_ms IS NOT NULL AND t.timed_rounds>0{glob}
-             GROUP BY t.bot"
-        ))?;
-        let mut rows = statement.query(&*picked)?;
-        let mut clocks: HashMap<String, Clock> = HashMap::new();
-        let mut clocked = Clock::default();
-        while let Some(r) = rows.next()? {
-            let mut clock = Clock::default();
-            for (i, part) in clock.0.iter_mut().enumerate() {
-                *part = r.get::<_, Option<i64>>(i + 1)?.unwrap_or(0);
-            }
-            clocked.add(&clock);
-            clocks.insert(r.get(0)?, clock);
-        }
-        drop(rows);
-        drop(statement);
-        // All three groups are in memory. Let checkpoints advance while
+        // Both groups are in memory. Let checkpoints advance while
         // we rank the bots and build the reply.
         snapshot.commit()?;
         debug_assert_eq!(
@@ -22286,10 +22453,7 @@ impl Database {
         );
         let mut bots: Vec<(String, i64, Spent, Clock)> = bots
             .into_iter()
-            .map(|(bot, (id, spent))| {
-                let clock = clocks.remove(&bot).unwrap_or_default();
-                (bot, id, spent, clock)
-            })
+            .map(|(bot, (id, spent, clock))| (bot, id, spent, clock))
             .collect();
         bots.sort_by(|a, b| b.2.tokens().cmp(&a.2.tokens()).then_with(|| a.0.cmp(&b.0)));
         let mut others = Spent::default();
@@ -22304,7 +22468,13 @@ impl Database {
                 .then_with(|| a.0.cmp(&b.0))
                 .then_with(|| a.4.cmp(&b.4))
         });
-        let mut origins: Vec<(Option<String>, Spent)> = origins.into_iter().collect();
+        let mut origins: Vec<(Option<String>, Spent)> = named
+            .into_iter()
+            .map(|(origin, spent)| (Some(origin), spent))
+            .collect();
+        if unnamed.turns > 0 {
+            origins.push((None, unnamed));
+        }
         origins.sort_by(|a, b| b.1.tokens().cmp(&a.1.tokens()).then_with(|| a.0.cmp(&b.0)));
         let mut out = total.json();
         timing(&mut out, timed);
@@ -24718,17 +24888,16 @@ THEN CASE WHEN json_extract(CAST(item AS TEXT),'$.role')='user' AND json_type(CA
         FROM json_each(CAST(item AS TEXT),'$.output') AS p))) AS BLOB)
     ELSE item END
 ELSE item END";
-/// The bot's oldest queued turn now waits only for a slot. True when that
-/// turn was a steer, for the queued-steer count.
-fn promote(tx: &Connection, bot: &str) -> Result<bool> {
-    let delivery: Option<String> = tx
+/// The bot's oldest queued turn now waits only for a slot. Returns the
+/// promoted message id, if any, for `ready_lag` tracking.
+fn promote(tx: &Connection, bot: &str) -> Result<Option<i64>> {
+    Ok(tx
         .prepare_cached(
             "UPDATE messages SET status='ready' WHERE id=(
-                SELECT MIN(id) FROM messages WHERE bot=? AND status='queued') RETURNING delivery",
+                SELECT MIN(id) FROM messages WHERE bot=? AND status='queued') RETURNING id",
         )?
         .query_row([bot], |r| r.get(0))
-        .optional()?;
-    Ok(delivery.as_deref() == Some("steer"))
+        .optional()?)
 }
 fn turn_status_name(status: &str) -> &'static str {
     match status {
@@ -24908,7 +25077,7 @@ fn store_size(bytes: u64) -> String {
 /// here by whoever writes it, as it is written; a step not named here is
 /// copied before, as every step was.
 const ADDS_ONLY: &[i32] = &[
-    110, 112, 115, 116, 117, 118, 119, 120, 121, 123, 124, 125, 126, 127, 128,
+    110, 112, 115, 116, 117, 118, 119, 120, 121, 123, 124, 125, 126, 127, 128, 129,
 ];
 
 /// Whether every step from `from` to [`Database::SCHEMA`] only adds.
@@ -26698,6 +26867,7 @@ fn migrate_since_73(conn: &Connection, from: i32) -> Result<()> {
     // store (see history_index.rs), built in the background. An older
     // release does neither, so it opens the store only once
     // release/store_down.py has taken it back and removed the index.
+    // 128 -> 129 adds only the two open-bot indexes in the common DDL.
 
     Ok(())
 }
@@ -28982,6 +29152,35 @@ mod tests {
             only_adds(Database::SCHEMA - 1),
             ADDS_ONLY.contains(&Database::SCHEMA)
         );
+    }
+
+    #[test]
+    fn schema_128_gets_both_open_indexes_without_replacing_the_all_bots_indexes() {
+        let db = Database::initialize(Connection::open_in_memory().unwrap()).unwrap();
+        let conn = db.conn;
+        conn.execute_batch(
+            "DROP INDEX IF EXISTS bots_open;
+             DROP INDEX IF EXISTS bots_open_maker;
+             PRAGMA user_version=128;",
+        )
+        .unwrap();
+        let db = Database::initialize(conn).unwrap();
+        assert!(ADDS_ONLY.contains(&129));
+        for (name, sql) in [
+            ("bots_open", "name > '' AND closed_ms IS NULL"),
+            (
+                "bots_open_maker",
+                "created_by_id = 1 AND name > '' AND closed_ms IS NULL",
+            ),
+            ("bots_maker", "created_by_id = 1 AND name > ''"),
+        ] {
+            let plan: String = db.conn.query_row(
+                &format!("EXPLAIN QUERY PLAN SELECT name,head FROM bots WHERE {sql} ORDER BY name LIMIT 1"),
+                [],
+                |r| r.get(3),
+            ).unwrap();
+            assert!(plan.contains(&format!("INDEX {name} (")), "{plan}");
+        }
     }
 
     #[test]

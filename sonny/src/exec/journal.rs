@@ -18,7 +18,10 @@
 //! written before the call starts), `step` (the id of the daemon step a
 //! call runs as, written before it is asked for, so a script run again
 //! takes up the step it was running), `result` (what a call returned,
-//! written before the script sees it), `load` (what `load()` read),
+//! written before the script sees it), `timer` (a timer the script set,
+//! with when it is due, so a script run again waits only for what is
+//! left of it, as a durable timer of Temporal's does), `fired` (a timer
+//! fired, written before the script sees it), `load` (what `load()` read),
 //! `yielded` (the call was handed back to the model) and `end` (the answer,
 //! once the script ended). Each is written whole by one `write`, which a
 //! process that dies leaves in the file: only a stop of the machine itself
@@ -40,7 +43,7 @@ use std::sync::{Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 /// sees: the prelude, its globals, how results are handed over. Bump it
 /// when that changes, so a script begun before an upgrade is not replayed
 /// by different code.
-pub const VERSION: u64 = 1;
+pub const VERSION: u64 = 2;
 
 /// The folder of the journals of the daemon of `store`, beside it, as a
 /// workflow's runs are.
@@ -118,7 +121,11 @@ pub struct Replay {
     pub start: Option<Value>,
     /// The calls it made, in order: tool and the hash of its arguments.
     pub calls: Vec<(String, String)>,
-    /// The results it was given, in the order it was given them: where
+    /// The timers it set, in order: their delay, and when they are due,
+    /// in ms since the epoch.
+    pub timers: Vec<(u64, u64)>,
+    /// The results it was given and the timers that fired, in the order
+    /// it was given them: where
     /// each is in the file, read only as it is given again, so a journal
     /// of many large results is never held whole.
     pub results: VecDeque<Recorded>,
@@ -135,10 +142,12 @@ pub struct Replay {
 }
 
 /// A result a script was given: the call's number, the clock it saw from
-/// then, what it was handed, and the server the call counts under.
+/// then, what it was handed, and the server the call counts under; or a
+/// timer of its that fired, by its id, with nothing handed.
 #[derive(Debug, Clone)]
 pub struct Given {
     pub call: u64,
+    pub timer: bool,
     pub now_ms: u64,
     pub raw: String,
     pub counted: Option<String>,
@@ -148,6 +157,7 @@ pub struct Given {
 #[derive(Debug, Clone, Copy)]
 pub struct Recorded {
     pub call: u64,
+    timer: bool,
     at: u64,
     len: usize,
 }
@@ -262,10 +272,16 @@ impl Journal {
     }
 
     pub fn result(&self, given: &Given) {
-        self.write(&[
-            json!({"t": "result", "n": given.call, "now_ms": given.now_ms,
-            "raw": given.raw, "counted": given.counted}),
-        ]);
+        self.write(&[match given.timer {
+            true => json!({"t": "fired", "id": given.call, "now_ms": given.now_ms}),
+            false => json!({"t": "result", "n": given.call, "now_ms": given.now_ms,
+                "raw": given.raw, "counted": given.counted}),
+        }]);
+    }
+
+    /// Timer `id` was set for `delay` ms, due at `due_ms`.
+    pub fn timer(&self, id: u64, delay: u64, due_ms: u64) {
+        self.write(&[json!({"t": "timer", "id": id, "delay": delay, "due_ms": due_ms})]);
     }
 
     /// The next result recorded, read from the file, to give the script
@@ -280,8 +296,9 @@ impl Journal {
             .and_then(|record| {
                 Some(Given {
                     call: recorded.call,
+                    timer: recorded.timer,
                     now_ms: record["now_ms"].as_u64()?,
-                    raw: record["raw"].as_str()?.to_owned(),
+                    raw: record["raw"].as_str().unwrap_or_default().to_owned(),
                     counted: record["counted"].as_str().map(str::to_owned),
                 })
             });
@@ -327,6 +344,7 @@ impl Journal {
 /// unreadable.
 fn read(file: &std::fs::File) -> Option<(Replay, u64)> {
     let mut replay = Replay::default();
+    let mut fired = HashSet::new();
     let mut reader = std::io::BufReader::new(file);
     let (mut whole, mut line) = (0u64, Vec::new());
     loop {
@@ -360,6 +378,26 @@ fn read(file: &std::fs::File) -> Option<(Replay, u64)> {
                 record["raw"].as_str()?;
                 replay.results.push_back(Recorded {
                     call,
+                    timer: false,
+                    at,
+                    len: read,
+                });
+            }
+            "timer" => {
+                if record["id"].as_u64()? != replay.timers.len() as u64 + 1 {
+                    return None;
+                }
+                (replay.timers).push((record["delay"].as_u64()?, record["due_ms"].as_u64()?));
+            }
+            "fired" => {
+                let id = record["id"].as_u64()?;
+                if id > replay.timers.len() as u64 || !fired.insert(id) {
+                    return None;
+                }
+                record["now_ms"].as_u64()?;
+                replay.results.push_back(Recorded {
+                    call: id,
+                    timer: true,
                     at,
                     len: read,
                 });
@@ -602,11 +640,20 @@ mod tests {
         journal.start(json!({"t": "start", "v": VERSION, "code": "x"}));
         journal.calls(&[(1, "a".into(), "h1".into()), (2, "b".into(), "h2".into())]);
         journal.step(1, "run.1");
+        journal.timer(1, 30, 40);
         journal.result(&Given {
             call: 2,
+            timer: false,
             now_ms: 5,
             raw: "{\"ok\":1}".into(),
             counted: Some("test".into()),
+        });
+        journal.result(&Given {
+            call: 1,
+            timer: true,
+            now_ms: 41,
+            raw: String::new(),
+            counted: None,
         });
         journal.load(&Some("7".into()));
         journal.yielded();
@@ -619,6 +666,7 @@ mod tests {
         let replay = again.replay.lock().unwrap();
         assert_eq!(replay.calls.len(), 2);
         assert_eq!(replay.steps[&1], "run.1");
+        assert_eq!(replay.timers, [(30, 40)]);
         assert_eq!(replay.loads, [Some("7".to_owned())]);
         assert!(replay.yielded && replay.end.is_none());
         drop(replay);
@@ -626,6 +674,8 @@ mod tests {
         assert_eq!((given.call, given.now_ms), (2, 5));
         assert_eq!(given.raw, "{\"ok\":1}");
         assert_eq!(given.counted.as_deref(), Some("test"));
+        let fired = again.next_result().unwrap().unwrap();
+        assert_eq!((fired.call, fired.timer, fired.now_ms), (1, true, 41));
         assert!(again.next_result().is_none());
         // The record cut short is gone, so the next is a line of its own
         // and the journal reads back again after another stop.
