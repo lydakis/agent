@@ -347,15 +347,16 @@ async fn newest(
 /// none of an agent the daemon no longer has (`bot_not_found`), as one
 /// deleted after the relations were read.
 async fn whole(client: &Client, taken: &[Taken]) -> Result<Vec<Found>, String> {
-    let mut by_bot: HashMap<&str, crate::needs::Asked> = HashMap::new();
+    let mut by_bot: HashMap<&str, Vec<&Taken>> = HashMap::new();
     for taken in taken {
-        (by_bot.entry(&taken.bot).or_default()).push((taken.node, taken.call.clone(), taken.turn));
+        by_bot.entry(&taken.bot).or_default().push(taken);
     }
-    let read =
-        crate::needs::together(by_bot.into_iter().map(|(bot, asked)| async move {
-            (bot, crate::needs::asks_at(client, bot, asked).await)
-        }))
-        .await;
+    let read = crate::needs::together(
+        by_bot
+            .into_iter()
+            .map(|(bot, taken)| async move { (bot, questions(client, bot, &taken).await) }),
+    )
+    .await;
     let mut asks = HashMap::new();
     for (bot, read) in read {
         let Some(read) = read else {
@@ -383,6 +384,62 @@ async fn whole(client: &Client, taken: &[Taken]) -> Result<Vec<Found>, String> {
             })
         })
         .collect())
+}
+
+/// The questions `taken`, all `bot`'s, put: a call the model made read at
+/// its entry alone, as a list shows nothing its result says; a script's
+/// step, or a call its entry does not hold, as the window reads it
+/// ([`crate::needs::asks_at`]). None when a read failed.
+async fn questions(client: &Client, bot: &str, taken: &[&Taken]) -> Option<Vec<Ask>> {
+    let mut nodes: Vec<i64> = (taken.iter())
+        .filter(|taken| !taken.call.contains('/'))
+        .map(|taken| taken.node)
+        .collect();
+    nodes.dedup();
+    let mut entries = HashMap::new();
+    let mut rest = nodes.as_slice();
+    while !rest.is_empty() {
+        let asked = &rest[..rest.len().min(crate::HISTORY_NODES)];
+        let read =
+            (crate::history_items(client, json!({"bot": bot, "nodes": asked})).await).ok()?;
+        // Fewer than asked when they are large; at least one.
+        let read = read["items"].as_array().filter(|read| !read.is_empty())?;
+        rest = &rest[read.len().min(rest.len())..];
+        entries.extend(
+            read.iter()
+                .filter_map(|entry| Some((entry["node"].as_i64()?, entry.clone()))),
+        );
+    }
+    let mut asks = Vec::new();
+    let mut elsewhere = Vec::new();
+    for taken in taken {
+        let made = (entries
+            .get(&taken.node)
+            .map(|entry| crate::responses(&entry["item"])))
+        .and_then(|items| {
+            items.into_iter().find(|item| {
+                item["type"] == "function_call"
+                    && item["call_id"] == taken.call
+                    && item["name"] == crate::asks::TOOL
+            })
+        });
+        let ask = (made.as_ref())
+            .and_then(|made| serde_json::from_str::<Value>(made["arguments"].as_str()?).ok())
+            .and_then(|arguments| {
+                crate::asks::call(&crate::asks::id(taken.turn, &taken.call), &arguments)
+            });
+        match ask {
+            Some(ask) => asks.push(Ask {
+                node: Some(taken.node),
+                ..ask
+            }),
+            None => elsewhere.push((taken.node, taken.call.clone(), taken.turn)),
+        }
+    }
+    if !elsewhere.is_empty() {
+        asks.extend(crate::needs::asks_at(client, bot, elsewhere).await?);
+    }
+    Some(asks)
 }
 
 /// Where `found`'s question stands, in words: what an agent weighs.
