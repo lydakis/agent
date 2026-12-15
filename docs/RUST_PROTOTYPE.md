@@ -4583,8 +4583,8 @@ gone only from a later `wait`. The daemon writes `yield_asked`
 `{call_id}`, once a call, for its client to yield it with `yield_call`
 and its output so far, as a time-slice yield does, and the turn waits for
 that, live or parked (a steer resumes a turn parked on such a call to
-ask), as for the call's answer. Codex's code mode does the same: a
-message arriving mid-turn cancels the turn's `preempt` token, and a
+ask), as for the call's answer. Codex's code mode does the same: the
+person's input arriving mid-turn cancels the turn's `preempt` token, and a
 running cell watching it yields early with the ordinary yield result
 (checked 2026-12-12: `core/src/session/turn.rs` `watch_user_input`,
 `code-mode/src/grpc_session/operations.rs` `watch_yield`). A step waiting
@@ -4599,6 +4599,23 @@ Protocol version 134 has `tool_calls` list such a call with
 `"yield_asked":true` until it yields, so a client that read the ask and
 lost its connection before yielding, and so follows on from past it,
 still yields the call it takes again, and the daemon asks no second time.
+Protocol version 139 has only a person's steer ask: one with no `from`
+and no `origin` (a named `person` or not), or one a client sent in the
+person's place with `as_person: true`, as Sonny sends its automations'
+fires (schema 131 keeps it with the message). Codex cancels that token
+only for the person's input: `has_user_input` in
+`core/src/session/input_queue.rs` counts `TurnInput::UserInput` alone,
+its scheduled heartbeat among them, so another agent's mail, an injected
+item or a tool's output never has a running cell yield (checked
+2026-12-15; Codex's test
+`steers_yield_exec_and_wait_without_stopping_the_cell`). Here another
+agent's message and a client's note (Sonny's lookout, its commons) join
+the turn as before, but the script runs on to its end or its own
+`yield_time_ms`, and the turn takes the message after. The same holds
+for a `wait` whose handles are all calls that yielded, as Codex's `wait`
+on a running cell yields only to the person's input: anyone else's steer
+leaves it parked. A `wait` on anything else still ends on any steer, as
+Codex's `wait_agent` and `sleep` end on any new input, mail included.
 
 Protocol version 85 also gives `wait` `terminate: true`: each handle,
 every one a `proc:N` (a `BOT/N` is `invalid_handle`), is stopped first as

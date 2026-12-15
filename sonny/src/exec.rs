@@ -2066,9 +2066,9 @@ impl Drop for Asked {
 }
 
 /// Have the script answering `call` yield now, as `yield_control()` does:
-/// its daemon asks once a message joins the turn, as Codex's `exec` yields
-/// once a message comes. A script of the call not listening yet, as it
-/// starts, yields once it does.
+/// its daemon asks once a person's message joins the turn, as Codex's
+/// `exec` yields once the person's input comes. A script of the call not
+/// listening yet, as it starts, yields once it does.
 pub fn yield_now(call: &(i64, String)) {
     match ASKED.lock().unwrap().entry(call.clone()) {
         std::collections::hash_map::Entry::Occupied(asked) => {
@@ -5326,9 +5326,10 @@ mod tests {
         assert!(asked.try_recv().is_err());
     }
 
-    /// Asked by its daemon, as once a message joins its turn while a step
-    /// of it waits on a gate, a script yields with what it said so far, as
-    /// Codex's `exec` yields once a message comes, and its step waits on.
+    /// Asked by its daemon, as once a person's message joins its turn while
+    /// a step of it waits on a gate, a script yields with what it said so
+    /// far, as Codex's `exec` yields once the person's input comes, and its
+    /// step waits on.
     #[tokio::test]
     async fn a_script_its_daemon_asks_to_yield_yields_with_what_it_said_so_far() {
         let dir = scratch("asked");

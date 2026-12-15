@@ -1735,6 +1735,8 @@ pub struct Started {
     pub entry: Option<Value>,
     /// A fresh steer the bot's running turn takes at its next boundary.
     pub joins: bool,
+    /// A person's steer is among those it takes ([`Database::person_steer`]).
+    pub person: bool,
     /// For such a steer, the bot's turn parked on a `wait`, which it
     /// wakes, and the newest queued steer.
     pub parked: Option<(i64, i64)>,
@@ -1772,6 +1774,11 @@ pub struct TurnOptions {
     /// With `spoken`: the voice conversation the words came out of, as the
     /// client wrote it, which the model reads after them.
     pub transcript: Option<String>,
+    /// A client's message sent in the person's place, such as their
+    /// scheduled automation: it cuts a running script short as the
+    /// person's own does ([`Database::person_steer`]), as Codex's scheduled
+    /// input does. Not with `from`.
+    pub as_person: bool,
     /// Turns whose words the store copies after this prompt's, each with
     /// who wrote them.
     pub quotes: Vec<QuoteRef>,
@@ -1818,6 +1825,8 @@ pub struct Lapsed {
     pub status: &'static str,
     /// The bot's running turn takes it at its next boundary.
     pub joins: bool,
+    /// A person's steer is among those it takes ([`Database::person_steer`]).
+    pub person: bool,
     /// For such a steer, the bot's turn parked on a `wait`, which it
     /// wakes, and the newest queued steer.
     pub parked: Option<(i64, i64)>,
@@ -5137,7 +5146,7 @@ impl Database {
     /// before versioning, stores at versions 1 to 5 and stores from newer
     /// binaries are rejected; an older store from version 6 on is migrated
     /// forward, one version at a time, at open.
-    pub const SCHEMA: i32 = 130;
+    pub const SCHEMA: i32 = 131;
     /// The person's messages a compaction keeps verbatim, newest first:
     /// per-message text, and the total text plus `(ordinal, String)` entry
     /// metadata. Empty entries cost space too, so the retained list cannot
@@ -5574,7 +5583,7 @@ impl Database {
                 origin TEXT, person TEXT, expected_turn INTEGER,
                 workspace TEXT, model TEXT, reasoning TEXT, budget_tokens INTEGER, budget_counts TEXT,
                 output_schema TEXT, wait_ms INTEGER, due_ms INTEGER, held TEXT,
-                sent_ms INTEGER, taken_ms INTEGER, speed TEXT, spoken INTEGER, transcript TEXT,
+                sent_ms INTEGER, taken_ms INTEGER, speed TEXT, spoken INTEGER, transcript TEXT, as_person INTEGER,
                 UNIQUE(bot,request_id));
             CREATE INDEX IF NOT EXISTS messages_bot_id ON messages(bot,id);
             CREATE INDEX IF NOT EXISTS messages_turn ON messages(turn) WHERE turn IS NOT NULL;
@@ -6255,27 +6264,91 @@ impl Database {
             .query_row([name], |r| r.get(0))?)
     }
 
+    /// Whether a person's steer is among those the bot's running turn
+    /// takes at its next boundary ([`Database::joining_steer`]): one with
+    /// no sending bot and no client origin, named or not, or one a client
+    /// sent in their place ([`TurnOptions::as_person`]). Only a person's
+    /// message cuts a running script short, as only Codex's user input
+    /// preempts a running cell; other agents' messages and clients' notes
+    /// wait for it.
+    pub fn person_steer(&self, name: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM bots b JOIN messages s ON s.bot=b.name
+                 WHERE b.name=? AND b.running_turn IS NOT NULL
+                   AND s.status='queued' AND s.delivery='steer'
+                   AND (s.expected_turn IS NULL OR s.expected_turn=b.running_turn)
+                   AND s.from_bot IS NULL AND (s.origin IS NULL OR s.as_person IS NOT NULL))",
+            )?
+            .query_row([name], |r| r.get(0))?)
+    }
+
+    /// Whether what `handles` still run are calls their client yielded,
+    /// scripts say ([`Database::yield_call`]), and nothing else: a `wait`
+    /// on them ends early only for a person's steer
+    /// ([`Database::person_steer`]), as Codex's `wait` on a running cell
+    /// yields only to user input. A handle that already ended waits on
+    /// nothing, so it says neither way.
+    pub fn yielded_calls(&self, handles: &[String]) -> Result<bool> {
+        let mut read = self.conn.prepare_cached(
+            "SELECT status<>'running',EXISTS(SELECT 1 FROM answers WHERE process=p.id AND yielded)
+             FROM processes p WHERE id=?",
+        )?;
+        let mut yielded = false;
+        for handle in handles {
+            let Some(id) = handle
+                .strip_prefix("proc:")
+                .and_then(|id| id.parse::<i64>().ok())
+            else {
+                return Ok(false);
+            };
+            match read
+                .query_row([id], |r| Ok((r.get::<_, bool>(0)?, r.get::<_, bool>(1)?)))
+                .optional()?
+            {
+                Some((true, _)) => {}
+                Some((false, true)) => yielded = true,
+                _ => return Ok(false),
+            }
+        }
+        Ok(yielded)
+    }
+
     /// The bot's turn parked on a wait of its own while a steer waits for
     /// it, with the newest queued steer: the steer wakes it. A `wait`'s
     /// handles are reported pending; a call waiting on its verdict, or on
     /// its client's answer while a step of it waits on a gate (see
     /// `wake`), is lifted to the background. The daemon's load gate
-    /// or a closed pool is not the bot's own wait, so neither is woken.
+    /// or a closed pool is not the bot's own wait, so neither is woken. A
+    /// wait on scripts that yielded, and nothing else, is woken only by a
+    /// person's steer ([`Database::person_steer`]), as Codex's `wait` on a
+    /// running cell yields only to user input.
     pub fn steered_park(&self, name: &str) -> Result<Option<(i64, i64)>> {
-        let parked: Option<i64> = self
+        let parked: Option<(i64, Option<String>)> = self
             .conn
             .prepare_cached(
-                "SELECT t.id FROM bots b JOIN turns t ON t.id=b.running_turn
+                "SELECT t.id,json_extract(t.waiting,'$.handles') FROM bots b JOIN turns t ON t.id=b.running_turn
                  WHERE b.name=? AND b.status='waiting' AND t.status='waiting'
                  AND json_extract(t.waiting,'$.load') IS NOT 1
                  AND json_extract(t.waiting,'$.paced_since_ms') IS NULL",
             )?
-            .query_row([name], |r| r.get(0))
+            .query_row([name], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?;
-        let turn = match parked {
-            Some(turn) if self.joining_steer(name)? => turn,
-            _ => return Ok(None),
+        let Some((turn, handles)) = parked else {
+            return Ok(None);
         };
+        let yielded = match handles {
+            Some(handles) => self.yielded_calls(&serde_json::from_str::<Vec<String>>(&handles)?)?,
+            None => false,
+        };
+        let steered = match yielded {
+            true => self.person_steer(name)?,
+            false => self.joining_steer(name)?,
+        };
+        if !steered {
+            return Ok(None);
+        }
         let newest: i64 = self
             .conn
             .prepare_cached(
@@ -11610,7 +11683,7 @@ impl Database {
                 "SELECT m.id,m.text,COALESCE(t.status,m.status),m.workspace,m.model,m.delivery,m.expected_turn,
                     m.node,m.from_bot,m.from_turn,m.origin,m.reasoning,m.budget_tokens,m.images,
                     m.person,m.quotes,m.wait_ms,m.budget_counts,m.output_schema,t.id IS NOT NULL,m.speed,
-                    m.spoken IS NOT NULL,m.transcript
+                    m.spoken IS NOT NULL,m.transcript,m.as_person IS NOT NULL
                  FROM messages m LEFT JOIN turns t ON t.id=m.id WHERE m.bot=? AND m.request_id=?",
             )?
             .query_row(
@@ -11640,6 +11713,7 @@ impl Database {
                             person: r.get(14)?,
                             spoken: r.get(21)?,
                             transcript: r.get(22)?,
+                            as_person: r.get(23)?,
                             quotes: match r.get::<_, Option<String>>(15)? {
                                 // Kept with who wrote each and its words,
                                 // and those they brought; a retry names the
@@ -11714,6 +11788,7 @@ impl Database {
                 person,
                 spoken,
                 transcript,
+                as_person,
                 quotes,
                 // As `from` and `quotes` were admitted.
                 kept: _,
@@ -11741,6 +11816,7 @@ impl Database {
                 ("person", *person != same.person),
                 ("spoken", *spoken != same.spoken),
                 ("transcript", *transcript != same.transcript),
+                ("as_person", *as_person != same.as_person),
                 ("quotes", *quotes != same.quotes),
                 ("budget_tokens", *budget_tokens != same.budget_tokens),
                 ("budget_counts", *budget_counts != same.budget_counts),
@@ -11769,6 +11845,7 @@ impl Database {
                 status: turn_status_name(&status),
                 entry: None,
                 joins: false,
+                person: false,
                 parked: None,
                 carried: false,
             });
@@ -11942,9 +12019,9 @@ impl Database {
         // range of numbers (`first_sent`), as the audit trail's are.
         tx.prepare_cached(
             "INSERT INTO messages(id,bot,request_id,text,status,workspace,model,delivery,expected_turn,from_bot,from_turn,from_id,origin,reasoning,budget_tokens,images,person,quotes,
-                wait_ms,due_ms,budget_counts,output_schema,sent_ms,turn,taken_ms,speed,spoken,transcript)
+                wait_ms,due_ms,budget_counts,output_schema,sent_ms,turn,taken_ms,speed,spoken,transcript,as_person)
              VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,
-                MAX(?23,COALESCE((SELECT sent_ms FROM messages WHERE id=(SELECT MAX(id) FROM messages)),?23)),?,?,?,?,?)",
+                MAX(?23,COALESCE((SELECT sent_ms FROM messages WHERE id=(SELECT MAX(id) FROM messages)),?23)),?,?,?,?,?,?)",
         )?.execute(
             // Queued work keeps the folder it was sent to even if the bot
             // moves before it starts; a steer without one joins any turn.
@@ -11961,7 +12038,8 @@ impl Database {
                 options.budget_counts.stored(), options.output_schema, now,
                 (status == "running").then_some(turn), (status == "running").then_some(now),
                 options.speed.map(crate::provider::Speed::name), options.spoken.then_some(1),
-                options.transcript],
+                options.transcript,
+                options.as_person.then_some(1)],
         )?;
         if let Some(to) = &options.relates_to {
             relations::keep(&tx, bot.bot_id, turn, to)?;
@@ -12075,9 +12153,9 @@ impl Database {
         let joins = options.delivery == Delivery::Steer
             && status == "queued"
             && self.joining_steer(name)?;
-        let parked = match joins {
-            true => self.steered_park(name)?,
-            false => None,
+        let (person, parked) = match joins {
+            true => (self.person_steer(name)?, self.steered_park(name)?),
+            false => (false, None),
         };
         let attached = status == "running" && self.steers_waiting(name)?;
         Ok(Started {
@@ -12088,6 +12166,7 @@ impl Database {
             status,
             entry: Some(message_entry(cursor, name, opened, turn, kind, data)),
             joins,
+            person,
             parked,
             carried,
         })
@@ -14275,17 +14354,21 @@ impl Database {
         })
     }
     /// For a message that joins `turn` while `call_id`, a client's call,
-    /// waits on its answer, ask the client to yield it
-    /// ([`Database::yield_call`]) with what it wrote so far, as Codex's
-    /// `exec` yields a running script once a message comes. `yield_asked`
-    /// asks, once a call; a step of it waiting on a gate keeps its place
-    /// there. Whether its client is asked, now or before: false for a call
-    /// its client does not yield (a tool not declared `yields`, a
-    /// command's call).
-    pub fn ask_yield(&mut self, turn: i64, call_id: &str) -> Result<bool> {
+    /// waits on its answer: `None` when its client does not yield it (a
+    /// tool not declared `yields`, a command's call), else whether its
+    /// client is asked, now or before, to yield it
+    /// ([`Database::yield_call`]) with what it wrote so far. Only a
+    /// `person`'s message asks, as Codex's `exec` yields a running script
+    /// only to user input; the script runs on past anyone else's.
+    /// `yield_asked` asks, once a call; a step of it waiting on a gate
+    /// keeps its place there.
+    pub fn ask_yield(&mut self, turn: i64, call_id: &str, person: bool) -> Result<Option<bool>> {
         let Some((bot, asked)) = self.yields_asked(turn, call_id)? else {
-            return Ok(false);
+            return Ok(None);
         };
+        if !person {
+            return Ok(Some(asked));
+        }
         if !asked {
             event(
                 &self.conn,
@@ -14295,7 +14378,7 @@ impl Database {
                 json!({"call_id": call_id}),
             )?;
         }
-        Ok(true)
+        Ok(Some(true))
     }
     /// For `call_id`, a client's call of `turn` still waiting on its
     /// answer that its client may yield, its bot and whether its client
@@ -18580,14 +18663,14 @@ impl Database {
             let Some((answered, expires_ms, paused)) = answer else {
                 return Ok(Wake::Resume);
             };
-            // A message that joins the turn has the call's client asked to
-            // yield it, once, or lifts one its client does not yield while
-            // a step of it waits on a gate, as it ends a `wait`: the turn
-            // resumes to do it. Any other running call is answered first,
-            // never moved.
+            // A person's message that joins the turn has the call's client
+            // asked to yield it, once; any message lifts one its client
+            // does not yield while a step of it waits on a gate, as it ends
+            // a `wait`: the turn resumes to do it. Any other running call
+            // is answered first, never moved.
             if status == "waiting" && !answered && self.joining_steer(name)? {
                 let moves = match self.yields_asked(turn, &call_id)? {
-                    Some((_, asked)) => !asked,
+                    Some((_, asked)) => !asked && self.person_steer(name)?,
                     None => paused && self.step_gated(turn, &call_id)?,
                 };
                 if moves {
@@ -20833,15 +20916,16 @@ impl Database {
         let mut lapsed = Vec::with_capacity(planned.len());
         for (turn, name, status) in planned {
             let joins = status == "queued" && self.joining_steer(&name)?;
-            let parked = match joins {
-                true => self.steered_park(&name)?,
-                false => None,
+            let (person, parked) = match joins {
+                true => (self.person_steer(&name)?, self.steered_park(&name)?),
+                false => (false, None),
             };
             lapsed.push(Lapsed {
                 bot: name,
                 turn,
                 status,
                 joins,
+                person,
                 parked,
             });
         }
@@ -25124,7 +25208,7 @@ fn store_size(bytes: u64) -> String {
 /// here by whoever writes it, as it is written; a step not named here is
 /// copied before, as every step was.
 const ADDS_ONLY: &[i32] = &[
-    110, 112, 115, 116, 117, 118, 119, 120, 121, 123, 124, 125, 126, 127, 128, 129, 130,
+    110, 112, 115, 116, 117, 118, 119, 120, 121, 123, 124, 125, 126, 127, 128, 129, 130, 131,
 ];
 
 /// Whether every step from `from` to [`Database::SCHEMA`] only adds.
@@ -26926,6 +27010,18 @@ fn migrate_since_73(conn: &Connection, from: i32) -> Result<()> {
         )?;
         if !has {
             conn.execute_batch("ALTER TABLE messages ADD COLUMN transcript TEXT;")?;
+        }
+    }
+    // 130 -> 131: a client's message may be sent in the person's place
+    // (`as_person`). None was before. release/store_down.py takes it back.
+    if from < 131 {
+        let has: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name='as_person')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has {
+            conn.execute_batch("ALTER TABLE messages ADD COLUMN as_person INTEGER;")?;
         }
     }
     Ok(())
