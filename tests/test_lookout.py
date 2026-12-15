@@ -521,35 +521,49 @@ class LookoutTests(ModelFixture):
         self.assertEqual(shape['fields']['paths']['kinds'], ['list of strings'])
         self.assertEqual(shape['fields']['lines']['kinds'], ['number'])
 
-    def test_a_failed_message_goes_back_to_its_sender_unless_its_lead_hears_the_end(self):
+    def test_an_agent_that_makes_another_hears_its_turns_end_and_no_sender_hears_a_failed_turn(self):
         self.make('calc.lead', 'ops.lead')
         self.subscribe('calc.lead', 'calc')
-        lead = self.daemon.request('inspect', bot='calc.lead')['result']['bot_id']
-        self.daemon.request('create', bot='calc.fix', workspace=str(self.path), model='openai/synthetic-model',
-                            instructions='Test agent.', tools=['echo'], created_by='calc.lead', created_by_id=lead)
-        self.model.refused_prompts = {'fix the lexer', 'ship the fix'}
-        turns = {}
-        for bot in ('calc.lead', 'ops.lead'):
-            turns[bot] = self.daemon.request('submit', bot=bot, request_id='own', prompt='plan')['result']['message']
-            self.assertEqual(self.daemon.finished(turns[bot])['data']['status'], 'completed')
+        self.host()
         self.start()
         time.sleep(1)
-        # The lead's own task fails its message: the lead hears that end
-        # from the tasks source, so no bounce comes as well.
-        mine = self.daemon.request('submit', bot='calc.fix', request_id='l', prompt='fix the lexer',
-                                   **{'from': {'bot': 'calc.lead', 'turn': turns['calc.lead']}})['result']['message']
+        lead = self.daemon.request('inspect', bot='calc.lead')['result']['bot_id']
+        common = dict(workspace=str(self.path), model='openai/synthetic-model', instructions='Test agent.',
+                      tools=['echo'])
+        self.daemon.request('create', bot='calc.fix', created_by='calc.lead', created_by_id=lead, **common)
+        fix = self.daemon.request('inspect', bot='calc.fix')['result']['bot_id']
+        self.daemon.request('create', bot='calc.reader', created_by='calc.fix', created_by_id=fix, **common)
+        # The task that made the reader follows it as a lead follows its tasks.
+        follows = self.path / 'state.sqlite.lookout' / 'calc.fix.json'
+        deadline = time.monotonic() + 10
+        while not follows.exists() and time.monotonic() < deadline:
+            time.sleep(.05)
+        self.assertEqual(json.loads(follows.read_text())['subscriptions'],
+                         [{'name': 'tasks', 'tasks_of': ['calc.fix'], 'outlives_close': True}])
+        # The lead's own was kept as it was.
+        lead_follows = json.loads((self.path / 'state.sqlite.lookout' / 'calc.lead.json').read_text())
+        self.assertEqual(lead_follows['subscriptions'][0]['agents'], ['calc.*'])
+        self.model.refused_prompts = {'read it', 'ship the fix'}
+        turns = {}
+        for bot in ('calc.fix', 'ops.lead'):
+            turns[bot] = self.daemon.request('submit', bot=bot, request_id='own', prompt='plan')['result']['message']
+            self.assertEqual(self.daemon.finished(turns[bot])['data']['status'], 'completed')
+        time.sleep(1)
+        mine = self.daemon.request('submit', bot='calc.reader', request_id='r', prompt='read it',
+                                   **{'from': {'bot': 'calc.fix', 'turn': turns['calc.fix']}})['result']['message']
         self.assertEqual(self.daemon.finished(mine)['data']['status'], 'failed')
-        woke = self.note_for('calc.lead', having='[tasks · calc.fix · calc.fix ended, failed: provider_http_400]')
-        self.assertIsNotNone(woke, 'the lead was not told its task failed')
-        # Another project's lead hears nothing of calc.fix: its message
-        # comes back to it.
-        theirs = self.daemon.request('submit', bot='calc.fix', request_id='o', prompt='ship the fix',
+        # The idle maker is woken with the turn's end, and the lead hears it too.
+        ended = '[tasks · calc.reader · calc.reader ended, failed: provider_http_400]'
+        self.assertIsNotNone(self.note_for('calc.fix', having=ended), 'the maker was not told its helper failed')
+        self.assertIsNotNone(self.note_for('calc.lead', having='calc.reader ended to calc.fix, failed: provider_http_400'),
+                             'the lead was not told')
+        # A sender that neither follows nor waits on the bot hears nothing of
+        # a turn that failed: there is no bounce for it any more.
+        theirs = self.daemon.request('submit', bot='calc.reader', request_id='o', prompt='ship the fix',
                                      **{'from': {'bot': 'ops.lead', 'turn': turns['ops.lead']}})['result']['message']
         self.assertEqual(self.daemon.finished(theirs)['data']['status'], 'failed')
-        bounce = self.prompt_for('ops.lead', starting='[your message to calc.fix', origin=None)
-        self.assertIsNotNone(bounce, 'the sender was not told its message failed')
-        self.assertIn(f'turn {theirs} ended provider_http_400', bounce['text'])
-        self.assertIsNone(self.prompt_for('calc.lead', timeout=3, starting='[your message to calc.fix', origin=None))
+        self.assertIsNone(self.prompt_for('ops.lead', timeout=5, starting='[your message to calc.reader', origin=None))
+        self.assertIsNone(self.prompt_for('calc.fix', timeout=1, starting='[your message to calc.reader', origin=None))
 
 if __name__ == '__main__':
     unittest.main()
