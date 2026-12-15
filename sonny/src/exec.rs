@@ -1942,19 +1942,18 @@ async fn run_keeping(
     let ended = run.drive(script.code, alive).await?;
     drop(yielder);
     let calls = calls.lock().unwrap().clone();
-    let take = move || {
-        std::mem::replace(
-            &mut *output.lock().unwrap(),
-            Output::new(0, &Whole::Saved(None)),
-        )
-    };
+    let blank = || Output::new(0, &Whole::Saved(None));
     // A script that ended at its call's time may still hold its output on
-    // a worker, waiting for its command to read a line: read on meanwhile.
-    let output = match whole {
-        Whole::Streamed(_) => tokio::task::spawn_blocking(take)
-            .await
-            .map_err(|e| e.to_string())?,
-        _ => take(),
+    // a worker, writing it or waiting for its command to read a line: wait
+    // for it off the runtime, which hands those lines on.
+    let taken = (output.try_lock().ok()).map(|mut held| std::mem::replace(&mut *held, blank()));
+    let output = match taken {
+        Some(output) => output,
+        None => tokio::task::spawn_blocking(move || {
+            std::mem::replace(&mut *output.lock().unwrap(), blank())
+        })
+        .await
+        .map_err(|e| e.to_string())?,
     };
     let (text, sent) = if output.needs_io() {
         tokio::task::spawn_blocking(move || said(&ended, started, &calls, output))
