@@ -2833,11 +2833,6 @@ pub fn subscribe_lead(store: &Path, lead: &str, project: &str) -> Result<bool, S
     subs::ensure(store, lead, subs::Sub::lead(lead, project))
 }
 
-/// Every bot the daemon lists, page by page.
-pub(crate) async fn all_bots(client: &Client) -> Vec<Value> {
-    listed(client).await.0
-}
-
 /// Every bot the daemon lists, and whether every page came: a request
 /// that fails leaves the ones before it.
 pub(crate) async fn listed(client: &Client) -> (Vec<Value>, bool) {

@@ -358,7 +358,7 @@ class TriggerFireTests(ModelFixture):
         # went under, which the daemon takes once; not the new message under
         # the new generation.
         submit = {'bot': 'p.task', 'bot_id': self.bot_id('p.task'), 'request_id': turn['request_id'],
-                  'prompt': prompt, 'delivery': 'steer', 'origin': 'automation'}
+                  'prompt': prompt, 'delivery': 'steer', 'origin': 'automation', 'as_person': True}
         kept = {'store_id': self.store_identity(), 'generation': 'g1', 'submit': submit}
         (taking / '100.1.1').write_text(json.dumps(kept))
         # Cut short before it settled: the row has no result of it.

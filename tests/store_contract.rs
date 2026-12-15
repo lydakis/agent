@@ -332,6 +332,7 @@ fn historical_fork_and_exact_resume_preserve_independent_lineage() {
         person: None,
         spoken: false,
         transcript: None,
+        as_person: false,
         quotes: Vec::new(),
         kept: None,
         budget_tokens: None,
@@ -437,6 +438,97 @@ fn submission_is_idempotent_and_conflicting_or_overlapping_work_is_rejected() {
         db.append(started.turn, vec![assistant("late")], &[], None)
             .is_err()
     );
+}
+
+#[test]
+fn only_a_person_s_steer_cuts_a_running_script_short() {
+    // As only Codex's user input preempts a running cell: another agent's
+    // message and a client's note join the turn, but are not a person's;
+    // a person's own, named or not, is.
+    let steer = |db: &mut Database, id: &str, options: TurnOptions| {
+        let options = TurnOptions {
+            delivery: Delivery::Steer,
+            ..options
+        };
+        db.begin("Bob", id, id, true, &options, allow_provider)
+            .unwrap()
+    };
+    let mut db = db();
+    db.create("Bob", Some("/synthetic"), binding()).unwrap();
+    db.create("Ann", Some("/synthetic"), binding()).unwrap();
+    db.begin(
+        "Bob",
+        "work",
+        "work",
+        true,
+        &TurnOptions::default(),
+        allow_provider,
+    )
+    .unwrap();
+    let hers = db
+        .begin(
+            "Ann",
+            "hers",
+            "hers",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap();
+    for (id, options) in [
+        (
+            "note",
+            TurnOptions {
+                origin: Some("lookout".into()),
+                ..TurnOptions::default()
+            },
+        ),
+        (
+            "mail",
+            TurnOptions {
+                from: Some(("Ann".into(), hers.turn)),
+                ..TurnOptions::default()
+            },
+        ),
+    ] {
+        let joined = steer(&mut db, id, options);
+        assert!(joined.joins && !joined.person, "{id}");
+    }
+    // An automation's, which a client sends in the person's place, is
+    // theirs, as Codex's scheduled input is the user's.
+    let scheduled = steer(
+        &mut db,
+        "scheduled",
+        TurnOptions {
+            origin: Some("automation".into()),
+            as_person: true,
+            ..TurnOptions::default()
+        },
+    );
+    assert!(scheduled.joins && scheduled.person);
+
+    let mut db = self::db();
+    db.create("Bob", Some("/synthetic"), binding()).unwrap();
+    db.begin(
+        "Bob",
+        "work",
+        "work",
+        true,
+        &TurnOptions::default(),
+        allow_provider,
+    )
+    .unwrap();
+    assert!(!db.person_steer("Bob").unwrap());
+    let named = steer(
+        &mut db,
+        "named",
+        TurnOptions {
+            person: Some("Dana".into()),
+            ..TurnOptions::default()
+        },
+    );
+    assert!(named.joins && named.person);
+    assert!(db.person_steer("Bob").unwrap());
 }
 
 #[test]
@@ -7447,6 +7539,7 @@ fn turn_options_are_recorded_and_part_of_idempotency() {
         person: None,
         spoken: false,
         transcript: None,
+        as_person: false,
         quotes: Vec::new(),
         kept: None,
         budget_tokens: None,
@@ -7588,6 +7681,7 @@ fn a_bot_without_a_default_workspace_needs_one_per_submission() {
         person: None,
         spoken: false,
         transcript: None,
+        as_person: false,
         quotes: Vec::new(),
         kept: None,
         budget_tokens: None,
@@ -10048,6 +10142,7 @@ fn forks_start_at_any_answered_message_and_default_to_the_head() {
                 person: None,
                 spoken: false,
                 transcript: None,
+                as_person: false,
                 quotes: Vec::new(),
                 kept: None,
                 budget_tokens: None,

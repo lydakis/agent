@@ -351,7 +351,7 @@ impl Tool {
             ),
             Tool::Wait => (
                 "Suspend until every handle resolves, without holding any execution capacity. Handles are 'BOT/N' (a message sent to a peer agent, numbered as run gives it) or 'proc:N' (a background or detached shell, a command or call that yielded, or a call a message moved to the background while it waited on its approval). Each result reports the outcome: for a message that opened a turn, that turn's status and final text, with before_steer, the last text it wrote before it was steered, when it ended on a reply to a steer; for one another turn took in, status taken and that turn's number, to wait on in turn; or a process's output and exit code.
- With timeout_ms, unresolved handles are reported as pending and stay valid for a later wait; 0 polls without waiting. With any: true, the first resolved handle ends the wait and the rest are reported pending. With terminate: true, every handle, each a proc:N, is stopped first, as write_stdin with kill=true stops it, and the wait returns how each ended. A steer ends the wait at once with steered=true: unresolved handles are reported pending and stay valid, so wait again to keep waiting.",
+ With timeout_ms, unresolved handles are reported as pending and stay valid for a later wait; 0 polls without waiting. With any: true, the first resolved handle ends the wait and the rest are reported pending. With terminate: true, every handle, each a proc:N, is stopped first, as write_stdin with kill=true stops it, and the wait returns how each ended. A steer ends the wait at once with steered=true (a wait only on calls that yielded ends so only for the person's message): unresolved handles are reported pending and stay valid, so wait again to keep waiting.",
                 json!({"type":"object","properties":{"handles":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":64},
                 "timeout_ms":{"type":"integer","minimum":0,"maximum":MAX_WAIT_TIMEOUT_MS},"any":{"type":"boolean"},"terminate":{"type":"boolean"}},
                 "required":["handles"],"additionalProperties":false}),
@@ -420,12 +420,13 @@ pub struct Declared {
     /// Whether its client may hand a call still waiting for its answer
     /// back to the model, with its output so far (`yield_call`), as
     /// Codex's exec yields: for a tool whose calls may run long, a script
-    /// say. A steer asks its client to yield a call still waiting for its
-    /// answer (`yield_asked`), as Codex's exec yields once a message comes,
-    /// and is taken once the call is answered or yielded. A steer never
-    /// moves a running call of any other tool, as Codex takes a message
-    /// once the running tool returns; it lifts one while a step of it
-    /// waits on a gate.
+    /// say. A person's steer asks its client to yield a call still waiting
+    /// for its answer (`yield_asked`), as Codex's exec yields once the
+    /// person's input comes; another agent's message or a client's note
+    /// does not. A steer is taken once the call is answered or yielded and
+    /// never moves a running call of any other tool, as Codex takes a
+    /// message once the running tool returns; it lifts one while a step of
+    /// it waits on a gate.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub yields: bool,
     /// What kind of tool it is, one of the audit trail's kinds, which its

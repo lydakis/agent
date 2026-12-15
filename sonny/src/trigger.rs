@@ -3880,9 +3880,11 @@ async fn deliver(
         stamp(now()),
         trigger.message,
     );
+    // Sent in the person's place, as Codex's scheduled input is the
+    // user's: it cuts a script the agent runs short, as their own does.
     let asking = json!({"bot": trigger.bot, "bot_id": trigger.bot_id,
         "request_id": request_id(trigger, ask), "prompt": prompt, "delivery": "steer",
-        "origin": ORIGIN});
+        "origin": ORIGIN, "as_person": true});
     if let Some(ask) = ask {
         let sent = json!({"store_id": trigger.store_id, "generation": trigger.generation,
             "submit": asking});

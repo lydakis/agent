@@ -8,8 +8,11 @@ The daemon brings a store forward by itself when it starts, one schema at a
 time. Each of those steps has its way back here, newest first, so a release
 that knows only SCHEMA opens the store with nothing lost that it can hold:
 
-    131 -> 130  the index of ready messages not held goes, and
+    132 -> 131  the index of ready messages not held goes, and
                 `events_kind_cursor` takes `events_kind_bot_cursor`'s place
+    131 -> 130  messages no longer say a client sent them in the
+                person's place: those still waiting for a turn are
+                anyone's, so a running script runs on past them
     130 -> 129  spoken messages no longer carry the voice conversation
                 they came out of: the model has read it already with
                 those it took in, and the rest go as their words alone
@@ -110,7 +113,7 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 
 import store_lift_yields  # noqa: E402
 
-NEWEST = 131
+NEWEST = 132
 OLDEST = 106
 
 
@@ -166,12 +169,17 @@ def unpacked_file():
     return lambda path: zstandard.open(path, "rb")
 
 
-def back_131(conn):
+def back_132(conn):
     """The ready messages not held lose their index, and a kind's events
     go back to `events_kind_cursor`, without the bot."""
     conn.execute("DROP INDEX messages_unheld_ready")
     conn.execute("DROP INDEX events_kind_bot_cursor")
     conn.execute("CREATE INDEX events_kind_cursor ON events(kind,id)")
+
+
+def back_131(conn):
+    """Messages no longer say a client sent them in the person's place."""
+    run(conn, "ALTER TABLE messages DROP COLUMN as_person")
 
 
 def back_130(conn):
@@ -633,7 +641,7 @@ def back_107(conn):
 
 
 # Each schema's way back to the one before it.
-BACK = {131: back_131, 130: back_130, 129: back_129, 128: back_128, 127: back_127, 126: back_126, 125: back_125, 124: back_124, 123: back_123, 122: back_122, 121: back_121, 120: back_120, 119: back_119, 118: back_118, 117: back_117, 116: back_116, 115: back_115, 114: back_114, 113: back_113, 112: back_112, 111: back_111, 110: back_110, 109: back_109, 108: back_108, 107: back_107}
+BACK = {132: back_132, 131: back_131, 130: back_130, 129: back_129, 128: back_128, 127: back_127, 126: back_126, 125: back_125, 124: back_124, 123: back_123, 122: back_122, 121: back_121, 120: back_120, 119: back_119, 118: back_118, 117: back_117, 116: back_116, 115: back_115, 114: back_114, 113: back_113, 112: back_112, 111: back_111, 110: back_110, 109: back_109, 108: back_108, 107: back_107}
 
 
 def back_up(conn, store, copy):
@@ -750,12 +758,16 @@ def forget(record, *markers):
             lines = f.read().splitlines()
     except FileNotFoundError:
         return
-    if not any(marker in lines for marker in markers):
+    # A tool-sets walk can have saved its original holdings without
+    # finishing. Forget that transient line with the step at schema 121.
+    kept = [line for line in lines if line not in markers
+            and not ("tool-sets" in markers and line.startswith("tool-sets:"))]
+    if len(kept) == len(lines):
         return
     with tempfile.TemporaryDirectory(dir=Path(record).parent) as stage:
         updated = Path(stage) / "record"
         with private(updated, record) as f:
-            f.write("".join(f"{kept}\n" for kept in lines if kept not in markers).encode())
+            f.write("".join(f"{line}\n" for line in kept).encode())
             f.flush()
             os.fsync(f.fileno())
         os.replace(updated, record)

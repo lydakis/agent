@@ -806,6 +806,12 @@ enum Command {
         /// With `spoken`: the voice conversation the words came out of,
         /// as the client wrote it. The model reads it after the words.
         transcript: Option<String>,
+        /// A client's message sent in the person's place, such as their
+        /// scheduled automation: it cuts a running script short as the
+        /// person's own message does, as Codex's scheduled input does.
+        /// Not with `from`.
+        #[serde(default)]
+        as_person: bool,
         /// Turns whose words the daemon copies after the prompt's, each
         /// with who wrote them: a turn's prompt, or with `reply` the reply
         /// it ended with.
@@ -2146,7 +2152,7 @@ struct Stepping {
 /// and whether a steer waits and lifts its call), waits again (until its
 /// next lapse, if any), or is no longer parked.
 enum Claim {
-    Run(Box<Waiting>, bool, bool),
+    Run(Box<Waiting>, bool, Option<turn::Steerer>),
     Later(Option<u64>),
     Stale,
 }
@@ -5027,11 +5033,14 @@ impl Service {
         // What it sends reads as the caller's, never a person's or another
         // bot's. Named once, as the request names it, so a retry of the
         // same request is the same request.
-        let own = |from: &Option<Author>, origin: &mut Option<String>, person: &Option<String>| {
+        let own = |from: &Option<Author>,
+                   origin: &mut Option<String>,
+                   person: &Option<String>,
+                   as_person: bool| {
             if from.as_ref().is_some_and(|author| author.bot != me.name) {
                 return refuse("send a message as another bot");
             }
-            if person.is_some() {
+            if person.is_some() || as_person {
                 return refuse("send a message as a person");
             }
             *origin = match from {
@@ -5178,10 +5187,11 @@ impl Service {
                     from,
                     origin,
                     person,
+                    as_person,
                     ..
                 }) = submit.as_deref_mut()
                 {
-                    own(from, origin, person)?;
+                    own(from, origin, person, *as_person)?;
                 }
                 // A fork that may call nothing touches nothing: an ask.
                 if !matches!(allow, Some(Some(tools)) if tools.is_empty()) {
@@ -5229,9 +5239,10 @@ impl Service {
                 from,
                 origin,
                 person,
+                as_person,
                 ..
             } => {
-                own(from, origin, person)?;
+                own(from, origin, person, *as_person)?;
                 // A turn's folder is the sandboxed bot's to write, and stays
                 // its folder: one the caller gives it must be the caller's.
                 if let Some(workspace) = workspace {
@@ -5533,7 +5544,7 @@ impl Service {
             let steered = started.attached || self.admissions.iter().any(|admission| {
                 matches!(&admission.pending, Pending::Submit { bot: queued, delivery: Delivery::Steer | Delivery::Attach, .. } if *queued == bot)
             });
-            self.spawn(bot.clone(), started.turn, None, steered, false);
+            self.spawn(bot.clone(), started.turn, None, steered, None);
         }
         // The running turn may have started after the steer was queued, from
         // an admission answered in between. A `wait` it is in ends, and a
@@ -5548,7 +5559,7 @@ impl Service {
                 .steers
                 .store(true, std::sync::atomic::Ordering::Relaxed);
             if started.joins {
-                active.lift.arm();
+                active.lift.arm(turn::Steerer::by(started.person));
             }
         }
         // A steer for a turn parked on `wait` wakes it; the handles it
@@ -5742,7 +5753,7 @@ impl Service {
                     .steers
                     .store(true, std::sync::atomic::Ordering::Relaxed);
                 if lapse.joins {
-                    active.lift.arm();
+                    active.lift.arm(turn::Steerer::by(lapse.person));
                 }
             }
             if let Some((parked, steer)) = lapse.parked {
@@ -6153,7 +6164,9 @@ impl Service {
                             Ok((waiting, _, steers)) => {
                                 // A steer for the turn lifts what the rest of the
                                 // parked call's batch would block on.
-                                let joins = steers && db.joining_steer(&name)?;
+                                let joins = (steers && db.joining_steer(&name)?)
+                                    .then(|| db.person_steer(&name).map(turn::Steerer::by))
+                                    .transpose()?;
                                 Ok(Claim::Run(Box::new(waiting), steers, joins))
                             }
                             Err(error) if error.code == "turn_not_waiting" => Ok(Claim::Stale),
@@ -6330,7 +6343,7 @@ impl Service {
                 self.claims_landed().await?;
                 self.kept.remove(&bot);
                 self.ready_lag.record(ready_lag);
-                self.spawn(bot, turn, None, steers, false);
+                self.spawn(bot, turn, None, steers, None);
                 return Ok(());
             }
             NextReady::Configure {
@@ -6371,7 +6384,7 @@ impl Service {
                 if let Some(lag) = ready_lag {
                     self.ready_lag.record(lag);
                 }
-                self.spawn(bot, turn, None, steers, false);
+                self.spawn(bot, turn, None, steers, None);
             }
             Err(error) if error.code == "bot_busy" => {}
             // Nothing was written: the turn is still ready.
@@ -6439,7 +6452,7 @@ impl Service {
         turn: i64,
         resumed: Option<Waiting>,
         steers: bool,
-        lifted: bool,
+        lifted: Option<turn::Steerer>,
     ) {
         let (cancel, cancelled) = watch::channel(None);
         self.next_task += 1;
@@ -6449,8 +6462,8 @@ impl Service {
         let steers = Arc::new(std::sync::atomic::AtomicBool::new(steers));
         let compact: Arc<std::sync::atomic::AtomicBool> = Arc::default();
         let lift = Arc::new(turn::Lift::default());
-        if lifted {
-            lift.arm();
+        if let Some(by) = lifted {
+            lift.arm(by);
         }
         let given_rules: Arc<std::sync::Mutex<_>> = Arc::default();
         let slot = (self.active)
@@ -9802,6 +9815,7 @@ impl Service {
             person,
             spoken,
             transcript,
+            as_person,
             quotes,
             budget_tokens,
             budget_counts,
@@ -9867,6 +9881,12 @@ impl Service {
                     "a transcript may be up to {} bytes, the newest of the talk",
                     agent_client::TRANSCRIPT_BYTES
                 ),
+            );
+        }
+        if as_person && from.is_some() {
+            return fail_with(
+                "invalid_as_person",
+                "a bot's turn sends it, so from and as_person are mutually exclusive",
             );
         }
         let quotes = quotes.unwrap_or_default();
@@ -10000,6 +10020,7 @@ impl Service {
             person,
             spoken,
             transcript,
+            as_person,
             quotes,
             kept: None,
             budget_tokens,
@@ -11747,7 +11768,7 @@ mod tests {
         // Missing providers make the real turn tasks finish without network I/O.
         // Their durable completion must not depend on the service reaping them.
         for (bot, turn) in &turns {
-            service.spawn(bot.clone(), *turn, None, false, false);
+            service.spawn(bot.clone(), *turn, None, false, None);
         }
         let mut results = Vec::new();
         while let Some(result) = service.jobs.join_next().await {
@@ -11797,6 +11818,7 @@ mod tests {
             person: None,
             spoken: false,
             transcript: None,
+            as_person: false,
             quotes: None,
             budget_tokens: None,
             budget_counts: Default::default(),
@@ -12294,7 +12316,7 @@ mod tests {
         refuse_bobs_finish(&path, true);
         let mut service = bare_service(&store);
         for (bot, turn) in &turns {
-            service.spawn(bot.clone(), *turn, None, false, false);
+            service.spawn(bot.clone(), *turn, None, false, None);
         }
         // Alice finishes while Bob's completion keeps failing; nothing ends
         // the daemon, and Bob stays durably busy.
@@ -12392,7 +12414,7 @@ mod tests {
             .unwrap();
         refuse(true);
         let mut service = bare_service(&store);
-        service.spawn("Bob".into(), last, None, false, false);
+        service.spawn("Bob".into(), last, None, false, None);
         finish_errors(&store, 2).await;
         let status = || {
             let store = store.clone();
@@ -12427,7 +12449,7 @@ mod tests {
         let bob = running(&store, &["Bob".into()]).await[0].1;
         refuse_bobs_finish(&path, true);
         let mut service = bare_service(&store);
-        service.spawn("Bob".into(), bob, None, false, false);
+        service.spawn("Bob".into(), bob, None, false, None);
         finish_errors(&store, 2).await;
         assert!(
             service.active["Bob"].cancel(turn::INTERRUPTED),
@@ -12978,7 +13000,7 @@ mod tests {
         refuse_bobs_finish(&path, true);
         let mut service = bare_service(&store);
         let bob = turns[0].1;
-        service.spawn("Bob".into(), bob, None, false, false);
+        service.spawn("Bob".into(), bob, None, false, None);
         // An interrupt that lands first keeps its cause; shutdown releasing
         // the slot still stops the retries.
         assert!(service.active["Bob"].cancel(turn::INTERRUPTED));

@@ -18979,6 +18979,38 @@ Counted store work per turn was the same, and the screen warned on
 nothing. These benches make direct calls, not steps; the step path's own
 cost is the table above.
 
+## The tool host's startup walks the daemon's pages (#1809), 2026-12-15
+
+Linux container (4 cores), main's release daemon `4b603c4a` with release
+Sonny from main and from this branch (`e1f6a152`). Objective: the tool
+host's start holds one page of agents at a time instead of every agent.
+Guardrail: the time until its first configuration pass (when its tools are
+answered) gets no worse. `bench/tool_host_start.py` at 22,000 agents named
+over 300 projects, every 37th left open (595), each holding one of Sonny's
+tools; the host's peak is its `VmHWM`. Three cases: the first start after
+upgrade (every one-time migration runs), an ordinary restart (median of
+three), and a first start killed after 20 s then started again.
+
+| Case | Measure | Main | This change |
+| --- | --- | ---: | ---: |
+| First start | time to first pass, s | 37.1 | 44.3 |
+| | host peak, MiB | 465.8 | 60.8 |
+| | host CPU, s | 10.8 | 13.1 |
+| | daemon CPU, s | 31.3 | 38.6 |
+| Ordinary restart | time to first pass, s | 18.4 | 19.1 |
+| | host peak, MiB | 128.4 | 16.0 |
+| Killed at 20 s, started again | time to first pass, s | 25.2 | 24.8 |
+| | host peak, MiB | 242.0 | 17.7 |
+| | agents left to configure | 15,215 | 14,387 |
+| Restart after that | time to first pass, s | 19.6 | 16.8 |
+| | host peak, MiB | 242.0 | 17.4 |
+| All | daemon RSS, MiB | 28.1-28.7 | 28.1-28.4 |
+
+The host's peak memory falls by 87-93% in every case. The first start
+after upgrade is 7 s (19%) slower, once, because the walk asks the daemon
+for every page in turn; ordinary restarts are even (one round each, so
+within a few seconds' noise).
+
 ## `usage` reads each turn once (2026-12-15)
 
 `usage` read the window's turns twice: once grouped by bot, bucket and
@@ -19178,9 +19210,38 @@ copied back; after a long one, about 40,000 pages (160 MiB) less, as the
 doubled tries of main came that far apart. The slowest commits under a long
 pin, the writer waiting on a checkpoint that could not copy, are gone.
 
-## A kind's events of some bots, and the ready pick past held turns (schema 131)
+## Only a person's message cuts a running script short (protocol 139), 2026-12-15
 
-Schema 131 replaces `events_kind_cursor(kind, id)` with
+A steer that joins a running turn now asks whether a person wrote it (one
+more indexed read of the bot's queued steers), a message keeps one more
+column (`as_person`, null unless set), and a `wait` that a steer would make
+a poll first reads whether its handles are all yielded calls. Matched
+screen as the Perf workflow runs it, two rounds alternating main 17dcd07
+and this change, release builds in one target folder, Linux x86_64; base /
+head, medians of the gate's runs:
+
+| Bench | Measure | Main | Change |
+| --- | --- | ---: | ---: |
+| admission | lone submit CPU, ms | 40.8 | 41.1 |
+| admission | burst submit p99, ms | 4.72 | 4.45 |
+| completion | release to terminal p99, ms | 10.9 | 12.2 |
+| footprint | per idle bot, KiB | 2.21 | 1.34 |
+| footprint | RSS after a turn each, MiB | 39.2 | 40.7 |
+| footprint | CPU per turn, ms | 0.87 | 0.87 |
+| footprint | written to disk per turn, KiB | 43.4 | 44.7 |
+| lifecycle | CPU, s | 0.66 | 0.65 |
+| lifecycle | p95 turn, ms | 579 | 581 |
+
+The store's work per turn is the same on both sides. Two measures moved in
+the first screen and not in a second: completion p99 (second screen, runs
+of 8.6 to 15.3 ms on main and 9.2 to 14.6 ms with the change, medians 9.7
+and 10.2; nothing on that path changed) and idle RSS (21.5 against 25.1
+MiB, then 24.8 against 21.5 with the same main binary and a rebuilt
+change, so the host's, not the binary's).
+
+## A kind's events of some bots, and the ready pick past held turns (schema 132)
+
+Schema 132 replaces `events_kind_cursor(kind, id)` with
 `events_kind_bot_cursor(kind, id, bot)`, so a follow of some bots' events
 of a kind (`bot GLOB` with `kinds`) tests each event's bot inside the index
 instead of reading its row; and adds `messages_unheld_ready`, so the next

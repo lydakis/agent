@@ -1,4 +1,4 @@
-"""Reverting schema 131: the ready messages not held lose their index, and
+"""Reverting schema 132: the ready messages not held lose their index, and
 a kind's events go back to `events_kind_cursor`."""
 from contextlib import closing
 from pathlib import Path
@@ -21,10 +21,10 @@ class BackFromKindAndReadyIndexes(unittest.TestCase):
                     "CREATE INDEX events_kind_bot_cursor ON events(kind,id,bot);"
                     "INSERT INTO messages VALUES (1,'ready',NULL);"
                     "INSERT INTO events VALUES (1,'p.lead','done');"
-                    "PRAGMA user_version=131;")
-            self.assertEqual(store_down.down(str(path), 130), 131)
+                    "PRAGMA user_version=132;")
+            self.assertEqual(store_down.down(str(path), 131), 132)
             with closing(sqlite3.connect(path)) as conn:
-                self.assertEqual(conn.execute("PRAGMA user_version").fetchone(), (130,))
+                self.assertEqual(conn.execute("PRAGMA user_version").fetchone(), (131,))
                 indexes = {r[0]: r[1] for r in conn.execute("SELECT name, sql FROM sqlite_master WHERE type='index'")}
                 self.assertEqual(set(indexes), {"events_kind_cursor"})
                 self.assertIn("(kind,id)", indexes["events_kind_cursor"].replace(" ", ""))
