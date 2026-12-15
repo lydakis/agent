@@ -620,6 +620,7 @@ impl Session {
                         // is not sent to this one.
                         FromWindow::Name { name, context } => {
                             self.said.take();
+                            self.tell(ToWindow::Named);
                             self.background(context);
                             self.queued.push((crate::frames::window_line(&name), false));
                             if current.is_some() && next.is_none() && opening.is_none() {

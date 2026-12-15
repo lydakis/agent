@@ -296,14 +296,23 @@ struct Run {
     seen: mpsc::UnboundedReceiver<ToWindow>,
     audio: AudioEnd,
     done: tokio::task::JoinHandle<Outcome>,
+    /// The window's names the helper said it took ([`ToWindow::Named`]),
+    /// which [`Run::seen`] passes over.
+    named: usize,
 }
 
 impl Run {
     async fn seen(&mut self) -> ToWindow {
-        tokio::time::timeout(Duration::from_secs(5), self.seen.recv())
-            .await
-            .expect("a frame in time")
-            .expect("the session still running")
+        loop {
+            let frame = tokio::time::timeout(Duration::from_secs(5), self.seen.recv())
+                .await
+                .expect("a frame in time")
+                .expect("the session still running");
+            match frame {
+                ToWindow::Named => self.named += 1,
+                frame => return frame,
+            }
+        }
     }
 
     async fn heard_by_audio(&mut self) -> ToAudio {
@@ -342,6 +351,7 @@ fn run_with(mock: &Mock, timing: Timing, start: Start) -> Run {
         seen,
         audio,
         done,
+        named: 0,
     }
 }
 

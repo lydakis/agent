@@ -444,6 +444,8 @@ impl Live {
                             self.delegation = None;
                             self.words.clear();
                             self.said.take();
+                            self.saying.clear();
+                            self.tell(ToWindow::Named);
                             let mut told = crate::frames::window_line(&name);
                             if conn.is_some() && !context.is_empty() {
                                 told = format!("{told}\n\n{context}");

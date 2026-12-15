@@ -439,6 +439,9 @@ pub enum Came {
     /// Nova Sonic's next connection is opening to continue the talk: it
     /// wants the agent's conversation as it stands.
     Background,
+    /// The helper took [`Voice::name`]: what it tells after is for the
+    /// agent named.
+    Named,
     Error {
         code: String,
         detail: String,
@@ -470,6 +473,7 @@ fn came(frame: &Value) -> Option<Came> {
             talk: field("talk"),
         },
         "background" => Came::Background,
+        "named" => Came::Named,
         "error" => Came::Error {
             code: field("code"),
             detail: field("detail"),
@@ -729,6 +733,10 @@ pub struct Voice {
     /// The conversation is being read for the helper's next connection,
     /// which asked for it as it stands.
     pub renewing: bool,
+    /// Come from another window's agent, and the helper has yet to take
+    /// this one's name: what it tells meanwhile was said to the agent
+    /// before, so it is sent to neither (George, 12-15).
+    pub arriving: bool,
     /// The `start` frame, until the window's conversation is read for it
     /// ([`Voice::begin`]), and the frames written meanwhile, which go
     /// after it.
@@ -869,6 +877,7 @@ impl Voice {
             speaks: None,
             spoken: None,
             renewing: false,
+            arriving: false,
             starting: None,
         }
     }

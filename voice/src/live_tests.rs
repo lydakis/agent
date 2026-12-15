@@ -205,14 +205,23 @@ struct Run {
     seen: mpsc::UnboundedReceiver<ToWindow>,
     audio: AudioEnd,
     done: tokio::task::JoinHandle<Outcome>,
+    /// The window's names the helper said it took ([`ToWindow::Named`]),
+    /// which [`Run::seen`] passes over.
+    named: usize,
 }
 
 impl Run {
     async fn seen(&mut self) -> ToWindow {
-        tokio::time::timeout(Duration::from_secs(5), self.seen.recv())
-            .await
-            .expect("a frame in time")
-            .expect("the session still running")
+        loop {
+            let frame = tokio::time::timeout(Duration::from_secs(5), self.seen.recv())
+                .await
+                .expect("a frame in time")
+                .expect("the session still running");
+            match frame {
+                ToWindow::Named => self.named += 1,
+                frame => return frame,
+            }
+        }
     }
 
     async fn heard_by_audio(&mut self) -> ToAudio {
@@ -268,6 +277,7 @@ fn run_gated(port: u16, gate: Option<Arc<Gate>>) -> Run {
         seen,
         audio,
         done,
+        named: 0,
     }
 }
 
@@ -1247,5 +1257,58 @@ async fn a_delegation_carries_the_talk_since_the_last_one() {
         }
     };
     assert_eq!(heard.as_deref(), Some("Rename the flag."));
+    assert_eq!(talk, "user: Rename the flag.");
+}
+
+/// What the voice says to the agent before, still playing as the window
+/// goes to another, is not the next agent's talk: told, the helper said
+/// it took the name, and only what is said after goes with the next send.
+#[tokio::test]
+async fn a_switch_while_the_voice_speaks_leaves_its_words_with_the_agent_before() {
+    let (port, mut taken) = mock(None).await;
+    let mut run = run(port);
+    let (mut session, _) = started(&mut run, &mut taken).await;
+    // Two seconds of speech: still playing as the window goes.
+    let speech: Vec<u8> = std::iter::repeat_n(7i16.to_le_bytes(), 48000)
+        .flatten()
+        .collect();
+    session
+        .say(json!({"type": "session.output_transcript.delta", "delta": "The old store stays."}));
+    session.say(json!({"type": "session.output_audio.delta", "delta": B64.encode(&speech)}));
+    while run.seen().await
+        != (ToWindow::State {
+            state: State::Speaking,
+        })
+    {}
+    run.window
+        .send(FromWindow::Name {
+            name: "reviewer".into(),
+            context: String::new(),
+        })
+        .unwrap();
+    assert_eq!(
+        session.next_not_audio().await["type"],
+        "session.instructions.append"
+    );
+    // Played out, after the window went.
+    while run.seen().await
+        != (ToWindow::State {
+            state: State::Listening,
+        })
+    {}
+    session.say(
+        json!({"type": "session.input_transcript.delta", "delta": "Rename the flag.",
+        "start_ms": 7000, "end_ms": 7500}),
+    );
+    session.say(
+        json!({"type": "session.delegation.created", "offset_ms": 8000,
+        "delegation": {"id": "del_1", "target": "client"}}),
+    );
+    let talk = loop {
+        if let ToWindow::Tool { talk, .. } = run.seen().await {
+            break talk;
+        }
+    };
+    assert_eq!(run.named, 1);
     assert_eq!(talk, "user: Rename the flag.");
 }

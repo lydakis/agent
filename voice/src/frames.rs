@@ -189,6 +189,9 @@ pub enum ToWindow {
     /// The next connection is opening to continue the talk: the window
     /// sends its agent's conversation as it stands.
     Background,
+    /// The window's [`FromWindow::Name`] is taken: what was said to the
+    /// agent before is let go, and what follows is for the one named.
+    Named,
     Error {
         code: String,
         detail: String,
