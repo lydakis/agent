@@ -5033,11 +5033,14 @@ impl Service {
         // What it sends reads as the caller's, never a person's or another
         // bot's. Named once, as the request names it, so a retry of the
         // same request is the same request.
-        let own = |from: &Option<Author>, origin: &mut Option<String>, person: &Option<String>| {
+        let own = |from: &Option<Author>,
+                   origin: &mut Option<String>,
+                   person: &Option<String>,
+                   as_person: bool| {
             if from.as_ref().is_some_and(|author| author.bot != me.name) {
                 return refuse("send a message as another bot");
             }
-            if person.is_some() {
+            if person.is_some() || as_person {
                 return refuse("send a message as a person");
             }
             *origin = match from {
@@ -5184,10 +5187,11 @@ impl Service {
                     from,
                     origin,
                     person,
+                    as_person,
                     ..
                 }) = submit.as_deref_mut()
                 {
-                    own(from, origin, person)?;
+                    own(from, origin, person, *as_person)?;
                 }
                 // A fork that may call nothing touches nothing: an ask.
                 if !matches!(allow, Some(Some(tools)) if tools.is_empty()) {
@@ -5235,9 +5239,10 @@ impl Service {
                 from,
                 origin,
                 person,
+                as_person,
                 ..
             } => {
-                own(from, origin, person)?;
+                own(from, origin, person, *as_person)?;
                 // A turn's folder is the sandboxed bot's to write, and stays
                 // its folder: one the caller gives it must be the caller's.
                 if let Some(workspace) = workspace {
