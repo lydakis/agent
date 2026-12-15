@@ -323,8 +323,8 @@ impl Session {
 
     /// Send one `response.create` and read its events until the terminal one.
     /// The stall bound covers the write, since a peer that stops reading
-    /// blocks it, and every text event renews it; pings do not. The startup
-    /// permit is released when the first event arrives.
+    /// blocks it, and only the model's output renews it, as over HTTP. The
+    /// startup permit is released when the first event arrives.
     pub(super) async fn exchange<F, Fut>(
         &mut self,
         text: String,
@@ -367,7 +367,8 @@ impl Session {
             };
             match parser.frame(text.as_bytes()) {
                 Ok(Frame::Delta(part)) => delta(part).await.map_err(Failure::call)?,
-                Ok(Frame::Quiet | Frame::Keepalive) => {}
+                Ok(Frame::Output) => {}
+                Ok(Frame::Quiet) => continue,
                 Err(error) => return Err(Failure::event(error, text.as_str())),
             }
             deadline.as_mut().reset(tokio::time::Instant::now() + stall);
