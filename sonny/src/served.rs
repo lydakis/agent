@@ -832,29 +832,33 @@ impl Invocation {
     }
 }
 
-/// The daemon a call of Sonny's tools asks through: for one the tool host
-/// runs, the host's own connection; for `sonny tool`, one made the first
-/// time the call needs it and kept until it ends.
+/// The daemon a call of Sonny's tools asks through: one connection of the
+/// call's own, made the first time it needs one and kept until it ends.
+/// Never the tool host's: the daemon serves its connections in turn, so
+/// calls at once sharing one would each wait for the rest.
 pub struct Reach {
     client: tokio::sync::OnceCell<Arc<Client>>,
     socket: Result<PathBuf, String>,
 }
 
 impl Reach {
-    /// Through the tool host's connection, `client`.
-    fn host(client: Arc<Client>) -> Reach {
-        Reach {
-            client: tokio::sync::OnceCell::new_with(Some(client)),
-            socket: Err("the tool host's daemon".into()),
-        }
-    }
-
-    /// Through a connection of its own, to the daemon `invocation` names.
+    /// To the daemon `invocation` names.
     fn of(invocation: &Invocation) -> Reach {
         Reach {
             client: tokio::sync::OnceCell::new(),
             socket: invocation.daemon().map(|(_, socket)| socket),
         }
+    }
+
+    /// Run the call `name` with `arguments` as `invocation` names it,
+    /// through a connection of its own, closed as it ends.
+    async fn called(invocation: &Invocation, name: &str, arguments: &Value) -> Answer {
+        let reach = Reach::of(invocation);
+        let answer = called(&reach, invocation, name, arguments).await;
+        if let Some(client) = reach.client.get() {
+            client.close().await;
+        }
+        answer
     }
 
     /// The connection, made now if it is not yet.
@@ -890,12 +894,7 @@ pub fn answer_here(args: &[String]) -> Result<(), String> {
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?
-        .block_on(called(
-            &Reach::of(&invocation),
-            &invocation,
-            name,
-            &arguments,
-        ));
+        .block_on(Reach::called(&invocation, name, &arguments));
     let line = match answer {
         Ok(output) => json!({"output": output}),
         Err((code, detail)) => json!({"error": {"code": code, "detail": detail}}),
@@ -1355,41 +1354,41 @@ async fn called(reach: &Reach, invocation: &Invocation, name: &str, arguments: &
                 true => Some(Line::of(reach, &caller, &here).await.project),
                 false => None,
             };
-            // Whom reserved work is for: the profile it was made as, asked
-            // only of one taking work.
-            let client = reach.client().await.ok().cloned();
-            let profile = match (arguments["reply"]["do"] == "take", &client) {
-                (true, Some(client)) => crate::task::profile(client, &caller, caller_id).await,
-                _ => None,
-            };
-            // On a thread of its own, as whether the agent holding work is
-            // gone is asked of the daemon as the post is written; without
-            // the daemon none is, so no claim is taken from one working.
-            let (handle, owned) = (tokio::runtime::Handle::current(), arguments.clone());
-            let call_as = {
-                let (home, caller, here) = (home.clone(), caller.clone(), here.clone());
-                move || {
-                    let as_caller = crate::board::Caller {
-                        name: &caller,
-                        id: caller_id,
-                        reader: &reader,
-                        model: model.as_deref(),
-                        project: project.as_deref(),
-                        profile: profile.as_deref(),
-                        lead: crate::project::is_lead(&caller),
-                        folder: Some(&here),
-                    };
-                    crate::commons::call_as(&home, &as_caller, &owned, &|holder, id| {
-                        (client.as_ref()).is_some_and(|client| {
-                            handle.block_on(crate::task::gone(client, holder, id))
-                        })
-                    })
+            // Whom reserved work is for, the profile it was made as, and
+            // whether the agent holding the work is gone: asked only of one
+            // taking work, before it is taken. Without the daemon, none is
+            // gone, so no claim is taken from one still working.
+            let (mut profile, mut held) = (None, None);
+            let thread = arguments["reply"]["thread"].as_str().unwrap_or_default();
+            if arguments["reply"]["do"] == "take"
+                && crate::commons::valid_name(thread).is_ok()
+                && let Ok(client) = reach.client().await
+            {
+                profile = crate::task::profile(client, &caller, caller_id).await;
+                let path = crate::commons::dir(&home).join(format!("{thread}.jsonl"));
+                let work = (crate::commons::posts(&path).ok())
+                    .and_then(|posts| crate::board::standing(&posts));
+                if let Some(holder) = work.as_ref().and_then(|work| work["holder"].as_str()) {
+                    let id = work.as_ref().and_then(|work| work["holder_id"].as_i64());
+                    let gone = crate::task::gone(client, holder, id).await;
+                    held = Some((holder.to_owned(), id, gone));
                 }
+            }
+            let as_caller = crate::board::Caller {
+                name: &caller,
+                id: caller_id,
+                reader: &reader,
+                model: model.as_deref(),
+                project: project.as_deref(),
+                profile: profile.as_deref(),
+                lead: crate::project::is_lead(&caller),
+                folder: Some(&here),
             };
-            let mut said = tokio::task::spawn_blocking(call_as)
-                .await
-                .map_err(|e| ("tool_failed", e.to_string()))?
-                .map_err(|e| ("commons_refused", e))?;
+            let mut said = crate::commons::call_as(&home, &as_caller, arguments, &|holder, id| {
+                held.as_ref()
+                    .is_some_and(|(by, by_id, gone)| by == holder && *by_id == id && *gone)
+            })
+            .map_err(|e| ("commons_refused", e))?;
             // Posting in a thread follows it for the agent, in its store,
             // and the answer says how its posts will reach the agent: the
             // follow is how they do, the invite only how it came.
@@ -1475,7 +1474,7 @@ async fn called(reach: &Reach, invocation: &Invocation, name: &str, arguments: &
             let (Some(call), Some(turn)) = (call, invocation.turn) else {
                 return Err(("no_caller", "the call names no turn".into()));
             };
-            let shell = invocation.shell(reach.client().await.ok().cloned());
+            let shell = invocation.shell(None);
             tokio::task::spawn_blocking(move || {
                 crate::asks::served(&arguments, &asker, turn, &call, &shell)
             })
@@ -3488,7 +3487,7 @@ pub fn as_running(
 /// here, else in `place`, a process's taken before the call was, or one
 /// waited for here.
 async fn answer(
-    client: &Arc<Client>,
+    client: &Client,
     call: &Value,
     me: &Path,
     store: &Path,
@@ -3627,7 +3626,7 @@ async fn answer(
         })?,
     };
     let mut output = match in_process(name) {
-        true => called_here(client, call, &invocation, &arguments, place).await?,
+        true => called_here(call, &invocation, &arguments, place).await?,
         false => {
             let _place = place;
             spawned(call, me, &invocation, &arguments).await?
@@ -3718,23 +3717,21 @@ fn in_process(name: &str) -> bool {
 
 /// Run `call` here, as [`called`] runs it, on a thread and runtime of its
 /// own: as its own process would, so what it waits on never holds the
-/// host, and what it leaves running ends with its answer. It asks the
-/// daemon through the host's connection, `client`.
+/// host, and what it leaves running ends with its answer.
 async fn called_here(
-    client: &Arc<Client>,
     call: &Value,
     invocation: &Invocation,
     arguments: &Value,
     place: crate::budget::Permit,
 ) -> Answer {
     let (name, invocation) = (str_of(&call["name"]), invocation.clone());
-    let (arguments, reach) = (arguments.clone(), Reach::host(client.clone()));
+    let arguments = arguments.clone();
     worker(left(call), place, move || {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|e| ("tool_failed", e.to_string()))?
-            .block_on(called(&reach, &invocation, &name, &arguments))
+            .block_on(Reach::called(&invocation, &name, &arguments))
     })
     .await
 }
