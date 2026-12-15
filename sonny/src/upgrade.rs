@@ -94,7 +94,8 @@ pub const MIGRATIONS: &[Migration] = &[
     },
     // Every agent Sonny declared its tools on follows Sonny's tool sets
     // instead, keeping exactly the tools it has; the record is beside the
-    // store, which `release/store_down.py` clears going back.
+    // store, which `release/store_down.py` clears going back. Retire
+    // the tool-sets: preflight and its downgrade filter with this step.
     Migration {
         id: crate::declared::ONTO_SETS,
         retire: "0.15.0",
@@ -189,6 +190,80 @@ fn run_once(record: &Path, id: &str, run: impl FnOnce() -> bool) -> bool {
 pub fn lines(path: &Path) -> Vec<String> {
     let text = std::fs::read_to_string(path).unwrap_or_default();
     text.lines().map(str::to_owned).collect()
+}
+
+/// The tool-sets migration's original holdings, between its two walks.
+/// Recomputing them after a crash would count newly granted tools as
+/// previously held. Not a second marker: the same record replaces this
+/// line with ONTO_SETS atomically on completion. Retire with ONTO_SETS.
+const HELD: &str = "tool-sets:";
+
+fn read_record(path: &Path) -> Result<Vec<String>, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(text.lines().map(str::to_owned).collect()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+pub(crate) fn held_tools(
+    path: &Path,
+) -> Result<Option<std::collections::BTreeSet<String>>, String> {
+    let lines = read_record(path)?;
+    let mut saved = lines.iter().filter_map(|line| line.strip_prefix(HELD));
+    let Some(first) = saved.next() else {
+        return Ok(None);
+    };
+    if saved.next().is_some() {
+        return Err("duplicate tool-sets preflight".into());
+    }
+    let names: std::collections::BTreeSet<String> =
+        serde_json::from_str(first).map_err(|e| format!("tool-sets preflight: {e}"))?;
+    if names.iter().any(|name| !crate::declared::tool_named(name)) {
+        return Err("invalid tool name in tool-sets preflight".into());
+    }
+    Ok(Some(names))
+}
+
+pub(crate) async fn remember_tools(
+    path: &Path,
+    tools: &std::collections::BTreeSet<String>,
+) -> Result<(), String> {
+    record_steps(path, vec![format!("{HELD}{}", serde_json::json!(tools))]).await
+}
+
+/// The tool host owns the store's record. Its two startup walks can
+/// finish together. Serialize the complete read/modify/fsync/replace off
+/// the host thread, including a write still finishing after disconnect.
+pub(crate) async fn record_steps(path: &Path, steps: Vec<String>) -> Result<(), String> {
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || {
+        static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = WRITING.lock().map_err(|e| e.to_string())?;
+        let mut all = read_record(&path)?;
+        for step in steps {
+            if step == crate::declared::ONTO_SETS {
+                all.retain(|line| !line.starts_with(HELD));
+            } else if step == crate::asks::RELATED {
+                // If a previous flags marker survived without its import,
+                // reconnect must re-raise even after a crash in between.
+                all.retain(|line| line != crate::asks::FLAGGED);
+            } else if step.starts_with(HELD)
+                && all.iter().any(|line| {
+                    line.starts_with(HELD) && line != &step || line == crate::declared::ONTO_SETS
+                })
+            {
+                return Err("tool-sets preflight already recorded".into());
+            }
+            if !all.contains(&step) {
+                all.push(step);
+            }
+        }
+        let text: String = all.iter().map(|line| format!("{line}\n")).collect();
+        agent_client::files::replace_mode(&path, text.as_bytes(), 0o644)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Each of `new` among the lines of `path`, written when one is new.

@@ -540,22 +540,10 @@ fn arguments_of(item: &Value) -> Value {
 }
 
 /// The one-time step writing, as relations, what each agent's margin
-/// did before Sonny wrote relations ([`backfill`]), once a store.
+/// did before Sonny wrote relations ([`backfill_bot`]), once a store.
 pub const BACKFILLED: &str = "margin-relations";
 
-/// Writes on every agent of the store `client` reaches the relations of
-/// what its history did to its margin before Sonny wrote them
-/// ([`backfill_bot`]). Whether every one was written: run again, it
-/// writes nothing twice.
-pub async fn backfill(client: &agent_client::Client) -> bool {
-    let (bots, mut whole) = crate::lookout::listed(client).await;
-    for record in bots {
-        whole &= backfill_bot(client, &record).await;
-    }
-    whole
-}
-
-/// [`backfill`] of the bot `record` lists, unless its relations say it
+/// One listed agent's old notes, unless its relations say it
 /// is done: its history read oldest first, each `margin` call taken and
 /// each close the person sent written as the relation Sonny writes now,
 /// in the order they happened, then [`READY`] at its first entry, which

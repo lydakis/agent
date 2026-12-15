@@ -211,9 +211,9 @@ fn sonnys(sets: &[Set]) -> std::collections::HashSet<String> {
 /// Sonny's it has: it follows its role's sets, the role told as the tool
 /// host told it (a workflow's worker by its name, a lead by the tool only
 /// a lead has, else a task), and removes each of their tools it lacks
-/// that some other agent has, as `others` counts the agents holding each
-/// name. A tool it lacks that no other agent has, it took no other way
-/// before: the tool host gave it any it had none of but those its
+/// that some other agent has, as `others` names those tools. A tool it
+/// lacks that no other agent has, it took no other way before: the tool
+/// host gave it any it had none of but those its
 /// profile takes away, as `taken` reads them, and none when that can't be
 /// told; so it goes without those still. `taken` is read only for such a
 /// tool. Its own list keeps what it holds that is not Sonny's; a gate
@@ -222,7 +222,7 @@ fn sonnys(sets: &[Set]) -> std::collections::HashSet<String> {
 pub fn onto_sets(
     record: &Value,
     sets: &[Set],
-    others: &std::collections::HashMap<String, usize>,
+    others: &std::collections::BTreeSet<String>,
     taken: impl FnOnce() -> Result<Option<Vec<String>>, String>,
 ) -> Option<serde_json::Map<String, Value>> {
     let declared = record["declared"].as_array()?;
@@ -254,7 +254,7 @@ pub fn onto_sets(
         if has(name) || remove.contains(&name) {
             continue;
         }
-        let goes = others.get(name).is_some_and(|n| *n > 0)
+        let goes = others.contains(name)
             || match profile.get_or_insert_with(|| taken.take().map_or(Ok(None), |read| read())) {
                 Ok(taken) => !agent_client::policy::allows(taken.as_deref(), name),
                 Err(_) => true,
@@ -295,28 +295,51 @@ pub fn onto_sets(
     Some(fields)
 }
 
-/// The tools the profile of the bot `record` describes takes away, as it
-/// reads now in the folder its line's profiles come from: its lead's,
-/// which `maker` finds as [`lead_by`] does, or its own when no agent made
-/// it. Its profile is the one its record names, or for a lead that names
-/// none, its project's lead profile, which it is told. `None` when it runs
-/// as no profile or takes nothing away; an error when that can't be told:
-/// its profile is gone, or its lead.
-fn taken_away(
-    record: &Value,
-    maker: &dyn Fn(&Value) -> Option<Value>,
-) -> Result<Option<Vec<String>>, String> {
-    let named = record["profile"].as_str();
-    let lead = crate::project::is_lead_record(record);
-    if named.is_none() && !lead {
+/// A profile comes from the lead's folder. Resolve the chain only for a
+/// profiled agent, one indexed name at a time, without keeping all makers.
+/// A recycled name is not a maker. A failed read must not be treated as
+/// a missing lead (which would take tools away on conversion).
+async fn profile_lead(client: &agent_client::Client, record: &Value) -> Result<Option<Value>, ()> {
+    if !record["profile"].is_string() || !record["created_by"].is_string() {
         return Ok(None);
     }
-    let folder = match lead_by(record, maker) {
-        Some(lead) => lead["workspace"].clone(),
-        None if !record["created_by"].is_string() => record["workspace"].clone(),
+    let mut next = record["created_by"].clone();
+    let mut expected = record["created_by_id"].clone();
+    for _ in 1..256 {
+        let Some(name) = next.as_str() else {
+            break;
+        };
+        let mut pages = crate::tool_host::Pages::default();
+        let Some(mut rows) = pages.next(client, Some(&[name])).await? else {
+            break;
+        };
+        let Some(mut maker) = rows.pop() else {
+            break;
+        };
+        if maker["name"] != next || !expected.is_null() && maker["bot_id"] != expected {
+            break;
+        }
+        if crate::project::is_lead_record(&maker) {
+            return Ok(Some(maker));
+        }
+        next = maker["created_by"].take();
+        expected = maker["created_by_id"].take();
+    }
+    Ok(None)
+}
+
+/// A profile that cannot be read grants nothing new.
+fn taken_away(record: &Value, lead: Option<&Value>) -> Result<Option<Vec<String>>, String> {
+    let named = record["profile"].as_str();
+    if named.is_none() && !crate::project::is_lead_record(record) {
+        return Ok(None);
+    }
+    let owner = match lead {
+        Some(lead) => lead,
+        None if !record["created_by"].is_string() => record,
         None => return Err("the lead whose folder its profile is read in is gone".into()),
     };
-    let folder = std::path::Path::new(folder.as_str().ok_or("no folder")?);
+    let folder = std::path::Path::new(owner["workspace"].as_str().ok_or("no folder")?);
     let name = match named {
         Some(name) => name.to_owned(),
         None => crate::project::lead_profile(&crate::project::read(folder)?)?,
@@ -324,81 +347,142 @@ fn taken_away(
     crate::project::disallowed_tools(folder, &name)
 }
 
-/// Move every agent Sonny declared on before onto `sets`, closed ones
-/// too, by [`onto_sets`]: the listing gives each agent's gates and the
-/// digest of its tools, and one agent of each digest is read for the
-/// tools, so a fleet whose agents share a few lists is read a few times;
-/// then one `configure` each, a busy agent's kept for its turn's end.
-/// Whether every one was taken, so a step that failed for one runs again.
-pub async fn move_onto(client: &agent_client::Client, sets: &[Set]) -> bool {
-    let (bots, whole) = crate::lookout::listed(client).await;
-    if !whole {
+/// Keep the most recent list, not one schema per digest or a copy per
+/// agent. Even the same digest across page boundaries costs one inspect.
+/// Interleaved lists may be read again; each is checked against the
+/// incarnation and the digest the page named.
+#[derive(Default)]
+struct LastList {
+    digest: String,
+    declared: Value,
+}
+
+impl LastList {
+    async fn read(&mut self, client: &agent_client::Client, bot: &Value) -> Result<(), ()> {
+        let digest = bot["declared_digest"].as_str().ok_or(())?;
+        if self.digest != digest || self.declared.is_null() {
+            let mut record = client
+                .request(
+                    "inspect",
+                    json!({"bot":bot["name"], "bot_id":bot["bot_id"]}),
+                )
+                .await
+                .map_err(|_| ())?;
+            if record["declared_digest"] != digest || !record["declared"].is_array() {
+                return Err(());
+            }
+            self.digest = digest.to_owned();
+            self.declared = record["declared"].take();
+        }
+        Ok(())
+    }
+}
+
+/// First learn which of Sonny's tools anyone holds, **including closed
+/// agents**. Only these names affect removal decisions. A later page can
+/// change the very first decision, so do not configure during this walk.
+async fn convert(
+    client: &agent_client::Client,
+    sets: &[Set],
+    record: &std::path::Path,
+) -> Result<(), String> {
+    let mut list = LastList::default();
+    let saved = crate::upgrade::held_tools(record)?;
+    let holding = if let Some(saved) = saved {
+        saved
+    } else {
+        let names = sonnys(sets);
+        let mut holding = std::collections::BTreeSet::new();
+        let mut migrate = false;
+        let mut pages = crate::tool_host::Pages::default();
+        while let Some(rows) = pages
+            .next(client, None)
+            .await
+            .map_err(|()| "agent listing interrupted")?
+        {
+            for bot in rows {
+                if bot["declared_digest"].is_null() {
+                    continue;
+                }
+                list.read(client, &bot)
+                    .await
+                    .map_err(|()| "declaration unavailable")?;
+                for tool in list.declared.as_array().ok_or("missing declarations")? {
+                    migrate |= tool["answered_by"] == crate::served::TAG;
+                    if let Some(name) = tool["name"].as_str()
+                        && names.contains(name)
+                    {
+                        holding.insert(name.to_owned());
+                    }
+                }
+            }
+        }
+        if !migrate {
+            return Ok(());
+        }
+        holding
+    };
+    // A previous attempt may have renamed successfully but failed to
+    // sync its directory. Require a durable publish even in that case.
+    crate::upgrade::remember_tools(record, &holding).await?;
+
+    // Re-read current rows (especially gates), not a fleet of saved ones.
+    // An interrupted walk retries against the same original holdings.
+    let mut pages = crate::tool_host::Pages::default();
+    while let Some(rows) = pages
+        .next(client, None)
+        .await
+        .map_err(|()| "agent listing interrupted")?
+    {
+        for mut bot in rows {
+            if bot["declared_digest"].is_null() {
+                continue;
+            }
+            list.read(client, &bot)
+                .await
+                .map_err(|()| "declaration unavailable")?;
+            let declared = list.declared.as_array().ok_or("missing declarations")?;
+            if !declared
+                .iter()
+                .any(|tool| tool["answered_by"] == crate::served::TAG)
+            {
+                continue;
+            }
+            let lead = profile_lead(client, &bot)
+                .await
+                .map_err(|()| "maker lookup interrupted")?;
+            bot["declared"] = list.declared.take();
+            let fields = onto_sets(&bot, sets, &holding, || taken_away(&bot, lead.as_ref()));
+            list.declared = bot["declared"].take();
+            let Some(fields) = fields else {
+                continue;
+            };
+            if let Err(error) = client.request("configure", Value::Object(fields)).await
+                && error.code != "bot_not_found"
+            {
+                return Err(error.code);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Move each Sonny declaration onto its role's sets once a store.
+pub async fn move_onto(
+    client: &agent_client::Client,
+    sets: &[Set],
+    record: &std::path::Path,
+) -> bool {
+    let done = async {
+        convert(client, sets, record).await?;
+        crate::upgrade::record_steps(record, vec![ONTO_SETS.to_owned()]).await
+    }
+    .await;
+    if let Err(error) = done {
+        crate::lookout::say(json!({"event":"tool_sets_incomplete","error":error}));
         return false;
     }
-    let mut lists: std::collections::HashMap<String, Value> = Default::default();
-    for bot in &bots {
-        let Some(digest) = bot["declared_digest"].as_str() else {
-            continue;
-        };
-        if lists.contains_key(digest) {
-            continue;
-        }
-        match client
-            .request(
-                "inspect",
-                json!({"bot": bot["name"], "bot_id": bot["bot_id"]}),
-            )
-            .await
-        {
-            Ok(record) if record["declared_digest"] == digest => {
-                lists.insert(digest.to_owned(), record["declared"].clone());
-            }
-            // Gone or changed since it was listed: the next agent of
-            // its list is read for it.
-            Ok(_) => {}
-            Err(error) if error.code == "bot_not_found" => {}
-            Err(_) => return false,
-        }
-    }
-    let mut all = true;
-    let mut holding: std::collections::HashMap<String, usize> = Default::default();
-    let mut records = Vec::new();
-    for bot in &bots {
-        let Some(digest) = bot["declared_digest"].as_str() else {
-            continue;
-        };
-        // A list no agent of it still had when read: the step runs again.
-        let Some(declared) = lists.get(digest) else {
-            all = false;
-            continue;
-        };
-        for tool in declared.as_array().into_iter().flatten() {
-            if let Some(name) = tool["name"].as_str() {
-                *holding.entry(name.to_owned()).or_default() += 1;
-            }
-        }
-        let mut record = bot.clone();
-        record["declared"] = declared.clone();
-        records.push(record);
-    }
-    // Each agent by name, to find the lead whose folder its profile is in.
-    let by_name: std::collections::HashMap<&str, &Value> = (bots.iter())
-        .filter_map(|bot| Some((bot["name"].as_str()?, bot)))
-        .collect();
-    for record in &records {
-        let maker = |at: &Value| {
-            by_name
-                .get(at["created_by"].as_str()?)
-                .map(|bot| (*bot).clone())
-        };
-        let Some(fields) = onto_sets(record, sets, &holding, || taken_away(record, &maker)) else {
-            continue;
-        };
-        if let Err(error) = client.request("configure", Value::Object(fields)).await {
-            all &= error.code == "bot_not_found";
-        }
-    }
-    all
+    true
 }
 
 /// The lead whose line the bot `record` describes is in: the nearest of
@@ -582,9 +666,9 @@ mod tests {
         let ours = |name: &str| json!({"name": name, "answered_by": crate::served::TAG});
         let lead = json!({"name": "calc.lead", "bot_id": 1,
             "declared": [ours(crate::served::FOLLOWS), ours(crate::served::PROJECT)]});
-        let others: std::collections::HashMap<String, usize> = [
-            (crate::served::FOLLOWS.to_owned(), 1),
-            (crate::served::PROJECT.to_owned(), 1),
+        let others: std::collections::BTreeSet<String> = [
+            crate::served::FOLLOWS.to_owned(),
+            crate::served::PROJECT.to_owned(),
         ]
         .into();
         let removed = |fields: serde_json::Map<String, Value>| -> Vec<String> {
@@ -608,9 +692,9 @@ mod tests {
         assert!(removed.contains(&crate::served::MEMORY.to_owned()));
         assert!(!removed.contains(&crate::served::FOLLOWS.to_owned()));
         // Its profile is read only for a tool no other agent has.
-        let every: std::collections::HashMap<String, usize> = (sets().iter())
+        let every: std::collections::BTreeSet<String> = (sets().iter())
             .flat_map(|set| set.tools.iter())
-            .filter_map(|tool| Some((tool["name"].as_str()?.to_owned(), 1)))
+            .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
             .collect();
         let read = std::cell::Cell::new(false);
         onto_sets(&lead, &sets(), &every, || {
@@ -618,6 +702,30 @@ mod tests {
             Ok(None)
         });
         assert!(!read.get());
+    }
+
+    #[tokio::test]
+    async fn profile_lookup_follows_closed_makers_by_incarnation_not_reused_names() {
+        let client = crate::tests::daemon_answering(|q| {
+            assert_eq!(q["op"], "bots");
+            assert_ne!(q["open"], true);
+            let bot = match q["names"][0].as_str().unwrap() {
+                "shop.task" => json!({"name":"shop.task","bot_id":2,
+                    "created_by":"shop.lead", "created_by_id":1}),
+                "shop.lead" => json!({"name":"shop.lead","bot_id":1,
+                    "workspace":"/synthetic","closed_ms":10}),
+                _ => unreachable!(),
+            };
+            json!({"bots":[bot],"next_after":null})
+        })
+        .await;
+        let mut bot = json!({"name":"shop.child","profile":"notes",
+            "created_by":"shop.task","created_by_id":2});
+        let lead = profile_lead(&client, &bot).await.unwrap().unwrap();
+        assert_eq!(lead["workspace"], "/synthetic");
+        bot["created_by_id"] = json!(9);
+        assert!(profile_lead(&client, &bot).await.unwrap().is_none());
+        assert!(taken_away(&bot, None).is_err());
     }
 
     #[test]

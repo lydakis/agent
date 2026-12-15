@@ -118,6 +118,17 @@ class BackFromSets(unittest.TestCase):
         self.assertEqual(json.loads(pending), {"approve": []})
 
 class SonnysRecord(unittest.TestCase):
+    def test_a_partly_converted_store_forgets_its_preflight_with_the_step(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as folder:
+            record = Path(folder) / "state.sqlite.sonny-migrated"
+            record.write_text('other\ntool-sets:["memory"]\n')
+            store_down.forget(record, "ask-relations")
+            self.assertIn("memory", record.read_text())
+            store_down.forget(record, "tool-sets")
+            self.assertEqual(record.read_text(), "other\n")
+
     def test_the_record_of_moving_onto_sets_loses_that_line_alone(self):
         import os
         import tempfile
