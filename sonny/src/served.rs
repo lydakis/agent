@@ -1846,15 +1846,34 @@ enum Job {
     /// The call's `bot`, `turn` and `call_id` in `asked`, to answer it.
     /// `again` when it is a script this host runs again from its journal,
     /// should its connection to the daemon be lost.
-    /// `here` when it runs [`in_process`], which a pause lets end and
-    /// answer: what it writes cannot be stopped part way.
+    /// `begun` settles whether its work in the host began, when a pause
+    /// lets it end and answer: what it writes cannot be stopped part way.
     Running {
         job: tokio::task::AbortHandle,
         asked: Value,
         again: bool,
-        here: bool,
+        begun: First,
     },
     Answered(Value),
+}
+
+/// Settles once, between a call's work [`in_process`] and a pause, whether
+/// that work begins: a worker that takes it first begins, and a pause then
+/// lets it end; a pause that takes it first stops the call, also one still
+/// waiting for its place, and its worker never begins.
+#[derive(Clone, Default)]
+struct First(Arc<std::sync::atomic::AtomicBool>);
+
+impl First {
+    /// Whether this one settled it.
+    fn take(&self) -> bool {
+        !self.0.swap(true, std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+tokio::task_local! {
+    /// The [`First`] of the call a job answers, for its worker to take.
+    static FIRST: First;
 }
 
 /// The calls being answered, by their turn and ID, and whether the daemon
@@ -1990,7 +2009,7 @@ const UNSEEN: (&str, &str) = (
 /// Hold or let go of the calls: a pause stops what each still runs, so a
 /// script makes no call after it (one already made may have had effects,
 /// which the daemon tells its agent), and none starts while it holds. One
-/// [`in_process`] runs to its end and answers as it ended.
+/// whose work began [`in_process`] runs to its end and answers as it ended.
 fn pause(serving: &Serving, paused: bool) {
     hold(serving, paused, PAUSED);
 }
@@ -2006,12 +2025,15 @@ fn hold(serving: &Serving, paused: bool, why: (&str, &str)) {
             let Job::Running {
                 job: running,
                 asked,
-                here: false,
+                begun,
                 ..
             } = job
             else {
                 continue;
             };
+            if !begun.take() {
+                continue;
+            }
             running.abort();
             let mut asked = asked.clone();
             asked["error"] = json!({"code": why.0, "detail": why.1});
@@ -2586,12 +2608,12 @@ fn take<Run, Ran>(
             serving: serving.clone(),
             nudge: nudge.clone(),
         };
-        let ran = run(call.clone(), place);
+        let begun = First::default();
+        let ran = FIRST.scope(begun.clone(), run(call.clone(), place));
         let base = json!({"bot": call["bot"], "turn": call["turn"], "call_id": call["call_id"]});
         let take = base.clone();
         let journals = calls.journals.clone();
         let again = call["name"] == EXEC && journals.is_some();
-        let here = in_process(call["name"].as_str().unwrap_or_default());
         let job = tokio::spawn(async move {
             // Its place goes with the job, whichever way it ends, and only
             // then is the next look woken: locals drop in reverse.
@@ -2702,7 +2724,7 @@ fn take<Run, Ran>(
                 job,
                 asked: base,
                 again,
-                here,
+                begun,
             },
         );
     }
@@ -3507,9 +3529,9 @@ async fn answer(
         }
     }
     // A place among the processes Sonny runs for agents, within the call's
-    // time: held until the call is done, as the programs it starts run in
+    // time: held until its work is done, as the programs it starts run in
     // it.
-    let _place = match place {
+    let place = match place {
         Place::Process(place) => place,
         _ => tokio::time::timeout(
             left(call),
@@ -3525,8 +3547,11 @@ async fn answer(
         })?,
     };
     let mut output = match in_process(name) {
-        true => called_here(call, &invocation, &arguments).await?,
-        false => spawned(call, me, &invocation, &arguments).await?,
+        true => called_here(call, &invocation, &arguments, place).await?,
+        false => {
+            let _place = place;
+            spawned(call, me, &invocation, &arguments).await?
+        }
     };
     if name == COMMONS {
         output = invites_after(output, &invocation);
@@ -3610,19 +3635,43 @@ fn in_process(name: &str) -> bool {
 
 /// Run `call` here, as [`called`] runs it, on a thread and runtime of its
 /// own: as its own process would, so what it waits on never holds the
-/// host, and what it leaves running ends with its answer. One cut short
-/// runs to its end unseen.
-async fn called_here(call: &Value, invocation: &Invocation, arguments: &Value) -> Answer {
+/// host, and what it leaves running ends with its answer.
+async fn called_here(
+    call: &Value,
+    invocation: &Invocation,
+    arguments: &Value,
+    place: crate::budget::Permit,
+) -> Answer {
     let (name, invocation) = (str_of(&call["name"]), invocation.clone());
     let arguments = arguments.clone();
-    let ran = tokio::task::spawn_blocking(move || {
+    worker(left(call), place, move || {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|e| ("tool_failed", e.to_string()))?
             .block_on(called(&invocation, &name, &arguments))
+    })
+    .await
+}
+
+/// Run `work` on a thread of its own in `place`, unless a pause stopped
+/// its call first ([`First`]), answering within `time`. One cut short runs
+/// to its end unseen, holding its place until then, as the programs it
+/// starts still run in it.
+async fn worker(
+    time: Duration,
+    place: crate::budget::Permit,
+    work: impl FnOnce() -> Answer + Send + 'static,
+) -> Answer {
+    let first = FIRST.try_with(First::clone).ok();
+    let ran = tokio::task::spawn_blocking(move || {
+        let _place = place;
+        match first.is_none_or(|first| first.take()) {
+            true => work(),
+            false => Err((PAUSED.0, PAUSED.1.to_owned())),
+        }
     });
-    tokio::time::timeout(left(call), ran)
+    tokio::time::timeout(time, ran)
         .await
         .map_err(|_| ("tool_unserved", "ran out of time".to_owned()))?
         .map_err(|e| ("tool_failed", e.to_string()))?
@@ -4571,8 +4620,11 @@ mod tests {
         assert_eq!(server.serving.lock().unwrap().jobs.len(), 1);
     }
 
-    #[tokio::test]
-    async fn a_pause_lets_a_call_running_in_the_host_end_and_answer() {
+    /// A save run in the host as [`answer`] runs one, paused once it waits
+    /// for its place, which another agent holds, while `held`, or else once
+    /// its worker began; the place frees after. How many times it wrote,
+    /// what the daemon was answered, and what the host keeps for the call.
+    async fn a_save_paused(held: bool) -> (usize, Vec<Value>, Option<Value>) {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let answered = Arc::new(Mutex::new(Vec::new()));
         let client = {
@@ -4595,30 +4647,95 @@ mod tests {
             store: PathBuf::new(),
             socket: PathBuf::new(),
         };
-        // A save that waits on its folder's lock, then writes.
-        let (read, written) = (Arc::new(Notify::new()), Arc::new(AtomicUsize::new(0)));
-        let (reading, writes) = (read.clone(), written.clone());
-        let run = move |_call: Value, _: Place| {
-            let (reading, writes) = (reading.clone(), writes.clone());
-            async move {
-                reading.notify_one();
-                tokio::time::sleep(Duration::from_millis(200)).await;
-                writes.fetch_add(1, Ordering::SeqCst);
-                Ok(json!("saved"))
+        let budget: &'static crate::budget::Budget =
+            Box::leak(Box::new(crate::budget::Budget::new(1)));
+        let other = held.then(|| budget.try_admit("other").unwrap());
+        let (waiting, began) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let written = Arc::new(AtomicUsize::new(0));
+        let run = {
+            let (waiting, began, written) = (waiting.clone(), began.clone(), written.clone());
+            move |_call: Value, _: Place| {
+                let (waiting, began, written) = (waiting.clone(), began.clone(), written.clone());
+                async move {
+                    waiting.notify_one();
+                    let place = budget.admit("b").await;
+                    worker(Duration::from_secs(5), place, move || {
+                        began.notify_one();
+                        std::thread::sleep(Duration::from_millis(200));
+                        written.fetch_add(1, Ordering::SeqCst);
+                        Ok("saved".to_owned())
+                    })
+                    .await
+                    .map(Value::String)
+                }
             }
         };
         sweep(&client, &server.serving, &server.nudge, free, run)
             .await
             .unwrap();
-        // Paused while it waits: it still writes, and says so, never that
-        // Sonny stopped it.
-        read.notified().await;
+        match held {
+            true => waiting.notified().await,
+            false => began.notified().await,
+        }
         server.event(&json!({"event": "paused", "pause": {"reason": "stop"}}));
+        drop(other);
         tokio::time::sleep(Duration::from_millis(400)).await;
-        assert_eq!(written.load(Ordering::SeqCst), 1);
-        let answered = answered.lock().unwrap();
+        let kept = match server
+            .serving
+            .lock()
+            .unwrap()
+            .jobs
+            .get(&(1, "c1".to_owned()))
+        {
+            Some(Job::Answered(asked)) => Some(asked.clone()),
+            _ => None,
+        };
+        let answered = answered.lock().unwrap().clone();
+        (written.load(Ordering::SeqCst), answered, kept)
+    }
+
+    #[tokio::test]
+    async fn a_pause_lets_a_call_running_in_the_host_end_and_answer() {
+        // Paused once its work began: it still writes, and says so, never
+        // that Sonny stopped it.
+        let (written, answered, _) = a_save_paused(false).await;
+        assert_eq!(written, 1);
         assert_eq!(answered.len(), 1, "{answered:?}");
         assert_eq!(answered[0]["output"], "saved");
+    }
+
+    #[tokio::test]
+    async fn a_pause_stops_a_call_for_the_host_still_waiting_for_its_place() {
+        // Paused before its place freed: it never begins, and is answered
+        // that the pause stopped it.
+        let (written, answered, kept) = a_save_paused(true).await;
+        assert_eq!(written, 0);
+        assert!(
+            answered.iter().all(|asked| asked["output"].is_null()),
+            "{answered:?}"
+        );
+        assert_eq!(kept.unwrap()["error"]["code"], PAUSED.0);
+    }
+
+    #[tokio::test]
+    async fn a_call_out_of_time_keeps_its_place_until_its_work_ends() {
+        let budget: &'static crate::budget::Budget =
+            Box::leak(Box::new(crate::budget::Budget::new(1)));
+        let place = budget.try_admit("b").unwrap();
+        let (end, ends) = std::sync::mpsc::channel::<()>();
+        let said = worker(Duration::from_millis(50), place, move || {
+            ends.recv().ok();
+            Ok("done".to_owned())
+        })
+        .await;
+        assert_eq!(said.map_err(|(code, _)| code), Err("tool_unserved"));
+        // Answered, but still at work: its place is held, so no other
+        // program starts in it.
+        assert!(budget.try_admit("c").is_err());
+        end.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), budget.admit("c"))
+            .await
+            .expect("its place frees once its work ends");
     }
 
     #[tokio::test]
