@@ -7,10 +7,11 @@
 //!
 //! The tool host answers them (`tool_host`), one per daemon, outliving
 //! Sonny's windows: each call that starts, or waits from before the host
-//! did, is run as `sonny tool NAME` in the calling agent's folder, with the
-//! environment its shell would have, so a slow setup script or a failure
-//! touches only that call. What it prints is the call's result. `exec`
-//! runs in the host itself, where the MCP servers stay up.
+//! did, runs in the host on a thread of its own, as the calling agent,
+//! with its folder; a start or a removal runs as `sonny tool NAME` in the
+//! calling agent's folder, with the environment its shell would have, so
+//! a slow setup script stops with its call. `exec` runs in the host
+//! itself, where the MCP servers stay up.
 use agent_client::Client;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -810,10 +811,12 @@ impl Invocation {
         crate::daemon_paths(self.store.clone(), self.socket.clone())
     }
 
-    /// The shell an automation the call adds is added from: the agent's.
+    /// The shell an automation the call adds is added from: the agent's,
+    /// in its folder.
     fn shell(&self) -> crate::trigger::Shell {
         crate::trigger::Shell {
             agent: self.bot_id.map(|id| (self.bot.clone(), id)),
+            dir: Some(self.pwd.clone()),
         }
     }
 
@@ -828,7 +831,7 @@ impl Invocation {
     }
 }
 
-/// `sonny tool NAME`, as the tool host runs it for one call: its
+/// `sonny tool NAME`, as the tool host runs a start or a removal: its
 /// invocation and arguments on stdin, `{"invocation", "arguments"}`, in the
 /// calling agent's folder and with its shell's variables. Prints the
 /// answer as one JSON line, `{"output": ...}` or
@@ -1160,10 +1163,17 @@ async fn called(invocation: &Invocation, name: &str, arguments: &Value) -> Answe
         .await
         .map(|shown| shown.to_string())
         .map_err(|e| ("not_shown", e)),
-        PROJECT => crate::project::add(&caller, Some(&invocation.model), arguments)
-            .await
-            .map(|made| made.to_string())
-            .map_err(|e| ("project_not_made", e)),
+        PROJECT => {
+            // A folder named from the agent's own.
+            let mut arguments = arguments.clone();
+            if let Some(folder) = arguments["folder"].as_str().filter(|f| !f.is_empty()) {
+                arguments["folder"] = json!(invocation.pwd.join(folder));
+            }
+            crate::project::add(&caller, Some(&invocation.model), &arguments)
+                .await
+                .map(|made| made.to_string())
+                .map_err(|e| ("project_not_made", e))
+        }
         FOLLOWS => {
             let (store, _) = invocation.daemon().map_err(|e| ("no_store", e))?;
             let caller_id = invocation.bot_id;
@@ -1823,12 +1833,34 @@ enum Job {
     /// The call's `bot`, `turn` and `call_id` in `asked`, to answer it.
     /// `again` when it is a script this host runs again from its journal,
     /// should its connection to the daemon be lost.
+    /// `begun` settles whether its work in the host began, when a pause
+    /// lets it end and answer: what it writes cannot be stopped part way.
     Running {
         job: tokio::task::AbortHandle,
         asked: Value,
         again: bool,
+        begun: First,
     },
     Answered(Value),
+}
+
+/// Settles once, between a call's work [`in_process`] and a pause, whether
+/// that work begins: a worker that takes it first begins, and a pause then
+/// lets it end; a pause that takes it first stops the call, also one still
+/// waiting for its place, and its worker never begins.
+#[derive(Clone, Default)]
+struct First(Arc<std::sync::atomic::AtomicBool>);
+
+impl First {
+    /// Whether this one settled it.
+    fn take(&self) -> bool {
+        !self.0.swap(true, std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+tokio::task_local! {
+    /// The [`First`] of the call a job answers, for its worker to take.
+    static FIRST: First;
 }
 
 /// The calls being answered, by their turn and ID, and whether the daemon
@@ -1979,7 +2011,8 @@ const UNSEEN: (&str, &str) = (
 
 /// Hold or let go of the calls: a pause stops what each still runs, so a
 /// script makes no call after it (one already made may have had effects,
-/// which the daemon tells its agent), and none starts while it holds.
+/// which the daemon tells its agent), and none starts while it holds. One
+/// whose work began [`in_process`] runs to its end and answers as it ended.
 fn pause(serving: &Serving, paused: bool) {
     hold(serving, paused, PAUSED);
 }
@@ -1995,11 +2028,15 @@ fn hold(serving: &Serving, paused: bool, why: (&str, &str)) {
             let Job::Running {
                 job: running,
                 asked,
+                begun,
                 ..
             } = job
             else {
                 continue;
             };
+            if !begun.take() {
+                continue;
+            }
             running.abort();
             let mut asked = asked.clone();
             asked["error"] = json!({"code": why.0, "detail": why.1});
@@ -2271,10 +2308,11 @@ pub enum Admitted {
     Wait(std::pin::Pin<Box<dyn std::future::Future<Output = Place> + Send>>),
 }
 
-/// Whether `call` runs a process, and so needs a place in the budget
-/// before it is taken. The rest run in no place: a script the script host
-/// takes or refuses at once, and a browser command, which waits for its
-/// own place in the budget's queue, one command at a time.
+/// Whether `call` runs a process, or [`in_process`] the programs it
+/// starts, and so needs a place in the budget before it is taken. The
+/// rest run in no place: a script the script host takes or refuses at
+/// once, and a browser command, which waits for its own place in the
+/// budget's queue, one command at a time.
 fn needs_place(call: &Value) -> bool {
     match call["name"].as_str() {
         Some(
@@ -2602,7 +2640,8 @@ fn take<Run, Ran>(
             serving: serving.clone(),
             nudge: nudge.clone(),
         };
-        let ran = run(call.clone(), place);
+        let begun = First::default();
+        let ran = FIRST.scope(begun.clone(), run(call.clone(), place));
         let base = json!({"bot": call["bot"], "turn": call["turn"], "call_id": call["call_id"]});
         let take = base.clone();
         let journals = calls.journals.clone();
@@ -2717,6 +2756,7 @@ fn take<Run, Ran>(
                 job,
                 asked: base,
                 again,
+                begun,
             },
         );
     }
@@ -3352,8 +3392,6 @@ fn outside(item: &Value) -> bool {
             })
 }
 
-/// One call answered by `sonny tool NAME`, run as the calling agent's shell
-/// would run it, and stopped when the call's time is up.
 /// `bot`'s turn `turn`, as the daemon lists it, or null when it has none.
 pub async fn running_turn(client: &Client, bot: &str, turn: i64) -> Result<Value, String> {
     let page = client
@@ -3403,8 +3441,10 @@ pub fn as_running(
     )
 }
 
-/// In `place`, a process's taken before the call was, or one waited for
-/// here.
+/// One call of Sonny's tools, run as the calling agent would run it, in
+/// its folder, and given up when the call's time is up: [`in_process`]
+/// here, else in `place`, a process's taken before the call was, or one
+/// waited for here.
 async fn answer(
     client: &Client,
     call: &Value,
@@ -3414,55 +3454,37 @@ async fn answer(
     place: Place,
 ) -> Answer {
     let bot = call["bot"].as_str().unwrap_or_default();
-    let page = client
-        .request("bots", json!({"name": bot, "limit": 1}))
-        .await
-        .map_err(|e| ("caller_unknown", e.to_string()))?;
-    let record = page["bots"]
-        .get(0)
-        .filter(|record| record["name"] == bot)
-        .ok_or(("caller_unknown", format!("{bot} is gone")))?;
-    // A side chat forked with its agent's tools calls them as that agent:
-    // its tasks, windows and projects are the agent's, not the copy's.
-    let caller = match crate::side_copy(record) {
-        Some(source) => {
-            let page = client
-                .request("bots", json!({"name": source, "limit": 1}))
-                .await
-                .map_err(|e| ("caller_unknown", e.to_string()))?;
-            page["bots"]
-                .get(0)
-                .filter(|found| {
-                    found["name"] == source && found["bot_id"] == record["created_by_id"]
-                })
-                .cloned()
-                .ok_or((
-                    "caller_unknown",
-                    format!("{source}, which {bot} copies, is gone"),
-                ))?
-        }
-        None => record.clone(),
-    };
     let name = call["name"].as_str().unwrap_or_default();
+    let turn = call["turn"].as_i64().unwrap_or(0);
+    let arguments = &call["arguments"];
+    // Whether a fact saved or a post written may carry outside words.
+    let marks_outside = (name == MEMORY && arguments["save"].is_object())
+        || (name == COMMONS && (arguments["post"].is_object() || arguments["reply"].is_object()));
+    // What the call needs read of the daemon, asked at once: the caller,
+    // its running turn, and whether that turn read outside content.
+    let (callers, running, outside, pointer) = tokio::join!(
+        callers(client, bot),
+        running_turn(client, bot, turn),
+        async { marks_outside && read_outside(client, bot, turn).await },
+        pointer(name, arguments),
+    );
+    let (record, caller) = callers?;
     // That bot, by its id, not one given its name since. `automate` has
     // seen to an automations call: a look needs no one to review it.
     if name != AUTOMATIONS {
         unreviewed(client, bot, &record["bot_id"], name).await?;
     }
-    let turn = call["turn"].as_i64().unwrap_or(0);
     // As the calling turn runs, which keeps its folder and model when the
     // bot's own change for a turn after it.
-    let running = running_turn(client, bot, turn)
-        .await
-        .map_err(|e| ("caller_unknown", e))?;
-    let (workspace, model, effort, speed) = as_running(&running, record);
+    let running = running.map_err(|e| ("caller_unknown", e))?;
+    let (workspace, model, effort, speed) = as_running(&running, &record);
     // Its folder, made again when it is a task's worktree removed with its
     // branch kept; gone, the call runs in the agent's state folder, and
     // its answer says so.
     let mut place = place;
     let folder = crate::restore::folder(
         client,
-        record,
+        &record,
         Path::new(&workspace),
         store,
         &str_of(&caller["name"]),
@@ -3502,24 +3524,6 @@ async fn answer(
     } else {
         None
     };
-    // A task's pointer comes from here, where the commons' words are kept
-    // between tasks, never read whole again by each start's own process.
-    let pointer = match (
-        name == START,
-        std::env::var_os("HOME"),
-        call["arguments"]["brief"].as_str(),
-    ) {
-        (true, Some(home), Some(brief)) => {
-            let brief = brief.to_owned();
-            let line = tokio::task::spawn_blocking(move || {
-                crate::commons::pointer_line(Path::new(&home), &brief)
-            })
-            .await
-            .unwrap_or_default();
-            Some(line)
-        }
-        _ => None,
-    };
     let invocation = Invocation {
         bot: str_of(&caller["name"]),
         bot_id: caller["bot_id"].as_i64(),
@@ -3541,11 +3545,178 @@ async fn answer(
         store: Some(store.to_owned()),
         socket: Some(socket.to_owned()),
     };
+    let mut arguments = arguments.clone();
+    if name == MEMORY && arguments["save"].is_object() && outside {
+        arguments["save"]["external"] = json!(true);
+    }
+    // A post is marked from the turn, never from what the agent says.
+    if name == COMMONS {
+        for key in ["post", "reply"] {
+            if let Some(post) = arguments[key].as_object_mut() {
+                post.remove("external");
+                if outside {
+                    post.insert("external".into(), json!(true));
+                }
+            }
+        }
+    }
+    // A place among the processes Sonny runs for agents, within the call's
+    // time: held until its work is done, as the programs it starts run in
+    // it.
+    let place = match place {
+        Place::Process(place) => place,
+        _ => tokio::time::timeout(
+            left(call),
+            crate::budget::processes().admit(&str_of(&caller["name"])),
+        )
+        .await
+        .map_err(|_| {
+            (
+                "tool_unserved",
+                "ran out of time waiting for one of Sonny's processes (sonny.tool_processes)"
+                    .to_owned(),
+            )
+        })?,
+    };
+    let mut output = match in_process(name) {
+        true => called_here(call, &invocation, &arguments, place).await?,
+        false => {
+            let _place = place;
+            spawned(call, me, &invocation, &arguments).await?
+        }
+    };
+    if name == COMMONS {
+        output = invites_after(output, &invocation);
+    }
+    noted(name, bot, turn, &arguments, &output, store).await;
+    if let crate::restore::Folder::Gone(why) = &folder {
+        output = crate::restore::told(output, Path::new(&workspace), &ran_in, why);
+    }
+    Ok(output)
+}
+
+/// The record of `bot`, the agent a call comes from, and of its caller:
+/// the agent itself, or for a side chat forked with its agent's tools, the
+/// agent it copies, whose tasks, windows and projects they are.
+async fn callers(client: &Client, bot: &str) -> Result<(Value, Value), (&'static str, String)> {
+    let page = client
+        .request("bots", json!({"name": bot, "limit": 1}))
+        .await
+        .map_err(|e| ("caller_unknown", e.to_string()))?;
+    let record = page["bots"]
+        .get(0)
+        .filter(|record| record["name"] == bot)
+        .ok_or(("caller_unknown", format!("{bot} is gone")))?;
+    let caller = match crate::side_copy(record) {
+        Some(source) => {
+            let page = client
+                .request("bots", json!({"name": source, "limit": 1}))
+                .await
+                .map_err(|e| ("caller_unknown", e.to_string()))?;
+            page["bots"]
+                .get(0)
+                .filter(|found| {
+                    found["name"] == source && found["bot_id"] == record["created_by_id"]
+                })
+                .cloned()
+                .ok_or((
+                    "caller_unknown",
+                    format!("{source}, which {bot} copies, is gone"),
+                ))?
+        }
+        None => record.clone(),
+    };
+    Ok((record.clone(), caller))
+}
+
+/// A task's pointer, for a start: it comes from here, where the commons'
+/// words are kept between tasks, never read whole again by each start.
+async fn pointer(name: &str, arguments: &Value) -> Option<String> {
+    let (true, Some(home), Some(brief)) = (
+        name == START,
+        std::env::var_os("HOME"),
+        arguments["brief"].as_str(),
+    ) else {
+        return None;
+    };
+    let brief = brief.to_owned();
+    let line =
+        tokio::task::spawn_blocking(move || crate::commons::pointer_line(Path::new(&home), &brief))
+            .await
+            .unwrap_or_default();
+    Some(line)
+}
+
+/// Whether Sonny's tool `name` runs here, in the host, on a thread of its
+/// own ([`called_here`]): every one [`answer`] runs but those that start
+/// programs which must stop with their call, a task's setup and git,
+/// which run in a process of their own.
+fn in_process(name: &str) -> bool {
+    !matches!(
+        name,
+        START
+            | REMOVE
+            | EXEC
+            | BROWSER
+            | DESKTOP
+            | WORKFLOW
+            | crate::reactions::TOOL
+            | crate::problems::TOOL
+    )
+}
+
+/// Run `call` here, as [`called`] runs it, on a thread and runtime of its
+/// own: as its own process would, so what it waits on never holds the
+/// host, and what it leaves running ends with its answer.
+async fn called_here(
+    call: &Value,
+    invocation: &Invocation,
+    arguments: &Value,
+    place: crate::budget::Permit,
+) -> Answer {
+    let (name, invocation) = (str_of(&call["name"]), invocation.clone());
+    let arguments = arguments.clone();
+    worker(left(call), place, move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| ("tool_failed", e.to_string()))?
+            .block_on(called(&invocation, &name, &arguments))
+    })
+    .await
+}
+
+/// Run `work` on a thread of its own in `place`, unless a pause stopped
+/// its call first ([`First`]), answering within `time`. One cut short runs
+/// to its end unseen, holding its place until then, as the programs it
+/// starts still run in it.
+async fn worker(
+    time: Duration,
+    place: crate::budget::Permit,
+    work: impl FnOnce() -> Answer + Send + 'static,
+) -> Answer {
+    let first = FIRST.try_with(First::clone).ok();
+    let ran = tokio::task::spawn_blocking(move || {
+        let _place = place;
+        match first.is_none_or(|first| first.take()) {
+            true => work(),
+            false => Err((PAUSED.0, PAUSED.1.to_owned())),
+        }
+    });
+    tokio::time::timeout(time, ran)
+        .await
+        .map_err(|_| ("tool_unserved", "ran out of time".to_owned()))?
+        .map_err(|e| ("tool_failed", e.to_string()))?
+}
+
+/// Run `call` as `sonny tool NAME`, in a process of its own in the agent's
+/// folder, with its shell's variables.
+async fn spawned(call: &Value, me: &Path, invocation: &Invocation, arguments: &Value) -> Answer {
     let mut command = tokio::process::Command::new(me);
     command
         .arg("tool")
         .arg(call["name"].as_str().unwrap_or_default())
-        .current_dir(&ran_in)
+        .current_dir(&invocation.pwd)
         .envs(invocation.env())
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -3562,39 +3733,6 @@ async fn answer(
     if let Some(bin) = crate::agent_bin() {
         command.env("AGENT_BIN", bin);
     }
-    let mut arguments = call["arguments"].clone();
-    if call["name"] == MEMORY
-        && arguments["save"].is_object()
-        && read_outside(client, bot, turn).await
-    {
-        arguments["save"]["external"] = json!(true);
-    }
-    // A post is marked from the turn, never from what the agent says.
-    if call["name"] == COMMONS {
-        for key in ["post", "reply"] {
-            if let Some(post) = arguments[key].as_object_mut() {
-                post.remove("external");
-                if read_outside(client, bot, turn).await {
-                    post.insert("external".into(), json!(true));
-                }
-            }
-        }
-    }
-    // A place among the processes Sonny runs for agents, within the call's
-    // time: held until its process is done.
-    let owner = str_of(&caller["name"]);
-    let _place = match place {
-        Place::Process(place) => place,
-        _ => tokio::time::timeout(left(call), crate::budget::processes().admit(&owner))
-            .await
-            .map_err(|_| {
-                (
-                    "tool_unserved",
-                    "ran out of time waiting for one of Sonny's processes (sonny.tool_processes)"
-                        .to_owned(),
-                )
-            })?,
-    };
     let mut child = agent_client::process::spawn_tokio(&mut command)
         .map_err(|e| ("tool_failed", format!("{}: {e}", me.display())))?;
     let group = child.id().map(Group::new);
@@ -3618,17 +3756,7 @@ async fn answer(
         .last()
         .and_then(|line| serde_json::from_str(line).ok());
     match said {
-        Some(said) if said["output"].is_string() => {
-            let mut output = str_of(&said["output"]);
-            if name == COMMONS {
-                output = invites_after(output, &invocation);
-            }
-            noted(name, bot, turn, &arguments, &output, store).await;
-            if let crate::restore::Folder::Gone(why) = &folder {
-                output = crate::restore::told(output, Path::new(&workspace), &ran_in, why);
-            }
-            Ok(output)
-        }
+        Some(said) if said["output"].is_string() => Ok(str_of(&said["output"])),
         Some(said) if said["error"]["code"].is_string() => Err((
             code(said["error"]["code"].as_str().unwrap_or_default()),
             str_of(&said["error"]["detail"]),
@@ -3663,9 +3791,8 @@ fn invites_after(output: String, invocation: &Invocation) -> String {
     said.to_string()
 }
 
-/// What the host keeps between turns of a call it answered: the call runs
-/// in a process of its own, so what a turn's end reads is noted here, in
-/// the host, from the call and its answer: a commons post or reply wrote
+/// What the host keeps between turns of a call it answered: what a turn's
+/// end reads is noted here, in the host, from the call and its answer: a commons post or reply wrote
 /// in its thread. News a commons call or a start addressed to an agent
 /// whose follow the lookout had not taken yet is moved on from here,
 /// where it outlives the call: the host's `commons::send_waiting` is
@@ -4525,6 +4652,124 @@ mod tests {
         assert_eq!(server.serving.lock().unwrap().jobs.len(), 1);
     }
 
+    /// A save run in the host as [`answer`] runs one, paused once it waits
+    /// for its place, which another agent holds, while `held`, or else once
+    /// its worker began; the place frees after. How many times it wrote,
+    /// what the daemon was answered, and what the host keeps for the call.
+    async fn a_save_paused(held: bool) -> (usize, Vec<Value>, Option<Value>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let answered = Arc::new(Mutex::new(Vec::new()));
+        let client = {
+            let answered = answered.clone();
+            crate::tests::daemon_answering(move |asked| match asked["op"].as_str() {
+                Some("tool_calls") => json!({
+                    "calls": [{"bot": "b", "turn": 1, "call_id": "c1", "name": MEMORY}],
+                    "next_after": null}),
+                Some("tool_result") => {
+                    answered.lock().unwrap().push(asked.clone());
+                    json!({})
+                }
+                _ => json!({}),
+            })
+            .await
+        };
+        let server = Server {
+            nudge: Arc::new(Notify::new()),
+            serving: Default::default(),
+            store: PathBuf::new(),
+            socket: PathBuf::new(),
+        };
+        let budget: &'static crate::budget::Budget =
+            Box::leak(Box::new(crate::budget::Budget::new(1)));
+        let other = held.then(|| budget.try_admit("other").unwrap());
+        let (waiting, began) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let written = Arc::new(AtomicUsize::new(0));
+        let run = {
+            let (waiting, began, written) = (waiting.clone(), began.clone(), written.clone());
+            move |_call: Value, _: Place| {
+                let (waiting, began, written) = (waiting.clone(), began.clone(), written.clone());
+                async move {
+                    waiting.notify_one();
+                    let place = budget.admit("b").await;
+                    worker(Duration::from_secs(5), place, move || {
+                        began.notify_one();
+                        std::thread::sleep(Duration::from_millis(200));
+                        written.fetch_add(1, Ordering::SeqCst);
+                        Ok("saved".to_owned())
+                    })
+                    .await
+                    .map(Value::String)
+                }
+            }
+        };
+        sweep(&client, &server.serving, &server.nudge, free, run)
+            .await
+            .unwrap();
+        match held {
+            true => waiting.notified().await,
+            false => began.notified().await,
+        }
+        server.event(&json!({"event": "paused", "pause": {"reason": "stop"}}));
+        drop(other);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let kept = match server
+            .serving
+            .lock()
+            .unwrap()
+            .jobs
+            .get(&(1, "c1".to_owned()))
+        {
+            Some(Job::Answered(asked)) => Some(asked.clone()),
+            _ => None,
+        };
+        let answered = answered.lock().unwrap().clone();
+        (written.load(Ordering::SeqCst), answered, kept)
+    }
+
+    #[tokio::test]
+    async fn a_pause_lets_a_call_running_in_the_host_end_and_answer() {
+        // Paused once its work began: it still writes, and says so, never
+        // that Sonny stopped it.
+        let (written, answered, _) = a_save_paused(false).await;
+        assert_eq!(written, 1);
+        assert_eq!(answered.len(), 1, "{answered:?}");
+        assert_eq!(answered[0]["output"], "saved");
+    }
+
+    #[tokio::test]
+    async fn a_pause_stops_a_call_for_the_host_still_waiting_for_its_place() {
+        // Paused before its place freed: it never begins, and is answered
+        // that the pause stopped it.
+        let (written, answered, kept) = a_save_paused(true).await;
+        assert_eq!(written, 0);
+        assert!(
+            answered.iter().all(|asked| asked["output"].is_null()),
+            "{answered:?}"
+        );
+        assert_eq!(kept.unwrap()["error"]["code"], PAUSED.0);
+    }
+
+    #[tokio::test]
+    async fn a_call_out_of_time_keeps_its_place_until_its_work_ends() {
+        let budget: &'static crate::budget::Budget =
+            Box::leak(Box::new(crate::budget::Budget::new(1)));
+        let place = budget.try_admit("b").unwrap();
+        let (end, ends) = std::sync::mpsc::channel::<()>();
+        let said = worker(Duration::from_millis(50), place, move || {
+            ends.recv().ok();
+            Ok("done".to_owned())
+        })
+        .await;
+        assert_eq!(said.map_err(|(code, _)| code), Err("tool_unserved"));
+        // Answered, but still at work: its place is held, so no other
+        // program starts in it.
+        assert!(budget.try_admit("c").is_err());
+        end.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), budget.admit("c"))
+            .await
+            .expect("its place frees once its work ends");
+    }
+
     #[tokio::test]
     async fn a_pause_stops_a_script_s_tool_calls_even_one_answered_right_after_it() {
         use agent_client::config::McpServer;
@@ -5275,9 +5520,37 @@ mod tests {
             .unwrap()
             .as_millis() as u64
             + 60_000;
-        let call = json!({"bot": "calc.lead", "turn": 3, "call_id": "c1", "name": MEMORY,
+        let call = json!({"bot": "calc.lead", "turn": 3, "call_id": "c1", "name": START,
             "arguments": {}, "expires_ms": expires});
-        assert_eq!((mine.run)(call).await, Ok(json!("ran memory")));
+        assert_eq!((mine.run)(call).await, Ok(json!("ran start_task")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_tool_that_starts_no_task_runs_in_the_host_with_no_process() {
+        let dir = std::env::temp_dir().join(format!("sonny-served-here-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let workspace = dir.to_string_lossy().into_owned();
+        let client = crate::tests::daemon_answering(move |asked| match asked["op"].as_str() {
+            Some("bots") => {
+                json!({"bots": [{"name": "calc", "bot_id": 1, "workspace": workspace}]})
+            }
+            Some("turns") => json!({"turns": []}),
+            _ => json!({}),
+        })
+        .await;
+        let expires = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+            + 60_000;
+        let call = json!({"bot": "calc", "turn": 1, "name": crate::live::TOOL,
+            "arguments": {"markdown": "plain"}, "expires_ms": expires});
+        // No `sonny tool` to run: it never starts one.
+        let me = dir.join("no-such-sonny");
+        let store = dir.join("state.sqlite");
+        let said = answer(&client, &call, &me, &store, &store, Place::Free).await;
+        assert!(said.is_ok(), "{said:?}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -5374,7 +5647,7 @@ mod tests {
             .unwrap()
             .as_millis() as u64
             + 600_000;
-        let call = json!({"bot": "calc.mend", "turn": 3, "name": MEMORY, "arguments": {},
+        let call = json!({"bot": "calc.mend", "turn": 3, "name": START, "arguments": {},
             "expires_ms": expires});
         let store = dir.join("state.sqlite");
         // Its worktree is made again from its branch, and the tool runs in
