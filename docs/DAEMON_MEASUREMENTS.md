@@ -18879,3 +18879,35 @@ The Perf workflow's benches (`bench.perf_gate`), base main (v0.12.14,
 Counted store work per turn was the same, and the screen warned on
 nothing. These benches make direct calls, not steps; the step path's own
 cost is the table above.
+
+## The tool host's startup walks the daemon's pages (#1809), 2026-12-15
+
+Linux container (4 cores), main's release daemon `4b603c4a` with release
+Sonny from main and from this branch (`e1f6a152`). Objective: the tool
+host's start holds one page of agents at a time instead of every agent.
+Guardrail: the time until its first configuration pass (when its tools are
+answered) gets no worse. `bench/tool_host_start.py` at 22,000 agents named
+over 300 projects, every 37th left open (595), each holding one of Sonny's
+tools; the host's peak is its `VmHWM`. Three cases: the first start after
+upgrade (every one-time migration runs), an ordinary restart (median of
+three), and a first start killed after 20 s then started again.
+
+| Case | Measure | Main | This change |
+| --- | --- | ---: | ---: |
+| First start | time to first pass, s | 37.1 | 44.3 |
+| | host peak, MiB | 465.8 | 60.8 |
+| | host CPU, s | 10.8 | 13.1 |
+| | daemon CPU, s | 31.3 | 38.6 |
+| Ordinary restart | time to first pass, s | 18.4 | 19.1 |
+| | host peak, MiB | 128.4 | 16.0 |
+| Killed at 20 s, started again | time to first pass, s | 25.2 | 24.8 |
+| | host peak, MiB | 242.0 | 17.7 |
+| | agents left to configure | 15,215 | 14,387 |
+| Restart after that | time to first pass, s | 19.6 | 16.8 |
+| | host peak, MiB | 242.0 | 17.4 |
+| All | daemon RSS, MiB | 28.1-28.7 | 28.1-28.4 |
+
+The host's peak memory falls by 87-93% in every case. The first start
+after upgrade is 7 s (19%) slower, once, because the walk asks the daemon
+for every page in turn; ordinary restarts are even (one round each, so
+within a few seconds' noise).
