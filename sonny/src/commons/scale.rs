@@ -51,6 +51,8 @@ fn seed(dir: &Path, thread: &str, count: usize, work: bool) {
         writeln!(out, "{post}").unwrap();
     }
     out.flush().unwrap();
+    // Written out, so no call measured waits on the seed's writeback.
+    std::process::Command::new("sync").status().unwrap();
 }
 
 fn call(home: &Path, by: &str, arguments: Value) -> Result<Value, String> {
@@ -92,6 +94,17 @@ fn calls_as_a_thread_grows() {
         let first = median(1, |_| {
             call(&home, "a.first", json!({"read": "big", "from": 0})).unwrap();
         });
+        // The writers have read the threads they write in, as an agent
+        // replying has; one that has not is shown the page it missed.
+        let every: Vec<usize> = (0..count + 1).collect();
+        for (by, thread) in [
+            ("a.r", "big"),
+            ("a.n", "big"),
+            ("a.s", "work"),
+            ("a.t", "work"),
+        ] {
+            super::told(&home, by, thread, &every);
+        }
         let reply = median(15, |run| {
             let said = call(
                 &home,

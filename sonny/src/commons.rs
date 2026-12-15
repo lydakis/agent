@@ -466,7 +466,7 @@ fn when(epoch: i64) -> String {
 
 /// The folder's lock, held from a thread's first read to its last write,
 /// so two replies at once both land.
-pub(crate) fn lock(dir: &Path) -> Result<std::fs::File, String> {
+pub(crate) fn lock(dir: &Path) -> Result<Held, String> {
     let failed = |e: std::io::Error| format!("commons_failed: {}: {e}", dir.display());
     std::fs::create_dir_all(dir).map_err(failed)?;
     let file = std::fs::OpenOptions::new()
@@ -476,7 +476,28 @@ pub(crate) fn lock(dir: &Path) -> Result<std::fs::File, String> {
         .open(dir.join(".lock"))
         .map_err(failed)?;
     file.lock().map_err(failed)?;
-    Ok(file)
+    HELD.set(Some(dir.to_path_buf()));
+    Ok(Held(file))
+}
+
+thread_local! {
+    /// The folder whose lock ([`lock`]) this thread holds.
+    static HELD: std::cell::RefCell<Option<std::path::PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The folder's lock, held until dropped.
+pub(crate) struct Held(#[allow(dead_code)] std::fs::File);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        HELD.set(None);
+    }
+}
+
+/// Whether this thread holds `dir`'s lock.
+fn held(dir: &Path) -> bool {
+    HELD.with_borrow(|held| held.as_deref() == Some(dir))
 }
 
 /// A thread's posts, opening post first.
@@ -1931,51 +1952,50 @@ fn read_unseen(dir: &Path, name: &str, author: &str, who: &str) -> Result<Value,
     let (mut shown, log) = thread(dir, name)?;
     let all = log.posts();
     let upto = self::shown(dir, name, who).min(all);
-    // Where a page that ends with the newest post and holds `bytes`
-    // starts, at least one post and never before `first`.
-    let newest = |first: usize, bytes: usize| -> Result<usize, String> {
-        let (mut start, mut held) = (all, 0);
-        while start > first {
-            held += size(&shown_post(&log.post(start - 1)?));
-            if start < all && held > bytes {
+    // The page that ends with the newest post and holds `bytes`, at least
+    // one post and none before `first`, oldest first.
+    let newest = |first: usize, bytes: usize| -> Result<Vec<Value>, String> {
+        let (mut page, mut held) = (Vec::new(), 0);
+        for n in (first..all).rev() {
+            let post = shown_post(&log.post(n)?);
+            held += size(&post);
+            if !page.is_empty() && held > bytes {
                 break;
             }
-            start -= 1;
+            page.push(post);
         }
-        Ok(start)
+        page.reverse();
+        Ok(page)
     };
     let unseen = all - upto;
-    // Sized only until a page is full, so a long thread costs a page.
-    let mut held = 0;
-    let mut fits = true;
-    if unseen > 1 {
-        for post in log.from(upto)? {
-            held += size(&shown_post(&post?));
-            if held > READ_BYTES {
-                fits = false;
-                break;
-            }
+    // Read only until a page is full, so a long thread costs a page.
+    let (mut page, mut held, mut fits) = (Vec::new(), 0, true);
+    for post in log.from(upto)? {
+        let post = shown_post(&post?);
+        held += size(&post);
+        if unseen > 1 && held > READ_BYTES {
+            fits = false;
+            break;
         }
+        page.push(post);
     }
-    let (start, hidden) = if upto == all {
-        (newest(0, READ_BYTES)?, 0)
+    let (posts, start, hidden) = if upto == all {
+        let page = newest(0, READ_BYTES)?;
+        let start = all - page.len();
+        (page, start, 0)
     } else if fits {
-        (upto, 0)
+        (page, upto, 0)
     } else {
-        let opening = size(&shown_post(&log.post(0)?));
+        let opening = shown_post(&log.post(0)?);
+        let mut page = newest(1, READ_BYTES.saturating_sub(size(&opening)))?;
+        let start = all - page.len();
+        page.insert(0, opening);
         // The newest page right after the opening post hides nothing.
-        match newest(1, READ_BYTES.saturating_sub(opening))? {
-            ..=1 => (0, 0),
-            start => (start, start - 1),
+        match start {
+            1 => (page, 0, 0),
+            start => (page, start, start - 1),
         }
     };
-    let mut posts: Vec<Value> = Vec::new();
-    if hidden > 0 {
-        posts.push(shown_post(&log.post(0)?));
-    }
-    for post in log.from(start)? {
-        posts.push(shown_post(&post?));
-    }
     shown["posts"] = json!(posts);
     shown["unseen"] = json!(unseen);
     if hidden > 0 {

@@ -12,6 +12,7 @@
 //! memory until the next post writes it.
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::cell::OnceCell;
 use std::io::{BufRead, Read, Seek};
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -112,6 +113,18 @@ pub(crate) struct Log {
     indexed: usize,
     /// Where each post past those starts, read from the log.
     tail: Vec<u64>,
+    /// The log and its index, opened once read.
+    file: OnceCell<std::fs::File>,
+    index: OnceCell<std::fs::File>,
+}
+
+/// The file at `path`, opened once in `cell`.
+fn opened<'a>(cell: &'a OnceCell<std::fs::File>, path: &Path) -> Result<&'a std::fs::File, String> {
+    if let Some(file) = cell.get() {
+        return Ok(file);
+    }
+    let file = std::fs::File::open(path).map_err(failed(path))?;
+    Ok(cell.get_or_init(|| file))
 }
 
 fn failed(path: &Path) -> impl Fn(std::io::Error) -> String + '_ {
@@ -121,16 +134,22 @@ fn failed(path: &Path) -> impl Fn(std::io::Error) -> String + '_ {
 impl Log {
     /// The log of the thread at `path`, its `.jsonl`: `commons_not_found`
     /// when there is none. A line still being written waits for its end.
-    /// Sidecars it had to make good are written while nobody holds the
-    /// lock, under it.
+    /// Sidecars it had to make good are written under the lock: the one
+    /// this thread holds, else one nobody holds.
     pub fn open(path: &Path) -> Result<Self, String> {
-        let log = Self::read(path)?;
-        if !log.tail.is_empty()
-            && let Some(dir) = path.parent()
-            && let Ok(held) = std::fs::OpenOptions::new()
-                .write(true)
-                .open(dir.join(".lock"))
-            && held.try_lock().is_ok()
+        let mut log = Self::read(path)?;
+        if log.tail.is_empty() {
+            return Ok(log);
+        }
+        let Some(dir) = path.parent() else {
+            return Ok(log);
+        };
+        if super::held(dir) {
+            let _ = log.write();
+        } else if let Ok(lock) = std::fs::OpenOptions::new()
+            .write(true)
+            .open(dir.join(".lock"))
+            && lock.try_lock().is_ok()
             && let Ok(mut fresh) = Self::read(path)
         {
             let _ = fresh.write();
@@ -162,6 +181,8 @@ impl Log {
             indexed: head.as_ref().map_or(0, |head| head.posts),
             head: head.unwrap_or_default(),
             tail: Vec::new(),
+            file: OnceCell::new(),
+            index: OnceCell::new(),
         };
         if log.head.bytes < len {
             log.catch_up(len)?;
@@ -176,6 +197,8 @@ impl Log {
             head: Head::default(),
             indexed: 0,
             tail: Vec::new(),
+            file: OnceCell::new(),
+            index: OnceCell::new(),
         }
     }
 
@@ -215,7 +238,7 @@ impl Log {
             return Ok(self.tail[n - self.indexed]);
         }
         let index = self.path.with_extension("idx");
-        let file = std::fs::File::open(&index).map_err(failed(&index))?;
+        let file = opened(&self.index, &index)?;
         let mut start = [0; 8];
         (file.read_exact_at(&mut start, n as u64 * 8)).map_err(failed(&index))?;
         Ok(u64::from_le_bytes(start))
@@ -228,7 +251,7 @@ impl Log {
             true => self.start(n + 1)?,
             false => self.head.bytes,
         };
-        let file = std::fs::File::open(&self.path).map_err(failed(&self.path))?;
+        let file = opened(&self.file, &self.path)?;
         let mut line = vec![0; (end - start) as usize];
         (file.read_exact_at(&mut line, start)).map_err(failed(&self.path))?;
         serde_json::from_slice(&line)
@@ -286,6 +309,7 @@ impl Log {
             .collect();
         if self.indexed == 0 {
             replace(&index, &starts)?;
+            self.index = OnceCell::new();
         } else {
             let file = std::fs::OpenOptions::new()
                 .write(true)
@@ -558,6 +582,17 @@ mod tests {
                 &std::fs::read(&path).unwrap()[..log.head.bytes as usize]
             )
         );
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        // What a reader made good is written for the next, whether nobody
+        // held the lock or its own thread did.
+        let dir = path.parent().unwrap();
+        drop(super::super::lock(dir).unwrap()); // its file, as a commons has
+        Log::open(&path).unwrap();
+        assert_eq!(Log::read(&path).unwrap().indexed, posts.len());
+        std::fs::remove_file(&head).unwrap();
+        let held = super::super::lock(dir).unwrap();
+        Log::open(&path).unwrap();
+        assert_eq!(Log::read(&path).unwrap().indexed, posts.len());
+        drop(held);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
