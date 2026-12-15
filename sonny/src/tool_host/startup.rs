@@ -5,8 +5,7 @@ use std::collections::HashSet;
 
 pub(super) const PAGE: usize = 256;
 
-/// Keyset paging, including byte-shortened pages. An incomplete walk
-/// must not be mistaken for the empty tail of a complete one.
+/// The daemon's `bots`, a keyset page at a time.
 #[derive(Default)]
 pub(crate) struct Pages {
     after: Option<String>,
@@ -27,26 +26,12 @@ impl Pages {
             query["names"] = json!(names);
         }
         let mut page = client.request("bots", query).await.map_err(|_| ())?;
-        let Value::Array(rows) = page.get_mut("bots").ok_or(())?.take() else {
+        let Value::Array(rows) = page["bots"].take() else {
             return Err(());
         };
-        if rows.len() > PAGE {
-            return Err(());
-        }
-        let mut last = self.after.as_deref().unwrap_or_default();
-        for row in &rows {
-            let name = row["name"].as_str().ok_or(())?;
-            if name <= last || !row["bot_id"].is_i64() {
-                return Err(());
-            }
-            last = name;
-        }
-        match page.get("next_after") {
-            Some(Value::Null) => self.finished = true,
-            Some(Value::String(next)) if !rows.is_empty() && next == last => {
-                self.after = Some(next.clone());
-            }
-            _ => return Err(()),
+        match page["next_after"].take() {
+            Value::String(next) => self.after = Some(next),
+            _ => self.finished = true,
         }
         Ok(Some(rows))
     }

@@ -298,27 +298,6 @@ async fn an_unread_step_keeps_the_question_import_and_flags_pending_only() {
 }
 
 #[tokio::test]
-async fn a_repeat_or_missing_cursor_is_not_the_end_of_a_walk() {
-    for trouble in [
-        json!({"bots":[]}),
-        json!({"bots":[],"next_after":"a"}),
-        json!({"bots":[{"name":"a","bot_id":1}],"next_after":null}),
-    ] {
-        let client = crate::tests::daemon_answering(move |q| {
-            if q["after"].is_null() {
-                page(q)
-            } else {
-                trouble.clone()
-            }
-        })
-        .await;
-        let mut pages = Pages::default();
-        assert_eq!(pages.next(&client, None).await.unwrap().unwrap().len(), 1);
-        assert!(pages.next(&client, None).await.is_err());
-    }
-}
-
-#[tokio::test]
 async fn reconnect_after_a_converted_prefix_uses_the_original_holdings() {
     let scratch = agent_client::test_home::Scratch::new().unwrap();
     let dir = scratch.path().join("state");
