@@ -12,11 +12,6 @@ pub const MIC_RATE: u32 = 16_000;
 pub const MIC_FRAME: usize = 512;
 /// Speech's rate, as Sonic sends it.
 pub const SPEAK_RATE: u32 = 24_000;
-/// The same catch-up budget for a new stream, queued mic, and source
-/// handoff. A missing capture receipt is not permission to use old sound.
-pub const HANDOFF: Duration = Duration::from_secs(3);
-pub const UNCONFIRMED: &str =
-    "the mic change wasn't confirmed; use matching voice helpers, restart /voice and repeat";
 
 /// How a spawned audio half is told the window's name.
 pub const NAME_VAR: &str = "SONNY_VOICE_NAME";
@@ -59,8 +54,6 @@ impl Opening {
 #[derive(Debug, PartialEq)]
 pub enum FromAudio {
     Mic(Vec<i16>),
-    /// Every mic frame before this mark belongs to the previous cut.
-    Captured(u64),
     /// The devices failed: `no_mic`, `no_speaker`, `mic_denied`,
     /// `no_device` (one named that isn't there) or `device_lost`, or the
     /// machine lending them (`link`), and what the system said.
@@ -81,54 +74,6 @@ pub enum ToAudio {
     /// Drop speech not yet played: the person spoke over it.
     Flush,
     Mute(bool),
-    /// Discard captured and partially processed input and return a
-    /// marker up the same FIFO as the microphone, not a side channel.
-    Cut(u64),
-}
-
-/// Only a switch or unmute cuts capture. These overlap with stream
-/// setup: mic and window admission need both the source and session.
-#[derive(Default)]
-pub struct Capture {
-    serial: u64,
-    deadline: Option<tokio::time::Instant>,
-    receipt: Option<u64>,
-}
-
-impl Capture {
-    pub fn cut(&mut self, link: &AudioLink) {
-        self.serial += 1;
-        self.deadline
-            .get_or_insert_with(|| tokio::time::Instant::now() + HANDOFF);
-        self.receipt = None;
-        let _ = link.to.send(ToAudio::Cut(self.serial));
-    }
-
-    pub fn waiting(&self) -> bool {
-        self.deadline.is_some()
-    }
-
-    pub fn expired(&self) -> bool {
-        self.deadline
-            .is_some_and(|end| tokio::time::Instant::now() >= end)
-    }
-
-    pub fn ready(&mut self, serial: u64) -> Option<u64> {
-        if self.waiting() {
-            self.receipt = Some(serial);
-            None
-        } else {
-            Some(serial)
-        }
-    }
-
-    pub fn captured(&mut self, serial: u64) -> Option<u64> {
-        if serial == self.serial && !self.expired() {
-            self.deadline = None;
-            return self.receipt.take();
-        }
-        None
-    }
 }
 
 /// The session's end of an audio half.
@@ -177,7 +122,7 @@ pub fn from_bytes(bytes: &[u8]) -> Vec<i16> {
 /// The audio pipe's frames, when the audio half is a process of its own
 /// (`sonny-voice audio`, here or on a linked machine): a big-endian u32
 /// length, a kind byte, then the body: 0 for one JSON object tagged by
-/// `"type"` (`flush`, `mute`, `cut`, `captured`, `device_error`, `moved`), 1 for PCM, s16le
+/// `"type"` (`flush`, `mute`, `device_error`, `moved`), 1 for PCM, s16le
 /// mono (the mic's up, speech down).
 pub mod pipe {
     use super::{FromAudio, ToAudio, from_bytes};
@@ -193,10 +138,6 @@ pub mod pipe {
         match to {
             ToAudio::Speak(samples) => frame_pcm(samples),
             ToAudio::Flush => frame(JSON, json!({"type": "flush"}).to_string().as_bytes()),
-            ToAudio::Cut(serial) => frame(
-                JSON,
-                json!({"type":"cut","serial":serial}).to_string().as_bytes(),
-            ),
             ToAudio::Mute(on) => frame(
                 JSON,
                 json!({"type": "mute", "on": on}).to_string().as_bytes(),
@@ -207,12 +148,6 @@ pub mod pipe {
     pub fn encode_from(from: &FromAudio) -> Vec<u8> {
         match from {
             FromAudio::Mic(samples) => frame_pcm(samples),
-            FromAudio::Captured(serial) => frame(
-                JSON,
-                json!({"type":"captured","serial":serial})
-                    .to_string()
-                    .as_bytes(),
-            ),
             FromAudio::DeviceError(code, detail) => frame(
                 JSON,
                 json!({"type": "device_error", "code": code, "detail": detail})
@@ -272,7 +207,6 @@ pub mod pipe {
             let value: Value = serde_json::from_slice(body).ok()?;
             match value["type"].as_str() {
                 Some("flush") => return Some(ToAudio::Flush),
-                Some("cut") => return Some(ToAudio::Cut(value["serial"].as_u64()?)),
                 Some("mute") => return Some(ToAudio::Mute(value["on"].as_bool() == Some(true))),
                 // A word from a newer build: passed over.
                 _ => continue,
@@ -295,7 +229,6 @@ pub mod pipe {
                     return Some(FromAudio::Moved(to));
                 }
                 Some("asking") => return Some(FromAudio::Asking),
-                Some("captured") => return Some(FromAudio::Captured(value["serial"].as_u64()?)),
                 Some("answered") => return Some(FromAudio::Answered),
                 Some("device_error") => {
                     let code = match value["code"].as_str() {
@@ -486,7 +419,6 @@ async fn carry(
     // Whether the mic is muted: a leg opened again is told before it
     // opens the mic, so muted audio never leaves the machine lending it.
     let mut muted = false;
-    let mut cutting = None;
     // The leg running, or why it didn't start.
     let mut leg: Result<Leg, String> = Ok(leg);
     loop {
@@ -497,9 +429,6 @@ async fn carry(
                     said = leg.said.recv() => match said {
                         Some(FromAudio::DeviceError("link", detail)) => break detail,
                         Some(from) => {
-                            if let FromAudio::Captured(serial) = from && cutting == Some(serial) {
-                                cutting = None;
-                            }
                             let last = matches!(from, FromAudio::DeviceError(..) | FromAudio::Moved(_));
                             if matches!(from, FromAudio::Mic(_)) && tries > 0 {
                                 note!("the audio command carries the mic again");
@@ -516,9 +445,6 @@ async fn carry(
                         Some(to) => {
                             if let ToAudio::Mute(on) = to {
                                 muted = on;
-                            }
-                            if let ToAudio::Cut(serial) = to {
-                                cutting = Some(serial);
                             }
                             leg.tell.send(to);
                         }
@@ -550,7 +476,6 @@ async fn carry(
                 // Speech meanwhile has nowhere to play.
                 to = end.from.recv() => match to {
                     Some(ToAudio::Mute(on)) => muted = on,
-                    Some(ToAudio::Cut(serial)) => cutting = Some(serial),
                     Some(_) => {}
                     None => return,
                 },
@@ -561,11 +486,6 @@ async fn carry(
             && muted
         {
             leg.tell.send(ToAudio::Mute(true));
-        }
-        if let Ok(leg) = &mut leg
-            && let Some(serial) = cutting
-        {
-            leg.tell.send(ToAudio::Cut(serial));
         }
     }
 }
@@ -603,25 +523,6 @@ where
 mod tests {
     use super::*;
 
-    #[tokio::test(start_paused = true)]
-    async fn coalesced_cuts_ignore_old_markers_and_fail_closed_without_an_ack() {
-        let (link, mut end) = AudioLink::pair(1);
-        let mut capture = Capture::default();
-        capture.cut(&link);
-        capture.cut(&link);
-        assert_eq!(end.from.recv().await, Some(ToAudio::Cut(1)));
-        assert_eq!(end.from.recv().await, Some(ToAudio::Cut(2)));
-        assert!(capture.ready(8).is_none());
-        assert!(capture.captured(1).is_none());
-        assert!(capture.waiting());
-        assert_eq!(capture.captured(2), Some(8));
-        assert!(!capture.waiting());
-        capture.cut(&link);
-        tokio::time::advance(HANDOFF).await;
-        assert!(capture.expired());
-        assert!(capture.waiting());
-    }
-
     #[tokio::test]
     async fn the_audio_pipe_carries_every_word_both_ways() {
         let mut bytes = Vec::new();
@@ -629,7 +530,6 @@ mod tests {
             ToAudio::Speak(vec![1, -2, 3]),
             ToAudio::Flush,
             ToAudio::Mute(true),
-            ToAudio::Cut(27),
         ] {
             bytes.extend(pipe::encode_to(&to));
         }
@@ -640,7 +540,6 @@ mod tests {
         );
         assert_eq!(pipe::read_to(&mut reader).await, Some(ToAudio::Flush));
         assert_eq!(pipe::read_to(&mut reader).await, Some(ToAudio::Mute(true)));
-        assert_eq!(pipe::read_to(&mut reader).await, Some(ToAudio::Cut(27)));
         assert_eq!(pipe::read_to(&mut reader).await, None);
         let mut bytes = Vec::new();
         for from in [
@@ -650,7 +549,6 @@ mod tests {
             FromAudio::Moved(None),
             FromAudio::Asking,
             FromAudio::Answered,
-            FromAudio::Captured(27),
         ] {
             bytes.extend(pipe::encode_from(&from));
         }
@@ -675,10 +573,6 @@ mod tests {
         assert_eq!(
             pipe::read_from(&mut reader).await,
             Some(FromAudio::Answered)
-        );
-        assert_eq!(
-            pipe::read_from(&mut reader).await,
-            Some(FromAudio::Captured(27))
         );
     }
 
@@ -758,36 +652,6 @@ mod tests {
             link.to.send(ToAudio::Speak(vec![0; 16_000])).unwrap();
         }
         assert_eq!(next(&mut link).await, FromAudio::Mic(vec![2]));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn a_leg_opened_again_receives_the_pending_capture_cut() {
-        let dir = dir("capture");
-        let mut argv = command(
-            &dir,
-            &[
-                (vec![FromAudio::Mic(vec![1])], false),
-                (vec![FromAudio::Mic(vec![2])], true),
-            ],
-        );
-        argv[2] = argv[2].replace("cat > /dev/null", "cat > told$n");
-        let mut link = AudioLink::spawn_with(&argv, &Opening::default(), &WAITS).unwrap();
-        link.to.send(ToAudio::Cut(41)).unwrap();
-        assert_eq!(next(&mut link).await, FromAudio::Mic(vec![1]));
-        assert_eq!(next(&mut link).await, FromAudio::Mic(vec![2]));
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                let bytes = std::fs::read(dir.join("told2")).unwrap_or_default();
-                if pipe::read_to(&mut bytes.as_slice()).await == Some(ToAudio::Cut(41)) {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("the reopened leg never got the fence");
-        drop(link);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -876,29 +740,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(devices.from.recv().await, Some(ToAudio::Speak(vec![4; 10])));
-        pipe::write(&mut write, &pipe::encode_to(&ToAudio::Cut(12)))
-            .await
-            .unwrap();
-        assert_eq!(devices.from.recv().await, Some(ToAudio::Cut(12)));
-        for frame in [
-            FromAudio::Mic(vec![8; 512]),
-            FromAudio::Captured(12),
-            FromAudio::Mic(vec![7; 512]),
-        ] {
-            devices.to.send(frame).await.unwrap();
-        }
-        assert_eq!(
-            pipe::read_from(&mut read).await,
-            Some(FromAudio::Mic(vec![8; 512]))
-        );
-        assert_eq!(
-            pipe::read_from(&mut read).await,
-            Some(FromAudio::Captured(12))
-        );
-        assert_eq!(
-            pipe::read_from(&mut read).await,
-            Some(FromAudio::Mic(vec![7; 512]))
-        );
         devices.to.send(FromAudio::Moved(None)).await.unwrap();
         assert_eq!(
             pipe::read_from(&mut read).await,
