@@ -541,9 +541,14 @@ pub(crate) fn tls_config(alpn: &[&[u8]]) -> Result<rustls::ClientConfig> {
 /// HTTP connections and the startup-admission budget shared by every
 /// provider. Each shard is its own client, so its own pooled HTTP/2
 /// connection per host; a request takes the least-loaded shard and holds it
-/// for the life of its stream.
+/// for the life of its stream. Shards are built as load needs them: one at
+/// start, and another only once every built one carries
+/// [`STREAMS_PER_CONNECTION`] requests, up to `connections`.
 pub struct Transport {
-    shards: Vec<Shard>,
+    /// Built shards first; a shard is never dropped once built.
+    shards: Box<[OnceLock<Shard>]>,
+    /// The TLS setup each new shard's client shares.
+    tls: rustls::ClientConfig,
     starting: Semaphore,
     /// Bytes of model listings kept across every provider on it.
     listed: AtomicUsize,
@@ -562,39 +567,40 @@ impl Drop for Lease<'_> {
         self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
+/// A shard's client. No total deadline: long generations are legitimate.
+/// Idle reads are bounded so a stalled stream cannot hold a turn.
+fn client(tls: &rustls::ClientConfig) -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .user_agent(concat!("agent-runtime/", env!("CARGO_PKG_VERSION")))
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(10))
+        // reqwest's own TCP keepalive (15 s) stays on, as Anthropic advises
+        // for networks that drop idle ones.
+        .read_timeout(IDLE_READ)
+        .pool_idle_timeout(Duration::from_secs(60))
+        .pool_max_idle_per_host(1024)
+        .use_preconfigured_tls(tls.clone())
+        .build()
+        .map_err(|_| Error::new("http_client_init"))
+}
 impl Transport {
     /// `max_connecting` bounds requests awaiting response headers; zero means
-    /// no bound beyond the operating system. `connections` is the number of
-    /// shards, at least one.
+    /// no bound beyond the operating system. `connections` is the most
+    /// shards it builds, at least one.
     pub fn new(max_connecting: usize, connections: usize) -> Result<Arc<Self>> {
         // One TLS setup for every shard: building each client's own loaded
         // the system's root certificates once per shard.
         let tls = tls_config(&[b"h2", b"http/1.1"])?;
-        let shards = (0..connections.max(1))
-            .map(|_| {
-                // No total deadline: long generations are legitimate. Idle
-                // reads are bounded so a stalled stream cannot hold a turn.
-                let client = reqwest::Client::builder()
-                    .user_agent(concat!("agent-runtime/", env!("CARGO_PKG_VERSION")))
-                    .no_proxy()
-                    .redirect(reqwest::redirect::Policy::none())
-                    .connect_timeout(Duration::from_secs(10))
-                    // reqwest's own TCP keepalive (15 s) stays on, as
-                    // Anthropic advises for networks that drop idle ones.
-                    .read_timeout(IDLE_READ)
-                    .pool_idle_timeout(Duration::from_secs(60))
-                    .pool_max_idle_per_host(1024)
-                    .use_preconfigured_tls(tls.clone())
-                    .build()
-                    .map_err(|_| Error::new("http_client_init"))?;
-                Ok(Shard {
-                    client,
-                    in_flight: AtomicUsize::new(0),
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let shards: Box<[OnceLock<Shard>]> =
+            (0..connections.max(1)).map(|_| OnceLock::new()).collect();
+        let _ = shards[0].set(Shard {
+            client: client(&tls)?,
+            in_flight: AtomicUsize::new(0),
+        });
         Ok(Arc::new(Self {
             shards,
+            tls,
             listed: AtomicUsize::new(0),
             wake: OnceLock::new(),
             starting: Semaphore::new(if max_connecting == 0 {
@@ -611,21 +617,34 @@ impl Transport {
     pub fn set_wake(&self, wake: pace::Wake) {
         let _ = self.wake.set(wake);
     }
-    /// The least-loaded shard. The counts are advisory: a concurrent lease
-    /// may pick the same shard, which only costs balance, never correctness.
+    fn built(&self) -> impl Iterator<Item = &Shard> {
+        self.shards.iter().map_while(OnceLock::get)
+    }
+    /// The least-loaded shard, or a new one when that one is full and the
+    /// cap allows. The counts are advisory: a concurrent lease may pick the
+    /// same shard, which only costs balance, never correctness. Two leases
+    /// that both build a shard keep the first, and drop the other's client.
     fn lease(&self) -> (&reqwest::Client, Lease<'_>) {
-        let shard = self
-            .shards
-            .iter()
-            .min_by_key(|shard| shard.in_flight.load(Ordering::Relaxed))
-            .expect("at least one shard");
+        let load = |shard: &Shard| shard.in_flight.load(Ordering::Relaxed);
+        let mut shard = self
+            .built()
+            .min_by_key(|s| load(s))
+            .expect("one shard is built at start");
+        if load(shard) >= STREAMS_PER_CONNECTION
+            && let Some(next) = self.shards.get(self.built().count())
+            && let Ok(client) = client(&self.tls)
+        {
+            shard = next.get_or_init(|| Shard {
+                client,
+                in_flight: AtomicUsize::new(0),
+            });
+        }
         shard.in_flight.fetch_add(1, Ordering::Relaxed);
         (&shard.client, Lease(&shard.in_flight))
     }
-    /// In-flight requests per shared client shard across all providers, for `stats`.
+    /// In-flight requests per built shard across all providers, for `stats`.
     pub fn loads(&self) -> Vec<usize> {
-        self.shards
-            .iter()
+        self.built()
             .map(|shard| shard.in_flight.load(Ordering::Relaxed))
             .collect()
     }
@@ -3487,30 +3506,7 @@ mod tests {
     }
 
     #[test]
-    fn shards_share_one_tls_setup() {
-        // On Linux, loading the root certificates from disk is most of
-        // what a client costs to build; shared, 64 shards cost little more
-        // than one. Built apart, each loaded them again and 64 took about
-        // 64 times as long. macOS's verifier reads its roots from the
-        // system when it first checks a certificate, so building clients
-        // costs no load there either way.
-        #[cfg(target_os = "linux")]
-        let build = |shards| {
-            (0..3)
-                .map(|_| {
-                    let start = std::time::Instant::now();
-                    Transport::new(0, shards).unwrap();
-                    start.elapsed()
-                })
-                .min()
-                .unwrap()
-        };
-        #[cfg(target_os = "linux")]
-        {
-            let (one, many) = (build(1), build(64));
-            assert!(many < one * 16, "1 shard {one:?}, 64 shards {many:?}");
-        }
-        Transport::new(0, 64).unwrap();
+    fn connections_offer_h2_then_http1() {
         let tls = tls_config(&[b"h2", b"http/1.1"]).unwrap();
         assert_eq!(tls.alpn_protocols, [b"h2".to_vec(), b"http/1.1".to_vec()]);
     }
@@ -4601,20 +4597,28 @@ mod tests {
     }
 
     #[test]
-    fn leases_take_the_least_loaded_connection_and_release_on_drop() {
-        let transport = Transport::new(64, 3).unwrap();
-        assert_eq!(transport.connections(), 3);
+    fn leases_take_the_least_loaded_shard_and_build_one_only_when_all_are_full() {
+        let transport = Transport::new(64, 2).unwrap();
+        assert_eq!(transport.connections(), 2);
+        let full: Vec<_> = (0..STREAMS_PER_CONNECTION)
+            .map(|_| transport.lease().1)
+            .collect();
+        assert_eq!(transport.loads(), [STREAMS_PER_CONNECTION]);
         let a = transport.lease().1;
         let b = transport.lease().1;
+        assert_eq!(transport.loads(), [STREAMS_PER_CONNECTION, 2]);
+        drop(full);
         let c = transport.lease().1;
-        assert_eq!(transport.loads(), vec![1, 1, 1]);
-        drop(b);
-        let d = transport.lease().1;
-        assert_eq!(transport.loads(), vec![1, 1, 1]);
-        drop(a);
-        drop(c);
-        drop(d);
-        assert_eq!(transport.loads(), vec![0, 0, 0]);
+        assert_eq!(transport.loads(), [1, 2]);
+        drop((a, b, c));
+        assert_eq!(transport.loads(), [0, 0]);
+
+        // At the cap, a full shard takes more.
+        let one = Transport::new(64, 1).unwrap();
+        let over: Vec<_> = (0..=STREAMS_PER_CONNECTION)
+            .map(|_| one.lease().1)
+            .collect();
+        assert_eq!(one.loads(), [over.len()]);
         assert_eq!(Transport::new(0, 0).unwrap().connections(), 1);
     }
 
