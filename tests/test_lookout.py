@@ -565,5 +565,33 @@ class LookoutTests(ModelFixture):
         self.assertIsNone(self.prompt_for('ops.lead', timeout=5, starting='[your message to calc.reader', origin=None))
         self.assertIsNone(self.prompt_for('calc.fix', timeout=1, starting='[your message to calc.reader', origin=None))
 
+    def test_an_agent_that_made_another_before_the_upgrade_follows_it_after(self):
+        self.make('calc.lead')
+        lead = self.daemon.request('inspect', bot='calc.lead')['result']['bot_id']
+        common = dict(workspace=str(self.path), model='openai/synthetic-model', instructions='Test agent.',
+                      tools=['echo'])
+        self.daemon.request('create', bot='calc.fix', created_by='calc.lead', created_by_id=lead, **common)
+        fix = self.daemon.request('inspect', bot='calc.fix')['result']['bot_id']
+        self.daemon.request('create', bot='calc.reader', created_by='calc.fix', created_by_id=fix, **common)
+        self.daemon.request('create', bot='calc.side', created_by='calc.fix', created_by_id=fix, expire_ms=60000,
+                            **common)
+        # A host that already read past the agents being made, as one an
+        # upgrade replaces: only the step it runs once a store can see them.
+        (self.path / 'state.sqlite.tool-host.cursor').write_text(str(10 ** 12))
+        self.host()
+        folder = self.path / 'state.sqlite.lookout'
+        record = self.path / 'state.sqlite.sonny-migrated'
+        deadline = time.monotonic() + 10
+        while 'maker-follows' not in (record.read_text() if record.exists() else '') and time.monotonic() < deadline:
+            time.sleep(.05)
+        self.assertIn('maker-follows', record.read_text().split())
+        self.assertEqual(json.loads((folder / 'calc.fix.json').read_text())['subscriptions'],
+                         [{'name': 'tasks', 'tasks_of': ['calc.fix'], 'outlives_close': True}])
+        self.assertEqual(json.loads((folder / 'calc.lead.json').read_text())['subscriptions'][0]['tasks_of'],
+                         ['calc.lead'])
+        # Made nothing, or only a side chat: no follow.
+        self.assertFalse((folder / 'calc.reader.json').exists())
+        self.assertFalse((folder / 'calc.side.json').exists())
+
 if __name__ == '__main__':
     unittest.main()

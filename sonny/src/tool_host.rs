@@ -180,9 +180,33 @@ fn maker(event: &Value) -> Option<String> {
     else {
         return None;
     };
-    let data = &event["data"];
-    let maker = data["created_by"].as_str()?;
-    (data["expire_ms"].is_null() && !crate::workflow::is_worker(bot)).then(|| maker.to_owned())
+    made_by(bot, &event["data"])
+}
+
+/// Who made `bot`, by the event that made it or the daemon's row of it,
+/// for [`maker`].
+fn made_by(bot: &str, record: &Value) -> Option<String> {
+    let maker = record["created_by"].as_str()?;
+    (record["expire_ms"].is_null() && !crate::workflow::is_worker(bot)).then(|| maker.to_owned())
+}
+
+/// The one-time step that has each agent that made another before this
+/// build follow what it made ([`follow_made`]), once a store.
+pub const MAKERS_FOLLOW: &str = "maker-follows";
+
+/// Has every agent the daemon lists as another's maker follow it, as the
+/// host has each new maker since. Whether the list came whole and every
+/// follow was written.
+async fn follow_made(client: &Client, store: PathBuf) -> bool {
+    use crate::lookout::subs::{Sub, ensure};
+    let (bots, whole) = crate::lookout::listed(client).await;
+    let makers: std::collections::BTreeSet<String> = (bots.iter())
+        .filter_map(|bot| made_by(bot["name"].as_str()?, bot))
+        .collect();
+    let written = tokio::task::spawn_blocking(move || {
+        (makers.iter()).all(|maker| ensure(&store, maker, Sub::maker(maker)).is_ok())
+    });
+    whole && matches!(written.await, Ok(true))
 }
 
 /// The store's asks, at each connect: what its histories said of them
@@ -323,6 +347,15 @@ async fn follow_config(client: Arc<Client>, store: PathBuf) {
     let mut declared = publish(&client, &sets).await;
     let record = beside(&store, ".sonny-migrated");
     tokio::spawn(settle_asks(client.clone(), record.clone()));
+    // The agents that made others before this build follow them, once.
+    if !crate::upgrade::done(&record, MAKERS_FOLLOW) {
+        let (client, record, store) = (client.clone(), record.clone(), store.clone());
+        tokio::spawn(async move {
+            if follow_made(&client, store).await {
+                crate::upgrade::add(&record, &[MAKERS_FOLLOW.to_owned()]);
+            }
+        });
+    }
     // What each agent's history did to its margin, likewise.
     if !crate::upgrade::done(&record, crate::margin::BACKFILLED) {
         let (client, record) = (client.clone(), record.clone());
