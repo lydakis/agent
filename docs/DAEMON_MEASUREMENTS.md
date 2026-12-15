@@ -19006,6 +19006,37 @@ build, Linux x86_64:
 Nothing on the turn path changes, so the Perf workflow's screen is the
 check there.
 
+## Stats beside the loop, its telemetry, lazy transport shards, 2026-12-15
+
+`stats` read its counts on the storage worker and the loop waited for the
+answer. With another connection holding the store's write lock for 3 s,
+one `stats` on main 4b603c4 held the loop for 5 s, so even `tools`, which
+reads no store, went unanswered, and then failed with `storage_error`.
+Now it reads them from a reader, as of the worker's last commit, through
+the observation lane: 2 ms, with the loop answering throughout.
+
+Release builds, 3 alternating rounds of the Perf workflow's benches (7 for
+footprint), main 4b603c4 against this change, on a 4-CPU container:
+
+| Bench | Measure | Main | Change | Difference |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 34.649 | 32.675 | -5.7% |
+| admission | burst submit p99, ms | 3.942 | 4.180 | +6.0% |
+| completion | release to terminal p99, ms | 9.475 | 9.590 | +1.2% |
+| footprint | idle RSS, MiB | 21.559 | 21.754 | +0.9% |
+| footprint | per idle bot, KiB | 2.142 | 2.042 | -4.7% |
+| footprint | CPU per turn, ms (14 runs) | 0.821 | 0.855 | +4.2% |
+| lifecycle | CPU, s | 0.570 | 0.500 | -12.3% |
+| lifecycle | p95 turn, ms | 575.355 | 574.622 | -0.1% |
+| lifecycle | peak RSS, MiB | 32.629 | 32.680 | +0.2% |
+
+Footprint CPU per turn ranged 0.685 to 0.972 ms on main and 0.711 to 1.0
+on this change. Heap alone (smaps `Anonymous`), which file pages don't
+move: idle 4,568 KiB on main, 4,544 here; 1.06 KiB per idle agent on both.
+Lazy shards save no idle heap at the default `--max-active` (64 shards'
+clients cost about 2 KiB) and about 250 KiB at `--max-active 16384`
+(256 shards).
+
 ## The tool host's startup walks the daemon's pages (#1809), 2026-12-15
 
 Linux container (4 cores), main's release daemon `4b603c4a` with release

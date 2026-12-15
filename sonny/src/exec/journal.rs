@@ -18,7 +18,10 @@
 //! written before the call starts), `step` (the id of the daemon step a
 //! call runs as, written before it is asked for, so a script run again
 //! takes up the step it was running), `result` (what a call returned,
-//! written before the script sees it), `load` (what `load()` read),
+//! written before the script sees it), `timer` (a timer the script set,
+//! with when it is due, so a script run again waits only for what is
+//! left of it, as a durable timer of Temporal's does), `fired` (a timer
+//! fired, written before the script sees it), `load` (what `load()` read),
 //! `yielded` (the call was handed back to the model) and `end` (the answer,
 //! once the script ended). Each is written whole by one `write`, which a
 //! process that dies leaves in the file: only a stop of the machine itself
@@ -33,13 +36,14 @@ use std::io::{BufRead, Write};
 use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 /// The version of everything that turns a journal into what a script
 /// sees: the prelude, its globals, how results are handed over. Bump it
 /// when that changes, so a script begun before an upgrade is not replayed
 /// by different code.
-pub const VERSION: u64 = 1;
+pub const VERSION: u64 = 2;
 
 /// The folder of the journals of the daemon of `store`, beside it, as a
 /// workflow's runs are.
@@ -117,7 +121,11 @@ pub struct Replay {
     pub start: Option<Value>,
     /// The calls it made, in order: tool and the hash of its arguments.
     pub calls: Vec<(String, String)>,
-    /// The results it was given, in the order it was given them: where
+    /// The timers it set, in order: their delay, and when they are due,
+    /// in ms since the epoch.
+    pub timers: Vec<(u64, u64)>,
+    /// The results it was given and the timers that fired, in the order
+    /// it was given them: where
     /// each is in the file, read only as it is given again, so a journal
     /// of many large results is never held whole.
     pub results: VecDeque<Recorded>,
@@ -134,10 +142,12 @@ pub struct Replay {
 }
 
 /// A result a script was given: the call's number, the clock it saw from
-/// then, what it was handed, and the server the call counts under.
+/// then, what it was handed, and the server the call counts under; or a
+/// timer of its that fired, by its id, with nothing handed.
 #[derive(Debug, Clone)]
 pub struct Given {
     pub call: u64,
+    pub timer: bool,
     pub now_ms: u64,
     pub raw: String,
     pub counted: Option<String>,
@@ -147,6 +157,7 @@ pub struct Given {
 #[derive(Debug, Clone, Copy)]
 pub struct Recorded {
     pub call: u64,
+    timer: bool,
     at: u64,
     len: usize,
 }
@@ -261,10 +272,16 @@ impl Journal {
     }
 
     pub fn result(&self, given: &Given) {
-        self.write(&[
-            json!({"t": "result", "n": given.call, "now_ms": given.now_ms,
-            "raw": given.raw, "counted": given.counted}),
-        ]);
+        self.write(&[match given.timer {
+            true => json!({"t": "fired", "id": given.call, "now_ms": given.now_ms}),
+            false => json!({"t": "result", "n": given.call, "now_ms": given.now_ms,
+                "raw": given.raw, "counted": given.counted}),
+        }]);
+    }
+
+    /// Timer `id` was set for `delay` ms, due at `due_ms`.
+    pub fn timer(&self, id: u64, delay: u64, due_ms: u64) {
+        self.write(&[json!({"t": "timer", "id": id, "delay": delay, "due_ms": due_ms})]);
     }
 
     /// The next result recorded, read from the file, to give the script
@@ -279,8 +296,9 @@ impl Journal {
             .and_then(|record| {
                 Some(Given {
                     call: recorded.call,
+                    timer: recorded.timer,
                     now_ms: record["now_ms"].as_u64()?,
-                    raw: record["raw"].as_str()?.to_owned(),
+                    raw: record["raw"].as_str().unwrap_or_default().to_owned(),
                     counted: record["counted"].as_str().map(str::to_owned),
                 })
             });
@@ -326,6 +344,7 @@ impl Journal {
 /// unreadable.
 fn read(file: &std::fs::File) -> Option<(Replay, u64)> {
     let mut replay = Replay::default();
+    let mut fired = HashSet::new();
     let mut reader = std::io::BufReader::new(file);
     let (mut whole, mut line) = (0u64, Vec::new());
     loop {
@@ -359,6 +378,26 @@ fn read(file: &std::fs::File) -> Option<(Replay, u64)> {
                 record["raw"].as_str()?;
                 replay.results.push_back(Recorded {
                     call,
+                    timer: false,
+                    at,
+                    len: read,
+                });
+            }
+            "timer" => {
+                if record["id"].as_u64()? != replay.timers.len() as u64 + 1 {
+                    return None;
+                }
+                (replay.timers).push((record["delay"].as_u64()?, record["due_ms"].as_u64()?));
+            }
+            "fired" => {
+                let id = record["id"].as_u64()?;
+                if id > replay.timers.len() as u64 || !fired.insert(id) {
+                    return None;
+                }
+                record["now_ms"].as_u64()?;
+                replay.results.push_back(Recorded {
+                    call: id,
+                    timer: true,
                     at,
                     len: read,
                 });
@@ -388,58 +427,112 @@ pub fn forget(path: &Path) {
     let _ = std::fs::remove_file(path);
 }
 
-/// Held while the folder is swept, and while a script's journal begins
-/// and records the tools it is shown, so a sweep never takes a journal
-/// just made or the tools a new one names.
-static SWEEPING: Mutex<()> = Mutex::new(());
+/// Held, shared, while a script's journal begins and records the tools it
+/// is shown, so scripts begin side by side; held alone by a sweep only to
+/// remove what it removes, so it never takes a journal just made or the
+/// tools a new one names.
+static SWEEPING: RwLock<()> = RwLock::new(());
 
-pub fn sweeping() -> std::sync::MutexGuard<'static, ()> {
-    SWEEPING
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+pub fn sweeping() -> RwLockReadGuard<'static, ()> {
+    SWEEPING.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn sweeping_alone() -> RwLockWriteGuard<'static, ()> {
+    SWEEPING.write().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Remove from `folder` the journals of calls no longer waiting, those
 /// `waiting` does not hold, that no host has open; and the tools no
 /// journal left names.
 pub fn sweep(folder: &Path, waiting: &HashSet<(i64, String)>) {
-    // No script begins, nor keeps its tools, while the folder is swept.
-    let _sweeping = sweeping();
-    let Ok(entries) = std::fs::read_dir(folder) else {
-        return;
-    };
+    // The folder is read while scripts begin.
     let mut named = HashSet::new();
-    let mut tools = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with("tools-") {
-            tools.push((name, path));
-            continue;
-        }
+    let mut started = HashSet::new();
+    for (name, path) in listed(folder) {
         let Some(call) = call_of(&name) else {
             continue;
         };
-        let Ok(file) = std::fs::OpenOptions::new().read(true).open(&path) else {
-            continue;
+        let file = if waiting.contains(&call) {
+            std::fs::File::open(&path)
+        } else {
+            let _alone = sweeping_alone();
+            let file = std::fs::File::open(&path);
+            if let Ok(file) = &file
+                && lock(file)
+            {
+                let _ = std::fs::remove_file(&path);
+                continue;
+            }
+            file
         };
-        if !waiting.contains(&call) && lock(&file) {
-            let _ = std::fs::remove_file(&path);
-            continue;
-        }
-        let mut first = String::new();
-        if std::io::BufReader::new(&file).read_line(&mut first).is_ok()
-            && let Ok(start) = serde_json::from_str::<Value>(&first)
-            && let Some(hash) = start["tools"].as_str()
+        if let Ok(file) = file
+            && let Some(start) = start_of(&file)
         {
-            named.insert(format!("tools-{hash}.json"));
+            named.extend(tools_named(&start));
+            started.insert(name);
         }
     }
-    for (name, path) in tools {
+    // Journals begun meanwhile name tools too: read them while scripts
+    // still begin, then the last few with none beginning, and remove the
+    // tools no journal names.
+    read_starts(folder, &mut started, &mut named);
+    let _alone = sweeping_alone();
+    for (name, path) in read_starts(folder, &mut started, &mut named) {
         if !named.contains(&name) {
             let _ = std::fs::remove_file(path);
         }
     }
+}
+
+/// Read into `named` the tools named by each journal in `folder` not
+/// `started` yet, marking those that are. The tools kept in `folder`.
+fn read_starts(
+    folder: &Path,
+    started: &mut HashSet<String>,
+    named: &mut HashSet<String>,
+) -> Vec<(String, PathBuf)> {
+    let mut tools = Vec::new();
+    for (name, path) in listed(folder) {
+        if name.starts_with("tools-") {
+            tools.push((name, path));
+        } else if call_of(&name).is_some()
+            && !started.contains(&name)
+            && let Ok(file) = std::fs::File::open(&path)
+            && let Some(start) = start_of(&file)
+        {
+            named.extend(tools_named(&start));
+            started.insert(name);
+        }
+    }
+    tools
+}
+
+/// What is in `folder`, by name.
+fn listed(folder: &Path) -> Vec<(String, PathBuf)> {
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .map(|entry| {
+            (
+                entry.file_name().to_string_lossy().into_owned(),
+                entry.path(),
+            )
+        })
+        .collect()
+}
+
+/// A journal's `start`, once it is written.
+fn start_of(file: &std::fs::File) -> Option<Value> {
+    let mut first = String::new();
+    std::io::BufReader::new(file).read_line(&mut first).ok()?;
+    serde_json::from_str(&first).ok()
+}
+
+/// The file of the tools a `start` names.
+fn tools_named(start: &Value) -> Option<String> {
+    Some(format!("tools-{}.json", start["tools"].as_str()?))
 }
 
 /// Keep the tools a script was shown under their hash, unless kept
@@ -450,7 +543,14 @@ pub fn keep_tools(folder: &Path, hash: &str, tools: &str) -> bool {
     if path.exists() {
         return true;
     }
-    let partial = folder.join(format!(".tools-{hash}-{}", std::process::id()));
+    // Scripts begin side by side, some shown the same tools: each writes
+    // its own.
+    static PARTIAL: AtomicU64 = AtomicU64::new(0);
+    let partial = folder.join(format!(
+        ".tools-{hash}-{}-{}",
+        std::process::id(),
+        PARTIAL.fetch_add(1, Ordering::Relaxed)
+    ));
     let written = std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -479,6 +579,8 @@ pub fn kept_tools(folder: &Path, hash: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
 
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("journal-{name}-{}", std::process::id()));
@@ -538,11 +640,20 @@ mod tests {
         journal.start(json!({"t": "start", "v": VERSION, "code": "x"}));
         journal.calls(&[(1, "a".into(), "h1".into()), (2, "b".into(), "h2".into())]);
         journal.step(1, "run.1");
+        journal.timer(1, 30, 40);
         journal.result(&Given {
             call: 2,
+            timer: false,
             now_ms: 5,
             raw: "{\"ok\":1}".into(),
             counted: Some("test".into()),
+        });
+        journal.result(&Given {
+            call: 1,
+            timer: true,
+            now_ms: 41,
+            raw: String::new(),
+            counted: None,
         });
         journal.load(&Some("7".into()));
         journal.yielded();
@@ -555,6 +666,7 @@ mod tests {
         let replay = again.replay.lock().unwrap();
         assert_eq!(replay.calls.len(), 2);
         assert_eq!(replay.steps[&1], "run.1");
+        assert_eq!(replay.timers, [(30, 40)]);
         assert_eq!(replay.loads, [Some("7".to_owned())]);
         assert!(replay.yielded && replay.end.is_none());
         drop(replay);
@@ -562,6 +674,8 @@ mod tests {
         assert_eq!((given.call, given.now_ms), (2, 5));
         assert_eq!(given.raw, "{\"ok\":1}");
         assert_eq!(given.counted.as_deref(), Some("test"));
+        let fired = again.next_result().unwrap().unwrap();
+        assert_eq!((fired.call, fired.timer, fired.now_ms), (1, true, 41));
         assert!(again.next_result().is_none());
         // The record cut short is gone, so the next is a line of its own
         // and the journal reads back again after another stop.
@@ -615,5 +729,56 @@ mod tests {
         assert!(waiting.exists() && !gone.exists() && open.path().exists());
         assert!(kept_tools(&dir, "aa").is_some() && kept_tools(&dir, "cc").is_some());
         assert!(kept_tools(&dir, "bb").is_none());
+    }
+
+    #[test]
+    fn scripts_that_begin_while_a_sweep_reads_keep_their_journals_and_tools() {
+        let dir = scratch("sweep-meanwhile");
+        for turn in 0..64 {
+            let at = path(&dir, turn, "gone");
+            std::fs::write(&at, format!("{{\"t\":\"start\",\"tools\":\"{turn}\"}}\n")).unwrap();
+            assert!(keep_tools(&dir, &turn.to_string(), "[]"));
+        }
+        let done = Arc::new(AtomicBool::new(false));
+        let sweeps: Vec<_> = (0..2)
+            .map(|_| {
+                let (dir, done) = (dir.clone(), Arc::clone(&done));
+                std::thread::spawn(move || {
+                    while !done.load(Ordering::Relaxed) {
+                        sweep(&dir, &HashSet::new());
+                    }
+                })
+            })
+            .collect();
+        let scripts: Vec<_> = (0..8)
+            .map(|script| {
+                let dir = dir.clone();
+                std::thread::spawn(move || {
+                    let open: Vec<_> = (0..25)
+                        .map(|n| {
+                            let journal =
+                                Journal::begin(path(&dir, 1000 + script * 100 + n, "c")).unwrap();
+                            let hash = format!("shared-{}", n % 4);
+                            let _sweeping = sweeping();
+                            assert!(keep_tools(&dir, &hash, "[]"));
+                            journal.start(json!({"t": "start", "v": VERSION, "tools": hash}));
+                            (journal, hash)
+                        })
+                        .collect();
+                    for (journal, hash) in &open {
+                        assert!(journal.path().exists() && kept_tools(&dir, hash).is_some());
+                    }
+                })
+            })
+            .collect();
+        for script in scripts {
+            script.join().unwrap();
+        }
+        done.store(true, Ordering::Relaxed);
+        for sweep in sweeps {
+            sweep.join().unwrap();
+        }
+        sweep(&dir, &HashSet::new());
+        assert_eq!(listed(&dir), []);
     }
 }
