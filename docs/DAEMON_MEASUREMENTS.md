@@ -18911,33 +18911,37 @@ check there.
 
 `bench.pinned_log` (4 CPUs, 30 bots taking 16 KiB turns back to back, a
 2,000-node history read whole one read after another), main 4b603c4
-against this change. A reader outside the daemon holds one snapshot for
-120 s, as a backup does, then lets go:
+against this change, which carries #1957's policy (the writer makes no
+checkpoint of its own while the log is pinned, and the asks double up to
+4,000 pages) on top of each side's checkpoints judged against its own
+last. A reader outside the daemon holds one snapshot for 120 s, as a
+backup does, then lets go:
 
 | Agents | Measure | Main | Change |
 | ---: | --- | ---: | ---: |
-| 50 | first checkpoint that copies, after the release | 105 s | 23 s |
-| 50 | log starts over, after the release | 110 s | 24 s |
-| 50 | peak log | 2,026 MiB | 1,509 MiB |
-| 5,000 | first checkpoint that copies, after the release | 121 s | 4.4 s |
-| 5,000 | log starts over, after the release | 125 s | 6.7 s |
-| 5,000 | peak log | 2,025 MiB | 1,272 MiB |
+| 50 | first checkpoint that copies, after the release | 105 s | 1.8 s |
+| 50 | log starts over, after the release | 110 s | 3.1 s |
+| 50 | peak log | 2,026 MiB | 1,360 MiB |
+| 5,000 | first checkpoint that copies, after the release | 121 s | 2.0 s |
+| 5,000 | log starts over, after the release | 125 s | 3.2 s |
+| 5,000 | peak log | 2,025 MiB | 1,373 MiB |
 
-With nothing held the two run the same: readers' checkpoints 444 and 468
-a minute at 50 agents (main, change), 429 and 423 at 5,000; the writer's
-own 120 and 114, 130 and 99; commits p50 1 ms, p99 5 ms, p999 10 ms on
-both but 25 ms on the change at 5,000 (one bucket); a history read p50
-355 and 323 ms, p99 917 and 926 ms at 50, p50 371 and 374 ms, p99 1,141
-and 896 ms at 5,000. In the last 70 s, once both logs had started over,
-reads at 5,000 took 1.0 to 1.5 s on both. While the log is held the
-writer tries 9 times in 2 minutes on main and 11 on the change; a try
-that finds the log still held takes 0.1 ms (p50), 2.5 ms at most, and
-writes nothing.
+With nothing held the two run the same: readers' checkpoints 444 and 433
+a minute at 50 agents (main, change), 429 and 450 at 5,000; the writer's
+own 120 and 86, 130 and 103; commits p50 1 ms, p99 5 ms on both, p999
+10 ms on main and 25 ms on the change at 50 (one bucket), 10 ms on both
+at 5,000; a history read p50 355 and 363 ms, p99 917 and 835 ms at 50,
+p50 371 and 337 ms, p99 1,141 and 865 ms at 5,000. While the log is held
+the writer tries 9 times in 2 minutes on main and none on the change.
+Reads are slower while a checkpoint copies, whenever it comes, so the
+reads after the release compare at the same phase, not over the whole
+time.
 
-The copy itself is the same work whenever it comes: the writer copies the
-rest of the log back in one go, so commits wait for it once (p999 250 ms
-in the 40 s after the release, on a 1.5 GiB log). Main does the same
-later, on a longer log.
+An earlier cut of this change kept the writer's tries, doubling with the
+asks up to 64,000 pages: the log started over 24 s (50 agents) and 6.7 s
+(5,000) after the release. An ask that finds the log still pinned copies
+nothing and writes nothing, so asking every 4,000 pages costs nothing
+while held and copies back soon after.
 
 `agent start --replace` while the daemon it replaces copies a 16 GiB log
 back as it closes (60 turns held mid-stream, so its last commits copy the

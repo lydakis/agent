@@ -3180,7 +3180,6 @@ pub const CHECKPOINT_HELD: std::os::raw::c_int = 4 * CHECKPOINT_PAGES;
 /// checkpoint a reader is running, so its own is not turned away:
 /// about 256 MiB. Pressure, not a bound: a reader that keeps its snapshot
 /// keeps every frame after it in the log, however long the log grows.
-/// Also the most growth between two tries while the log is pinned.
 pub const CHECKPOINT_PRESSED: std::os::raw::c_int = 64 * CHECKPOINT_PAGES;
 /// What the log's checkpoints found, the writer's and the readers':
 /// the frames in the log and those copied back at the last one, how many
@@ -5196,13 +5195,13 @@ impl Database {
     ///
     /// Every checkpoint is noted in `log`. One that copied nothing new
     /// while frames were left found the log pinned by a reader, and no
-    /// checkpoint gets further until that reader moves on: the asks and
-    /// the writer's own tries then wait for twice the growth each time, up
-    /// to [`CHECKPOINT_PRESSED`], and go back to every [`CHECKPOINT_PAGES`]
-    /// once one moves. The most keeps the first try after a long read
-    /// near its end, as SQLite's own checkpoint tries after every commit:
-    /// one that finds the log still pinned copies nothing and writes
-    /// nothing.
+    /// checkpoint gets further until that reader moves on. Until one
+    /// moves, the writer makes no tries of its own, which could only wait
+    /// on the readers' checkpoints and copy nothing, and the asks wait for
+    /// twice the growth each time, up to [`CHECKPOINT_HELD`]; they go back
+    /// to every [`CHECKPOINT_PAGES`] once one moves. An ask that finds the
+    /// log still pinned copies nothing and writes nothing, so the most
+    /// keeps the first copy after a long read near its end.
     pub fn checkpoint_aside(
         &mut self,
         running: Arc<std::sync::Mutex<()>>,
@@ -5224,7 +5223,7 @@ impl Database {
                     log.started_over();
                 }
                 last = pages;
-                if pages >= own_at {
+                if !log.pinned() && pages >= own_at {
                     let _running = (pages >= CHECKPOINT_PRESSED)
                         .then(|| running.lock().unwrap_or_else(|e| e.into_inner()));
                     let started = std::time::Instant::now();
@@ -5235,7 +5234,7 @@ impl Database {
                             own_step = if log.note_own(frames.into(), copied.into()) {
                                 CHECKPOINT_PAGES
                             } else {
-                                own_step.saturating_mul(2).min(CHECKPOINT_PRESSED)
+                                own_step.saturating_mul(2)
                             };
                             own_at = pages.saturating_add(own_step);
                         }
@@ -5258,7 +5257,7 @@ impl Database {
                     }
                 } else if pages >= asked.saturating_add(ask_step) {
                     ask_step = if log.pinned() {
-                        ask_step.saturating_mul(2).min(CHECKPOINT_PRESSED)
+                        ask_step.saturating_mul(2).min(CHECKPOINT_HELD)
                     } else {
                         CHECKPOINT_PAGES
                     };
