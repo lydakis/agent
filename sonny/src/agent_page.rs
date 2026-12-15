@@ -115,6 +115,13 @@ impl Page {
         if self.row.bot != row.bot {
             return;
         }
+        // A new turn can't inherit the step the agent was on.
+        if !self.row.running
+            && row.running
+            && let Some(Ok(fields)) = &mut self.read
+        {
+            fields.step = None;
+        }
         if (self.row.head, self.row.running, &self.row.state) != (row.head, row.running, &row.state)
         {
             self.dirty = true;
