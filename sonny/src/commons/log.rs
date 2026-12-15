@@ -689,7 +689,8 @@ mod tests {
         let set = |bytes: &mut Vec<u8>, n: usize, at: u64| {
             bytes[n * 8..n * 8 + 8].copy_from_slice(&at.to_le_bytes());
         };
-        let astray: [&dyn Fn(&mut Vec<u8>); 5] = [
+        type Astray<'a> = &'a dyn Fn(&mut Vec<u8>);
+        let astray: [Astray; 5] = [
             &|bytes| bytes.fill(0xff),
             &|bytes| bytes.fill(0),
             &|bytes| set(bytes, 5, entry(5) + 3),
@@ -704,8 +705,8 @@ mod tests {
             astray(&mut bytes);
             std::fs::write(&index, &bytes).unwrap();
             let log = Log::open(&path).unwrap();
-            for k in 0..posts.len() {
-                assert_eq!(log.post(k).unwrap(), posts[k], "astray {n}, post {k}");
+            for (k, post) in posts.iter().enumerate() {
+                assert_eq!(&log.post(k).unwrap(), post, "astray {n}, post {k}");
             }
             std::fs::write(&index, &bytes).unwrap();
             let log = Log::open(&path).unwrap();
