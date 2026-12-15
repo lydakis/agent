@@ -931,6 +931,9 @@ pub(crate) mod tests {
             out.push_str(&format!("{post}\n"));
         }
         std::fs::write(&path, out).unwrap();
+        // Its history rewritten, what its head said of it goes, to be
+        // made again from the file.
+        std::fs::remove_file(path.with_extension("head")).unwrap();
     }
 
     fn text(line: &Line) -> String {
