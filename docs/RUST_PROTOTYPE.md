@@ -2098,14 +2098,17 @@ keeps the bots the bot with that id made, read from a partial index by maker
 and name (`bots_maker`), so a client watching its own children reads only
 them however many other bots the store holds; it combines with `name` and
 `active`. An id, not a name, so a maker that reuses an earlier one's name
-sees none of that one's. Filtered pages page and bound like any
+sees none of that one's. With `open: true`, schema 129 adds partial
+indexes on just open names and on open names by maker (`bots_open`,
+`bots_open_maker`). Active pages keep their running or maker index and
+check openness on the rows it finds. Filtered pages page and bound like any
 other. `bots` and `turns` run on the store's reader connections, beside the
 service loop ([observation reads](#observation-reads)), so a listing never
 waits behind, or holds up, the writer or another client.
 Protocol 133 adds `turn_since_ms` (Unix ms, 0 or more), which keeps the bots
 with a turn running or whose last turn ended (or, ending, started) at or
-after it, closed or not: a filter on the rows the name's range reads, as
-`open` is (an index of turn times would have each page rebuild the whole
+after it, closed or not unless `open` was also requested. It filters the rows
+the range reads (an index of turn times would have each page rebuild the whole
 set of recent names, quadratic across a listing). It is
 `close`'s `no_turn_since_ms` turned around. Sonny's Projects reads open
 agents and those with a turn in the last seven days, so a project whose
@@ -4554,10 +4557,10 @@ Protocol version 134 has `tool_calls` list such a call with
 `"yield_asked":true` until it yields, so a client that read the ask and
 lost its connection before yielding, and so follows on from past it,
 still yields the call it takes again, and the daemon asks no second time.
-Protocol version 138 has only a person's steer ask: one with no `from`
+Protocol version 139 has only a person's steer ask: one with no `from`
 and no `origin` (a named `person` or not), or one a client sent in the
 person's place with `as_person: true`, as Sonny sends its automations'
-fires (schema 129 keeps it with the message). Codex cancels that token
+fires (schema 131 keeps it with the message). Codex cancels that token
 only for the person's input: `has_user_input` in
 `core/src/session/input_queue.rs` counts `TurnInput::UserInput` alone,
 its scheduled heartbeat among them, so another agent's mail, an injected
