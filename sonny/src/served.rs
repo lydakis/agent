@@ -1366,8 +1366,9 @@ async fn called(reach: &Reach, invocation: &Invocation, name: &str, arguments: &
             {
                 profile = crate::task::profile(client, &caller, caller_id).await;
                 let path = crate::commons::dir(&home).join(format!("{thread}.jsonl"));
-                let work = (crate::commons::posts(&path).ok())
-                    .and_then(|posts| crate::board::standing(&posts));
+                let work = crate::commons::Log::open(&path)
+                    .ok()
+                    .and_then(|log| log.head.work);
                 if let Some(holder) = work.as_ref().and_then(|work| work["holder"].as_str()) {
                     let id = work.as_ref().and_then(|work| work["holder_id"].as_i64());
                     let gone = crate::task::gone(client, holder, id).await;
