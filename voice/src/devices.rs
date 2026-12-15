@@ -137,7 +137,6 @@ struct PendingCommands {
     flushed: bool,
     speaks: VecDeque<Vec<i16>>,
     muted: Option<bool>,
-    cut: Option<u64>,
     closed: bool,
 }
 
@@ -161,7 +160,6 @@ impl CommandInbox {
                 guard.flushed = true;
             }
             ToAudio::Mute(on) => guard.muted = Some(on),
-            ToAudio::Cut(serial) => guard.cut = Some(serial),
         }
     }
 
@@ -173,7 +171,7 @@ impl CommandInbox {
         self.flush_pending.load(Ordering::Acquire)
     }
 
-    fn drain(&self, speaks: &mut VecDeque<Vec<i16>>) -> (bool, Option<bool>, Option<u64>, bool) {
+    fn drain(&self, speaks: &mut VecDeque<Vec<i16>>) -> (bool, Option<bool>, bool) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let flushed = std::mem::take(&mut guard.flushed);
         if flushed {
@@ -182,7 +180,7 @@ impl CommandInbox {
         let muted = guard.muted.take();
         let closed = guard.closed;
         speaks.append(&mut guard.speaks);
-        (flushed, muted, guard.cut.take(), closed)
+        (flushed, muted, closed)
     }
 }
 
@@ -190,9 +188,6 @@ impl CommandInbox {
 struct Shared {
     /// Captured mic samples, mono, at the mic's rate.
     captured: VecDeque<f32>,
-    /// A device callback may already be waiting on this lock when the
-    /// audio thread marks capture. Its samples predate the marker too.
-    captured_after: Option<Instant>,
     /// Speech to play, mono, at the speaker's rate.
     playing: VecDeque<f32>,
     /// What the speaker played, mono, at its rate: the echo to cancel.
@@ -205,7 +200,6 @@ impl Shared {
     fn new() -> Shared {
         Shared {
             captured: VecDeque::new(),
-            captured_after: None,
             playing: VecDeque::new(),
             played: VecDeque::new(),
             pulled: Instant::now(),
@@ -381,7 +375,6 @@ fn process_loop(
     let mut local_speaks: VecDeque<Vec<i16>> = VecDeque::new();
     let mut captured = Vec::new();
     let mut played = Vec::new();
-    let mut cutting = None;
     // Bound each pass to ~40 ms of samples so a startup burst or fast virtual
     // device (e.g. ALSA null) never stalls the first mic frame or Flush behind
     // seconds of queued audio.
@@ -390,11 +383,7 @@ fn process_loop(
     loop {
         wake.clear();
         let mut did_work = false;
-        let (flushed, muted, cut, closed) = inbox.drain(&mut local_speaks);
-        if let Some(serial) = cut {
-            cutting = Some(serial);
-            processor.reset_capture();
-        }
+        let (flushed, muted, closed) = inbox.drain(&mut local_speaks);
         if flushed {
             did_work = true;
             shared
@@ -423,11 +412,6 @@ fn process_loop(
         }
         {
             let mut shared = shared.lock().unwrap_or_else(|e| e.into_inner());
-            if cutting.is_some() {
-                shared.captured.clear();
-                shared.captured_after = Some(Instant::now());
-                acknowledge(&mut cutting, &to_session);
-            }
             let cap_n = shared.captured.len().min(mic_batch);
             captured.extend(shared.captured.drain(..cap_n));
             let play_n = shared.played.len().min(speaker_batch);
@@ -454,18 +438,6 @@ fn process_loop(
             wake.park_if_idle(IDLE_PARK);
         }
     }
-}
-
-/// A full mic channel never blocks a device. Keep just the latest cut,
-/// retrying before any more mic may enter that channel.
-fn acknowledge(cut: &mut Option<u64>, tx: &tokio::sync::mpsc::Sender<FromAudio>) -> bool {
-    if let Some(serial) = *cut
-        && tx.try_send(FromAudio::Captured(serial)).is_err()
-    {
-        return false;
-    }
-    *cut = None;
-    true
 }
 
 /// Synthetic local audio device driving the real [`process_loop`] thread
@@ -593,13 +565,9 @@ fn input_stream(
 ) -> Result<cpal::Stream, Failed> {
     let channels = config.channels() as usize;
     let push = move |mono: &mut dyn Iterator<Item = f32>| {
-        let arrived = Instant::now();
         let mut pushed = false;
         {
             let mut shared = shared.lock().unwrap_or_else(|e| e.into_inner());
-            if shared.captured_after.is_some_and(|cut| arrived <= cut) {
-                return;
-            }
             for sample in mono {
                 shared.captured.push_back(sample);
                 pushed = true;
@@ -779,30 +747,20 @@ pub struct Processor {
 }
 
 impl Processor {
-    fn processing() -> AudioProcessing {
+    pub fn new(mic_rate: u32, speaker_rate: u32) -> Processor {
         let config = Config {
             echo_canceller: Some(EchoCanceller::default()),
             noise_suppression: Some(NoiseSuppression::default()),
             gain_controller2: Some(GainController2::default()),
             ..Default::default()
         };
-        AudioProcessing::builder()
+        let apm = AudioProcessing::builder()
             .config(config)
             .capture_config(StreamConfig::new(MIC_RATE, 1))
             .render_config(StreamConfig::new(MIC_RATE, 1))
-            .build()
-    }
-
-    fn reset_capture(&mut self) {
-        self.mic.clear();
-        self.frame.clear();
-        self.mic_in.reset();
-        self.apm = Self::processing();
-    }
-
-    pub fn new(mic_rate: u32, speaker_rate: u32) -> Processor {
+            .build();
         Processor {
-            apm: Self::processing(),
+            apm,
             mic_in: Rate::new(mic_rate, MIC_RATE),
             echo_in: Rate::new(speaker_rate, MIC_RATE),
             speak_out: Rate::new(SPEAK_RATE, speaker_rate),
@@ -998,61 +956,20 @@ mod tests {
     }
 
     #[test]
-    fn a_full_mic_fifo_cannot_lose_a_coalesced_capture_boundary() {
-        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-        tx.try_send(FromAudio::Mic(vec![1400; MIC_FRAME])).unwrap();
-        let mut cut = Some(8);
-        assert!(!acknowledge(&mut cut, &tx));
-        assert_eq!(rx.try_recv(), Ok(FromAudio::Mic(vec![1400; MIC_FRAME])));
-        assert!(acknowledge(&mut cut, &tx));
-        assert_eq!(rx.try_recv(), Ok(FromAudio::Captured(8)));
-        assert_eq!(cut, None);
-    }
-
-    #[tokio::test]
-    async fn a_device_cut_discards_both_the_backlog_and_partial_mic() {
-        let (mut link, devices) = SyntheticDevices::open(MIC_RATE, SPEAK_RATE);
-        devices.push_mic(&[0.8; 3 * APM_FRAME]);
-        link.to.send(ToAudio::Cut(9)).unwrap();
-        let marker = tokio::time::timeout(Duration::from_secs(5), link.from.recv())
-            .await
-            .unwrap();
-        assert_eq!(marker, Some(FromAudio::Captured(9)));
-        devices.push_mic(&[0.0; 3 * APM_FRAME]);
-        link.to.send(ToAudio::Cut(10)).unwrap();
-        // Each batch alone is less than a 512-sample frame. Combining
-        // them across the cut would have yielded a spurious mic frame.
-        assert_eq!(
-            tokio::time::timeout(Duration::from_secs(5), link.from.recv())
-                .await
-                .unwrap(),
-            Some(FromAudio::Captured(10))
-        );
-        devices.push_mic(&[0.0; 5 * APM_FRAME]);
-        assert!(
-            matches!(tokio::time::timeout(Duration::from_secs(5),link.from.recv()).await.unwrap(),Some(FromAudio::Mic(samples)) if samples.iter().all(|s| *s == 0))
-        );
-    }
-
-    #[test]
     fn command_inbox_flush_preempts_queued_speech_and_wakes_immediately() {
         let inbox = Arc::new(CommandInbox::new());
         inbox.push(ToAudio::Speak(vec![1; 240]));
         inbox.push(ToAudio::Mute(true));
-        inbox.push(ToAudio::Cut(7));
-        inbox.push(ToAudio::Mute(false));
-        inbox.push(ToAudio::Cut(8));
         inbox.push(ToAudio::Speak(vec![2; 240]));
         inbox.push(ToAudio::Flush);
         inbox.push(ToAudio::Speak(vec![3; 240]));
         assert!(inbox.has_pending_flush());
 
         let mut speaks = VecDeque::new();
-        let (flushed, muted, cut, closed) = inbox.drain(&mut speaks);
+        let (flushed, muted, closed) = inbox.drain(&mut speaks);
         assert!(flushed);
         assert!(!inbox.has_pending_flush());
-        assert_eq!(muted, Some(false));
-        assert_eq!(cut, Some(8));
+        assert_eq!(muted, Some(true));
         assert!(!closed);
         assert_eq!(speaks.into_iter().collect::<Vec<_>>(), vec![vec![3; 240]]);
 
@@ -1067,7 +984,7 @@ mod tests {
             let mut buf = VecDeque::new();
             loop {
                 wake.clear();
-                let (flushed, _, _, closed) = inbox_bg.drain(&mut buf);
+                let (flushed, _, closed) = inbox_bg.drain(&mut buf);
                 if flushed {
                     done_tx.send(Instant::now()).unwrap();
                     return;
@@ -1138,7 +1055,7 @@ mod tests {
             let mut buf = VecDeque::new();
             loop {
                 wake.clear();
-                let (flushed, _, _, closed) = inbox_bg.drain(&mut buf);
+                let (flushed, _, closed) = inbox_bg.drain(&mut buf);
                 if flushed {
                     shared_bg
                         .lock()
