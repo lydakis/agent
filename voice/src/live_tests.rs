@@ -428,16 +428,20 @@ async fn a_delegation_is_a_send_told_after_the_words_before_it_and_answers_go_to
     let said = session.next_not_audio().await;
     assert_eq!(said["type"], "session.commentary.append");
     assert_eq!(said["delegation_id"], Value::Null);
-    // The words after the delegation wait for the next one, in the same
-    // session.
+    // The words after the delegation, said to the agent before, are not
+    // sent to this one (George, 12-15): the next delegation, in the same
+    // session, comes with none.
     session.say(
         json!({"type": "session.delegation.created", "offset_ms": 3000,
         "delegation": {"id": "del_2", "target": "client"}}),
     );
     assert_eq!(
         run.seen().await,
-        ToWindow::Heard {
-            text: "Thanks".into()
+        ToWindow::Tool {
+            id: "del_2".into(),
+            name: "send".into(),
+            input: json!({}),
+            talk: String::new(),
         }
     );
 }
@@ -1176,7 +1180,7 @@ async fn synthetic_live_latency() {
 async fn a_delegation_carries_the_talk_since_the_last_one() {
     let (port, mut taken) = mock(None).await;
     let mut run = run(port);
-    let (session, _) = started(&mut run, &mut taken).await;
+    let (mut session, _) = started(&mut run, &mut taken).await;
     session.say(
         json!({"type": "session.input_transcript.delta", "delta": "Add the branch",
         "start_ms": 1000, "end_ms": 1500}),
@@ -1208,4 +1212,40 @@ async fn a_delegation_carries_the_talk_since_the_last_one() {
         talk,
         "user: Add the branch\nassistant: And the PR number?\nuser: yes, send it"
     );
+    // Said to this agent and not sent, then the window goes to another:
+    // sent to neither, as only a delegation carries words (George, 12-15).
+    session.say(
+        json!({"type": "session.input_transcript.delta", "delta": "Keep the old store private.",
+        "start_ms": 5000, "end_ms": 5500}),
+    );
+    // Heard before the window goes.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    run.window
+        .send(FromWindow::Name {
+            name: "reviewer".into(),
+            context: String::new(),
+        })
+        .unwrap();
+    assert_eq!(
+        session.next_not_audio().await["type"],
+        "session.instructions.append"
+    );
+    session.say(
+        json!({"type": "session.input_transcript.delta", "delta": "Rename the flag.",
+        "start_ms": 7000, "end_ms": 7500}),
+    );
+    session.say(
+        json!({"type": "session.delegation.created", "offset_ms": 8000,
+        "delegation": {"id": "del_2", "target": "client"}}),
+    );
+    let mut heard = None;
+    let talk = loop {
+        match run.seen().await {
+            ToWindow::Heard { text } => heard = Some(text),
+            ToWindow::Tool { talk, .. } => break talk,
+            _ => {}
+        }
+    };
+    assert_eq!(heard.as_deref(), Some("Rename the flag."));
+    assert_eq!(talk, "user: Rename the flag.");
 }

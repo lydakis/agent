@@ -616,7 +616,10 @@ impl Session {
                         // starts, so the next one, unless one is opened or
                         // opening ahead, is opened now and takes over as a
                         // continuation does, at the first quiet moment.
+                        // What was said to the agent before and not sent
+                        // is not sent to this one.
                         FromWindow::Name { name, context } => {
+                            self.said.take();
                             self.background(context);
                             self.queued.push((crate::frames::window_line(&name), false));
                             if current.is_some() && next.is_none() && opening.is_none() {

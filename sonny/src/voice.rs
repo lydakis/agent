@@ -720,10 +720,6 @@ pub struct Voice {
     pub called: bool,
     /// The calls that sent something not yet known to have gone.
     waiting: Vec<String>,
-    /// The calls to send what was heard, made while the window was going
-    /// to another agent, each with what it is to send: kept, as what is
-    /// typed meanwhile is, for the agent the window lands on.
-    held: Vec<(String, Request)>,
     /// The turn the person's latest message went to, when they said it
     /// rather than typed it: the only turn whose answer is told.
     pub speaks: Option<i64>,
@@ -870,7 +866,6 @@ impl Voice {
             reply: None,
             called: false,
             waiting: Vec::new(),
-            held: Vec::new(),
             speaks: None,
             spoken: None,
             renewing: false,
@@ -911,8 +906,11 @@ impl Voice {
 
     /// The window went to `name`'s agent, voice still on: the voice model
     /// is told who it talks with now, with `context`, that agent's
-    /// conversation as background, the talk going on.
+    /// conversation as background, the talk going on. What was said to
+    /// the agent before and not sent is not sent to this one, here or in
+    /// the helper: only a send carries words to an agent (George, 12-15).
     pub fn name(&mut self, name: &str, context: String) {
+        self.heard.clear();
         self.write(json!({"type": "name", "name": name, "context": context}));
     }
 
@@ -955,31 +953,6 @@ impl Voice {
     /// The answer to the voice model's call `id`.
     pub fn result(&mut self, id: &str, content: &str) {
         self.write(json!({"type": "tool_result", "id": id, "content": content}));
-    }
-
-    /// Call `id` to send `request`, kept with it until the window lands
-    /// on an agent.
-    pub fn hold(&mut self, id: &str, request: Request) {
-        self.held.push((id.to_owned(), request));
-    }
-
-    /// Whether a call to send waits for the window to land on an agent.
-    pub fn holds(&self) -> bool {
-        !self.held.is_empty()
-    }
-
-    /// The calls kept by [`Voice::hold`], each with what it sends, taken.
-    pub fn take_held(&mut self) -> Vec<(String, Request)> {
-        std::mem::take(&mut self.held)
-    }
-
-    /// The calls kept by [`Voice::hold`] told they sent nothing, `why`,
-    /// and what they were to send let go: as what was typed meanwhile is
-    /// when going to another agent is stopped.
-    pub fn drop_held(&mut self, why: &str) {
-        for (call, _) in std::mem::take(&mut self.held) {
-            self.result(&call, &format!("not sent: {why}"));
-        }
     }
 
     /// Call `id` sent something: told how it went once that is known.
@@ -1073,10 +1046,10 @@ impl Voice {
     }
 }
 
-/// What a call to send held while the window was to go to another agent
-/// is told when it did not go after all.
-pub const STAYED: &str =
-    "not sent: the window did not go to another agent; the words are in the composer";
+/// What a call to send is told when the window was going to another
+/// agent as it came: what was said to the agent before is not sent to the
+/// next (George, 12-15).
+pub const SWITCHING: &str = "not sent: the window was going to another agent";
 
 /// What a call that sent something is told when the window went to
 /// another agent before the daemon said whether it went.

@@ -438,8 +438,12 @@ impl Live {
                         // agent's, with that agent's conversation as the
                         // background; a session not asked for yet takes it
                         // in its instructions as it starts.
+                        // What was said to the agent before is not sent
+                        // to this one: only a delegation carries words.
                         FromWindow::Name { name, context } => {
                             self.delegation = None;
+                            self.words.clear();
+                            self.said.take();
                             let mut told = crate::frames::window_line(&name);
                             if conn.is_some() && !context.is_empty() {
                                 told = format!("{told}\n\n{context}");

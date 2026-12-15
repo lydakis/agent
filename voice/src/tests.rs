@@ -625,6 +625,30 @@ async fn a_tool_call_waits_for_the_words_that_led_to_it_and_its_result_goes_back
             talk: "assistant: Tests too?\nuser: and the docs".into(),
         }
     );
+    // Said to this agent and not sent, then the window goes to another:
+    // sent to neither, as only a send carries words (George, 12-15).
+    user_final(&taken, "w");
+    taken.say(json!({"textOutput": {"contentId": "w", "role": "USER",
+        "content": "Keep the old store private."}}));
+    taken.say(json!({"contentEnd": {"contentId": "w", "type": "TEXT", "stopReason": "END_TURN"}}));
+    assert!(matches!(run.seen().await, ToWindow::Heard { .. }));
+    run.window
+        .send(FromWindow::Name {
+            name: "reviewer".into(),
+            context: String::new(),
+        })
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    user_final(&taken, "x");
+    taken.say(
+        json!({"textOutput": {"contentId": "x", "role": "USER", "content": "Rename the flag."}}),
+    );
+    taken.say(json!({"contentEnd": {"contentId": "x", "type": "TEXT", "stopReason": "END_TURN"}}));
+    assert!(matches!(run.seen().await, ToWindow::Heard { .. }));
+    taken.say(json!({"toolUse": {"toolName": "send", "toolUseId": "t5",
+        "content": "{\"prompt\":\"Rename the flag.\"}"}}));
+    assert!(matches!(run.seen().await,
+        ToWindow::Tool { talk, .. } if talk == "user: Rename the flag."));
     assert_eq!(mock.bad_signatures.load(Ordering::SeqCst), 0);
 }
 

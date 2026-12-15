@@ -4969,6 +4969,35 @@ fn a_spoken_message_reads_its_voice_conversation_after_its_words() {
             {"type":"input_text","text":format!("[Message Bob/{turn}{SPOKEN}")},
             {"type":"input_text","text":"<transcript_delta>user: the branch in the footer\nassistant: And the PR number?\nuser: yes</transcript_delta>"}])
     );
+    // Sent again (the reply lost on the way): the same message, once,
+    // unless its talk differs.
+    let again = (db.begin(
+        "Bob",
+        "t1",
+        "Show the branch and PR number in the footer",
+        true,
+        &talk,
+        allow_provider,
+    ))
+    .unwrap();
+    assert!(!again.fresh);
+    assert_eq!(again.turn, turn);
+    let other = TurnOptions {
+        transcript: Some("user: yes".into()),
+        ..talk.clone()
+    };
+    let changed = (db.begin(
+        "Bob",
+        "t1",
+        "Show the branch and PR number in the footer",
+        true,
+        &other,
+        allow_provider,
+    ))
+    .err()
+    .unwrap();
+    assert_eq!(changed.code, "idempotency_conflict");
+    assert_eq!(changed.facts.unwrap()["field"], "transcript");
     let steer = TurnOptions {
         delivery: Delivery::Steer,
         spoken: true,
