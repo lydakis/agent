@@ -293,6 +293,12 @@ impl Log {
     /// `post` added to the thread, its start to `.idx` and the head
     /// rewritten, under the lock the caller holds.
     pub fn append(&mut self, post: &Value) -> Result<(), String> {
+        // A line a writer was cut off in is cut off, as Kafka cuts a
+        // segment's torn tail, so the post goes on after the last whole one.
+        if std::fs::metadata(&self.path).is_ok_and(|log| log.len() > self.head.bytes) {
+            let file = std::fs::OpenOptions::new().write(true).open(&self.path);
+            (file.and_then(|log| log.set_len(self.head.bytes))).map_err(failed(&self.path))?;
+        }
         let end = super::append(&self.path, post)?;
         self.tail.push(end - post.to_string().len() as u64 - 1);
         self.head.step(post, end);
@@ -593,6 +599,14 @@ mod tests {
         Log::open(&path).unwrap();
         assert_eq!(Log::read(&path).unwrap().indexed, posts.len());
         drop(held);
+        // The half line was a writer cut off: the next post goes on after
+        // the last whole one, and the thread reads whole from the log alone.
+        let after = json!({"by": "a.x", "at": 100, "text": "after the cut"});
+        Log::open(&path).unwrap().append(&after).unwrap();
+        std::fs::remove_file(&head).unwrap();
+        std::fs::remove_file(&index).unwrap();
+        let log = Log::open(&path).unwrap();
+        assert_eq!(read_all(&log), [&posts[..], &[after]].concat());
         let _ = std::fs::remove_dir_all(dir);
     }
 }
