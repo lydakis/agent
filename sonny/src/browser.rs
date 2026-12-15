@@ -1979,7 +1979,7 @@ pub async fn answer(
         let (sent, bin, slot) = if uploads.is_empty() {
             (Vec::new(), Vec::new(), None)
         } else {
-            let slot = crate::link::output_slot().await;
+            let slot = crate::link::output_slot(crate::link::LINE_BYTES).await;
             let reach = reach.clone();
             let read = tokio::task::spawn_blocking(move || {
                 sent_uploads(&uploads, &reach, &agent_client::hidden::known())
@@ -3517,7 +3517,7 @@ async fn drive(
     // The commands and their gates are finished. The saved files stay on
     // disk until there is room to materialize this reply.
     drop(policy);
-    let slot = crate::link::output_slot().await;
+    let slot = crate::link::output_slot(crate::link::LINE_BYTES).await;
     tokio::task::spawn_blocking(move || {
         let files = saves.fill(&mut parts);
         fitted(parts, files, ANSWER_BYTES).map(|msg| (msg, Some(slot)))

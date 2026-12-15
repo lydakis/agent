@@ -420,9 +420,12 @@ pub struct Declared {
     /// Whether its client may hand a call still waiting for its answer
     /// back to the model, with its output so far (`yield_call`), as
     /// Codex's exec yields: for a tool whose calls may run long, a script
-    /// say. A steer never moves a running call; it is taken once the call
-    /// is answered or yielded, as Codex takes a message once the running
-    /// tool returns.
+    /// say. A steer asks its client to yield a call still waiting for its
+    /// answer (`yield_asked`), as Codex's exec yields once a message comes,
+    /// and is taken once the call is answered or yielded. A steer never
+    /// moves a running call of any other tool, as Codex takes a message
+    /// once the running tool returns; it lifts one while a step of it
+    /// waits on a gate.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub yields: bool,
     /// What kind of tool it is, one of the audit trail's kinds, which its
@@ -4069,6 +4072,20 @@ impl Cord {
             result = run => result,
         }
     }
+
+    /// [`until_pulled`](Self::until_pulled), but the daemon's stop, once
+    /// begun, is `run`'s to end: a command ends itself with what it wrote.
+    pub async fn until_paused<T, F>(mut self, run: F) -> Result<T>
+    where
+        F: Future<Output = Result<T>>,
+    {
+        self.check()?;
+        tokio::select! {
+            biased;
+            Ok(()) = self.0.changed() => Err(stopped_by_pause()),
+            result = run => result,
+        }
+    }
 }
 
 /// How a command the daemon's stop came before answers.
@@ -5244,13 +5261,21 @@ fn sh(
     environment: &[(String, String)],
     sandbox: Option<&Policy>,
     detached: bool,
-) -> Result<(tokio::process::Command, crate::sandbox::Ended)> {
-    let (mut process, ended) = match sandbox {
+) -> Result<(
+    tokio::process::Command,
+    crate::sandbox::Ended,
+    crate::sandbox::Handed,
+)> {
+    let (mut process, ended, handed) = match sandbox {
         Some(policy) => crate::sandbox::command(policy, shell_path(), args, detached)?,
         None => {
             let mut process = tokio::process::Command::new(shell_path());
             process.args(args);
-            (process, crate::sandbox::Ended::none())
+            (
+                process,
+                crate::sandbox::Ended::none(),
+                crate::sandbox::Handed::none(),
+            )
         }
     };
     let (removed, set) = shell_environment(registry, environment);
@@ -5268,7 +5293,7 @@ fn sh(
         process.env("AGENT_SOCKET", own);
     }
     process.current_dir(workspace);
-    Ok((process, ended))
+    Ok((process, ended, handed))
 }
 
 /// A detached command once started: its pid, which leads its session and
@@ -5393,7 +5418,7 @@ async fn spawn_detached(
         Some(_) => &["-c", RECORDS_EXIT, shell, command],
         None => &["-c", command],
     };
-    let (mut process, ended) = sh(
+    let (mut process, ended, handed) = sh(
         args,
         workspace,
         registry,
@@ -5428,7 +5453,9 @@ async fn spawn_detached(
         stopper.check()?;
     }
     let started = std::time::Instant::now();
-    let child = process.spawn().map_err(|e| not_started(e, workspace))?;
+    let child = handed
+        .spawn(&mut process)
+        .map_err(|e| not_started(e, workspace))?;
     // Its sandbox is held until it is gone, not only the command.
     drop(process);
     if let Some(held) = &mut held {
@@ -6056,7 +6083,7 @@ async fn shell(
     if *stopping.borrow_and_update() {
         return Err(not_started_by_shutdown());
     }
-    let (mut process, ended) = sh(
+    let (mut process, ended, handed) = sh(
         &["-c", command],
         workspace,
         registry,
@@ -6064,13 +6091,14 @@ async fn shell(
         sandbox,
         false,
     )?;
-    let child = process
+    process
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0)
-        .kill_on_drop(true)
-        .spawn()
+        .kill_on_drop(true);
+    let child = handed
+        .spawn(&mut process)
         .map_err(|e| not_started(e, workspace))?;
     // Its sandbox is held until it is gone, not only the command.
     drop(process);
@@ -6465,6 +6493,117 @@ mod tests {
         assert_eq!(ended.code, "daemon_paused");
         assert!(registry.stops.lock().unwrap().running.is_empty());
         assert!(!registry.stop(7));
+    }
+
+    /// A sandboxed command starts without copying the daemon's memory. A
+    /// fork would leave every page the daemon had written shared with the
+    /// child, and the daemon would take a page fault writing each again;
+    /// posix_spawn shares none, so writing them again takes almost none.
+    /// Run alone in a test process of its own: a fork by any other test
+    /// would leave these pages shared too.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_sandboxed_command_starts_without_copying_the_daemons_memory() {
+        const ALONE: &str = "AGENT_TEST_ALONE";
+        const NAME: &str =
+            "tools::tests::a_sandboxed_command_starts_without_copying_the_daemons_memory";
+        if crate::sandbox::available().is_err() {
+            return;
+        }
+        if std::env::var_os(ALONE).is_none() {
+            let ran = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([NAME, "--exact", "--test-threads=1"])
+                .env(ALONE, "1")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&ran.stdout);
+            assert!(
+                ran.status.success() && said.contains("1 passed"),
+                "{said}{}",
+                String::from_utf8_lossy(&ran.stderr)
+            );
+            return;
+        }
+        // SAFETY: sysconf only reads.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+        let size = 64 << 20;
+        let pages = size / page;
+        // SAFETY: a private anonymous map of our own, written only below
+        // and unmapped at the end.
+        let memory = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(memory, libc::MAP_FAILED);
+        // SAFETY: on the map made above; small pages, so one fault a page.
+        unsafe { libc::madvise(memory, size, libc::MADV_NOHUGEPAGE) };
+        let write = |byte: u8| {
+            for at in (0..size).step_by(page) {
+                // SAFETY: inside the map made above.
+                unsafe { std::ptr::write_volatile((memory as *mut u8).add(at), byte) };
+            }
+        };
+        let faults = || {
+            let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+            // SAFETY: getrusage writes the struct it is given.
+            let asked = unsafe { libc::getrusage(libc::RUSAGE_THREAD, usage.as_mut_ptr()) };
+            assert_eq!(asked, 0);
+            // SAFETY: written by the call above.
+            unsafe { usage.assume_init() }.ru_minflt
+        };
+        write(1);
+        let workspace = std::env::temp_dir().join(format!("agent-spawn-{}", std::process::id()));
+        std::fs::create_dir_all(&workspace).unwrap();
+        let workspace = std::fs::canonicalize(&workspace).unwrap();
+        let daemon = crate::sandbox::Daemon {
+            protected: agent_client::PROTECTED.map(String::from).to_vec(),
+            protected_existing: agent_client::PROTECTED_EXISTING.map(String::from).to_vec(),
+            ..crate::sandbox::Daemon::default()
+        };
+        let policy = Policy::new(
+            Some(crate::sandbox::Mode::WorkspaceWrite),
+            Some(&workspace),
+            &[],
+            false,
+            &daemon,
+        )
+        .unwrap()
+        .unwrap();
+        let registry = Registry::new("shell").unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let slot = runtime.block_on(registry.slot()).unwrap();
+        let ran = runtime.block_on(shell(
+            "true",
+            &workspace,
+            None,
+            &registry,
+            &[],
+            Some(&policy),
+            None,
+            None,
+            None,
+            slot,
+        ));
+        let before = faults();
+        write(2);
+        let taken = faults() - before;
+        // SAFETY: the map made above, no longer used.
+        unsafe { libc::munmap(memory, size) };
+        let _ = std::fs::remove_dir_all(&workspace);
+        ran.unwrap();
+        assert!(
+            taken < (pages / 4) as i64,
+            "{taken} faults writing {pages} pages again: started by fork"
+        );
     }
     #[test]
     fn an_answered_call_past_what_its_client_is_sent_is_refused() {

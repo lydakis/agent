@@ -1737,9 +1737,6 @@ impl Session {
                 {
                     asking = Some((client.clone(), bot.clone(), newest));
                 }
-                if let Some(lead) = lead {
-                    follower.adopt_tasks(&agent, client, lead).await;
-                }
             }
             // The lead's open questions are read beside the live follow,
             // not ahead of it: a long-lived lead's week of history takes
@@ -1754,7 +1751,17 @@ impl Session {
                     asker.questions(&agent, client, bot, *newest).await;
                 }
             };
-            tokio::join!(questions, follower.follow(&agent, events));
+            // A partial task list can be retried beside live delivery.
+            let tasks = async {
+                if let (Some(lead), Some((client, _, _))) = (lead, &waiting)
+                    && !asker.adopt_tasks(&agent, client, lead).await
+                    && !client.is_closed()
+                {
+                    tokio::time::sleep(crate::STATUS_AGAIN).await;
+                    asker.adopt_tasks(&agent, client, lead).await;
+                }
+            };
+            tokio::join!(questions, tasks, follower.follow(&agent, events));
         });
         if let Ok(mut old) = session.follower.lock()
             && let Some(old) = old.replace(handle.abort_handle())
@@ -2073,7 +2080,12 @@ impl Session {
             // daemon takes an effort only with its model, and a speed alone.
             let moved = (state.picked.is_some() || state.effort.is_some()).then(|| {
                 let model = state.picked.clone().unwrap_or_else(|| bound.model.clone());
-                let effort = state.effort.clone().or_else(|| bound.effort.clone());
+                // The bot's effort goes on only where the model takes it, as
+                // persistent on a model that does not serve it.
+                let kept = (bound.effort.clone()).filter(|effort| {
+                    levels(bound.client.providers(), Some(&model)).contains(&effort.as_str())
+                });
+                let effort = state.effort.clone().or(kept);
                 (model, effort)
             });
             let speed = state.speed.clone();
@@ -2906,6 +2918,7 @@ impl Session {
                 // result says happens meanwhile.
                 if name == asks::TOOL
                     && !failed
+                    && !reactions::refused_text(&shown)
                     && agent.forms.load(Ordering::Relaxed)
                     && let Some(turn) = turn
                     && let Some(ask) = asks::call(&asks::id(turn, &call), &arguments)
@@ -3195,7 +3208,10 @@ impl Session {
     /// after the lead went on to other turns, is put every question still
     /// waiting on the person, however old, as Sonny's windows show them.
     async fn questions(&self, agent: &Arc<Agent>, client: &Arc<Client>, bot: &str, newest: i64) {
-        let (mut open, mut unread) = open_asks(client, bot, newest).await;
+        let Some((mut open, mut unread)) = open_asks(client, bot, newest).await else {
+            self.state.lock().await.heard = None;
+            return;
+        };
         let mut state = self.state.lock().await;
         // What the live follow heard while they were read: one settled
         // meanwhile is not put, and one answered meanwhile waits on that
@@ -3284,9 +3300,14 @@ impl Session {
     /// The lead's tasks that still matter when its session comes, as its
     /// subagents: each running, or with a question open however long it
     /// has been idle.
-    async fn adopt_tasks(self: &Arc<Self>, agent: &Arc<Agent>, client: &Client, lead_id: i64) {
+    async fn adopt_tasks(
+        self: &Arc<Self>,
+        agent: &Arc<Agent>,
+        client: &Client,
+        lead_id: i64,
+    ) -> bool {
         let Ok(tasks) = tasks_of(client, lead_id).await else {
-            return;
+            return false;
         };
         let lead = (self.state.lock().await.bound.as_ref()).map(|b| b.bot.clone());
         let project = lead.as_deref().and_then(project::lead_project);
@@ -3310,7 +3331,8 @@ impl Session {
             }
             _ => None,
         };
-        let asking = asking.unwrap_or_default();
+        let mut complete = true;
+        let mut asking = asking;
         for task in &tasks {
             let Some(name) = task["name"].as_str() else {
                 continue;
@@ -3324,13 +3346,19 @@ impl Session {
             if crate::resolved::done(crate::resolved::closed(task), running) {
                 continue;
             }
-            let waits = !running
-                && (asking.get(name))
-                    .is_some_and(|read| read.as_ref().is_some_and(|read| !read.asks.is_empty()));
-            if running || waits {
-                self.adopt(agent, client, name, None).await;
+            if !running {
+                match asking.as_mut().and_then(|batch| batch.take(name)) {
+                    None => {
+                        complete = false;
+                        continue;
+                    }
+                    Some(read) if read.asks.is_empty() => continue,
+                    Some(_) => {}
+                }
             }
+            self.adopt(agent, client, name, None).await;
         }
+        complete
     }
 
     /// Show `task`, a task the lead started, as the lead session's
@@ -3567,23 +3595,13 @@ impl Session {
     }
 }
 
-/// A message's content as the client is shown it: its words or, for one
-/// of pictures alone, the pictures as the composer names them
+/// A message's content as the client is shown it: its words, with the
+/// pictures they do not name labeled as the window labels them
 /// (`[Image #1]`), since history keeps no picture's bytes. None for one
 /// with neither.
 fn said(item: &Value, text: String) -> Option<Value> {
-    let pictures = (item["content"].as_array().into_iter().flatten())
-        .filter(|part| part["type"] == "input_image")
-        .count();
-    let text = match text.is_empty() {
-        false => text,
-        true if pictures > 0 => (1..=pictures)
-            .map(|n| format!("[Image #{n}]"))
-            .collect::<Vec<_>>()
-            .join(" "),
-        true => return None,
-    };
-    Some(json!([{"type": "text", "text": text}]))
+    let text = crate::attach::labeled(&text, crate::attach::pictures_in(item));
+    (!text.is_empty()).then(|| json!([{"type": "text", "text": text}]))
 }
 
 /// A task's session bound to its task, behind a box: a lead's session
@@ -3717,10 +3735,8 @@ async fn open_asks(
     client: &Client,
     bot: &str,
     upto: i64,
-) -> (Vec<asks::Ask>, Vec<(i64, asks::Ask)>) {
-    let Some(read) = crate::needs::scan(client, bot).await else {
-        return Default::default();
-    };
+) -> Option<(Vec<asks::Ask>, Vec<(i64, asks::Ask)>)> {
+    let read = crate::needs::scan_recover(client, bot).await?;
     let in_line = read.in_line.unwrap_or_default();
     let (mut open, mut unread) = (Vec::new(), Vec::new());
     let asked = (read.seen.asks.into_iter())
@@ -3731,7 +3747,7 @@ async fn open_asks(
             None => open.push(ask),
         }
     }
-    (open, unread)
+    Some((open, unread))
 }
 
 /// The turn of `bot`'s newest history node: the one running, or the
@@ -4886,17 +4902,14 @@ fn family<'a>(providers: &'a Value, model: &str) -> &'a Value {
     &providers[provider]["family"]
 }
 
-/// The efforts `model`'s provider takes, as the daemon's providers say;
-/// with no model, every provider's.
+/// The efforts `model` takes, as the daemon's providers say: its
+/// provider's, and persistent where it runs in that mode; with no model,
+/// every provider's.
 fn levels<'a>(providers: &'a Value, model: Option<&str>) -> Vec<&'a str> {
-    let named = model.map(|model| {
-        model
-            .split_once('/')
-            .map_or(model, |(provider, _)| provider)
-    });
+    let named = model.map(|model| model.split_once('/').unwrap_or((model, "")));
     let mut levels = Vec::new();
     for (name, binding) in providers.as_object().into_iter().flatten() {
-        if named.is_some_and(|named| named != name) {
+        if named.is_some_and(|(named, _)| named != name) {
             continue;
         }
         for level in binding["efforts"].as_array().into_iter().flatten() {
@@ -4905,6 +4918,11 @@ fn levels<'a>(providers: &'a Value, model: Option<&str>) -> Vec<&'a str> {
             {
                 levels.push(level);
             }
+        }
+        if let Some((_, id)) = named
+            && (binding["persistent"].as_array().into_iter().flatten()).any(|model| model == id)
+        {
+            levels.push("persistent");
         }
     }
     levels
@@ -5023,6 +5041,27 @@ fn asked_key(turn: Option<i64>, call: &str, request: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn persistent_is_an_effort_of_the_models_a_provider_lists_alone() {
+        let providers = json!({
+            "openai": {"efforts": ["low", "max"], "persistent": ["gpt-6.3-astra"]},
+            "bedrock-openai": {"efforts": ["low", "max"], "persistent": []},
+        });
+        assert_eq!(
+            levels(&providers, Some("openai/gpt-6.3-astra")),
+            ["low", "max", "persistent"]
+        );
+        assert_eq!(
+            levels(&providers, Some("openai/gpt-6.2-astra")),
+            ["low", "max"]
+        );
+        assert_eq!(
+            levels(&providers, Some("bedrock-openai/openai.gpt-6.3-astra")),
+            ["low", "max"]
+        );
+        assert_eq!(levels(&providers, None), ["low", "max"]);
+    }
 
     /// A pick from a client goes once, and never to a question the person
     /// answered already: read as it goes, one answered sends nothing; one
@@ -6432,8 +6471,17 @@ mod tests {
         let titles = |asks: Vec<asks::Ask>| -> Vec<String> {
             asks.into_iter().map(|ask| ask.question).collect()
         };
-        assert_eq!(titles(open_asks(&client, "calc.lead", 3).await.0), ["Old?"]);
-        assert!(open_asks(&client, "calc.lead", 1).await.0.is_empty());
+        assert_eq!(
+            titles(open_asks(&client, "calc.lead", 3).await.unwrap().0),
+            ["Old?"]
+        );
+        assert!(
+            open_asks(&client, "calc.lead", 1)
+                .await
+                .unwrap()
+                .0
+                .is_empty()
+        );
     }
 
     /// A thread that comes is put each question as its card says it, a
@@ -6475,7 +6523,7 @@ mod tests {
             crate::tests::history_read(&history, request).unwrap_or_else(|| json!({}))
         })
         .await;
-        let (open, unread) = open_asks(&client, "calc.lead", 3).await;
+        let (open, unread) = open_asks(&client, "calc.lead", 3).await.unwrap();
         assert!(unread.is_empty());
         let read: Vec<_> = (open.iter())
             .map(|ask| (ask.question.as_str(), ask.node, ask.deadline))
@@ -6805,13 +6853,22 @@ mod tests {
     }
 
     #[test]
-    fn a_message_of_pictures_alone_is_shown_by_their_names() {
+    fn a_message_names_the_pictures_its_words_do_not() {
         let item = json!({"type": "message", "role": "user", "content": [
             {"type": "input_image", "image_url": "data:image/png;base64,", "omitted_bytes": 9},
             {"type": "input_image", "image_url": "data:image/png;base64,", "omitted_bytes": 9}]});
         assert_eq!(
             said(&item, crate::text(&item)),
             Some(json!([{"type": "text", "text": "[Image #1] [Image #2]"}]))
+        );
+        // Anthropic's form, beside words that name none of them.
+        let item = json!({"type": "message", "role": "user", "content": [
+            {"type": "input_text", "text": "what is wrong here?"},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": ""},
+                "omitted_bytes": 9}]});
+        assert_eq!(
+            said(&item, crate::text(&item)),
+            Some(json!([{"type": "text", "text": "[Image #1]\n\nwhat is wrong here?"}]))
         );
         let empty = json!({"type": "message", "role": "user", "content": []});
         assert_eq!(said(&empty, String::new()), None);
@@ -6850,6 +6907,35 @@ mod tests {
         session.adopt(&agent, &client, "calc.fix", None).await;
         assert_eq!(agent.sessions.lock().unwrap().len(), 0);
         assert_eq!(written(&agent), Vec::<Value>::new());
+    }
+
+    /// An ask the tool refused put no question: no form is put.
+    #[tokio::test]
+    async fn a_refused_ask_puts_no_form() {
+        let agent = test_agent();
+        agent.forms.store(true, Ordering::Relaxed);
+        let client = crate::tests::daemon_answering(|asked| {
+            let refused = json!({"error": {"code": "ask_refused", "detail": "invalid_arguments"}});
+            let item = json!({"type": "function_call_output", "call_id": "c1",
+                "output": refused.to_string()});
+            json!({"items": [{"node": asked["nodes"][0], "item": item}]})
+        })
+        .await;
+        let bot = "calc.lead";
+        let session = bound_session(&agent, "s1", client, bot, None);
+        let asked = json!({"question": "SQLite or Redis?", "options": [{"label": "SQLite"}]});
+        let started = json!({"call_id": "c1", "name": asks::TOOL, "arguments": asked.to_string()});
+        session
+            .on(&agent, &event("tool_started", bot, 7, started))
+            .await;
+        let done = json!({"call_id": "c1", "node": 5});
+        session
+            .on(&agent, &event("tool_completed", bot, 7, done))
+            .await;
+        assert!(
+            !(written(&agent).iter()).any(|m| m["method"] == "elicitation/create"),
+            "no form"
+        );
     }
 
     /// A question settled waits on the person no more: its form is taken

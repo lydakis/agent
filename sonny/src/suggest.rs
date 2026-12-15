@@ -205,7 +205,7 @@ async fn guessed(
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis();
-    let name = format!("{bot}.suggest-{:x}", stamp % 0x100_0000);
+    let name = crate::project::internal_copy(&bot, "suggest", stamp);
     let ideas = ideas.as_deref();
     // The copy and its question in one request, which the daemon commits
     // together.

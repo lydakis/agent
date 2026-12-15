@@ -198,6 +198,8 @@ struct Asked {
 pub struct Shared {
     /// Each project's place in **Projects**, by name.
     pub order: HashMap<String, usize>,
+    /// Unknown, not an assertion that these agents have nothing open.
+    pub unread: HashSet<String>,
     /// Each agent with its project's place and its project.
     pub agents: Vec<(usize, String, String)>,
     /// Each agent of `agents`, with the agents above it ([`above`]).
@@ -259,7 +261,11 @@ impl Shared {
     /// one it does not follow (`closed`, a side chat, one of no project,
     /// or any before it told anything), which its own reads tell.
     pub fn waits(&self, bot: &str, closed: bool) -> Option<bool> {
-        if self.order.is_empty() || closed || !other(bot, &HashSet::new()) {
+        if self.order.is_empty()
+            || closed
+            || self.unread.contains(bot)
+            || !other(bot, &HashSet::new())
+        {
             return None;
         }
         Some(self.agents.iter().any(|(_, _, waiting)| waiting == bot))
@@ -328,18 +334,25 @@ impl Elsewhere {
         let task = tokio::spawn(async move {
             let wake = async {
                 let mut was = Waiting::default();
-                let mut asked = (BTreeMap::new(), BTreeMap::new(), BTreeSet::new());
+                let mut asked = (
+                    BTreeMap::new(),
+                    BTreeMap::new(),
+                    BTreeSet::new(),
+                    HashSet::new(),
+                );
                 while seen.changed().await.is_ok() {
                     let shared = seen.borrow_and_update();
                     let now = shared.outside(&outside);
                     let moved = shared.asks != asked.0
                         || shared.above != asked.1
-                        || shared.calls != asked.2;
+                        || shared.calls != asked.2
+                        || shared.unread != asked.3;
                     if moved {
                         asked = (
                             shared.asks.clone(),
                             shared.above.clone(),
                             shared.calls.clone(),
+                            shared.unread.clone(),
                         );
                     }
                     if now != was || moved {
@@ -652,7 +665,7 @@ async fn follow_rows(socket: &Path, book: &Book) {
         }
         let woken = Arc::new(Notify::new());
         let Some((client, follower, drain)) =
-            standing::follow_apart(socket, crate::EVERY_PROJECT, &woken).await
+            standing::follow_apart_open(socket, crate::EVERY_PROJECT, &woken).await
         else {
             return;
         };
@@ -975,20 +988,19 @@ async fn follow(socket: &Path, store: &Path, tell: &watch::Sender<Shared>) {
     let Seeded {
         mut needs,
         mut order,
-        named_as_sides,
+        mut named_as_sides,
         mut copies,
         running,
         mut closed,
         mut made_by,
     } = seeded;
-    let theirs =
-        |bot: &str, copies: &HashSet<String>| other(bot, &named_as_sides) && !copies.contains(bot);
     // The agents followed narrowly, and whether each has waited since:
     // those that wait now, and those whose turn runs, to its end.
     let mut narrow: HashMap<String, bool> = HashMap::new();
     // Those whose questions are answered in line wait on their line.
     let waiting: Vec<String> = (needs.waiting())
         .chain(needs.answered_in_line())
+        .chain(needs.unread().map(String::as_str))
         .map(str::to_owned)
         .collect();
     for (bot, waited) in (waiting.into_iter().map(|bot| (bot, true)))
@@ -1008,14 +1020,38 @@ async fn follow(socket: &Path, store: &Path, tell: &watch::Sender<Shared>) {
     // aside once their turn ends, until a message opens them again. A call
     // one holds for the person waits on them all the same.
     tell_waiting(&needs, &order, &made_by, tell);
+    // At most one repair in flight. Dropping this follow cancels it.
+    let mut repairing = tokio::task::JoinSet::new();
     loop {
         // The next event in the order of the cursors, once every follow
         // that still replays has passed it.
         let Some(event) = lanes.next() else {
-            let Some(event) = events.recv().await else {
-                return;
-            };
-            lanes.heard(event);
+            tokio::select! {
+                event = events.recv() => {
+                    let Some(event) = event else { return; };
+                    lanes.heard(event);
+                }
+                () = needs.retry_due(), if repairing.is_empty() => {
+                    let bots = needs.retrying();
+                    let client = client.clone();
+                    repairing.spawn(async move {
+                        let pattern = match bots.len() {
+                            1 => bots.keys().next().unwrap().as_str(),
+                            _ => "*.*",
+                        };
+                        let reads = needs::scan_all(&client, pattern, |bot| bots.contains_key(bot)).await;
+                        (bots, reads)
+                    });
+                }
+                result = repairing.join_next(), if !repairing.is_empty() => {
+                    let Some(Ok((bots, mut reads))) = result else { return; };
+                    for (bot, started) in bots {
+                        let read = reads.as_mut().and_then(|reads| reads.take(&bot));
+                        needs.repair(&bot, started, read, closed.contains(&bot));
+                    }
+                    tell_waiting(&needs, &order, &made_by, tell);
+                }
+            }
             continue;
         };
         let cursor = event["cursor"].clone();
@@ -1029,21 +1065,35 @@ async fn follow(socket: &Path, store: &Path, tell: &watch::Sender<Shared>) {
         // A copy made to expire is no project's from its making on.
         if copy(&event) {
             copies.insert(bot.clone());
+        } else if matches!(event["event"].as_str(), Some("created" | "forked")) {
+            copies.remove(&bot);
+            if crate::side_source(&bot).is_some() {
+                named_as_sides.insert(bot.clone());
+            }
         }
-        let ours = theirs(&bot, &copies);
+        let ours = other(&bot, &named_as_sides) && !copies.contains(&bot);
+        let mut maker_gone = false;
         match event["event"].as_str() {
-            // Who made it, as it was made: a name made again is another's.
-            Some("created") => {
-                let by = event["data"]["created_by"].as_str().unwrap_or_default();
-                made_by.made(&bot, by, &order);
-                continue;
+            // A creation can follow a gap in which a live-only deletion
+            // was missed. Do not keep telling that name its old children.
+            Some("created" | "forked") => {
+                maker_gone = made_by.created(&bot, &event["data"], &order);
+                if event["event"] == "created" {
+                    if maker_gone {
+                        tell_waiting(&needs, &order, &made_by, tell);
+                    }
+                    continue;
+                }
             }
             Some("closed") => _ = closed.insert(bot.clone()),
             // Gone for good: what it made is its first lead's ([`above`]).
             Some("deleted") => {
                 closed.remove(&bot);
-                made_by.gone(&bot);
+                if let Some(id) = event["bot_id"].as_i64() {
+                    maker_gone = made_by.gone(&bot, id);
+                }
                 copies.remove(&bot);
+                named_as_sides.remove(&bot);
             }
             // A wait from an agent closed waits all the same: the daemon
             // holds the call for the person, and their answer runs it, as
@@ -1059,6 +1109,9 @@ async fn follow(socket: &Path, store: &Path, tell: &watch::Sender<Shared>) {
             _ => {}
         }
         if !ours {
+            if maker_gone {
+                tell_waiting(&needs, &order, &made_by, tell);
+            }
             continue;
         }
         // A lead the start did not list: its project is placed after the
@@ -1074,9 +1127,6 @@ async fn follow(socket: &Path, store: &Path, tell: &watch::Sender<Shared>) {
         let mut read = false;
         let mut forked = false;
         if ours && event["event"] == "forked" {
-            // Who made it, as a made agent's: a name made again is another's.
-            let by = event["data"]["created_by"].as_str().unwrap_or_default();
-            made_by.made(&bot, by, &order);
             let stirred = needs.stirred(&bot);
             if let Some(seen) = needs::scan(&client, &bot).await
                 && needs.stirred(&bot) == stirred
@@ -1086,6 +1136,10 @@ async fn follow(socket: &Path, store: &Path, tell: &watch::Sender<Shared>) {
                 forked =
                     needs.read(&bot, &seen, closed.contains(&bot), false) || needs.answering(&bot);
                 read = forked;
+            } else {
+                needs.failed(&bot);
+                forked = true;
+                read = true;
             }
         }
         // A call held for the person, or a question asked or kept: its
@@ -1096,7 +1150,7 @@ async fn follow(socket: &Path, store: &Path, tell: &watch::Sender<Shared>) {
             if !lanes.follow(&client, asked).await {
                 return;
             }
-            narrow.insert(bot.clone(), false);
+            narrow.insert(bot.clone(), forked);
         }
         // A turn ending that would let go a step of a call lifted before
         // the follow started: what the daemon holds of it, read again.
@@ -1106,7 +1160,7 @@ async fn follow(socket: &Path, store: &Path, tell: &watch::Sender<Shared>) {
         // Whether it waits changed, or which of its calls are held, or its
         // question: each is told.
         let (held, asked) = (needs.held_by(&bot), needs.version());
-        let mut changed = ours && needs.event(&event);
+        let mut changed = needs.event(&event) || maker_gone;
         if again && let Ok(listed) = needs::listing(&client, Some(&bot)).await {
             let was = needs.waits(&bot);
             needs.held(listed, |of| of == bot);
@@ -1123,6 +1177,15 @@ async fn follow(socket: &Path, store: &Path, tell: &watch::Sender<Shared>) {
         for (due, turn) in needs.due() {
             let stirred = needs.stirred(&due);
             let Some(seen) = needs::scan(&client, &due).await else {
+                needs.failed(&due);
+                read = true;
+                if !narrow.contains_key(&due) {
+                    let asked = json!({"bot": due, "after": cursor, "kinds": NARROW});
+                    if !lanes.follow(&client, asked).await {
+                        return;
+                    }
+                    narrow.insert(due.clone(), true);
+                }
                 continue;
             };
             // An event since changed its question: read again.
@@ -1153,7 +1216,11 @@ async fn follow(socket: &Path, store: &Path, tell: &watch::Sender<Shared>) {
         // the daemon has no unfollow. A new connection follows every agent
         // on from where its follow had reached, with nothing read again,
         // once every event heard is applied.
-        if lanes.is_empty() && done_with(&narrow, &needs) {
+        if repairing.is_empty()
+            && needs.unread().next().is_none()
+            && lanes.is_empty()
+            && done_with(&narrow, &needs)
+        {
             drop((client, events));
             let Some(again) = follow_wide(socket, wide_from.clone()).await else {
                 return;
@@ -1294,80 +1361,150 @@ struct Seeded {
     made_by: Makers,
 }
 
-/// The calls held for the person, and each idle agent's question as of
-/// its last turn, as `/status` reads it: what a window kept, else read
-/// now; a running agent's as its history holds it now. The listing of every agent goes once this is read.
+/// Only the name, identity and maker link survive a page for most agents.
+/// A maker can sort either side of its child. Resolve the links only after
+/// the last page, by the ID the daemon checked at creation, so a reused
+/// name cannot inherit the former agent's children.
+#[derive(Default)]
+struct Lineage {
+    names: HashMap<i64, String>,
+    links: Vec<(i64, i64)>,
+}
+
+impl Lineage {
+    fn take(&mut self, bot: standing::Agent) {
+        if let Some(id) = bot.bot_id {
+            self.names.insert(id, bot.name);
+            if let Some(by) = bot.created_by_id {
+                self.links.push((id, by));
+            }
+        }
+    }
+
+    fn resolve(self, order: &HashMap<String, usize>) -> Makers {
+        let mut makers = Makers::default();
+        for (id, by) in self.links {
+            if let Some(maker) = self.names.get(&by) {
+                makers.made(&self.names[&id], id, maker, by, order);
+            }
+        }
+        makers
+    }
+}
+
+/// The fields of a project's lead used to place it in Projects.
+struct Lead {
+    name: String,
+    id: Option<i64>,
+    workspace: Option<String>,
+}
+
+/// The calls held for the person and each open agent's questions. Keep
+/// only what the later reads need, not the fleet's full listing. Closed
+/// agents can still connect a worker to its lead or resume without a
+/// creation event, so they contribute to lineage and project order too.
 async fn seed(client: &Client, store: &Path) -> Option<Seeded> {
     let mut needs = needs::Needs::default();
     let held = needs::listing(client, None).await.ok()?;
-    let listed = standing::list(client, "*.*").await.ok()?;
-    let order = in_order(store, &listed);
-    let named_as_sides: HashSet<String> = (listed.iter())
-        .filter(|bot| {
-            crate::side_source(&bot.name)
-                .is_some_and(|source| bot.maker() != source || bot.expire_ms.is_none())
+    let mut missing: HashSet<String> = held
+        .iter()
+        .filter(|call| !call.bot.starts_with('.') && call.bot.contains('.'))
+        .map(|call| call.bot.clone())
+        .collect();
+    let mut closed = HashSet::new();
+    let mut leads = Vec::new();
+    let mut lineage = Lineage::default();
+    let mut named_as_sides = HashSet::new();
+    let mut copies = HashSet::new();
+    let mut wanted = Vec::new();
+    let ask = json!({"name": "*.*", "limit": 256});
+    standing::pages(client, ask, |page| {
+        for mut bot in page {
+            if missing.remove(&bot.name) && bot.closed {
+                closed.insert(bot.name.clone());
+            }
+            if bot.expire_ms.is_some() {
+                copies.insert(bot.name.clone());
+            } else {
+                if crate::side_source(&bot.name).is_some() {
+                    named_as_sides.insert(bot.name.clone());
+                }
+                if crate::project::is_lead(&bot.name)
+                    && bot.maker().is_empty()
+                    && !crate::project::is_internal(&bot.name)
+                {
+                    leads.push(Lead {
+                        name: bot.name.clone(),
+                        id: bot.bot_id,
+                        workspace: bot.workspace.take(),
+                    });
+                }
+                if !bot.closed && bot.head.is_some() && other(&bot.name, &named_as_sides) {
+                    wanted.push((bot.name.clone(), bot.running_turn.is_some()));
+                }
+            }
+            lineage.take(bot);
+        }
+    })
+    .await
+    .ok()?;
+    // The maker is immutable for a listed incarnation, closed or not.
+    // Only go back for holders the walk missed.
+    // Resolve side-looking tasks before filtering the approvals.
+    let missing: Vec<_> = missing.into_iter().collect();
+    for names in missing.chunks(256) {
+        let ask = json!({"names": names, "limit": 256});
+        standing::pages(client, ask, |page| {
+            for bot in page {
+                if bot.expire_ms.is_some() {
+                    copies.insert(bot.name.clone());
+                } else if crate::side_source(&bot.name).is_some() {
+                    named_as_sides.insert(bot.name.clone());
+                }
+                lineage.take(bot);
+            }
         })
-        .map(|bot| bot.name.clone())
-        .collect();
-    let copies: HashSet<String> = (listed.iter())
-        .filter(|bot| bot.expire_ms.is_some())
-        .map(|bot| bot.name.clone())
-        .collect();
+        .await
+        .ok()?;
+    }
+    closed.extend(missing);
     let theirs = |bot: &str| other(bot, &named_as_sides) && !copies.contains(bot);
-    // A call held for the person waits on them whether its agent is
-    // closed or not: the daemon holds it, and their answer runs it, as the
-    // agent's own window and the sky show it. The listing is in the order
-    // of the names.
-    let open = |bot: &str| {
-        (listed.binary_search_by(|row| row.name.as_str().cmp(bot)))
-            .is_ok_and(|at| !listed[at].closed)
-    };
-    let mut closed: HashSet<String> = (held.iter())
-        .filter(|held| theirs(&held.bot) && !open(&held.bot))
-        .map(|held| held.bot.clone())
-        .collect();
-    // Those closed while their turn runs, which can still ask.
-    closed.extend(closed_running(client).await?);
+    closed.retain(|bot| theirs(bot));
     needs.held(held, theirs);
-    // Every agent's questions at once, from what the relations on its
-    // calls say, however far back each was asked.
-    let wanted = |bot: &standing::Agent| theirs(&bot.name) && bot.head.is_some() && !bot.closed;
+    // Rows can close even while we walk; keep the separate active read.
+    let active = json!({"name": "*.*", "active": true, "limit": 256});
+    standing::pages(client, active, |page| {
+        closed.extend(
+            page.into_iter()
+                .filter(|row| row.closed)
+                .map(|row| row.name),
+        );
+    })
+    .await
+    .ok()?;
+    let order = in_order(store, leads);
+    let made_by = lineage.resolve(&order);
+    // The headed open agents, still in name order from the listing.
     let read = |name: &str| {
-        (listed.binary_search_by(|row| row.name.as_str().cmp(name)))
-            .is_ok_and(|at| wanted(&listed[at]))
+        wanted
+            .binary_search_by(|(bot, _)| bot.as_str().cmp(name))
+            .is_ok()
     };
-    let mut reads = match listed.iter().any(wanted) {
-        true => needs::scan_all(client, "*.*", read).await?,
-        false => HashMap::new(),
+    let mut reads = if wanted.is_empty() {
+        needs::Batch::default()
+    } else {
+        needs::scan_all(client, "*.*", read).await?
     };
     let mut running = Vec::new();
-    for bot in listed.iter().filter(|bot| wanted(bot)) {
-        let runs = bot.running_turn.is_some();
-        if let Some(read) = reads.remove(&bot.name).flatten() {
-            needs.seen(&bot.name, read, false, runs);
+    for (name, runs) in wanted {
+        match reads.take(&name) {
+            Some(read) if !read.asks.is_empty() => needs.seen(&name, read, false, runs),
+            Some(_) => {}
+            None => needs.failed(&name),
         }
-        // Its turn runs: read again once the turn ends.
         if runs {
-            needs.read_at_end(&bot.name);
-            running.push(bot.name.clone());
-        }
-    }
-    let mut made_by = Makers::default();
-    for bot in &listed {
-        made_by.made(&bot.name, bot.maker(), &order);
-    }
-    // The listing leaves out the agents closed, which may hold a call for
-    // the person: who made each, from its own row, so its call shows in
-    // the windows above it as any other's.
-    let unlisted: Vec<String> = (closed.iter())
-        .filter(|bot| needs.holds(bot))
-        .cloned()
-        .collect();
-    if !unlisted.is_empty()
-        && let Ok(rows) = standing::rows(client, &unlisted).await
-    {
-        for bot in rows {
-            made_by.made(&bot.name, bot.maker(), &order);
+            needs.read_at_end(&name);
+            running.push(name);
         }
     }
     Some(Seeded {
@@ -1379,29 +1516,6 @@ async fn seed(client: &Client, store: &Path) -> Option<Seeded> {
         closed,
         made_by,
     })
-}
-
-/// The agents closed whose turn runs: every running agent's row, closed
-/// ones included, as few as the agents at work.
-async fn closed_running(client: &Client) -> Option<Vec<String>> {
-    let mut closed = Vec::new();
-    let mut after: Option<String> = None;
-    loop {
-        let mut ask = json!({"name": "*.*", "active": true, "limit": 256});
-        if let Some(after) = &after {
-            ask["after"] = json!(after);
-        }
-        let page = client.request("bots", ask).await.ok()?;
-        closed.extend(
-            (page["bots"].as_array().into_iter().flatten())
-                .filter(|row| !row["closed_ms"].is_null())
-                .filter_map(|row| row["name"].as_str().map(str::to_owned)),
-        );
-        match page["next_after"].as_str() {
-            Some(next) if after.as_deref() != Some(next) => after = Some(next.to_owned()),
-            _ => return Some(closed),
-        }
-    }
 }
 
 /// Whether `event` holds a call for the person, or asks a question (the
@@ -1423,23 +1537,18 @@ fn waits_from(event: &Value) -> bool {
 
 /// Each project's place in the order **Projects** lists them, by its
 /// name, from its lead's listing and title.
-fn in_order(store: &std::path::Path, listed: &[standing::Agent]) -> HashMap<String, usize> {
+fn in_order(store: &Path, leads: Vec<Lead>) -> HashMap<String, usize> {
     let mut titles = crate::title::Titles::read(store);
-    let projects = (listed.iter())
-        .filter(|bot| {
-            crate::project::is_lead(&bot.name)
-                && bot.maker().is_empty()
-                && bot.expire_ms.is_none()
-                && !crate::project::is_internal(&bot.name)
-        })
+    let projects = leads
+        .into_iter()
         .map(|lead| crate::projects::Project {
-            lead: lead.name.clone(),
             name: crate::project::lead_project(&lead.name)
                 .unwrap_or("")
                 .to_owned(),
-            title: (titles.named(&lead.name, lead.bot_id, lead.workspace.as_deref()))
+            title: (titles.named(&lead.name, lead.id, lead.workspace.as_deref()))
                 .unwrap_or_default(),
-            folder: lead.workspace.clone().unwrap_or_default(),
+            folder: lead.workspace.unwrap_or_default(),
+            lead: lead.name,
             ..Default::default()
         })
         .collect();
@@ -1483,6 +1592,7 @@ fn tell_waiting(
         .collect();
     let shared = Shared {
         order: order.clone(),
+        unread: needs.unread().cloned().collect(),
         agents,
         above,
         asks,
@@ -1494,50 +1604,76 @@ fn tell_waiting(
     tell.send_replace(shared);
 }
 
-/// Who made each agent an agent made, kept small for a store of
-/// thousands: each agent by a hash of its name, and each maker's name
-/// once, shared by all it made. One no agent made is not kept, nor one its
-/// project's first lead made, which [`above`] finds without it.
+/// Only non-default links survive the seed. Store a maker's name once,
+/// by incarnation. Deleting it invalidates all links to it at once.
 #[derive(Default)]
 struct Makers {
-    by: HashMap<u64, Arc<str>>,
-    names: HashSet<Arc<str>>,
+    by: HashMap<Box<str>, Link>,
+    names: HashMap<Arc<str>, i64>,
+}
+
+struct Link {
+    id: i64,
+    by: Arc<str>,
+    maker: i64,
 }
 
 impl Makers {
-    fn key(bot: &str) -> u64 {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::hash::DefaultHasher::new();
-        bot.hash(&mut hasher);
-        hasher.finish()
-    }
-
-    /// `bot` was made by `by`, or by no agent where it is empty.
-    fn made(&mut self, bot: &str, by: &str, projects: &HashMap<String, usize>) {
+    fn made(
+        &mut self,
+        bot: &str,
+        id: i64,
+        by: &str,
+        maker: i64,
+        projects: &HashMap<String, usize>,
+    ) {
         let first_lead = !crate::project::is_lead(bot)
             && by.strip_suffix(".lead") == Some(project_in(bot, projects));
-        if by.is_empty() || first_lead {
-            self.gone(bot);
+        if first_lead {
+            self.by.remove(bot);
             return;
         }
-        let by = match self.names.get(by) {
-            Some(name) => name.clone(),
+        let by = match self.names.get_key_value(by) {
+            Some((name, _)) => name.clone(),
             None => {
                 let name: Arc<str> = by.into();
-                self.names.insert(name.clone());
+                self.names.insert(name.clone(), maker);
                 name
             }
         };
-        self.by.insert(Self::key(bot), by);
+        self.by.insert(bot.into(), Link { id, by, maker });
     }
 
-    fn gone(&mut self, bot: &str) {
-        self.by.remove(&Self::key(bot));
+    /// A creation or fork. Whether it invalidated links to a former
+    /// agent of the same name, even when that agent's deletion was missed.
+    fn created(&mut self, bot: &str, data: &Value, projects: &HashMap<String, usize>) -> bool {
+        let Some(id) = data["bot_id"].as_i64() else {
+            return false;
+        };
+        let replaced = self.names.get(bot).is_some_and(|known| *known != id);
+        if replaced {
+            self.names.remove(bot);
+        }
+        if let (Some(by), Some(maker)) =
+            (data["created_by"].as_str(), data["created_by_id"].as_i64())
+        {
+            self.made(bot, id, by, maker, projects);
+        } else {
+            self.by.remove(bot);
+        }
+        replaced
     }
 
-    /// The agent that made `bot`, when one did.
+    fn gone(&mut self, bot: &str, id: i64) -> bool {
+        if self.by.get(bot).is_some_and(|child| child.id == id) {
+            self.by.remove(bot);
+        }
+        self.names.get(bot) == Some(&id) && self.names.remove(bot).is_some()
+    }
+
     fn of(&self, bot: &str) -> Option<&str> {
-        self.by.get(&Self::key(bot)).map(|by| &**by)
+        let link = self.by.get(bot)?;
+        (self.names.get(&link.by) == Some(&link.maker)).then_some(link.by.as_ref())
     }
 }
 
@@ -1668,28 +1804,25 @@ mod tests {
             .map(|(name, at)| (name.to_owned(), at))
             .into();
         let mut made_by = Makers::default();
-        for (bot, by) in [
-            ("top.lead", ""),
-            ("shop.lead", "top.lead"),
-            ("shop.fix", "shop.lead"),
-            ("shop.fix.tests", "shop.fix"),
-            ("shop.own", ""),
-            ("shop.orphan", "shop.gone"),
-            ("shop.web.page", ""),
-            ("shop.ring", "shop.loop"),
-            ("shop.loop", "shop.ring"),
+        for (bot, id, by, maker) in [
+            ("shop.lead", 2, "top.lead", 1),
+            ("shop.fix", 3, "shop.lead", 2),
+            ("shop.fix.tests", 4, "shop.fix", 3),
+            ("shop.orphan", 5, "shop.gone", 6),
+            ("shop.ring", 7, "shop.loop", 8),
+            ("shop.loop", 8, "shop.ring", 7),
         ] {
-            made_by.made(bot, by, &projects);
+            made_by.made(bot, id, by, maker, &projects);
         }
         // Made again by no agent, and one gone for good: its first lead's.
-        made_by.made("shop.again", "shop.fix", &projects);
-        made_by.made("shop.again", "", &projects);
-        made_by.made("shop.deleted", "shop.fix", &projects);
-        made_by.gone("shop.deleted");
+        made_by.made("shop.again", 9, "shop.fix", 3, &projects);
+        made_by.created("shop.again", &json!({"bot_id":10}), &projects);
+        made_by.made("shop.deleted", 11, "shop.fix", 3, &projects);
+        made_by.gone("shop.deleted", 11);
         // Made by its project's first lead, as most are: found without
         // being kept.
-        made_by.made("shop.plain", "shop.lead", &projects);
-        made_by.made("shop.web.page", "shop.web.lead", &projects);
+        made_by.made("shop.plain", 12, "shop.lead", 2, &projects);
+        made_by.made("shop.web.page", 13, "shop.web.lead", 14, &projects);
         assert_eq!(made_by.by.len(), 5);
         assert_eq!(made_by.names.len(), 5);
         assert_eq!(
@@ -1712,6 +1845,23 @@ mod tests {
         assert_eq!(above("shop.orphan"), ["shop.gone", "shop.lead", "top.lead"]);
         assert_eq!(above("shop.new"), ["shop.lead", "top.lead"]);
         assert_eq!(above("shop.ring"), ["shop.loop"]);
+    }
+
+    #[test]
+    fn a_replacement_does_not_inherit_children_or_lose_its_own_maker_to_an_old_delete() {
+        let order = HashMap::new();
+        let mut makers = Makers::default();
+        makers.made("shop.child", 4, "shop.manager", 3, &order);
+        makers.made("shop.manager", 3, "home.lead", 1, &order);
+        assert!(makers.gone("shop.manager", 3));
+        makers.created(
+            "shop.manager",
+            &json!({"bot_id":5,"created_by":"else.lead","created_by_id":6}),
+            &order,
+        );
+        makers.gone("shop.manager", 3);
+        assert_eq!(above("shop.manager", &makers, &order), ["else.lead"]);
+        assert_eq!(above("shop.child", &makers, &order), ["shop.lead"]);
     }
 
     /// A window shows the questions of every agent below its own, and of
@@ -1822,6 +1972,71 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn projects_keeps_the_idle_agents_question_across_row_round_trips() {
+        // The daemon omits the time or gives null while open. One
+        // agent closed while its turn was still running.
+        let snapshot = json!({"all": true, "set": [
+            {"name": "shop.lead", "bot_id": 1, "closed_ms": null,
+                "last": {"turn": 1, "status": "completed"}},
+            {"name": "shop.ask", "bot_id": 2, "created_by": "shop.lead",
+                "last": {"turn": 2, "status": "completed"}},
+            {"name": "shop.busy", "bot_id": 3, "created_by": "shop.lead", "running_turn": 3},
+            {"name": "shop.closing", "bot_id": 4, "created_by": "shop.lead",
+                "running_turn": 4, "closed_ms": 42},
+            {"name": "shop.done", "bot_id": 5, "created_by": "shop.lead", "closed_ms": 0}
+        ]});
+        let mut rows = Rows::default();
+        rows.take(&serde_json::from_value(snapshot).unwrap());
+        for _ in 0..2 {
+            let line = serde_json::to_string(&Line::Rows(rows.all())).unwrap();
+            let Line::Rows(moved) = serde_json::from_str(&line).unwrap() else {
+                panic!("expected rows");
+            };
+            rows.take(&moved);
+            assert!(!rows.agents["shop.lead"].closed);
+            assert!(!rows.agents["shop.ask"].closed);
+            assert!(!rows.agents["shop.busy"].closed);
+            assert!(rows.agents["shop.closing"].closed);
+            assert!(rows.agents["shop.done"].closed);
+        }
+
+        // Projects combines those rows with the questions the other
+        // follow supplies. Done would hide the open question.
+        let (root, dir) = crate::testing::fixture();
+        std::fs::create_dir(&dir).unwrap();
+        let client = crate::tests::daemon_answering(|_| json!({})).await;
+        let ask = crate::asks::call(&crate::asks::id(2, "ask"), &json!({"question": "Ship?"}));
+        let waiting = Questions::from([("shop.ask".into(), vec![ask.unwrap()])]);
+        let mut state = crate::ProjectsState::default();
+        let listed: Vec<_> = rows.agents.into_values().collect();
+        let (found, whole) = crate::read_projects(
+            &client,
+            &dir.join("state.sqlite"),
+            &listed,
+            "other.lead",
+            &[],
+            &[],
+            &waiting,
+            &[],
+            &mut state,
+        )
+        .await
+        .unwrap();
+        assert!(whole);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].state, crate::status::NEEDS_YOU);
+        let counts = found[0].counts;
+        assert_eq!(counts.needs_you, 1);
+        assert_eq!(counts.idle, 1);
+        assert_eq!(counts.working, 2);
+        assert_eq!(counts.done, 1);
+        if let Some(writing) = state.writing.take() {
+            writing.await.unwrap();
+        }
+        crate::testing::cleaned(root, &dir);
+    }
+
     /// Every agent's row is followed only while a window asks for them: a
     /// window that hears the one that follows gets every row, then only
     /// the rows that moved, and once none asks the follow is let go; the
@@ -1871,9 +2086,17 @@ mod tests {
                         let (send, mut events) = tokio::sync::mpsc::unbounded_channel::<Value>();
                         let mut rows = false;
                         let row = |name: &str, heads: &HashMap<String, i64>| {
-                            heads
-                                .get(name)
-                                .map(|head| json!({"name": name, "head": head}))
+                            heads.get(name).map(|head| {
+                                let mut row = json!({"name": name, "head": head});
+                                if name == "site.lead" {
+                                    if *head == 1 {
+                                        row["running_turn"] = json!(8);
+                                    } else {
+                                        row["last"] = json!({"turn": 8, "status": "completed"});
+                                    }
+                                }
+                                row
+                            })
                         };
                         loop {
                             tokio::select! {
@@ -1964,6 +2187,11 @@ mod tests {
         // A window that hears asks: every row, followed once.
         second.want_rows(true);
         until("every row", || head(&second, "site.lead") == Some(1)).await;
+        second.rows(|rows| {
+            let site = &rows.unwrap().agents["site.lead"];
+            assert!(!site.closed);
+            assert_eq!(site.running_turn, Some(8));
+        });
         assert_eq!(head(&second, "tally.lead"), Some(1));
         assert_eq!(*follows.lock().unwrap(), 1);
         // One moves: its row alone is read and told.
@@ -1982,6 +2210,12 @@ mod tests {
             "following": "*.*"}),
         );
         until("the moved row", || head(&second, "site.lead") == Some(9)).await;
+        second.rows(|rows| {
+            let site = &rows.unwrap().agents["site.lead"];
+            assert!(!site.closed);
+            assert_eq!(site.running_turn, None);
+            assert_eq!(site.last.as_ref().unwrap().status, "completed");
+        });
         // One goes: it is let go.
         heads.lock().unwrap().remove("tally.lead");
         tell(json!({"cursor": 6, "bot": "tally.lead", "event": "deleted",
@@ -2030,12 +2264,14 @@ mod tests {
     fn the_follow_answers_only_for_the_open_agents_of_a_project_it_told() {
         assert_eq!(Shared::default().waits("shop.fix", false), None);
         let shared = Shared {
+            unread: HashSet::from(["shop.unread".to_owned()]),
             order: HashMap::from([("shop".to_owned(), 0)]),
             agents: vec![(0, "shop".to_owned(), "shop.fix".to_owned())],
             ..Default::default()
         };
         assert_eq!(shared.waits("shop.fix", false), Some(true));
         assert_eq!(shared.waits("shop.lead", false), Some(false));
+        assert_eq!(shared.waits("shop.unread", false), None);
         assert_eq!(shared.waits("shop.fix", true), None);
         assert_eq!(shared.waits("calc", false), None);
         assert_eq!(shared.waits(".sky", false), None);
@@ -2361,6 +2597,133 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[test]
+    fn a_replayed_creation_invalidates_children_even_if_the_live_delete_was_missed() {
+        let order = HashMap::new();
+        let mut makers = Makers::default();
+        makers.made("shop.child", 4, "shop.manager", 3, &order);
+        assert!(makers.created("shop.manager", &json!({"bot_id":5}), &order));
+        makers.made("shop.next", 6, "shop.manager", 5, &order);
+        assert_eq!(above("shop.child", &makers, &order), ["shop.lead"]);
+        assert_eq!(
+            above("shop.next", &makers, &order),
+            ["shop.manager", "shop.lead"]
+        );
+    }
+
+    /// Short pages on both sides of the maker: neither page order nor
+    /// being closed changes where a wait belongs. A reused name does.
+    #[tokio::test]
+    async fn a_seed_keeps_closed_makers_and_projects_but_not_old_identities() {
+        let client = crate::tests::daemon_answering(|request| {
+            let held = |bot: &str| {
+                json!({"bot": bot, "turn": 1, "call_id": "ask", "gates": ["manual"]})
+            };
+            match request["op"].as_str() {
+                Some("approvals") => json!({"approvals": [
+                    held("shop.child"), held("shop.web.page"), held("shop.orphan"),
+                    held("site.side-feed"), held("site.side-cafe"), held("site.copy")
+                ]}),
+                Some("bots") if request["active"] == true => json!({"bots": []}),
+                Some("bots") if request["names"].is_array() => {
+                    panic!("a listed holder's maker link needs no second read")
+                }
+                Some("bots") => {
+                    assert_eq!(request["name"], "*.*");
+                    assert!(request.get("open").is_none());
+                    match request["after"].as_str() {
+                        None => json!({"bots": [
+                            {"name":"home.lead","bot_id":1},
+                            {"name":"shop.child","bot_id":2,"created_by":"shop.middle","created_by_id":5},
+                            {"name":"shop.lead","bot_id":3},
+                            {"name":"shop.manager","bot_id":4,"created_by":"home.lead","created_by_id":1}
+                        ], "next_after":"shop.manager"}),
+                        Some("shop.manager") => json!({"bots": [
+                            {"name":"shop.middle","bot_id":5,"closed_ms":1,
+                                "created_by":"shop.manager","created_by_id":4},
+                            {"name":"shop.orphan","bot_id":6,"created_by":"shop.middle","created_by_id":45},
+                            {"name":"shop.web.lead","bot_id":7,"closed_ms":1},
+                            {"name":"shop.web.page","bot_id":8,"created_by":"shop.web.lead","created_by_id":7}
+                        ], "next_after":"shop.web.page"}),
+                        Some("shop.web.page") => json!({"bots": [
+                            {"name":"shop.worker","bot_id":9,"closed_ms":1,
+                                "created_by":"shop.manager","created_by_id":4},
+                            {"name":"site.copy","bot_id":10,"expire_ms":10,"closed_ms":1},
+                            {"name":"site.lead","bot_id":11,"closed_ms":1,
+                                "created_by":"shop.manager","created_by_id":4},
+                            {"name":"site.side-cafe","bot_id":13,"closed_ms":1,
+                                "created_by":"site","created_by_id":12,"expire_ms":10},
+                            {"name":"site.side-feed","bot_id":14,"closed_ms":1,
+                                "created_by":"shop.manager","created_by_id":4}
+                        ], "next_after":null}),
+                        _ => panic!("unexpected page"),
+                    }
+                }
+                _ => json!({}),
+            }
+        })
+        .await;
+        let store = std::env::temp_dir().join(crate::unique("seed"));
+        let mut seeded = seed(&client, &store).await.unwrap();
+        let (tell, heard) = watch::channel(Shared::default());
+        // No creation event when a closed worker resumes. Its wait can
+        // start long after this snapshot, as can an implicit lead's.
+        for bot in ["shop.worker", "site.new"] {
+            seeded
+                .needs
+                .event(&json!({"bot":bot, "turn":2, "event":"approval_asked",
+                "data":{"call_id":"late"}}));
+        }
+        tell_waiting(&seeded.needs, &seeded.order, &seeded.made_by, &tell);
+        let shared = heard.borrow();
+        assert_eq!(
+            shared.above["shop.child"],
+            ["shop.middle", "shop.manager", "home.lead"]
+        );
+        assert_eq!(shared.above["shop.worker"], ["shop.manager", "home.lead"]);
+        assert_eq!(
+            shared.above["site.new"],
+            ["site.lead", "shop.manager", "home.lead"]
+        );
+        assert_eq!(shared.above["shop.orphan"], ["shop.lead"]);
+        assert!(shared.order.contains_key("shop.web"));
+        assert_eq!(shared.above["shop.web.page"], ["shop.web.lead"]);
+        assert!(
+            shared
+                .outside("shop")
+                .agents
+                .iter()
+                .any(|(_, bot)| bot == "shop.web.page")
+        );
+        assert_eq!(
+            shared.above["site.side-feed"],
+            ["shop.manager", "home.lead"]
+        );
+        assert!(seeded.closed.contains("site.side-feed"));
+        assert!(!shared.above.contains_key("site.side-cafe"));
+        assert!(!shared.above.contains_key("site.copy"));
+        assert_eq!(shared.calls.len(), 6);
+    }
+
+    #[tokio::test]
+    async fn an_incomplete_or_stalled_lineage_walk_cannot_seed_a_follow() {
+        for failed in [false, true] {
+            let client =
+                crate::tests::daemon_answering(move |request| match request["op"].as_str() {
+                    Some("bots") if request["active"] == true => json!({"bots":[]}),
+                    Some("bots") if failed && !request["after"].is_null() => {
+                        json!({"error":{"code":"disconnected"}})
+                    }
+                    Some("bots") => json!({"bots":[{"name":"shop.lead","bot_id":1}],
+                        "next_after":"shop.lead"}),
+                    _ => json!({}),
+                })
+                .await;
+            let store = std::env::temp_dir().join(crate::unique("seed"));
+            assert!(seed(&client, &store).await.is_none());
+        }
+    }
+
     /// A helper that closed itself while a call of its waited on the
     /// person, as its reviewer handed it over: the call still waits on
     /// them (the daemon holds it, and their answer runs it), so it goes up
@@ -2400,7 +2763,7 @@ mod tests {
                                     // Read by name: closed, made by its task.
                                     Some("bots") if request["names"].is_array() => {
                                         json!({"bots": [{"name": "site.help", "bot_id": 4,
-                                            "created_by": "site.fix", "closed_ms": 1}]})
+                                            "created_by": "site.fix", "created_by_id": 3, "closed_ms": 1}]})
                                     }
                                     // The listing leaves the closed out.
                                     Some("bots") => json!({"bots": [
@@ -2461,21 +2824,21 @@ mod tests {
                 .collect();
             assert_eq!(outside, ["site.help"]);
         }
-        // Another helper made, it closes itself, and its turn's next call
-        // is handed to the person: it waits too.
+        // Another helper made since the snapshot, with a name like
+        // a side chat's. It closes itself, and its next call waits too.
         let at = |cursor: i64, bot: &str, kind: &str, data: Value| json!({"cursor": cursor, "bot": bot, "turn": 5, "event": kind, "data": data});
         go.send(at(
             5,
-            "site.tidy",
+            "site.side-beef",
             "created",
-            json!({"created_by": "site.fix"}),
+            json!({"bot_id": 5, "created_by": "site.fix", "created_by_id": 3}),
         ))
         .unwrap();
-        go.send(at(6, "site.tidy", "closed", json!({"closed_ms": 2})))
+        go.send(at(6, "site.side-beef", "closed", json!({"closed_ms": 2})))
             .unwrap();
         go.send(at(
             7,
-            "site.tidy",
+            "site.side-beef",
             "approval_asked",
             json!({"call_id": "x2", "tag": "auto"}),
         ))
@@ -2489,13 +2852,19 @@ mod tests {
             assert!(
                 shared
                     .calls
-                    .contains(&("site.tidy".to_owned(), 5, "x2".to_owned()))
+                    .contains(&("site.side-beef".to_owned(), 5, "x2".to_owned()))
             );
-            assert!(shared.is_below("site.tidy", "home.lead", &["site.lead".to_owned()]));
+            assert!(shared.is_below("site.side-beef", "home.lead", &["site.lead".to_owned()]));
+            assert!(shared.is_below("site.side-beef", "site.fix", &[]));
         }
         // Answered, it waits no more; the other still does.
-        go.send(at(8, "site.tidy", "step_decided", json!({"call_id": "x2"})))
-            .unwrap();
+        go.send(at(
+            8,
+            "site.side-beef",
+            "step_decided",
+            json!({"call_id": "x2"}),
+        ))
+        .unwrap();
         tokio::time::timeout(wait, waiting.wait_for(|shared| shared.calls.len() == 1))
             .await
             .unwrap()
@@ -2629,7 +2998,7 @@ mod tests {
         go.send(forked(
             6,
             "site.fix.try",
-            json!({"source": "site.fix", "created_by": "site.fix"}),
+            json!({"source": "site.fix", "bot_id": 6, "created_by": "site.fix", "created_by_id": 3}),
         ))
         .unwrap();
         tokio::time::timeout(wait, waiting.wait_for(|shared| shared.asks.len() > 1))

@@ -1316,7 +1316,12 @@ fn spawn_daemon(
             false => command.env(key, value),
         };
     }
+    // Bash runs ~/.bashrc before every `bash -c` it thinks ssh started,
+    // which it tells by these two. The daemon outlives the login anyway;
+    // SSH_CONNECTION stays, to say the person is remote.
     command
+        .env_remove("SSH_CLIENT")
+        .env_remove("SSH2_CLIENT")
         .arg("serve")
         .arg("--store")
         .arg(&options.store)
@@ -3069,7 +3074,7 @@ fn audit_line(row: &Value) -> String {
     format!(
         "{:>8} {} {} t{} {}{} {} {}/{}/{} by {} {} {} {}",
         row["id"],
-        utc(at),
+        agent_runtime::utc(at),
         word("bot"),
         row["turn"],
         word("call_id"),
@@ -3082,28 +3087,6 @@ fn audit_line(row: &Value) -> String {
         word("outcome"),
         ms,
         word("preview").replace(['\n', '\r'], " "),
-    )
-}
-
-/// `ms` since the epoch as UTC `YYYY-MM-DDTHH:MM:SSZ`.
-fn utc(ms: i64) -> String {
-    let secs = ms.div_euclid(1000);
-    let (days, rest) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
-    // Howard Hinnant's civil_from_days.
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + i64::from(month <= 2);
-    format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
-        rest / 3600,
-        rest % 3600 / 60,
-        rest % 60
     )
 }
 

@@ -1374,6 +1374,20 @@ class ApprovalCliTests(ModelFixture):
                    env=env)
         self.assertEqual((self.path / 'seen').read_text(), 'unset' * 12)
 
+    def test_a_daemon_started_over_ssh_runs_commands_without_the_bashrc(self):
+        # Bash sources ~/.bashrc for `bash -c` when SSH_CLIENT or SSH2_CLIENT
+        # is set; the CLI starts the daemon without them.
+        home = self.path / 'home'
+        home.mkdir()
+        (home / '.bashrc').write_text('export SOURCED=yes\n')
+        env = {'HOME': str(home), 'SSH_CLIENT': '192.0.2.1 50000 22', 'SSH2_CLIENT': '192.0.2.1 50000 22',
+               'SSH_CONNECTION': '192.0.2.1 50000 192.0.2.2 22'}
+        self.agent('run', *self.common, '--new', '--bot', 'Bob',
+                   'shell:printf "%s|" "${SSH_CLIENT-unset}" "${SSH2_CLIENT-unset}" "${SSH_CONNECTION-unset}"'
+                   ' "${SOURCED-unset}" "$PATH" > seen', env=env)
+        self.assertEqual((self.path / 'seen').read_text(),
+                         f"unset|unset|192.0.2.1 50000 192.0.2.2 22|unset|{clean_env()['PATH']}|")
+
     def test_manual_mode_gates_every_tool_but_the_bots_own_records(self):
         submitted = json.loads(self.agent('run', *self.common, '--new', '--bot', 'Bob', '--detach',
                                           'shell:printf ok', env={'AGENT_APPROVAL': 'manual'}).stdout)

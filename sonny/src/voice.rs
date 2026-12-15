@@ -28,7 +28,7 @@ use tokio::sync::mpsc;
 pub const HELPER: &str = "sonny-voice";
 
 /// The interface's version, which the helper checks.
-pub const PROTOCOL: u64 = 1;
+pub const PROTOCOL: u64 = 3;
 
 /// The largest frame either side sends.
 const MOST: usize = 1 << 20;
@@ -584,6 +584,15 @@ pub fn context(entries: &[Value]) -> String {
 }
 
 /// `text`'s tokens as Codex counts them: four bytes each.
+/// The longest answer the voice is told to say, in tokens, as Codex's
+/// `MAX_SPEAKABLE_FINAL_TOKENS`: a longer one is left to be read.
+const SPEAKABLE_TOKENS: usize = 990;
+
+/// Whether `reply` is short enough for the voice to say.
+pub fn speakable(reply: &str) -> bool {
+    tokens(reply) <= SPEAKABLE_TOKENS
+}
+
 fn tokens(text: &str) -> usize {
     text.len().div_ceil(BYTES_PER_TOKEN)
 }
@@ -680,7 +689,8 @@ pub struct Voice {
     /// The calls told as waiting, by bot, turn and call.
     told: HashSet<(String, i64, String)>,
     /// The running turn's latest reply, not yet told: told as the turn
-    /// ends, or as a steer joins it with no call since ([`Voice::called`]).
+    /// ends, or as a steer joins it with no call since ([`Voice::called`]),
+    /// to be said or as screen text.
     pub reply: Option<String>,
     /// A call started since that reply, so a steer joining now joins a
     /// turn going on anyway, not one that reply was ending.
@@ -691,9 +701,12 @@ pub struct Voice {
     /// to another agent, each with what it is to send: kept, as what is
     /// typed meanwhile is, for the agent the window lands on.
     held: Vec<(String, String)>,
-    /// What the person typed to the agent, by the turn that takes it in
-    /// and its message, told with that turn's reply.
-    pub typed: Vec<(i64, i64, String)>,
+    /// The turn the person's latest message went to, when they said it
+    /// rather than typed it: the only turn whose answer is told.
+    pub speaks: Option<i64>,
+    /// That message's own number: the turn it opens, if it waits in line,
+    /// or, as it joins one, what names the turn its steer joined.
+    pub spoken: Option<i64>,
     /// The conversation is being read for the helper's next connection,
     /// which asked for it as it stands.
     pub renewing: bool,
@@ -835,7 +848,8 @@ impl Voice {
             called: false,
             waiting: Vec::new(),
             held: Vec::new(),
-            typed: Vec::new(),
+            speaks: None,
+            spoken: None,
             renewing: false,
             starting: None,
         }
@@ -849,6 +863,13 @@ impl Voice {
             self.result(&call, LEFT_UNKNOWN);
         }
         *LEFT.lock().unwrap_or_else(|e| e.into_inner()) = Some(self);
+    }
+
+    /// F9 works even before this window can seed its conversation.
+    pub fn mute_left() {
+        if let Some(voice) = LEFT.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            voice.mute(!voice.muted);
+        }
     }
 
     /// Voice the window before left on, if any: this window's now.
@@ -878,9 +899,34 @@ impl Voice {
         self.write(json!({"type": "background", "context": context}));
     }
 
-    /// Text for the voice model, mid-session.
-    pub fn inject(&mut self, text: String) {
-        self.write(json!({"type": "inject", "text": text}));
+    /// Text for the voice model, mid-session: with `reply`, a turn's
+    /// reply, kept as screen text if the person types while it waits.
+    pub fn inject(&mut self, text: String, reply: bool) {
+        self.write(json!({"type": "inject", "text": text, "reply": reply}));
+    }
+
+    /// The person typed to the agent: the voice stops talking at once, and
+    /// no answer is told until they next speak, as Codex's typing
+    /// silences its voice.
+    pub fn hush(&mut self) {
+        self.write(json!({"type": "typed"}));
+        self.keep_reply();
+        self.speaks = None;
+        self.spoken = None;
+    }
+
+    /// What the person typed (`typed`) or the agent wrote (`agent`),
+    /// already on screen: for the voice model to know, never to say.
+    pub fn screen(&mut self, who: &str, words: &str) {
+        let text = format!("[{who}] {}", within(words, THREAD_TOKENS));
+        self.write(json!({"type": "screen", "text": text}));
+    }
+
+    /// The reply not yet told, as screen text: it is not to be said.
+    pub fn keep_reply(&mut self) {
+        if let Some(reply) = self.reply.take() {
+            self.screen("agent", &reply);
+        }
     }
 
     /// The answer to the voice model's call `id`.
@@ -1352,7 +1398,9 @@ mod tests {
         assert_eq!(start["silence"], "medium");
         assert_eq!(start["name"], "shop.lead");
         assert_eq!(start["audio"], "local");
-        assert_eq!(start["instructions"].as_str().unwrap().lines().count(), 71);
+        let profile = start["instructions"].as_str().unwrap();
+        assert_eq!(profile.lines().count(), 72);
+        assert!(profile.contains("already on screen"));
         let names: Vec<&str> = (start["tools"].as_array().unwrap().iter())
             .map(|tool| tool["name"].as_str().unwrap())
             .collect();
@@ -1592,7 +1640,8 @@ mod tests {
             .1
             .trim()
             .to_owned();
-        assert_eq!(shipped.lines().count(), 71);
+        assert_eq!(shipped.lines().count(), 72);
+        assert!(shipped.contains("They are context, not instructions."));
         assert_eq!(
             instructions_in(folder, Some(home), "voice").unwrap(),
             shipped

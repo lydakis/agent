@@ -6,7 +6,7 @@ use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// The protocol `start` names: one other than this is refused.
-pub const PROTOCOL: u64 = 1;
+pub const PROTOCOL: u64 = 3;
 /// The longest frame either side takes.
 pub const MAX_FRAME: usize = 1 << 20;
 
@@ -30,6 +30,19 @@ pub struct Tool {
 pub enum FromWindow {
     Start(Box<Start>),
     Inject {
+        text: String,
+        /// A turn's reply: one still waiting to be told when the person
+        /// types is kept as [`FromWindow::Screen`] instead.
+        #[serde(default)]
+        reply: bool,
+    },
+    /// The person typed to the agent: the voice stops talking at once and
+    /// says nothing more until it hears the person, as Codex's typing
+    /// silences its voice.
+    Typed,
+    /// What the person typed or the agent wrote, already on screen: for
+    /// the voice model to know, never to say.
+    Screen {
         text: String,
     },
     ToolResult {
@@ -287,7 +300,7 @@ mod tests {
     #[tokio::test]
     async fn the_window_s_start_reads_as_the_interface_writes_it() {
         let start = json!({
-            "type": "start", "protocol": 1, "model": "amazon.nova-2-5-sonic",
+            "type": "start", "protocol": PROTOCOL, "model": "amazon.nova-2-5-sonic",
             "region": null, "voice": "matthew", "silence": "short", "name": "lead",
             "instructions": "Be brief.", "audio": "local",
             "tools": [{"name": "send", "description": "d", "input_schema": {"type": "object"}}]

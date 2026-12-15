@@ -6,8 +6,9 @@
 //! one as Pipecat's Nova Sonic service does: after about six minutes it
 //! opens the next at the next quiet moment or when the voice next starts
 //! talking, asks the window for its agent's conversation as it stands, and
-//! switches once nobody is talking and that has come, with the last three
-//! seconds of mic audio sent again so words said at the switch reach it.
+//! switches once nobody is talking and that has come. Mic audio is never
+//! sent again: the old connection may already have acted on it. Only what
+//! came while no connection was in use, at most three seconds, goes in.
 //! The new connection is told what a new session is, as Codex tells a
 //! voice it starts: the agent's conversation as background, never the
 //! voice's past turns as its own. Sonic's history holds words only, not
@@ -18,6 +19,12 @@
 //! takes over once it has answered. A call's result that comes in before
 //! a replacement takes over has the window asked again, so what the call
 //! sent is in what it is told.
+//!
+//! What the person typed and the agent wrote comes as screen text, for the
+//! voice model to know and not to say: Sonic takes history only as a
+//! connection starts, so it goes in through the same switch, a new
+//! connection opened as it comes, taking over at the next quiet moment with
+//! what came meanwhile.
 //!
 //! Text from the window that comes mid-switch waits for the new
 //! connection, and text that comes while Sonic answers, while its speech
@@ -42,7 +49,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
 /// When the next connection is due, when it must be switched to whatever
-/// is going on, and how much is replayed into it.
+/// is going on, and how long to wait for quiet.
 #[derive(Clone, Copy, Debug)]
 pub struct Timing {
     pub switch_after: Duration,
@@ -72,8 +79,10 @@ const FRAME: Duration = Duration::from_millis(MIC_FRAME as u64 * 1000 / audio::M
 pub const HISTORY_BYTES: usize = 200 * 1024;
 /// What heads the talk since the voice last sent, told with the background.
 pub const TALK_HEADER: &str = "Voice conversation since the last request was sent to the agent:";
-/// The mic audio sent again into a new connection: three seconds.
-pub const REPLAY_FRAMES: usize = 3 * audio::MIC_RATE as usize / MIC_FRAME;
+/// The mic audio kept while no connection is in use: three seconds.
+pub const UNSENT_FRAMES: usize = 3 * audio::MIC_RATE as usize / MIC_FRAME;
+/// The screen text a new connection is told, at most: the newest kept.
+const SCREEN_BYTES: usize = 16 * 1024;
 
 /// One content block coming down, as its `contentStart` named it.
 struct Block {
@@ -129,12 +138,16 @@ pub struct Session {
     /// conversation, which may then not hold what the call sent: it is
     /// asked again once it answers.
     background_stale: bool,
-    /// The last three seconds of mic audio.
-    replay: VecDeque<Vec<i16>>,
+    /// Mic audio that came while no connection was in use: the last
+    /// three seconds.
+    unsent: VecDeque<Vec<i16>>,
+    /// Screen text since the background was read, oldest first.
+    screen: VecDeque<String>,
+    screen_bytes: usize,
     /// Text from the window not yet sent: before the first connection,
     /// while one is being switched to, or while Sonic answers or hears the
-    /// person ([`Self::flush`]).
-    queued: Vec<String>,
+    /// person ([`Self::flush`]); each marked when it is a turn's reply.
+    queued: Vec<(String, bool)>,
     /// Tool calls waiting for the person's words that led to them.
     held: Vec<ToWindow>,
     /// A transcript of the person has begun and its final words have not
@@ -143,6 +156,10 @@ pub struct Session {
     /// Sonic is making an answer, from its first block until the answer
     /// ends in a turn's end, a tool call or the person speaking over it.
     answering: bool,
+    /// The person typed: Sonic's speech is not played until it hears the
+    /// person, as Codex's speaker stays quiet until the voice answers newer
+    /// spoken input.
+    hushed: bool,
     /// When the speech received so far ends playing: Sonic makes speech
     /// faster than it plays, so its answer ends well before it is heard.
     playing_until: Instant,
@@ -191,11 +208,14 @@ impl Session {
             sent: false,
             background_due: false,
             background_stale: false,
-            replay: VecDeque::new(),
+            unsent: VecDeque::new(),
+            screen: VecDeque::new(),
+            screen_bytes: 0,
             queued: Vec::new(),
             held: Vec::new(),
             hearing: false,
             answering: false,
+            hushed: false,
             playing_until: Instant::now(),
             pending: HashMap::new(),
             muted: false,
@@ -250,8 +270,9 @@ impl Session {
     /// The talk kept within the cap, the background told with it counted.
     fn trim(&mut self) {
         let separator = if self.start.context.is_empty() { 0 } else { 2 };
-        let cap =
-            HISTORY_BYTES.saturating_sub(self.start.context.len() + separator + TALK_HEADER.len());
+        let cap = HISTORY_BYTES.saturating_sub(
+            self.start.context.len() + separator + TALK_HEADER.len() + self.screen_bytes,
+        );
         while self.talk_bytes > cap {
             let line = self.talk.pop_front().expect("the bytes belong to the talk");
             self.talk_bytes -= line.len();
@@ -281,6 +302,21 @@ impl Session {
         self.tell(tool);
     }
 
+    /// Screen text, kept for the next connection: the newest within
+    /// [`SCREEN_BYTES`].
+    fn keep(&mut self, text: String) {
+        self.screen_bytes += text.len() + 1;
+        self.screen.push_back(text);
+        while self.screen_bytes > SCREEN_BYTES {
+            let line = self
+                .screen
+                .pop_front()
+                .expect("the bytes belong to the screen");
+            self.screen_bytes -= line.len() + 1;
+        }
+        self.trim();
+    }
+
     /// The next connection, opened to continue the talk: the window is
     /// asked for its agent's conversation as it stands, which it takes
     /// over with.
@@ -298,6 +334,8 @@ impl Session {
     /// The window's answer, its agent's conversation, the next connection's
     /// background; asked for again if a call's result came in meanwhile.
     fn background(&mut self, context: String) {
+        self.screen.clear();
+        self.screen_bytes = 0;
         self.start.context = context;
         self.background_due = false;
         self.trim();
@@ -316,6 +354,13 @@ impl Session {
     /// the answer then being said and the agent the window went to
     /// included: Sonic takes history only before audio starts.
     fn open(&mut self) -> oneshot::Receiver<Result<Opened, Failure>> {
+        self.open_with(None)
+    }
+
+    fn open_with(
+        &mut self,
+        prefetched: Option<oneshot::Receiver<agent_client::aws::Result<()>>>,
+    ) -> oneshot::Receiver<Result<Opened, Failure>> {
         let prompt = self.name("prompt");
         let audio = self.name("audio");
         let system = self.name("system");
@@ -344,7 +389,10 @@ impl Session {
         let model = self.start.model.clone();
         tokio::spawn(async move {
             let since = Instant::now();
-            let opened = tokio::time::timeout(crate::live::CONNECT, endpoint.open(&model, &setup));
+            let opened = tokio::time::timeout(
+                crate::live::CONNECT,
+                endpoint.open(&model, &setup, prefetched),
+            );
             let opened = (opened.await)
                 .unwrap_or_else(|_| Err(Failure::new("network", "connecting timed out")));
             match &opened {
@@ -389,8 +437,8 @@ impl Session {
 
     /// Text from the window, as the person's: sent on the connection in
     /// use when it can be, else kept for the next.
-    fn told(&mut self, current: Option<&Live>, handing_over: bool, text: String) {
-        self.queued.push(text);
+    fn told(&mut self, current: Option<&Live>, handing_over: bool, text: String, reply: bool) {
+        self.queued.push((text, reply));
         if let Some(live) = current.filter(|_| !handing_over) {
             self.flush(live);
         }
@@ -409,7 +457,10 @@ impl Session {
         {
             return;
         }
-        let text = std::mem::take(&mut self.queued).join("\n");
+        let queued = std::mem::take(&mut self.queued);
+        let text = (queued.iter().map(|(text, _)| text.as_str()))
+            .collect::<Vec<_>>()
+            .join("\n");
         self.remember("USER", &text);
         self.inject(live, &text);
     }
@@ -458,8 +509,17 @@ impl Session {
     }
 
     async fn serve(&mut self, window: &mut mpsc::UnboundedReceiver<FromWindow>) -> Outcome {
-        // Sonic is asked for nothing until the mic is heard from, so a
-        // machine with no mic never opens a session there.
+        // Warm AWS credentials in the background while the audio device opens
+        // so CLI credential export overlaps with the first mic frame; keep the
+        // result so any failure is surfaced intact without re-running the CLI.
+        // Sonic itself is still asked for nothing until the mic is heard from,
+        // so a machine with no mic never opens a session there.
+        let (creds_tx, creds_rx) = oneshot::channel();
+        let aws = Arc::clone(&self.endpoint.aws);
+        tokio::spawn(async move {
+            let _ = creds_tx.send(aws.current().await.map(|_| ()));
+        });
+        let mut prefetch = Some(creds_rx);
         let mut opening = None;
         let mut heard_mic = false;
         // The system asking the person for the mic: the voice waits on
@@ -515,7 +575,32 @@ impl Session {
                                 self.show();
                             }
                         }
-                        FromWindow::Inject { text } => self.told(current.as_ref(), next.is_some(), text),
+                        FromWindow::Inject { text, reply } => self.told(current.as_ref(), next.is_some(), text, reply),
+                        // Typing supersedes what the voice says, as Codex's:
+                        // its speech is cut off and nothing it goes on to
+                        // say is played until it hears the person, even what
+                        // it is told meanwhile. Sonic can't be told to stop,
+                        // so the answer under way runs its course unheard.
+                        // A reply still waiting to be told is kept as
+                        // screen text instead.
+                        FromWindow::Typed => {
+                            for (text, reply) in std::mem::take(&mut self.queued) {
+                                match reply {
+                                    true => self.keep(text),
+                                    false => self.queued.push((text, false)),
+                                }
+                            }
+                            self.hushed = true;
+                            self.silence();
+                        }
+                        // The next connection takes it in, opened now
+                        // unless one is opening or waiting to take over.
+                        FromWindow::Screen { text } => {
+                            self.keep(text);
+                            if current.is_some() && next.is_none() && opening.is_none() {
+                                opening = Some(self.open());
+                            }
+                        }
                         // The window went to another agent: the talk goes on,
                         // with that agent's conversation as the background in
                         // place of the one before, and the voice model is told
@@ -526,7 +611,7 @@ impl Session {
                         // continuation does, at the first quiet moment.
                         FromWindow::Name { name, context } => {
                             self.background(context);
-                            self.queued.push(crate::frames::window_line(&name));
+                            self.queued.push((crate::frames::window_line(&name), false));
                             if current.is_some() && next.is_none() && opening.is_none() {
                                 opening = Some(self.open());
                             }
@@ -579,7 +664,7 @@ impl Session {
                         }
                         if !heard_mic {
                             heard_mic = true;
-                            opening = Some(self.open());
+                            opening = Some(self.open_with(prefetch.take()));
                         }
                         let frame = match self.muted {
                             // Sonic needs audio all along: silence while muted.
@@ -593,12 +678,14 @@ impl Session {
                         {
                             self.tell(ToWindow::Levels { mic: levels.mic, voice: levels.voice });
                         }
-                        if let Some(live) = &current {
-                            Self::send_mic(live, &frame);
-                        }
-                        self.replay.push_back(frame);
-                        if self.replay.len() > REPLAY_FRAMES {
-                            self.replay.pop_front();
+                        match &current {
+                            Some(live) => Self::send_mic(live, &frame),
+                            None => {
+                                self.unsent.push_back(frame);
+                                if self.unsent.len() > UNSENT_FRAMES {
+                                    self.unsent.pop_front();
+                                }
+                            }
                         }
                     }
                     Some(FromAudio::DeviceError(code, detail)) => {
@@ -743,25 +830,28 @@ impl Session {
     }
 
     /// What a connection taking over gets: the background with the talk
-    /// since the voice last sent, the mic's block with its last seconds of
-    /// audio, and what the window sent meanwhile. What waited on the
+    /// since the voice last sent and the screen text, the mic's block with
+    /// the audio no connection took, and what the window sent meanwhile. What waited on the
     /// connection before it is let go: its tool calls are not this one's.
     ///
     /// The background goes as the person's, not interactive, so nothing is
     /// asked of Sonic: in the system prompt, Sonic's content filter refuses
     /// words a conversation may well hold.
     fn switched(&mut self, live: &mut Live) {
-        let background =
-            &self.start.context[..self.start.context.floor_char_boundary(HISTORY_BYTES)];
+        let background = &self.start.context[..self
+            .start
+            .context
+            .floor_char_boundary(HISTORY_BYTES.saturating_sub(self.screen_bytes))];
         let talk = self.talk_since_sent();
+        let screen = self.screen.make_contiguous().join("\n");
         live.told.push_str(&format!(
-            ", background {} bytes, talk {} lines ({} bytes), mic replay {} frames",
+            ", background {} bytes, talk {} lines ({} bytes), screen {} bytes",
             background.len(),
             talk.as_ref().map_or(0, |_| self.talk.len()),
             talk.as_ref().map_or(0, String::len),
-            self.replay.len()
+            screen.len()
         ));
-        let told: Vec<&str> = [Some(background), talk.as_deref()]
+        let told: Vec<&str> = [Some(background), talk.as_deref(), Some(&screen)]
             .into_iter()
             .flatten()
             .filter(|part| !part.is_empty())
@@ -775,8 +865,8 @@ impl Session {
         }
         live.conn
             .send(&events::audio_start(&live.prompt, &live.audio));
-        for frame in &self.replay {
-            Self::send_mic(live, frame);
+        for frame in self.unsent.drain(..) {
+            Self::send_mic(live, &frame);
         }
         self.hearing = false;
         self.answering = false;
@@ -861,6 +951,7 @@ impl Session {
                     block.text.push_str(&content);
                 }
             }
+            "audioOutput" if self.hushed => {}
             "audioOutput" => {
                 let content = body
                     .get("content")
@@ -910,6 +1001,7 @@ impl Session {
                 match (block.role.as_str(), block.kind.as_str(), block.final_stage) {
                     ("USER", "TEXT", true) => {
                         if !text.is_empty() {
+                            self.hushed = false;
                             self.remember("USER", text);
                             self.tell(ToWindow::Heard {
                                 text: text.to_owned(),
@@ -953,6 +1045,12 @@ impl Session {
 
     fn barge_in(&mut self) {
         self.answering = false;
+        self.silence();
+    }
+
+    /// The speech queued to play dropped, here or on the machine lending
+    /// the speaker.
+    fn silence(&mut self) {
         self.playing_until = Instant::now();
         let _ = self.audio.to.send(ToAudio::Flush);
         self.meter.flush();

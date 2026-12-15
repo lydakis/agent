@@ -48,6 +48,22 @@ pub(super) fn invalid_frame(detail: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, detail)
 }
 
+/// The other end speaks another link protocol, this one.
+#[derive(Debug)]
+pub(super) struct OtherProtocol(pub(super) u64);
+
+impl std::fmt::Display for OtherProtocol {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the other end speaks link protocol {}: run the same Sonny on both",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for OtherProtocol {}
+
 /// One frame ready to write: `head` is a JSON frame whole, or a binary
 /// frame up to its bytes, which are `body`, so the relay rewrites only
 /// the head (adding or removing `"id"`) and never copies the bytes.

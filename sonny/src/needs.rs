@@ -286,16 +286,34 @@ pub async fn open_by_relations(
     )
 }
 
-/// The asks flagged open ([`crate::asks::FLAG`]) in the histories of the
-/// bots `bot` names, a name or a GLOB pattern, by bot, of those `wanted`
-/// keeps: each by its node, call and turn, oldest first, less those their
-/// own relations settle ([`crate::asks::settles`]). What is open now is
-/// read, never every ask there was. None unless every page came.
+/// A missing row means no open questions only after a complete read.
+/// Failed checks belong to the affected bot, not the rest of a batch.
+#[derive(Default)]
+struct Candidates {
+    open: HashMap<String, Asked>,
+    unread: HashSet<String>,
+}
+
+/// Repairs and single-bot reads need every candidate accounted for.
 pub(crate) async fn flagged(
     client: &Client,
     bot: &str,
     wanted: impl Fn(&str) -> bool,
 ) -> Option<HashMap<String, Asked>> {
+    let found = candidates(client, bot, wanted).await?;
+    found.unread.is_empty().then_some(found.open)
+}
+
+/// The asks flagged open ([`crate::asks::FLAG`]) in the histories of the
+/// bots `bot` names, a name or a GLOB pattern, by bot, of those `wanted`
+/// keeps: each by its node, call and turn, oldest first, less those their
+/// own relations settle ([`crate::asks::settles`]). What is open now is
+/// read, never every ask there was. None unless every page came.
+async fn candidates(
+    client: &Client,
+    bot: &str,
+    wanted: impl Fn(&str) -> bool,
+) -> Option<Candidates> {
     let mut by_bot: HashMap<String, Asked> = HashMap::new();
     let mut after = Value::Null;
     loop {
@@ -334,16 +352,26 @@ pub(crate) async fn flagged(
         (asked.iter()).map(|(of, node, call)| crate::asks::settles(client, of, *node, call)),
     )
     .await;
-    for ((of, node, call), _) in asked.iter().zip(settled).filter(|(_, settled)| *settled) {
-        if let Some(open) = by_bot.get_mut(of) {
-            open.retain(|(at, asked, _)| (at, asked) != (node, call));
+    let mut unread = HashSet::new();
+    for ((of, node, call), settled) in asked.iter().zip(settled) {
+        match settled {
+            Some(false) => {}
+            Some(true) => by_bot
+                .get_mut(of)?
+                .retain(|(at, asked, _)| (at, asked) != (node, call)),
+            None => {
+                unread.insert(of.clone());
+            }
         }
     }
-    by_bot.retain(|_, open| !open.is_empty());
+    by_bot.retain(|bot, open| !open.is_empty() && !unread.contains(bot));
     for open in by_bot.values_mut() {
         open.sort_unstable();
     }
-    Some(by_bot)
+    Some(Candidates {
+        open: by_bot,
+        unread,
+    })
 }
 
 /// `bot`'s questions open, oldest first, and the answers in its line to
@@ -352,6 +380,17 @@ pub(crate) async fn flagged(
 /// whole.
 pub async fn scan(client: &Client, bot: &str) -> Option<Read> {
     scan_whole(client, bot, &[]).await.map(|(read, _)| read)
+}
+
+/// Where replay has no refresh of its own, give a transient failure one
+/// more chance. The live follow runs alongside it and supersedes it.
+pub async fn scan_recover(client: &Client, bot: &str) -> Option<Read> {
+    let read = scan(client, bot).await;
+    if read.is_some() || client.is_closed() {
+        return read;
+    }
+    tokio::time::sleep(crate::STATUS_AGAIN).await;
+    scan(client, bot).await
 }
 
 /// [`scan`], with where each of the asks `held` stands that is open no
@@ -386,7 +425,7 @@ pub async fn scan_whole(
         };
         let mut before = Value::Null;
         loop {
-            let asked = json!({"bot": bot, "kinds": ASKED, "node": node, "before": before,
+            let asked = json!({"bot": bot, "kinds": ASKED, "nodes": [node], "before": before,
                 "limit": 256});
             let page = client.request("relations", asked).await.ok()?;
             for relation in page["relations"].as_array().into_iter().flatten() {
@@ -411,6 +450,69 @@ pub async fn scan_whole(
     Some((read, settled))
 }
 
+/// A successful enumeration of a scope. Take each requested agent once:
+/// omission means confirmed empty, an explicit failed row means unknown.
+/// No empty row is allocated for the common case of an idle agent.
+#[derive(Default)]
+pub struct Batch(HashMap<String, Option<Read>>);
+
+impl Batch {
+    pub fn take(&mut self, bot: &str) -> Option<Read> {
+        self.0.remove(bot).unwrap_or_else(|| {
+            Some(Read {
+                seen: Seen::default(),
+                in_line: Some(Vec::new()),
+            })
+        })
+    }
+}
+
+/// Failed reads, coalesced at the window's usual refresh interval.
+/// One deadline per reader, none while healthy. A fresh event needn't
+/// wait for it. A reconnect discards the reader and its pending work.
+#[derive(Default, Clone, Debug)]
+pub struct Retry {
+    bots: HashSet<String>,
+    at: Option<std::time::Instant>,
+    backoff: u32,
+}
+
+impl Retry {
+    pub fn failed(&mut self, bot: &str) {
+        self.bots.insert(bot.to_owned());
+        self.at.get_or_insert_with(|| {
+            std::time::Instant::now() + crate::STATUS_AGAIN * (1 << self.backoff)
+        });
+    }
+
+    pub fn clear(&mut self, bot: &str) {
+        self.bots.remove(bot);
+        if self.bots.is_empty() {
+            self.backoff = 0;
+            self.at = None;
+        }
+    }
+
+    pub fn ready(&mut self, now: std::time::Instant) -> HashSet<String> {
+        if self.at.take_if(|at| *at <= now).is_some() {
+            self.backoff = (self.backoff + 1).min(5);
+            return std::mem::take(&mut self.bots);
+        }
+        HashSet::new()
+    }
+
+    pub async fn wait(&self) {
+        match self.at {
+            Some(at) => tokio::time::sleep_until(at.into()).await,
+            None => std::future::pending().await,
+        }
+    }
+
+    pub fn pending(&self) -> &HashSet<String> {
+        &self.bots
+    }
+}
+
 /// [`scan`] of every bot `pattern` names that `wanted` keeps, at once: one
 /// paged read of what is flagged open, the questions of those with any
 /// read together, and one read of their lines. Those with none open are
@@ -419,20 +521,20 @@ pub async fn scan_all(
     client: &Client,
     pattern: &str,
     wanted: impl Fn(&str) -> bool,
-) -> Option<HashMap<String, Option<Read>>> {
-    let open = flagged(client, pattern, wanted).await?;
+) -> Option<Batch> {
+    let Candidates { open, unread } = candidates(client, pattern, wanted).await?;
+    let mut by_bot: HashMap<_, _> = unread.into_iter().map(|bot| (bot, None)).collect();
     if open.is_empty() {
-        return Some(HashMap::new());
+        return Some(Batch(by_bot));
     }
     let read = together((open.into_iter()).map(|(bot, open)| async move {
         let asks = asks_at(client, &bot, open).await;
         (bot, asks)
     }))
     .await;
-    let lines = crate::asks::in_lines(client, pattern).await.ok()?;
-    let mut by_bot = HashMap::new();
+    let lines = crate::asks::in_lines(client, pattern).await.ok();
     for (bot, asks) in read {
-        let Some(asks) = asks else {
+        let (Some(asks), Some(lines)) = (asks, lines.as_ref()) else {
             by_bot.insert(bot, None);
             continue;
         };
@@ -448,7 +550,38 @@ pub async fn scan_all(
             }),
         );
     }
-    Some(by_bot)
+    Some(Batch(by_bot))
+}
+
+/// For a stand-in daemon that reads one call's steps at a time: its
+/// answer to a read of many calls' (`step_calls` with `calls`), each
+/// call's first page as `answer` gives it to a read of that call alone;
+/// any other request answered as `answer` does.
+#[cfg(test)]
+pub fn steps_of_calls(asked: &Value, answer: &dyn Fn(&Value) -> Value) -> Value {
+    let Some(calls) = asked["calls"]
+        .as_array()
+        .filter(|_| asked["op"] == "step_calls")
+    else {
+        return answer(asked);
+    };
+    let mut pages = Vec::new();
+    for call in calls {
+        let mut one = asked.clone();
+        if let Some(one) = one.as_object_mut() {
+            one.remove("calls");
+            one.insert("node".into(), call["node"].clone());
+            one.insert("call_id".into(), call["call_id"].clone());
+        }
+        let mut page = answer(&one);
+        if page.get("error").is_some() {
+            return page;
+        }
+        page["node"] = call["node"].clone();
+        page["call_id"] = call["call_id"].clone();
+        pages.push(page);
+    }
+    json!({"calls": pages})
 }
 
 /// For a stand-in daemon that lists relations: its answer to a `flagged`
@@ -760,7 +893,7 @@ pub async fn together<F: std::future::Future>(
 /// reads them: who sent a prompt marked on it. The note the daemon leaves
 /// the model after a stopped turn is left out: the window already says
 /// the turn was interrupted. Whether the read came back short too, the
-/// daemon gone or the nodes pruned.
+/// daemon gone, the nodes pruned or a script's steps not all read.
 pub async fn items(client: &Client, bot: &str, nodes: &[i64]) -> (Vec<(i64, Value)>, bool) {
     read_items(client, bot, nodes, false).await
 }
@@ -774,6 +907,7 @@ pub async fn read_items(
     show_gaps: bool,
 ) -> (Vec<(i64, Value)>, bool) {
     let mut items = Vec::new();
+    let mut short = false;
     let mut rest = nodes;
     while !rest.is_empty() {
         // The daemon reads at most `HISTORY_NODES` nodes a call.
@@ -788,12 +922,18 @@ pub async fn read_items(
             return (items, true);
         };
         rest = &rest[entries.len().min(rest.len())..];
-        let shown = entries.iter().filter(|entry| entry["stop_note"] != true);
+        let shown: Vec<&Value> = (entries.iter())
+            .filter(|entry| entry["stop_note"] != true)
+            .collect();
+        // The steps the page's scripts ran, read together; a read that
+        // fails leaves the page short.
+        let (mut stepped, whole) = read_entries_steps(client, bot, shown.iter().copied()).await;
+        short |= !whole;
         for entry in shown {
             let node = entry["node"].as_i64().unwrap_or(0);
             // The steps a call's script ran come before its answer, each as
             // a call of its own and its output, as the model's own calls read.
-            for step in steps_before(client, bot, entry).await {
+            for step in stepped.remove(&node).unwrap_or_default() {
                 items.push((node, step));
             }
             let Some(raw) = entry.get("item") else {
@@ -853,7 +993,7 @@ pub async fn read_items(
             }
         }
     }
-    (items, false)
+    (items, short)
 }
 
 /// The tools whose calls change what the window shows of the agent past a
@@ -880,7 +1020,7 @@ pub const DRAWN_STEPS: [&str; 12] = [
 /// [`DRAWN_STEPS`] names, each step its call and, once it ended, its
 /// output, marked `step_of` its call: read from the daemon, which keeps
 /// them with the call. None for an entry answering no call that ran
-/// steps, or when a read fails.
+/// steps; as far as it read when a read fails.
 pub async fn steps_before(client: &Client, bot: &str, entry: &Value) -> Vec<Value> {
     let mut items = Vec::new();
     let _ = read_steps_before(client, bot, entry, &mut items).await;
@@ -894,16 +1034,58 @@ pub async fn read_steps_before(
     entry: &Value,
     items: &mut Vec<Value>,
 ) -> bool {
-    let (Some(node), Some(calls)) = (entry["node"].as_i64(), entry["stepped"].as_array()) else {
-        return true;
-    };
-    for call in calls.iter().filter_map(Value::as_str) {
-        let asked = json!({"bot": bot, "node": node, "call_id": call, "names": DRAWN_STEPS});
-        if read_steps(client, asked, call, items).await.is_err() {
-            return false;
+    let (mut read, whole) = read_entries_steps(client, bot, [entry]).await;
+    let node = entry["node"].as_i64().unwrap_or(0);
+    items.extend(read.remove(&node).unwrap_or_default());
+    whole
+}
+
+/// [`steps_before`] of each of `entries`, by node: the first page of
+/// every call's steps in one read (in reads of up to 400 calls), and the
+/// rest of a call with more after it; and whether every page was read.
+/// A read that fails leaves what the others read.
+pub async fn read_entries_steps<'a>(
+    client: &Client,
+    bot: &str,
+    entries: impl IntoIterator<Item = &'a Value>,
+) -> (HashMap<i64, Vec<Value>>, bool) {
+    let calls: Vec<(i64, &str)> = (entries.into_iter())
+        .filter_map(|entry| Some((entry["node"].as_i64()?, entry["stepped"].as_array()?)))
+        .flat_map(|(node, calls)| {
+            calls
+                .iter()
+                .filter_map(move |call| Some((node, call.as_str()?)))
+        })
+        .collect();
+    let mut steps: HashMap<i64, Vec<Value>> = HashMap::new();
+    let mut whole = true;
+    for asked in calls.chunks(400) {
+        let listed: Vec<Value> = (asked.iter())
+            .map(|(node, call)| json!({"node": node, "call_id": call}))
+            .collect();
+        let asked = json!({"bot": bot, "calls": listed, "names": DRAWN_STEPS});
+        let read = client.request("step_calls", asked).await;
+        let Some(pages) = read.as_ref().ok().and_then(|read| read["calls"].as_array()) else {
+            whole = false;
+            continue;
+        };
+        for page in pages {
+            let (Some(node), Some(call)) = (page["node"].as_i64(), page["call_id"].as_str()) else {
+                whole = false;
+                continue;
+            };
+            let items = steps.entry(node).or_default();
+            for step in page["steps"].as_array().into_iter().flatten() {
+                items.extend(step_items(step, call));
+            }
+            if let Some(after) = page["next_after"].as_i64() {
+                let rest = json!({"bot": bot, "node": node, "call_id": call,
+                    "names": DRAWN_STEPS, "after": after});
+                whole &= read_steps(client, rest, call, items).await.is_ok();
+            }
         }
     }
-    true
+    (steps, whole)
 }
 
 /// The items of the steps call `call` of `turn` ran, as [`steps_before`]
@@ -994,6 +1176,8 @@ pub struct Needs {
     /// Agents whose questions an event left unsure, to read again once
     /// their turn ends.
     unsure: HashSet<String>,
+    /// Only a reader with failed work has a retry queue.
+    retry: Option<Box<Retry>>,
     /// The scripts, by agent, that asked or closed a question as a step:
     /// read again once the call ends, when its history holds the steps.
     script_asks: HashMap<String, HashSet<(i64, String)>>,
@@ -1017,6 +1201,63 @@ struct Open {
 }
 
 impl Needs {
+    pub fn unread(&self) -> impl Iterator<Item = &String> {
+        self.retry.iter().flat_map(|retry| retry.pending())
+    }
+
+    pub fn failed(&mut self, bot: &str) {
+        self.retry.get_or_insert_with(Default::default).failed(bot);
+    }
+
+    fn recovered(&mut self, bot: &str) {
+        if let Some(retry) = &mut self.retry {
+            retry.clear(bot);
+            if retry.bots.is_empty() {
+                self.retry = None;
+            }
+        }
+    }
+
+    pub async fn retry_due(&self) {
+        match self.retry.as_ref() {
+            None => std::future::pending().await,
+            Some(retry) => retry.wait().await,
+        }
+    }
+
+    /// Keep this set unread while the repair runs. A fresh read or
+    /// deletion cancels its result, and any intervening event invalidates it.
+    pub fn retrying(&mut self) -> HashMap<String, u64> {
+        let Some(retry) = self.retry.as_mut() else {
+            return HashMap::new();
+        };
+        retry.at = None;
+        retry.backoff = (retry.backoff + 1).min(5);
+        self.unread()
+            .map(|bot| (bot.clone(), self.stirred(bot)))
+            .collect()
+    }
+
+    pub fn repair(&mut self, bot: &str, started: u64, read: Option<Read>, closed: bool) {
+        if !self
+            .retry
+            .as_ref()
+            .is_some_and(|retry| retry.bots.contains(bot))
+        {
+            return;
+        }
+        match read {
+            Some(read) if self.stirred(bot) == started => {
+                let running = self.unsure(bot);
+                self.seen(bot, read, closed, running);
+                if running {
+                    self.read_at_end(bot);
+                }
+            }
+            _ => self.failed(bot),
+        }
+    }
+
     /// Whether `bot` waits on the person: a call held, or a question open
     /// that no answer in its line answers, or one asked not read yet.
     pub fn waits(&self, bot: &str) -> bool {
@@ -1031,6 +1272,14 @@ impl Needs {
     fn open<'a>(&'a self, bot: &str, open: &'a Open) -> impl Iterator<Item = &'a crate::asks::Ask> {
         let in_line = self.in_line.get(bot).map_or(&[][..], Vec::as_slice);
         (open.asks.iter()).filter(move |ask| !in_line.iter().any(|answer| answer.answers(ask)))
+    }
+
+    /// A queued answer heard locally suppresses the matching card even
+    /// before the shared follow has heard the same event.
+    pub fn queued(&self, bot: &str, ask: &crate::asks::Ask) -> bool {
+        self.in_line
+            .get(bot)
+            .is_some_and(|answers| answers.iter().any(|a| a.answers(ask)))
     }
 
     /// Whether an answer of the person's waits in `bot`'s line: its events
@@ -1154,6 +1403,7 @@ impl Needs {
     /// opens its question again with nothing read. A read begun before an
     /// answer came or went is older than it ([`Needs::stirred`]).
     pub fn seen(&mut self, bot: &str, read: Read, closed: bool, running: bool) {
+        self.recovered(bot);
         let Read { seen, in_line } = read;
         if let Some(in_line) = in_line {
             match in_line.is_empty() {
@@ -1199,6 +1449,16 @@ impl Needs {
 
     /// `bot` is gone, or resolved: nothing of its waits now.
     pub fn forget(&mut self, bot: &str) {
+        // A reused name has no claim on the deleted bot's in-flight read.
+        if self
+            .retry
+            .as_ref()
+            .is_some_and(|retry| retry.bots.contains(bot))
+        {
+            self.recovered(bot);
+            self.version += 1;
+            self.stir(bot);
+        }
         self.calls.remove(bot);
         self.lifted.remove(bot);
         self.steps.remove(bot);
@@ -1670,6 +1930,80 @@ mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
 
+    /// A page's items are read with the rest of every entry's relations
+    /// in one read and every script's steps in one more, each step before
+    /// the answer of the call that ran it.
+    #[tokio::test]
+    async fn a_page_s_steps_and_relations_are_each_read_at_once() {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let output =
+            |call: &str| json!({"type": "function_call_output", "call_id": call, "output": "ok"});
+        let said = json!({"type": "message", "role": "assistant",
+            "content": [{"type": "output_text", "text": "done"}]});
+        let reaction = |id: i64, node: i64| {
+            json!({"id": id, "kind": crate::reactions::KIND,
+            "node": node, "at": node, "body": {"key": "+1"}})
+        };
+        let client = crate::tests::daemon_answering_as_asked(move |asked| {
+            seen.lock().unwrap().push(asked.clone());
+            match asked["op"].as_str() {
+                Some("history_items") => json!({"items": [
+                    {"node": 2, "item": output("a"), "stepped": ["a"]},
+                    {"node": 4, "item": output("b"), "stepped": ["b", "c"]},
+                    {"node": 5, "item": said, "relations": [reaction(1, 5)], "relations_more": true},
+                    {"node": 6, "item": said, "relations_more": true}]}),
+                Some("step_calls") => {
+                    let pages: Vec<Value> = (asked["calls"].as_array().unwrap().iter())
+                        .map(|call| {
+                            let id = call["call_id"].as_str().unwrap();
+                            json!({"node": call["node"], "call_id": id, "next_after": null,
+                                "steps": [{"id": 1, "call_id": format!("{id}/1"),
+                                    "name": crate::plan::TOOL, "arguments": "{}", "output": "ok"}]})
+                        })
+                        .collect();
+                    json!({"calls": pages})
+                }
+                Some("relations") => json!({"relations": [reaction(9, 6), reaction(8, 5), reaction(1, 5)],
+                    "next_before": null}),
+                _ => json!({"error": "unexpected"}),
+            }
+        })
+        .await;
+        let (items, short) = read_items(&client, "b", &[2, 4, 5, 6], true).await;
+        assert!(!short);
+        let asked = asked.lock().unwrap();
+        let ops: Vec<&str> = asked
+            .iter()
+            .map(|asked| asked["op"].as_str().unwrap())
+            .collect();
+        assert_eq!(ops, ["history_items", "relations", "step_calls"]);
+        assert_eq!(asked[1]["nodes"], json!([5, 6]));
+        assert_eq!(
+            asked[2]["calls"],
+            json!([{"node": 2, "call_id": "a"},
+            {"node": 4, "call_id": "b"}, {"node": 4, "call_id": "c"}])
+        );
+        let order: Vec<(i64, &str)> = (items.iter())
+            .map(|(node, item)| (*node, item["call_id"].as_str().unwrap_or("")))
+            .collect();
+        assert_eq!(
+            order,
+            [
+                (2, "a/1"),
+                (2, "a/1"),
+                (2, "a"),
+                (4, "b/1"),
+                (4, "b/1"),
+                (4, "c/1"),
+                (4, "c/1"),
+                (4, "b"),
+                (5, ""),
+                (6, "")
+            ]
+        );
+    }
+
     fn event(bot: &str, turn: i64, kind: &str, data: Value) -> Value {
         json!({"bot": bot, "turn": turn, "event": kind, "data": data})
     }
@@ -1684,10 +2018,102 @@ mod tests {
         json!({"name": "ask", "call_id": call, "arguments": arguments.to_string()})
     }
 
+    #[test]
+    fn retries_coalesce_and_back_off_even_without_another_event() {
+        let mut retry = Retry::default();
+        retry.failed("p.a");
+        let first = retry.at.unwrap();
+        retry.failed("p.a");
+        retry.failed("p.b");
+        assert!(retry.ready(std::time::Instant::now()).is_empty());
+        assert_eq!(
+            retry.ready(first),
+            HashSet::from(["p.a".into(), "p.b".into()])
+        );
+        retry.failed("p.b");
+        assert!(retry.at.unwrap() > first);
+        retry.clear("p.b");
+        assert!(retry.at.is_none() && retry.pending().is_empty());
+    }
+
+    #[test]
+    fn a_repair_cannot_overwrite_a_newer_event_or_a_new_incarnation() {
+        let mut view = Needs::default();
+        let stale = || {
+            Some(Read::from(Seen {
+                asks: vec![whole("Ship?")],
+            }))
+        };
+        view.failed("p.a");
+        let started = view.retrying()["p.a"];
+        view.event(&event(
+            "p.a",
+            1,
+            "related",
+            crate::asks::closed_relation("c", 3, "done"),
+        ));
+        view.repair("p.a", started, stale(), false);
+        assert!(!view.waits("p.a"));
+        assert_eq!(view.unread().count(), 1);
+        let again = view.retrying()["p.a"];
+        view.forget("p.a");
+        view.failed("p.a");
+        view.repair("p.a", again, stale(), false);
+        assert!(!view.waits("p.a"));
+        let current = view.retrying()["p.a"];
+        view.repair("p.a", current, stale(), false);
+        assert!(view.waits("p.a"));
+        assert!(view.unread().next().is_none());
+        view.failed("p.a");
+        let old_empty = view.retrying()["p.a"];
+        view.seen("p.a", stale().unwrap(), false, false);
+        view.repair("p.a", old_empty, Some(Read::default()), false);
+        assert!(view.waits("p.a"));
+    }
+
+    /// A window reads one agent; the project follow reads that agent and
+    /// its sibling in one batch. Neither can infer a verdict from a failed
+    /// relation read, even if the question text was available.
+    #[tokio::test]
+    async fn two_readers_agree_on_an_unread_candidate_and_its_recovery() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let stage = Arc::new(AtomicUsize::new(0));
+        let now = stage.clone();
+        let client = crate::tests::daemon_answering(move |q| {
+            let flagged = |bot: &str| {
+                json!({"bot":bot, "node":16, "call_id":"c1",
+                "relation":{"by":{"from":{"turn":4}}}})
+            };
+            match q["op"].as_str() {
+                Some("flagged") => json!({"flagged":[flagged("p.a"),flagged("p.b")]}),
+                Some("relations") if q["bot"] == "p.a" => match now.load(Ordering::SeqCst) {
+                    0 => json!({"error":"store_busy","detail":"read failed"}),
+                    2 => json!({"relations":[crate::tests::related_at(16,
+                        crate::asks::closed_relation("c1",16,"no longer needed"))]}),
+                    _ => json!({"relations":[]}),
+                },
+                Some("relations") => json!({"relations":[]}),
+                _ => crate::tests::history_read(&crate::tests::asked_history(false, false), q)
+                    .unwrap_or_else(|| json!({"messages":[]})),
+            }
+        })
+        .await;
+        for (at, count) in [None, Some(1), Some(0)].into_iter().enumerate() {
+            stage.store(at, Ordering::SeqCst);
+            let own = scan(&client, "p.a").await;
+            let mut batch = scan_all(&client, "p.*", |_| true).await.unwrap();
+            let other = batch.take("p.b").unwrap();
+            assert_eq!(other.asks.len(), 1);
+            let shared = batch.take("p.a");
+            assert_eq!(own.as_ref().map(|r| r.asks.len()), count);
+            assert_eq!(shared.as_ref().map(|r| r.asks.len()), count);
+        }
+    }
+
     /// An ask still flagged open that its own relations settle, as an
     /// older Sonny's answer, which lowered nothing, left it, is open no
     /// longer, and its flag is lowered at that answer. One they cannot be
-    /// read for stays open.
+    /// read for keeps its bot unread.
     #[tokio::test]
     async fn a_flag_its_ask_s_own_relations_settle_is_lowered_as_it_is_read() {
         let related: Arc<Mutex<Vec<Value>>> = Arc::default();
@@ -1702,7 +2128,7 @@ mod tests {
                     "next_after": null})
             }
             // `c1` answered, with no flag lowered; `c2` open; `c3` unread.
-            Some("relations") => match asked["node"].as_i64() {
+            Some("relations") => match asked["nodes"][0].as_i64() {
                 Some(3) => json!({"relations": [
                     {"id": 40, "kind": crate::asks::ANSWERED, "node": 3, "call_id": "c1",
                         "at": 9, "body": {"words": "Yes"}},
@@ -1711,7 +2137,7 @@ mod tests {
                 Some(5) => json!({"relations": [
                     {"id": 6, "kind": crate::asks::OPENED, "node": 5, "call_id": "c2", "at": 5}],
                     "next_before": null}),
-                _ => json!({"error": {"code": "store_failed", "message": "no"}}),
+                _ => json!({"error": "store_failed", "detail": "no"}),
             },
             Some("relate") => {
                 heard.lock().unwrap().push(asked.clone());
@@ -1720,12 +2146,9 @@ mod tests {
             _ => json!({}),
         })
         .await;
-        let open = flagged(&client, "calc.lead", |_| true).await.unwrap();
-        let calls: Vec<&str> = open["calc.lead"]
-            .iter()
-            .map(|(_, c, _)| c.as_str())
-            .collect();
-        assert_eq!(calls, ["c2", "c3"]);
+        let found = candidates(&client, "calc.lead", |_| true).await.unwrap();
+        assert!(found.open.is_empty());
+        assert!(found.unread.contains("calc.lead"));
         let related = related.lock().unwrap();
         assert_eq!(related.len(), 1);
         assert_eq!(related[0]["lower"], crate::asks::FLAG);

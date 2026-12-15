@@ -15,7 +15,10 @@ use agent_runtime::{
     Error, Result,
     codec::split_model,
     fail,
-    provider::{Asker, Chain, Delta, Items, Provider, Report, Request as ModelRequest, ToolCall},
+    provider::{
+        Asker, Chain, Delta, Items, PERSISTENT, Provider, Report, Request as ModelRequest,
+        ToolCall, persistent,
+    },
     rules::Ruling,
     sandbox::Policy,
     store::{
@@ -131,16 +134,20 @@ fn fingerprint(prefix: &[u8], first: i64, url: &str, model: &str) -> i64 {
     hash as i64
 }
 
-/// The bot's own effort and the levels its model's family takes.
+/// What goes ahead of a window's prompts on the turn's model: its changes of
+/// effort, where the model takes them as marks, and persistent mode's steps,
+/// where it serves that mode.
 pub struct Marking {
-    own: Box<str>,
+    own: Option<Box<str>>,
     levels: &'static [&'static str],
+    efforts: bool,
+    persistent: bool,
 }
 
 /// Where a window's turns change effort, and to what: each turn's prompt
 /// (by its index in the window) whose effort differs from the one before
 /// it, the first against the bot's own. A turn that asked for none, or for
-/// a level the family does not take (one from before a switch of family),
+/// a level the model does not take (one from before a switch of model),
 /// runs at the bot's own.
 fn mark_levels<'a>(
     window: &'a agent_runtime::store::Window,
@@ -149,7 +156,7 @@ fn mark_levels<'a>(
 ) -> Vec<(usize, &'a str)> {
     let mut changes = Vec::new();
     let mut effective = own;
-    for (index, effort) in &window.efforts {
+    for (index, effort, _) in &window.efforts {
         let effort = (effort.as_deref())
             .filter(|level| levels.contains(level))
             .unwrap_or(own);
@@ -161,19 +168,85 @@ fn mark_levels<'a>(
     changes
 }
 
-/// The items that say each change of effort, by the node they go ahead of.
-fn effort_marks(
+/// Persistent mode's steps over a window's turns, by each prompt's index:
+/// where it starts, each turn in it, and where it stops, each turn's effort
+/// taken as for [`mark_levels`]. A window opens with the mode off, as a
+/// conversation does, so one that starts inside it says it again.
+fn persistent_steps(
     window: &agent_runtime::store::Window,
-    own: &str,
+    own: Option<&str>,
     levels: &[&str],
-    mark: impl Fn(&str) -> agent_runtime::Result<Bytes>,
-) -> agent_runtime::Result<Vec<(i64, Bytes)>> {
-    let mut marks = mark_levels(window, own, levels)
+) -> Vec<(usize, persistent::Step)> {
+    let mut steps = Vec::new();
+    let mut on = false;
+    for (index, effort, at) in &window.efforts {
+        let effort = (effort.as_deref()).filter(|level| levels.contains(level));
+        let now = effort.or(own) == Some(PERSISTENT);
+        match (on, now) {
+            (false, true) => steps.push((*index, persistent::Step::Start(*at))),
+            (true, true) => steps.push((*index, persistent::Step::Turn(*at))),
+            (true, false) => steps.push((*index, persistent::Step::Stop)),
+            (false, false) => {}
+        }
+        on = now;
+    }
+    steps
+}
+
+/// What says a change of effort as an item, on the turn's model.
+type MarkFn<'a> = dyn Fn(&str) -> agent_runtime::Result<Bytes> + 'a;
+
+/// The items that go ahead of a window's prompts, by index, with how many
+/// there are: each change of effort among `levels`, the model's, where
+/// `mark` says them, then persistent mode's step, where `persistent`.
+/// Indexes ascend.
+fn window_marks(
+    window: &agent_runtime::store::Window,
+    own: Option<&str>,
+    levels: &[&str],
+    mark: Option<&MarkFn<'_>>,
+    persistent: bool,
+) -> agent_runtime::Result<Vec<(usize, Bytes, usize)>> {
+    let mut marks: Vec<(usize, Vec<u8>, usize)> = match (mark, own) {
+        (Some(mark), Some(own)) => mark_levels(window, own, levels)
+            .into_iter()
+            .map(|(index, level)| Ok((index, mark(level)?.to_vec(), 1)))
+            .collect::<agent_runtime::Result<_>>()?,
+        _ => Vec::new(),
+    };
+    if persistent {
+        for (index, step) in persistent_steps(window, own, levels) {
+            let items = persistent::items(step);
+            if items.is_empty() {
+                continue;
+            }
+            match marks.binary_search_by_key(&index, |(at, ..)| *at) {
+                Ok(at) => {
+                    marks[at].1.push(b',');
+                    marks[at].1.extend_from_slice(&items);
+                    marks[at].2 += step.count();
+                }
+                Err(at) => marks.insert(at, (index, items, step.count())),
+            }
+        }
+    }
+    Ok(marks
         .into_iter()
-        .map(|(index, level)| Ok((window.ids[index], mark(level)?)))
-        .collect::<agent_runtime::Result<Vec<_>>>()?;
-    marks.sort_unstable_by_key(|(id, _)| *id);
-    Ok(marks)
+        .map(|(index, mark, count)| (index, mark.into(), count))
+        .collect())
+}
+
+/// The start of a window's last turn, when it runs in persistent mode, for
+/// the items a call of it sends after the window ([`persistent::tail`]):
+/// `Some(None)` when its start is not known.
+fn persistent_turn(
+    window: &agent_runtime::store::Window,
+    own: Option<&str>,
+    levels: &[&str],
+) -> Option<Option<i64>> {
+    let (_, effort, at) = window.efforts.last()?;
+    let effort = (effort.as_deref()).filter(|level| levels.contains(level));
+    (effort.or(own) == Some(PERSISTENT)).then_some(*at)
 }
 
 /// Split window items into read-ahead batches by count and by bytes.
@@ -321,19 +394,21 @@ pub struct Turn {
     pub after: std::sync::Mutex<Option<After>>,
     /// Set while this turn's summary runs after it ended, which bills it.
     pub tailing: AtomicBool,
-    /// How many summaries of this turn were kept as failed for good (not
-    /// one a request of its own follows), so one run after it ended knows
-    /// whether its end was told.
+    /// Terminal failures reported during planning or a summary call,
+    /// so a tail knows whether its end was told. Install refusals are
+    /// terminal in the install job itself.
     pub failed: AtomicU32,
 }
 
 /// A steer waiting for the running turn's next boundary. Armed by `steer`
-/// delivery alone and cleared where the boundary reads steers. It never
-/// moves a running call: a command or a client's call runs until it ends
-/// or yields on its own time, as Codex's do, and the steer joins at the
-/// next model request. What waits on someone rather than on work goes at
-/// once: a `wait` ends with what resolved, and a call waiting on its
-/// verdict, or one whose step does, moves to the background.
+/// delivery alone and cleared where the boundary reads steers. A client's
+/// call of a tool that yields is yielded by its client, asked once, as
+/// Codex's `exec` yields once a message comes. It never moves any other
+/// running call: a command or a client's call runs until it ends or
+/// yields on its own time, as Codex's do, and the steer joins at the next
+/// model request. What waits on someone rather than on work goes at once:
+/// a `wait` ends with what resolved, and a call waiting on its verdict, or
+/// one whose step does, moves to the background.
 #[derive(Default)]
 pub struct Lift {
     armed: AtomicBool,
@@ -362,6 +437,17 @@ impl Lift {
             notified.await;
         }
     }
+}
+
+/// What a message that joins the turn did to a call waiting on someone.
+enum Lifting {
+    /// Moved to background command `proc:N`, with when its wait lapses.
+    Lifted(i64, Option<u64>),
+    /// Its client is asked to yield it ([`agent_runtime::store::Database::ask_yield`]).
+    YieldAsked,
+    /// Neither: it is decided or answered by now, and the next check takes
+    /// it.
+    Taken,
 }
 
 /// A running foreground command's time to yield, when its call names one:
@@ -1035,25 +1121,46 @@ impl Turn {
         })
     }
 
-    /// Where the window's effort marks go, by index, on the turn's model.
-    fn mark_indexes(&self, window: &agent_runtime::store::Window) -> Vec<usize> {
-        match self.marking.get() {
-            Some(Some(marking)) => mark_levels(window, &marking.own, marking.levels)
+    /// The bytes and items of each of the window's marks on the turn's
+    /// model, by index, an effort mark at the longest one's size.
+    fn mark_sizes(&self, window: &agent_runtime::store::Window) -> Vec<(usize, usize, usize)> {
+        let Some(Some(marking)) = self.marking.get() else {
+            return Vec::new();
+        };
+        let most: &MarkFn<'_> = &|_| Ok(Bytes::from(vec![b' '; Provider::EFFORT_MARK_MOST]));
+        (window_marks(
+            window,
+            marking.own.as_deref(),
+            marking.levels,
+            marking.efforts.then_some(most),
+            marking.persistent,
+        ))
+        .map(|marks| {
+            marks
                 .into_iter()
-                .map(|(index, _)| index)
-                .collect(),
-            _ => Vec::new(),
-        }
+                .map(|(at, mark, count)| (at, mark.len(), count))
+                .collect()
+        })
+        .unwrap_or_default()
     }
 
-    /// Room for the window's effort marks on the turn's model, each at the
-    /// longest mark's size; none on a model that takes no marks.
+    /// Room for the window's marks on the turn's model, and for what a
+    /// persistent turn's call sends after the window; none on a model that
+    /// takes neither.
     fn marks_room(&self, window: &agent_runtime::store::Window) -> ContextUsage {
-        let items = self.mark_indexes(window).len();
-        ContextUsage {
-            bytes: items * Provider::EFFORT_MARK_MOST,
-            items,
+        let sizes = self.mark_sizes(window);
+        let mut room = ContextUsage {
+            bytes: sizes.iter().map(|(_, bytes, _)| bytes).sum(),
+            items: sizes.iter().map(|(.., count)| count).sum(),
+        };
+        if let Some(Some(marking)) = self.marking.get()
+            && marking.persistent
+            && persistent_turn(window, marking.own.as_deref(), marking.levels).is_some()
+        {
+            room.bytes += persistent::TAIL_MOST;
+            room.items += 2;
         }
+        room
     }
 
     async fn prefix(
@@ -1319,6 +1426,7 @@ impl Turn {
         strip: Strip,
         reasoning: Option<&[u32]>,
         marks: &[(i64, Bytes)],
+        tail: &Bytes,
     ) -> Items {
         match &context.window {
             Some(w) => self.window_items(
@@ -1333,8 +1441,14 @@ impl Turn {
                     marks,
                 },
                 strip,
+                tail.clone(),
             ),
-            None => self.window_items(context.prefix.bytes.clone(), Span::EMPTY, Strip::default()),
+            None => self.window_items(
+                context.prefix.bytes.clone(),
+                Span::EMPTY,
+                Strip::default(),
+                tail.clone(),
+            ),
         }
     }
 
@@ -1442,8 +1556,13 @@ impl Turn {
 
     /// The context prefix, then the items of `ids` read from the store in
     /// batches as the request streams; those `strip` names without thinking.
-    fn window_items(&self, prefix: Bytes, span: Span<'_>, strip: Strip) -> Items {
-        self.framed_items(prefix, span, strip, Bytes::new())
+    /// Window items between `prefix` and `tail`, items sent after them.
+    fn window_items(&self, prefix: Bytes, span: Span<'_>, strip: Strip, tail: Bytes) -> Items {
+        let tail = match tail.is_empty() || (prefix.is_empty() && span.ids.is_empty()) {
+            true => tail,
+            false => [&b","[..], &tail].concat().into(),
+        };
+        self.framed_items(prefix, span, strip, tail)
     }
 
     /// A copy of the bot's call with the compaction request after it;
@@ -2098,12 +2217,17 @@ impl Turn {
             route,
             handle,
         } = after;
-        let bot = self.bot.clone();
+        let (bot, bot_id) = (self.bot.clone(), record.bot_id);
         let base = self
             .store
-            .read("inspect", move |db| db.inspect(&bot))
-            .await
-            .map(|bot| bot.compaction);
+            .read("inspect", move |db| {
+                let owner = db.inspect(&bot)?;
+                if owner.bot_id != bot_id || owner.status == "deleting" {
+                    return Err(Error::new("compaction_stale"));
+                }
+                Ok(owner.compaction)
+            })
+            .await;
         // What the summary is written under: the turn's record, which a
         // change made since does not reach.
         let setup = record.summary_setup();
@@ -2122,6 +2246,7 @@ impl Turn {
             Err(error) => (None, Err(error)),
             Ok(base) => (
                 Some(AfterTurn {
+                    bot_id,
                     turn: self.turn,
                     base,
                     setup,
@@ -2213,6 +2338,12 @@ impl Turn {
                 Ok(Summary::Skipped) => Some(json!({"reason": "shutdown"})),
                 Ok(Summary::Parked(until)) => Some(json!({"reason": "parked", "until": until})),
                 Err(error) if error.code == PAUSED => Some(json!({"reason": "paused"})),
+                // The next prompt won the race with the last planning
+                // read. No provider call or install started. The next
+                // boundary can plan on its own head when it needs to.
+                Err(error) if error.code == "compaction_history_advanced" => {
+                    Some(json!({"reason": "history_advanced"}))
+                }
                 Err(error) => {
                     let _ = self.compaction_failed(self.turn, error).await;
                     None
@@ -2265,7 +2396,7 @@ impl Turn {
             _ => None,
         };
         if let Some(queued) = queued {
-            let _ = self.installed(queued).await;
+            let _ = queued.await;
         }
         ahead
             .landed
@@ -2306,7 +2437,7 @@ impl Turn {
             _ => None,
         };
         if let Some(queued) = queued {
-            let _ = self.installed(queued).await;
+            let _ = queued.await;
         }
         self.forget(ahead);
         drop(state);
@@ -2349,7 +2480,7 @@ impl Turn {
         // Installed first: the install job is what bills a summary that
         // was written, so its spend is in the store once it is answered.
         let installed = match queued {
-            Some(queued) => matches!(self.installed(queued).await?, Compaction::Done),
+            Some(queued) => matches!(queued.await?, Compaction::Done),
             None => false,
         };
         // What it spent is on the bot as the store keeps it, and on this
@@ -2609,7 +2740,8 @@ impl Turn {
             .await?
         {
             Summary::Written(written) => {
-                self.install(self.store.slot().await?, *written, None).await
+                self.queue_install(self.store.slot().await?, *written, None)
+                    .await
             }
             Summary::Parked(until) => Ok(Compaction::Parked(until)),
             Summary::Skipped => Ok(Compaction::Skipped),
@@ -2642,10 +2774,10 @@ impl Turn {
             &summarizer(record),
         )?;
         let (max_bytes, max_items) = (limit.bytes as i64, limit.items as i64);
-        // Nodes are immutable and only this turn moves the bot's head, so
-        // the reader's snapshot plans what the worker would. A catch-up walk
-        // over a long backlog goes in pieces, so neither other bots' commits
-        // nor their context reads wait behind all of it.
+        // Nodes are immutable. A catch-up walk yields between pieces so
+        // other bots' commits and reads do not wait behind all of it.
+        // After a turn ends only, its successor can move the head during
+        // the walk: run_tail reports that as a skip, not a failed summary.
         let plan = match self
             .plan_compaction(keep, keep_items, max_bytes, max_items, again)
             .await
@@ -2743,7 +2875,7 @@ impl Turn {
     }
 
     /// The summary's call, asked again as a request of its own when a
-    /// copy's reply is no summary; `install` records what it wrote. A
+    /// copy's reply is no summary; `queue_install` records what it wrote. A
     /// failed summary leaves the view unchanged and is reported live.
     async fn summarize(
         &self,
@@ -2970,7 +3102,9 @@ impl Turn {
         };
         spent.count(record, model_rounds);
         let installed = match (result, slot) {
-            (Ok(Summary::Written(written)), Some(slot)) => self.install(slot, *written, None).await,
+            (Ok(Summary::Written(written)), Some(slot)) => {
+                self.queue_install(slot, *written, None).await
+            }
             (Ok(Summary::Written(_)), None) => unreachable!("a written summary reserves a slot"),
             (Ok(Summary::Parked(until)), _) => {
                 accounting.summary_retry_at = until;
@@ -2982,27 +3116,15 @@ impl Turn {
         Ok(matches!(installed?, Compaction::Done))
     }
 
-    /// Record a summary as the new context start, at a boundary: the view
-    /// changes only between calls. One job holds the install and, when it
-    /// fails, the summary's bill, so once `slot` sends it no cancellation
-    /// can lose either. One started `after` a turn ended bills that turn.
-    async fn install(
-        &self,
-        slot: Slot<'_>,
-        written: Written,
-        after: Option<AfterTurn>,
-    ) -> Result<Compaction> {
-        let installed = self.queue_install(slot, written, after);
-        self.installed(installed).await
-    }
-
-    /// Queue a summary's install, to wait for with `installed`.
+    /// At a boundary, queue the install, its bill and any refusal in
+    /// one job for the turn that started it. The task queuing it may be
+    /// a different turn and can be cancelled before it hears the result.
     fn queue_install(
         &self,
         slot: Slot<'_>,
         written: Written,
         after: Option<AfterTurn>,
-    ) -> Answer<Value> {
+    ) -> Answer<Compaction> {
         let Written {
             plan,
             summary,
@@ -3034,21 +3156,19 @@ impl Turn {
                     after,
                 ),
             };
-            if installed.is_err() {
-                match after {
-                    None => db.compaction_usage(turn, usage.as_ref())?,
-                    Some(after) => db.compaction_usage_after(after.turn, usage.as_ref())?,
+            let Err(error) = installed else {
+                return Ok(Compaction::Done);
+            };
+            let owner = match after {
+                None => {
+                    db.compaction_usage(turn, usage.as_ref())?;
+                    turn
                 }
-            }
-            installed
-        })
-    }
-
-    /// How a queued install went: a summary that no longer fits the view,
-    /// or was planned on a view another replaced since, is reported live
-    /// and skipped.
-    async fn installed(&self, installed: Answer<Value>) -> Result<Compaction> {
-        if let Err(error) = installed.await {
+                Some(after) => {
+                    db.compaction_usage_after(after.turn, usage.as_ref())?;
+                    after.turn
+                }
+            };
             if matches!(
                 error.code.as_str(),
                 "compaction_not_smaller"
@@ -3056,12 +3176,11 @@ impl Turn {
                     | "compaction_version_shared"
                     | "compaction_stale"
             ) {
-                self.compaction_failed(self.turn, &error).await?;
+                db.compaction_failed(&bot, owner, Self::failure_data(&error))?;
                 return Ok(Compaction::Skipped);
             }
-            return Err(error);
-        }
-        Ok(Compaction::Done)
+            Err(error)
+        })
     }
 
     /// A copy of a call's view for a summary, `whole` when the view is
@@ -3107,7 +3226,7 @@ impl Turn {
             .bound(record, &view.prefix.bytes, window, (summarizer, model))
             .await?;
         let sent = if whole { window.ids.len() } else { span.end };
-        let marks = self.mark_indexes(window);
+        let marks = self.mark_sizes(window);
         let choice = choose(&Shape {
             family,
             marks: &marks,
@@ -3286,18 +3405,22 @@ impl Turn {
         if !follows {
             self.failed.fetch_add(1, Relaxed);
         }
+        let (bot, data) = (self.bot.clone(), Self::failure_data(error));
+        self.store
+            .op("compaction_failed", move |db| {
+                db.compaction_failed(&bot, turn, data)
+            })
+            .await
+    }
+
+    fn failure_data(error: &Error) -> Value {
         let mut data = json!({"error":error.code,"detail":error.detail});
         if let (Some(data), Some(facts)) = (data.as_object_mut(), error.facts.as_deref()) {
             for (key, value) in facts {
                 data.entry(key.clone()).or_insert_with(|| value.clone());
             }
         }
-        let bot = self.bot.clone();
-        self.store
-            .op("compaction_failed", move |db| {
-                db.compaction_failed(&bot, turn, data)
-            })
-            .await
+        data
     }
 
     /// What a request of its own sends besides its items: the summarizer's
@@ -3487,6 +3610,11 @@ impl Turn {
                 context.model.as_str(),
             ));
         }
+        // Persistent mode runs only on a model that serves it, as `create`
+        // refuses it elsewhere, never quietly at the bot's own effort.
+        if record.effort.as_deref() == Some(PERSISTENT) {
+            provider.check_effort(model, PERSISTENT)?;
+        }
         let shaped = shaped(provider, self.settings())?;
         let provider: &Provider = &shaped;
         self.window.get_or_init(|| {
@@ -3578,18 +3706,22 @@ impl Turn {
                         // Woken by a message for the turn while a step of
                         // the call waits on a gate: the call is lifted to
                         // the background, unless its answer came or its
-                        // time ran out meanwhile.
+                        // time ran out meanwhile, or its client is asked to
+                        // yield it, which the wait below takes.
                         CallAnswer::Pending { gated: true, .. }
                             if self.lift.is_armed()
-                                && self.lift_call(&waiting.call_id, None, Vec::new()).await? =>
+                                && matches!(
+                                    self.lift_call(&waiting.call_id, None, Vec::new()).await?,
+                                    Lifting::Lifted(..)
+                                ) =>
                         {
                             None
                         }
                         // A message for the turn with no later gated call
-                        // lapsed: the call runs, its step past its gate by
-                        // now, so the turn waits on for its answer and
-                        // takes the message after, as a running call is
-                        // never moved.
+                        // lapsed: the wait below has the call's client asked
+                        // to yield it, or the call runs, its step past its
+                        // gate by now, so the turn waits on for its answer
+                        // and takes the message after.
                         CallAnswer::Pending { .. }
                             if self.lift.is_armed() && !self.lapsed().await? =>
                         {
@@ -3798,13 +3930,14 @@ impl Turn {
         // the effort that wrote it, unless the model takes a change of
         // effort inside the conversation: then every call keeps the bot's.
         let marked = record.own_effort.is_some() && provider.takes_effort_marks(model);
+        let persistent = provider.takes_persistent(model);
         self.marking.get_or_init(|| {
-            (record.own_effort.as_deref())
-                .filter(|_| marked)
-                .map(|own| Marking {
-                    own: own.into(),
-                    levels: provider.family().efforts(),
-                })
+            (marked || persistent).then(|| Marking {
+                own: record.own_effort.as_deref().map(Box::from),
+                levels: provider.efforts(model),
+                efforts: marked,
+                persistent,
+            })
         });
         let mut inherited = context.view_sent.unwrap_or_else(|| {
             context
@@ -4881,19 +5014,63 @@ impl Turn {
             };
             // Only where the window kept room for them: on the turn's own
             // model, and on a fallback when the turn's model takes them too.
-            let room = matches!(self.marking.get(), Some(Some(_)));
-            let own = (record.own_effort.as_deref())
-                .filter(|_| room && window.is_some() && provider.takes_effort_marks(model));
-            let marks = match (window, own) {
-                (Some(window), Some(own)) => {
-                    effort_marks(window, own, provider.family().efforts(), |level| {
-                        provider.effort_mark(level)
-                    })?
+            let marking = self.marking.get().and_then(Option::as_ref);
+            let (marked, persistent) = marking.map_or((false, false), |marking| {
+                (
+                    marking.efforts && provider.takes_effort_marks(model),
+                    marking.persistent && provider.takes_persistent(model),
+                )
+            });
+            // A turn in persistent mode stays in it: a fallback that does
+            // not serve the mode refuses the call rather than run it at
+            // another effort. A summary is no turn: on a model that does
+            // not serve the mode, it asks at that model's default.
+            let effort = (record.effort.as_deref()).filter(|effort| {
+                !summary || *effort != PERSISTENT || provider.takes_persistent(model)
+            });
+            if effort == Some(PERSISTENT) {
+                provider.check_effort(model, PERSISTENT)?;
+            }
+            // Each level as this call's model takes it, a fallback's
+            // included: one that does not take the bot's own effort runs
+            // the turn at the turn's, with no marks over it.
+            let levels = provider.efforts(model);
+            let marked =
+                marked && (record.own_effort.as_deref()).is_some_and(|own| levels.contains(&own));
+            let own = (record.own_effort.as_deref()).filter(|_| marked && window.is_some());
+            let mark = |level: &str| provider.effort_mark(level);
+            let marks = match (window, marking) {
+                (Some(window), Some(marking)) => {
+                    let own = marking.own.as_deref();
+                    let mut marks: Vec<(i64, Bytes)> =
+                        window_marks(window, own, levels, marked.then_some(&mark), persistent)?
+                            .into_iter()
+                            .map(|(index, mark, _)| (window.ids[index], mark))
+                            .collect();
+                    marks.sort_unstable_by_key(|(id, _)| *id);
+                    marks
                 }
                 _ => Vec::new(),
             };
+            // A persistent turn's own call sends the time after the window,
+            // and a fresh budget once one is due, as Codex records them
+            // before each of its calls.
+            let tail = match (body, marking) {
+                (
+                    Body::Window(Context {
+                        window: Some(window),
+                        ..
+                    }),
+                    Some(marking),
+                ) if persistent => persistent_turn(window, marking.own.as_deref(), marking.levels)
+                    .map(|started| persistent::tail(started, now_ms() as i64).into()),
+                _ => None,
+            }
+            .unwrap_or_default();
             let items = match body {
-                Body::Window(context) => self.items(context, strip, reasoning.as_deref(), &marks),
+                Body::Window(context) => {
+                    self.items(context, strip, reasoning.as_deref(), &marks, &tail)
+                }
                 Body::Copied(copy) => self.copied_items(copy, reasoning.as_deref(), &marks),
                 Body::Span(plan, stripped) => self.span_items(plan, stripped).await?,
             };
@@ -4912,7 +5089,7 @@ impl Turn {
                     ModelRequest {
                         model,
                         instructions,
-                        reasoning: own.or(record.effort.as_deref()),
+                        reasoning: own.or(effort),
                         tools,
                         allow_tool_calls: tool_calls && !matches!(body, Body::Span(..)),
                         // The turn's own reply; a summary is free text.
@@ -4921,7 +5098,7 @@ impl Turn {
                         // the cache the bot's calls write.
                         web_search: searches(record),
                         fallback_credit: fallback.as_ref().and_then(|to| to.credit.as_deref()),
-                        effort_marks: !marks.is_empty(),
+                        effort_marks: own.is_some() && !marks.is_empty(),
                         // The turn's own call parks it on a full ramp, to
                         // be woken when a place frees; one beside it waits.
                         asker: match accounting.beside {
@@ -4932,7 +5109,10 @@ impl Turn {
                         items,
                         // A summary beside the turn's call keeps off the
                         // bot's connection, which that call holds.
-                        chain: (!accounting.beside)
+                        // A call with a tail (persistent mode's time) goes
+                        // whole: continued, the server would keep each
+                        // call's tail, which the window never holds.
+                        chain: (!accounting.beside && tail.is_empty())
                             .then(|| self.chain(body, strip, reasoning.as_deref(), &marks)),
                         // A summary of its own goes off the turn's route; a
                         // copy follows it to the server that holds its cache.
@@ -5355,7 +5535,7 @@ impl Turn {
                     } else {
                         *thinking
                     };
-                    self.window_items(Bytes::new(), span, strip)
+                    self.window_items(Bytes::new(), span, strip, Bytes::new())
                 }),
             },
             _ => Chain {
@@ -6390,8 +6570,8 @@ impl Turn {
                         .map(|gate| gate.tag.as_str()),
                 );
                 match self.lift_call(&call.call_id, Some(call), served).await? {
-                    true => return Ok(Approval::Lifted),
-                    false => continue,
+                    Lifting::Lifted(..) => return Ok(Approval::Lifted),
+                    _ => continue,
                 }
             }
             let wake = lapse.map_or(hold, |lapse| lapse.min(hold));
@@ -6536,8 +6716,8 @@ impl Turn {
     }
 
     /// Lift `call_id`, waiting on its verdict or its client's answer, to
-    /// the background for a message that joins the turn. False when it is
-    /// decided or answered by now: the next check takes it.
+    /// the background for a message that joins the turn; a client's call
+    /// its client yields is asked to yield instead ([`agent_runtime::store::Database::ask_yield`]).
     /// `served`: the tags of its gates a reviewer serves, which say who
     /// holds a call waiting on its verdict.
     async fn lift_call(
@@ -6545,31 +6725,39 @@ impl Turn {
         call_id: &str,
         call: Option<&ToolCall>,
         served: Vec<String>,
-    ) -> Result<bool> {
+    ) -> Result<Lifting> {
         let (turn, id, call) = (self.turn, call_id.to_owned(), call.cloned());
-        let lifted = self
+        let lifting = self
             .store
             .op("lift", move |db| {
-                db.lift(turn, &id, call.as_ref(), None, &served, now_ms())
+                if call.is_none() && db.ask_yield(turn, &id)? {
+                    return Ok(Lifting::YieldAsked);
+                }
+                let lifted = db.lift(turn, &id, call.as_ref(), None, &served, now_ms())?;
+                Ok(lifted.map_or(Lifting::Taken, |(process, lapse)| {
+                    Lifting::Lifted(process, lapse)
+                }))
             })
             .await?;
         // Its time goes on the schedule now: the turn's own no longer
         // covers it.
-        if let Some((process, lapse)) = lifted {
+        if let Lifting::Lifted(process, lapse) = lifting {
             self.handles.lifted_lapses(process, lapse);
         }
-        Ok(lifted.is_some())
+        Ok(lifting)
     }
 
     /// Wait for an answered call's answer: live for the hold, then parked
     /// like `wait`, holding no task and no slot, until the answer comes,
     /// its client yields it, or the call's time runs out. Answers wake the
     /// task through the worker, so each check is one job and no commit. A
-    /// message for the turn lifts the call only while one of its steps
-    /// waits on a gate (at once, as a gated call is lifted), since it then
-    /// waits on someone, not on work; a running call is answered first,
-    /// and the turn takes the message at its next boundary, as Codex takes
-    /// one once the running tool returns.
+    /// message for the turn has its client asked to yield the call, as
+    /// Codex's `exec` yields a running script once a message comes, and
+    /// the turn waits for that as for its answer. A call its client does
+    /// not yield is lifted while one of its steps waits on a gate, as a
+    /// gated call is, since it then waits on someone, not on work; while
+    /// it runs it is answered first, and the turn takes the message at its
+    /// next boundary, as Codex takes one once the running tool returns.
     async fn await_answer(
         &self,
         call_id: &str,
@@ -6583,6 +6771,9 @@ impl Turn {
         let started = tokio::time::Instant::now();
         let hold =
             started + Duration::from_millis(self.settings().approval_hold_ms().min(ANSWER_HOLD_MS));
+        // Its client asked to yield it, or found running with a client that
+        // does not yield it: a message for the turn does nothing more.
+        let (mut yield_asked, mut runs_on) = (false, false);
         loop {
             let id = call_id.to_owned();
             let (notify, expires_ms, gated) = match self
@@ -6601,20 +6792,25 @@ impl Turn {
                     gated,
                 } => (notify, expires_ms, gated),
             };
-            // A message for the turn lifts the call to the background: its
-            // answer comes later, as the command's result.
-            if gated && self.lift.is_armed() {
+            // A message for the turn has its client asked to yield the
+            // call, or lifts it to the background while a step of it waits
+            // on a gate: its answer comes later, as the command's result.
+            let movable = !yield_asked && (gated || !runs_on);
+            if movable && self.lift.is_armed() {
                 match self.lift_call(call_id, None, Vec::new()).await? {
-                    true => return Ok(ControlFlow::Continue(None)),
-                    false => continue,
+                    Lifting::Lifted(..) => return Ok(ControlFlow::Continue(None)),
+                    Lifting::YieldAsked => yield_asked = true,
+                    Lifting::Taken if gated => continue,
+                    Lifting::Taken => runs_on = true,
                 }
             }
+            let movable = !yield_asked && (gated || !runs_on);
             let lapse = expires_ms.map(|at| {
                 tokio::time::Instant::now() + Duration::from_millis(at.saturating_sub(now_ms()))
             });
             let wake = lapse.map_or(hold, |lapse| lapse.min(hold));
             let lifted = async {
-                match gated {
+                match movable {
                     true => self.lift.armed().await,
                     false => std::future::pending().await,
                 }
@@ -6626,10 +6822,10 @@ impl Turn {
                     () = lifted => continue,
                 }
             }
-            // A call out of time is answered by the next check, and a gated
-            // one a message came for is lifted by it.
+            // A call out of time is answered by the next check, and one a
+            // message came for is moved by it.
             if lapse.is_some_and(|lapse| tokio::time::Instant::now() >= lapse)
-                || (gated && self.lift.is_armed())
+                || (movable && self.lift.is_armed())
             {
                 continue;
             }
@@ -9752,8 +9948,9 @@ impl Choice {
 /// goes ahead of the window and after it, and a request of its own.
 struct Shape<'a> {
     family: agent_runtime::codec::Family,
-    /// Where the window's effort marks go, by index, ascending.
-    marks: &'a [usize],
+    /// Where the window's marks go, by index, ascending, with their bytes
+    /// and items.
+    marks: &'a [(usize, usize, usize)],
     ids: &'a [i64],
     sizes: &'a [u32],
     thinking: &'a [u32],
@@ -9794,15 +9991,18 @@ fn choose(shape: &Shape<'_>) -> Choice {
             .map(|n| shape.thinking[n] as usize)
             .sum()
     };
-    // Effort marks go with the items they go ahead of.
-    let marks = |len: usize| shape.marks.partition_point(|&index| index < len);
+    // Marks go with the items they go ahead of.
+    let marks = |len: usize| shape.marks.partition_point(|&(index, ..)| index < len);
     let items = |len: usize| -> usize {
         let marks = marks(len);
         shape.sizes[..len]
             .iter()
             .map(|&size| size as usize)
             .sum::<usize>()
-            + marks * agent_runtime::provider::Provider::EFFORT_MARK_MOST
+            + shape.marks[..marks]
+                .iter()
+                .map(|(_, bytes, _)| bytes)
+                .sum::<usize>()
             + (len + marks).saturating_sub(1)
     };
     let mut lens = vec![shape.span.end];
@@ -9813,7 +10013,12 @@ fn choose(shape: &Shape<'_>) -> Choice {
     for len in lens {
         let usage = ContextUsage {
             bytes: shape.ahead.bytes + items(len) + shape.request,
-            items: shape.ahead.items + len + marks(len) + 1,
+            items: shape.ahead.items
+                + len
+                + (shape.marks[..marks(len)].iter())
+                    .map(|(.., count)| count)
+                    .sum::<usize>()
+                + 1,
         };
         if !usage.fits(shape.limit) {
             continue;
@@ -10034,6 +10239,122 @@ pub(super) fn fetch_sandbox(
 
 #[cfg(test)]
 mod tests {
+    /// A window of `turns` one-item turns, each with the effort it asked
+    /// for and when it started.
+    fn turns(turns: &[(Option<&str>, i64)]) -> agent_runtime::store::Window {
+        agent_runtime::store::Window {
+            family: agent_runtime::codec::Family::Responses,
+            ids: (1..=turns.len() as i64).collect(),
+            sizes: vec![10; turns.len()],
+            thinking: vec![0; turns.len()],
+            pictured: vec![0; turns.len()],
+            efforts: (turns.iter().enumerate())
+                .map(|(index, (effort, at))| (index, effort.map(Box::from), Some(*at)))
+                .collect(),
+            item_bytes: 10 * turns.len() as i64,
+            unsummarized: Default::default(),
+            omitted_items: 0,
+            omitted_turns: 0,
+            omitted_in_turn: 0,
+            history: false,
+            compaction: None,
+            elided: 0,
+            pictures: 0,
+        }
+    }
+
+    /// Persistent mode says itself where it starts, at each turn in it,
+    /// and where it stops, as Codex records it; effort marks go first
+    /// ahead of the same prompt, and a turn's own level wins over the
+    /// bot's.
+    #[test]
+    fn persistent_mode_starts_runs_and_stops_ahead_of_its_turns() {
+        use super::{
+            Marking, PERSISTENT, persistent, persistent_steps, persistent_turn, window_marks,
+        };
+        use agent_runtime::provider::persistent::Step;
+        let levels: &[&str] = &["low", "medium", "high", "xhigh", "max", PERSISTENT];
+        let window = turns(&[
+            (None, 1),
+            (Some(PERSISTENT), 2),
+            (None, 3),
+            (Some("high"), 4),
+            (Some(PERSISTENT), 5),
+        ]);
+        // The bot's own is high: the second turn starts the mode, the
+        // third (at the bot's own) stops it, the fifth starts it again.
+        assert_eq!(
+            persistent_steps(&window, Some("high"), levels),
+            [
+                (1, Step::Start(Some(2))),
+                (2, Step::Stop),
+                (4, Step::Start(Some(5)))
+            ]
+        );
+        // The bot's own is persistent: it runs from the first turn, and
+        // stops only where a turn asks for another level.
+        assert_eq!(
+            persistent_steps(&window, Some(PERSISTENT), levels),
+            [
+                (0, Step::Start(Some(1))),
+                (1, Step::Turn(Some(2))),
+                (2, Step::Turn(Some(3))),
+                (3, Step::Stop),
+                (4, Step::Start(Some(5))),
+            ]
+        );
+        // A level the model does not take runs at the bot's own.
+        assert_eq!(persistent_steps(&window, Some("high"), &levels[..5]), []);
+        assert_eq!(
+            persistent_turn(&window, Some("high"), levels),
+            Some(Some(5))
+        );
+        assert_eq!(persistent_turn(&window, Some("high"), &levels[..5]), None);
+
+        let marking = Marking {
+            own: Some("high".into()),
+            levels,
+            efforts: true,
+            persistent: true,
+        };
+        let mark = |level: &str| Ok(bytes::Bytes::from(format!("<{level}>")));
+        let own = marking.own.as_deref();
+        let marks = window_marks(&window, own, levels, Some(&mark), true).unwrap();
+        let expected = |index: usize, effort: &str, step: Step| {
+            (
+                index,
+                [
+                    format!("<{effort}>").into_bytes(),
+                    b",".to_vec(),
+                    persistent::items(step),
+                ]
+                .concat(),
+                1 + step.count(),
+            )
+        };
+        assert_eq!(
+            (marks.iter())
+                .map(|(index, mark, count)| (*index, mark.to_vec(), *count))
+                .collect::<Vec<_>>(),
+            [
+                expected(1, PERSISTENT, Step::Start(Some(2))),
+                expected(2, "high", Step::Stop),
+                expected(4, PERSISTENT, Step::Start(Some(5))),
+            ]
+        );
+        // Without effort marks, the mode's steps alone; without the mode,
+        // the effort marks alone.
+        let alone = window_marks(&window, own, levels, None, true).unwrap();
+        assert_eq!(alone[1], (2, persistent::items(Step::Stop).into(), 2));
+        // On a model that does not serve the mode, a turn that ran in it
+        // reads as one at the bot's own effort: no mark says `persistent`.
+        let fallback = window_marks(&window, own, &levels[..5], Some(&mark), false).unwrap();
+        assert!(fallback.is_empty(), "{fallback:?}");
+        let efforts = window_marks(&window, own, levels, Some(&mark), false).unwrap();
+        assert_eq!(efforts.len(), 3);
+        assert_eq!(&efforts[1].1[..], b"<high>");
+    }
+
     #[test]
     fn an_agent_makes_agents_with_at_most_its_own_tools() {
         use super::{json, kept_tools};

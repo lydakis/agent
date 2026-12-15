@@ -2,6 +2,8 @@ mod cli;
 mod client;
 mod client_path;
 #[cfg(test)]
+mod counted;
+#[cfg(test)]
 mod doubling;
 mod server;
 mod sign_in;
@@ -666,9 +668,12 @@ fn run_in(
             None => Some(agent_runtime::sandbox::hold(policy).await),
         };
         let status = match agent_runtime::sandbox::command(policy, program, rest, false) {
-            Ok((mut child, ended)) => {
+            Ok((mut child, ended, handed)) => {
                 given(&mut child);
-                let status = child.status().await.map_err(Error::from);
+                let status = match handed.spawn(&mut child) {
+                    Ok(mut running) => running.wait().await.map_err(Error::from),
+                    Err(e) => Err(Error::from(e)),
+                };
                 // Its copy of the pipe goes first: the hold waits for its
                 // end, once the sandbox is gone.
                 drop(child);
