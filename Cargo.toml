@@ -51,7 +51,7 @@ seccompiler = "0.5"
 # codex-rs/app-server): musl's own allocator serializes every thread on one
 # lock. The Mac and glibc builds keep the system allocator.
 [target.'cfg(all(target_os = "linux", target_env = "musl", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
-tikv-jemallocator = "=0.7.0"
+tikv-jemallocator = "=0.8.0"
 
 [profile.release]
 lto = "thin"
