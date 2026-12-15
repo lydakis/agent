@@ -5199,9 +5199,7 @@ impl Database {
     /// moves, the writer makes no tries of its own, which could only wait
     /// on the readers' checkpoints and copy nothing, and the asks wait for
     /// twice the growth each time, up to [`CHECKPOINT_HELD`]; they go back
-    /// to every [`CHECKPOINT_PAGES`] once one moves. An ask that finds the
-    /// log still pinned copies nothing and writes nothing, so the most
-    /// keeps the first copy after a long read near its end.
+    /// to every [`CHECKPOINT_PAGES`] once one moves.
     pub fn checkpoint_aside(
         &mut self,
         running: Arc<std::sync::Mutex<()>>,
