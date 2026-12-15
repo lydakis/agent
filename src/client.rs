@@ -1316,7 +1316,12 @@ fn spawn_daemon(
             false => command.env(key, value),
         };
     }
+    // Bash runs ~/.bashrc before every `bash -c` it thinks ssh started,
+    // which it tells by these two. The daemon outlives the login anyway;
+    // SSH_CONNECTION stays, to say the person is remote.
     command
+        .env_remove("SSH_CLIENT")
+        .env_remove("SSH2_CLIENT")
         .arg("serve")
         .arg("--store")
         .arg(&options.store)
