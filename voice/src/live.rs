@@ -209,6 +209,9 @@ pub struct Live {
     words: VecDeque<Words>,
     /// What the voice says, told once it has been played.
     saying: String,
+    /// How much of [`Live::saying`] a delegation carried already: the
+    /// rest goes with the next.
+    saying_sent: usize,
     /// What the person and the voice said since the last delegation, as
     /// Codex's `transcript_delta` has it: the next one carries it.
     said: crate::frames::Talk,
@@ -252,6 +255,7 @@ impl Live {
             events: 0,
             words: VecDeque::new(),
             saying: String::new(),
+            saying_sent: 0,
             said: Default::default(),
             delegation: None,
             queued: Vec::new(),
@@ -423,6 +427,7 @@ impl Live {
                         FromWindow::Typed => {
                             self.hushed = true;
                             self.saying.clear();
+                            self.saying_sent = 0;
                             self.barge_in();
                             vec![]
                         }
@@ -445,6 +450,7 @@ impl Live {
                             self.words.clear();
                             self.said.take();
                             self.saying.clear();
+                            self.saying_sent = 0;
                             self.tell(ToWindow::Named);
                             let mut told = crate::frames::window_line(&name);
                             if conn.is_some() && !context.is_empty() {
@@ -593,10 +599,13 @@ impl Live {
     fn spoke(&mut self) {
         self.speaking = false;
         let said = std::mem::take(&mut self.saying);
+        let unsent = said[std::mem::take(&mut self.saying_sent)..].trim();
+        if !unsent.is_empty() {
+            self.person_said(u64::MAX);
+            self.said.push("assistant", unsent);
+        }
         let said = said.trim();
         if !said.is_empty() {
-            self.person_said(u64::MAX);
-            self.said.push("assistant", said);
             self.tell(ToWindow::Said {
                 text: said.to_owned(),
             });
@@ -691,6 +700,13 @@ impl Live {
                         text: heard.to_owned(),
                     });
                 }
+                // What the voice says as it delegates, still playing, as
+                // Codex's talk has the voice's words as they come.
+                let saying = self.saying[self.saying_sent..].trim();
+                if !saying.is_empty() {
+                    self.said.push("assistant", saying);
+                }
+                self.saying_sent = self.saying.len();
                 self.delegation = Some(id.to_owned());
                 let talk = self.said.take();
                 self.tell(ToWindow::Tool {

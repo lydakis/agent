@@ -1312,3 +1312,54 @@ async fn a_switch_while_the_voice_speaks_leaves_its_words_with_the_agent_before(
     assert_eq!(run.named, 1);
     assert_eq!(talk, "user: Rename the flag.");
 }
+
+/// What the voice says as it delegates, still playing, goes with that
+/// delegation, as Codex's talk takes the voice's words as they come, and
+/// not again with the next once it has played.
+#[tokio::test]
+async fn what_the_voice_says_as_it_delegates_goes_with_that_delegation() {
+    let (port, mut taken) = mock(None).await;
+    let mut run = run(port);
+    let (session, _) = started(&mut run, &mut taken).await;
+    session.say(
+        json!({"type": "session.input_transcript.delta", "delta": "Put the branch in the footer.",
+        "start_ms": 1000, "end_ms": 1500}),
+    );
+    // A second of speech: still playing as the delegation comes.
+    let speech: Vec<u8> = std::iter::repeat_n(7i16.to_le_bytes(), 24000)
+        .flatten()
+        .collect();
+    session.say(
+        json!({"type": "session.output_transcript.delta", "delta": "With the PR number, sending."}),
+    );
+    session.say(json!({"type": "session.output_audio.delta", "delta": B64.encode(&speech)}));
+    session.say(
+        json!({"type": "session.delegation.created", "offset_ms": 2000,
+        "delegation": {"id": "del_1", "target": "client"}}),
+    );
+    let talk = loop {
+        if let ToWindow::Tool { talk, .. } = run.seen().await {
+            break talk;
+        }
+    };
+    assert_eq!(
+        talk,
+        "user: Put the branch in the footer.\nassistant: With the PR number, sending."
+    );
+    // Played out; the next delegation carries only what came after.
+    while !matches!(run.seen().await, ToWindow::Said { .. }) {}
+    session.say(
+        json!({"type": "session.input_transcript.delta", "delta": "And the docs.",
+        "start_ms": 5000, "end_ms": 5500}),
+    );
+    session.say(
+        json!({"type": "session.delegation.created", "offset_ms": 6000,
+        "delegation": {"id": "del_2", "target": "client"}}),
+    );
+    let talk = loop {
+        if let ToWindow::Tool { talk, .. } = run.seen().await {
+            break talk;
+        }
+    };
+    assert_eq!(talk, "user: And the docs.");
+}
