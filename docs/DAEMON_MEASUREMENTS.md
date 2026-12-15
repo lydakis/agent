@@ -19034,4 +19034,5 @@ against this change, on #1946's head 8178c07:
 
 The screen warned on nothing. Sonny's low-end ends bench, with and
 without `--voice`, against main 9e666f8 on a 4-CPU container: key p50
-0.43 against 0.43 ms, turn p99 9.9 against 9.2 ms, PSS the same or lower.
+0.43 ms on both, turn p99 9.2 and 9.9 ms (within its spread), PSS the same
+or lower.
