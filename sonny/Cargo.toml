@@ -28,7 +28,7 @@ open = "5"
 reqwest = { version = "0.13.4", default-features = false, features = ["rustls", "stream", "http2"] }
 # Merges the person's Chrome cookies into a link's kept profile (browser.rs),
 # as the runtime's store reads SQLite: the same crate and version.
-rusqlite = { version = "0.43.0", features = ["bundled"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 # Scroll regions write history rows without padding them to the width, so
 # a pane that narrows later does not re-wrap them.
 ratatui = { version = "0.30", features = ["scrolling-regions"] }
@@ -46,7 +46,7 @@ two-face = { version = "0.5", default-features = false, features = ["syntect-oni
 # terminal of its own, whose screen is read as a terminal would draw it.
 portable-pty = "0.9"
 vt100 = "0.18"
-resvg = "0.50"
+resvg = "0.51"
 # Picture files in the pane and in Markdown, as the runtime reads them.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 # The MCP servers the lookout keeps for agents' scripts: the official Rust
@@ -90,7 +90,7 @@ minijinja = { version = "3.1", default-features = false, features = ["builtins",
 minijinja-contrib = { version = "3.1", default-features = false, features = ["pycompat"] }
 # Checks a workflow agent's structured reply against its schema, as Claude
 # Code checks one; no remote $refs.
-jsonschema = { version = "0.64.1", default-features = false }
+jsonschema = { version = "0.65.0", default-features = false }
 # Checks a release tarball against the release workflow's GitHub build
 # attestation before auto update or `sonny upgrade` takes it, as `gh
 # attestation verify` does, with no GitHub CLI: Sigstore's own Rust verifier,
@@ -101,7 +101,7 @@ sigstore-verify = { version = "0.18.0", default-features = false, features = ["a
 # codex-rs/app-server): musl's own allocator serializes every thread on one
 # lock. The Mac and glibc builds keep the system allocator.
 [target.'cfg(all(target_os = "linux", target_env = "musl", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
-tikv-jemallocator = "=0.7.0"
+tikv-jemallocator = "=0.8.0"
 
 [dev-dependencies]
 # A stand-in daemon on a Unix socket, for the event handling's tests.

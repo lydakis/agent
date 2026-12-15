@@ -449,6 +449,13 @@ impl Relation {
         })
     }
 }
+/// A call kept in a bot's history: the node whose item answers it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeptCall {
+    node: i64,
+    call_id: String,
+}
 /// Who wrote a submitted prompt: a bot's turn. Declared by the submitter.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -650,6 +657,9 @@ enum Command {
         bot: Option<String>,
         /// The identity `bot`, a name, must hold; another is `bot_not_found`.
         bot_id: Option<i64>,
+        /// With `bot_id`: close only if this turn is still the bot's
+        /// latest, it completed, and nothing runs or waits in line.
+        if_completed_turn: Option<i64>,
         names: Option<Vec<String>>,
         /// Unix ms: of the pattern's bots, only those whose last turn ended
         /// before it, or that never ran one.
@@ -847,12 +857,14 @@ enum Command {
     /// The steps a call's script ran, in the order they were allowed, each
     /// its call and what came of it: the call answered at `node` of the
     /// bot's history (a `history_items` entry's `stepped`), or one of the
-    /// bot's own `turn`, still running. A read.
+    /// bot's own `turn`, still running; or the first page of each of
+    /// `calls`, calls of the history, at once. A read.
     StepCalls {
         bot: String,
         node: Option<i64>,
         turn: Option<i64>,
-        call_id: String,
+        call_id: Option<String>,
+        calls: Option<Vec<KeptCall>>,
         /// Only steps of these tools.
         names: Option<Vec<String>>,
         after: Option<i64>,
@@ -1085,7 +1097,7 @@ enum Command {
     Relations {
         bot: String,
         kinds: Vec<String>,
-        node: Option<i64>,
+        nodes: Option<Vec<i64>>,
         before: Option<i64>,
         limit: Option<usize>,
     },
@@ -2124,7 +2136,7 @@ struct Stepping {
     again: bool,
     /// A daemon step, by its call: its decision goes to the step
     /// coordinator, which runs it or answers.
-    daemon: Option<(i64, Box<str>)>,
+    daemon: Option<steps::Key>,
 }
 /// What a parked turn's claim found: it runs (with what it waited for,
 /// and whether a steer waits and lifts its call), waits again (until its
@@ -7686,6 +7698,7 @@ impl Service {
             Command::Close {
                 bot,
                 bot_id,
+                if_completed_turn,
                 names,
                 no_turn_since_ms,
                 after,
@@ -7702,12 +7715,14 @@ impl Service {
                 let selector = || {
                     fail_with(
                         "invalid_close_selector",
-                        "close takes a bot (a name, with bot_id, or a GLOB pattern, with \
-                         no_turn_since_ms, after and limit) or names",
+                        "close takes a bot (a name optionally pinned by bot_id, required with \
+                         if_completed_turn, or a GLOB pattern with no_turn_since_ms, after \
+                         and limit) or names",
                     )
                 };
                 if bot.is_some() == names.is_some()
                     || (bot_id.is_some() && !one)
+                    || (if_completed_turn.is_some() && bot_id.is_none())
                     || (!pattern
                         && (no_turn_since_ms.is_some() || after.is_some() || limit.is_some()))
                 {
@@ -7717,13 +7732,24 @@ impl Service {
                     (Some(name), None) if !pattern => {
                         // One bot by name: one not there, or not the
                         // caller's, is refused outright.
-                        let names = vec![name];
                         let answer = store
                             .op("close", move |db| {
-                                if bot_id.is_some() {
-                                    db.identity(&names[0], bot_id)?;
+                                use agent_runtime::store::Closing;
+                                if let (Some(id), Some(turn)) = (bot_id, if_completed_turn) {
+                                    return db.close_all(
+                                        &Closing::Completed {
+                                            name: &name,
+                                            id,
+                                            turn,
+                                        },
+                                        by,
+                                        at,
+                                    );
                                 }
-                                db.close_all(&agent_runtime::store::Closing::Names(&names), by, at)
+                                if bot_id.is_some() {
+                                    db.identity(&name, bot_id)?;
+                                }
+                                db.close_all(&Closing::Names(&[name]), by, at)
                             })
                             .await?;
                         if let Some(refused) = answer["refused"].get(0) {
@@ -9260,7 +9286,7 @@ impl Service {
             Command::Relations {
                 bot,
                 kinds,
-                node,
+                nodes,
                 before,
                 limit,
             } => {
@@ -9268,7 +9294,8 @@ impl Service {
                 self.observe(session, output, id, async move {
                     reader
                         .read("relations", move |db| {
-                            db.relations(&bot, &kinds, node, before, limit.unwrap_or(64))
+                            let nodes = nodes.as_deref();
+                            db.relations(&bot, &kinds, nodes, before, limit.unwrap_or(64))
                         })
                         .await
                 })
@@ -9299,20 +9326,45 @@ impl Service {
                 node,
                 turn,
                 call_id,
+                calls,
                 names,
                 after,
                 limit,
             } => {
-                let at = match (node, turn) {
-                    (Some(node), None) => agent_runtime::store::StepsOf::Node(node),
-                    (None, Some(turn)) => agent_runtime::store::StepsOf::Turn(turn),
-                    _ => return fail_with("invalid_step_calls", "name a node or a turn"),
-                };
+                let limit = limit.unwrap_or(200);
                 let reader = store.reader();
+                if let Some(calls) = calls {
+                    if node.is_some() || turn.is_some() || call_id.is_some() || after.is_some() {
+                        return fail_with(
+                            "invalid_step_calls",
+                            "name calls, or a node or a turn and a call_id",
+                        );
+                    }
+                    let calls: Vec<(i64, String)> = calls
+                        .into_iter()
+                        .map(|call| (call.node, call.call_id))
+                        .collect();
+                    return self.observe(session, output, id, async move {
+                        (reader.read("step_calls", move |db| {
+                            db.calls_steps(&bot, &calls, names.as_deref(), limit)
+                        }))
+                        .await
+                    });
+                }
+                let (at, Some(call_id)) = (
+                    match (node, turn) {
+                        (Some(node), None) => agent_runtime::store::StepsOf::Node(node),
+                        (None, Some(turn)) => agent_runtime::store::StepsOf::Turn(turn),
+                        _ => return fail_with("invalid_step_calls", "name a node or a turn"),
+                    },
+                    call_id,
+                ) else {
+                    return fail_with("invalid_step_calls", "name the call_id");
+                };
                 self.observe(session, output, id, async move {
                     (reader.read("step_calls", move |db| {
                         let names = names.as_deref();
-                        db.step_calls(&bot, at, &call_id, names, after, limit.unwrap_or(200))
+                        db.step_calls(&bot, at, &call_id, names, after, limit)
                     }))
                     .await
                 })
@@ -12801,6 +12853,17 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
+    /// Let a store go and wait until it has closed, so its folder can be
+    /// removed: its publications end only once its worker has ended, which
+    /// first ends its index's thread and closes its connection. Both write
+    /// beside the store until then.
+    pub(super) async fn close(store: Store, mut publications: mpsc::Receiver<Publication>) {
+        drop(store);
+        let ended = async { while publications.recv().await.is_some() {} };
+        tokio::time::timeout(Duration::from_secs(10), ended)
+            .await
+            .expect("the store is still held elsewhere");
+    }
     /// Hold the storage worker inside a job until the gate is fed, so the
     /// jobs queued meanwhile join its group. It returns once the worker runs
     /// the job: every group queued before it has been answered and counted.
@@ -13145,6 +13208,96 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_window_that_hangs_up_while_its_history_waits_for_a_reader_is_never_read() {
+        use agent_runtime::store::{Who, asked_by};
+        let dir = scratch("hung-up-reads");
+        let (store, _publications) = Store::open_with(&dir.join("state.sqlite"), 1)
+            .await
+            .unwrap();
+        let mut service = admitting(&store, 1024);
+        let (output, _writer) = Output::stdout();
+        requests(&mut service, vec![create("A", &dir)], &output).await;
+        let reads = || {
+            store.stats()["operations"]["history_nodes"]["count"]
+                .as_u64()
+                .unwrap_or(0)
+        };
+        // Every reader runs a read: a bot's, and the one more a person's
+        // read opens.
+        let mut releases = Vec::new();
+        let mut running = Vec::new();
+        for person in [false, true] {
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let (began, started) = tokio::sync::oneshot::channel::<()>();
+            let store = store.clone();
+            let read = async move {
+                store
+                    .read("running", move |_| {
+                        let _ = began.send(());
+                        let _ = held.recv();
+                        Ok(())
+                    })
+                    .await
+            };
+            running.push(tokio::spawn(async move {
+                match person {
+                    true => asked_by(Who::default(), read).await,
+                    false => read.await,
+                }
+            }));
+            started.await.unwrap();
+            releases.push(release);
+        }
+        let history = || Command::HistoryNodes {
+            bot: "A".into(),
+            from: None,
+            limit: None,
+            min_node: None,
+            oldest_first: false,
+        };
+        // A window asks for its history, which waits for a reader, and
+        // hangs up, as Esc during a held switch does.
+        let (daemon, _client) = tokio::io::duplex(1 << 16);
+        let window = Output::writer(daemon);
+        let asked = service.dispatch(history(), 1, &window, json!("h"), Bound::default());
+        let deferred = asked_by(Who::default(), asked).await;
+        assert_eq!(deferred.unwrap_err().code, "deferred");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        window.close();
+        let (asker, sent) = tokio::time::timeout(Duration::from_secs(1), service.lane.next())
+            .await
+            .expect("a hung-up window's read waits for no reader")
+            .unwrap();
+        assert_eq!((asker.session, sent), (1, false));
+        // The window opened again asks again, with every reader still busy.
+        let (daemon, client) = tokio::io::duplex(1 << 16);
+        let again = Output::writer(daemon);
+        let asked = service.dispatch(history(), 2, &again, json!("h"), Bound::default());
+        let deferred = asked_by(Who::default(), asked).await;
+        assert_eq!(deferred.unwrap_err().code, "deferred");
+        for release in releases {
+            release.send(()).unwrap();
+        }
+        let (asker, sent) = tokio::time::timeout(Duration::from_secs(5), service.lane.next())
+            .await
+            .expect("the window opened again is answered")
+            .unwrap();
+        assert_eq!((asker.session, sent), (2, true));
+        let mut lines = tokio::io::AsyncBufReadExt::lines(tokio::io::BufReader::new(client));
+        let line = lines.next_line().await.unwrap().unwrap();
+        assert!(serde_json::from_str::<Value>(&line).unwrap()["result"]["nodes"].is_array());
+        // What ran finished; what waited for the window that hung up was
+        // never read.
+        for read in running {
+            read.await.unwrap().unwrap();
+        }
+        assert_eq!(reads(), 1);
+        drop(service);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn a_slow_store_job_names_the_bot_and_program_that_asked() {
         let dir = scratch("asked");
         let (store, _publications) = Store::open(&dir.join("state.sqlite")).await.unwrap();
@@ -13425,7 +13578,7 @@ mod tests {
     #[tokio::test]
     async fn a_client_s_write_waits_for_its_commit_beside_the_run_loop() {
         let dir = scratch("held-writes");
-        let (store, _publications) = Store::open(&dir.join("state.sqlite")).await.unwrap();
+        let (store, publications) = Store::open(&dir.join("state.sqlite")).await.unwrap();
         let mut service = admitting(&store, 1024);
         let (output, _writer) = Output::stdout();
         requests(&mut service, vec![create("A", &dir)], &output).await;
@@ -13495,14 +13648,14 @@ mod tests {
         );
         assert!(service.writing.lane.is_empty());
         drop(service);
-        drop(store);
+        close(store, publications).await;
         std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
     async fn a_step_decided_before_its_write_lands_is_checked_as_it_lands() {
         let dir = scratch("early-step");
-        let (store, _publications) = Store::open(&dir.join("state.sqlite")).await.unwrap();
+        let (store, publications) = Store::open(&dir.join("state.sqlite")).await.unwrap();
         let mut service = admitting(&store, 1024);
         let (output, _writer) = Output::stdout();
         let stepping = |id: &str| Stepping {
@@ -13556,7 +13709,7 @@ mod tests {
         assert!(!service.stepping[&43].checking, "nothing to check");
         while service.step_checks.join_next().await.is_some() {}
         drop(service);
-        drop(store);
+        close(store, publications).await;
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -13587,7 +13740,7 @@ mod tests {
     #[tokio::test]
     async fn a_step_allowed_or_a_call_taken_as_the_daemon_stops_starts_nothing() {
         let dir = scratch("stopping-step");
-        let (store, _publications) = Store::open(&dir.join("state.sqlite")).await.unwrap();
+        let (store, publications) = Store::open(&dir.join("state.sqlite")).await.unwrap();
         let mut service = admitting(&store, 1024);
         let (output, _writer) = Output::stdout();
         let stepping = || Stepping {
@@ -13631,7 +13784,7 @@ mod tests {
         let refused = service.written(Then::Taken, taken()).unwrap().unwrap_err();
         assert_eq!(refused.code, "daemon_draining");
         drop(service);
-        drop(store);
+        close(store, publications).await;
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -15014,7 +15167,7 @@ mod tests {
     async fn a_withdrawn_steer_does_not_wake_the_wait_even_on_a_retry() {
         let dir = scratch("withdrawn-steer-wake");
         let path = dir.join("state.sqlite");
-        let (store, _publications) = Store::open(&path).await.unwrap();
+        let (store, publications) = Store::open(&path).await.unwrap();
         let turn = parked_on_wait(&store).await;
         let steer = store
             .call(|db| {
@@ -15056,14 +15209,14 @@ mod tests {
             "waiting"
         );
         drop(service);
-        drop(store);
+        close(store, publications).await;
         std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
     async fn a_handle_resolved_as_a_steer_won_cannot_wake_the_next_wait() {
         let dir = scratch("late-handle-wake");
-        let (store, _publications) = Store::open(&dir.join("state.sqlite")).await.unwrap();
+        let (store, publications) = Store::open(&dir.join("state.sqlite")).await.unwrap();
         let turn = parked_on_wait(&store).await;
         let mut service = bare_service(&store);
         let (resume, mut wakes) = mpsc::unbounded_channel();
@@ -15091,7 +15244,7 @@ mod tests {
         service.handles.process_finished(1, json!({"exit_code":0}));
         assert_eq!(wakes.try_recv().unwrap().2, WakeFor::Wait(next));
         drop(service);
-        drop(store);
+        close(store, publications).await;
         std::fs::remove_dir_all(dir).unwrap();
     }
 

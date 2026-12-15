@@ -564,6 +564,23 @@ class AgentToolsTests(ModelFixture):
         fork = client.request('inspect', bot='shop.ask')['result']
         self.assertEqual((fork['created_by'], fork['instructions']), ('shop.lead', lead['instructions']))
 
+    def test_close_after_completion_requires_one_exact_identity_and_survives_a_retry(self):
+        client = self.client(TOOLS)
+        made = client.request('create', bot='worker', workspace=str(self.path))['result']
+        turn = client.request('submit', bot='worker', request_id='once', prompt='hi')['result']['message']
+        self.assertEqual(client.finished(turn)['data']['status'], 'completed')
+        guard = dict(bot_id=made['bot_id'], if_completed_turn=turn)
+        for bad in (dict(bot='worker', if_completed_turn=turn), dict(names=['worker'], **guard),
+                    dict(bot='w*', **guard), dict(bot='worker', no_turn_since_ms=1, **guard)):
+            self.assertEqual(client.request('close', **bad)['error'], 'invalid_close_selector')
+        self.assertEqual(client.request('close', bot='worker', bot_id=made['bot_id'],
+                                        if_completed_turn=turn + 1)['error'], 'close_condition_failed')
+        for expected in (True, False):
+            row = client.request('close', bot='worker', **guard)['result']['closed'][0]
+            self.assertEqual(row['was_open'], expected)
+            self.assertNotIn('stopped_turn', row)
+        self.assertEqual(client.request('messages', bot='worker', after=0)['result']['messages'][0]['message'], turn)
+
     def test_a_closed_agent_leaves_the_list_until_a_message_opens_it(self):
         client = self.client(TOOLS)
         client.request('create', bot='shop.lead', workspace=str(self.path), settings=grouped('shop.lead'))

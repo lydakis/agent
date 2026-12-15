@@ -10,13 +10,78 @@ agent_client::test_home!();
 
 // A process that has exited but is not reaped yet, as under an init that
 // does not reap orphans, still answers a signal: on Linux it is gone.
-fn alive(pid: i32) -> bool {
-    let signalled = unsafe { libc::kill(pid, 0) == 0 };
-    let zombie = cfg!(target_os = "linux")
-        && (std::fs::read_to_string(format!("/proc/{pid}/stat")).ok())
-            .and_then(|stat| Some(stat.rsplit_once(')')?.1.trim_start().starts_with('Z')))
-            .unwrap_or(false);
-    signalled && !zombie
+fn alive(pid: i32) -> std::io::Result<bool> {
+    if unsafe { libc::kill(pid, 0) } != 0 {
+        let error = std::io::Error::last_os_error();
+        return if error.raw_os_error() == Some(libc::ESRCH) {
+            Ok(false)
+        } else {
+            Err(error)
+        };
+    }
+    if cfg!(target_os = "linux") {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))?;
+        let state = stat
+            .rsplit_once(')')
+            .and_then(|(_, tail)| tail.split_whitespace().next())
+            .ok_or(std::io::ErrorKind::InvalidData)?;
+        return Ok(state != "Z");
+    }
+    Ok(true)
+}
+
+// Never recheck a PID known to be gone. In particular, a zombie can be
+// reaped between the next signal probe and the read of its state.
+async fn wait_gone(
+    waits: usize,
+    mut probe: impl FnMut() -> std::io::Result<bool>,
+) -> Result<(), String> {
+    let mut status = probe();
+    for _ in 0..waits {
+        if matches!(status, Ok(false)) {
+            return Ok(());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        status = probe();
+    }
+    match status {
+        Ok(false) => Ok(()),
+        Ok(true) => Err("still running".into()),
+        Err(error) => Err(format!("status unknown: {error}")),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_observed_exit_is_final_but_an_unknown_status_is_not() {
+    use std::io::Error;
+
+    // The signal probe succeeds, the zombie is reaped, and the stat
+    // read fails: unknown, not an exit. Stop at the first definite exit.
+    let unknown = || Err(Error::from_raw_os_error(libc::ENOENT));
+    let mut observations = [Ok(true), unknown(), Ok(false)].into_iter();
+    wait_gone(500, || {
+        observations.next().expect("checked again after exit")
+    })
+    .await
+    .unwrap();
+    assert_eq!(observations.len(), 0);
+
+    // Keep the last observation after the full wait, even if every one
+    // before it saw a live process.
+    let mut seen = 0;
+    let start = tokio::time::Instant::now();
+    let error = wait_gone(500, || {
+        seen += 1;
+        Ok(true)
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(seen, 501);
+    assert!(start.elapsed() >= std::time::Duration::from_secs(5));
+    assert!(error.contains("still running"));
+    assert!(wait_gone(1, unknown).await.unwrap_err().contains("unknown"));
+    let mut last = [Ok(true), Ok(false)].into_iter();
+    wait_gone(1, || last.next().unwrap()).await.unwrap();
 }
 
 #[tokio::test]
@@ -51,13 +116,9 @@ async fn a_command_that_returns_ends_what_it_left_running() {
         .trim()
         .parse()
         .unwrap();
-    for _ in 0..500 {
-        if !alive(pid) {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-    assert!(!alive(pid), "the job outlived its command");
+    wait_gone(500, || alive(pid))
+        .await
+        .unwrap_or_else(|why| panic!("job {pid} after its command: {why}"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -734,7 +795,9 @@ async fn a_detached_command_keeps_its_place_while_what_it_left_runs() {
             service.is_some()
         })
         .await;
-        until("the launcher exited", || !alive(launcher)).await;
+        wait_gone(500, || alive(launcher))
+            .await
+            .unwrap_or_else(|why| panic!("launcher {launcher} after detach: {why}"));
         service.unwrap()
     };
     let refused = async || {
@@ -745,7 +808,7 @@ async fn a_detached_command_keeps_its_place_while_what_it_left_runs() {
     let service = launch("first.pid").await;
     // The launcher is gone but its service runs: the bound still counts it.
     tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-    assert!(alive(service));
+    assert!(alive(service).unwrap());
     assert_eq!(refused().await.as_deref(), Some("lasting_limit"));
     // The service ends: its place is free within the second it is looked for,
     // or, where nobody reaps it, once three looks a second apart agree.
@@ -767,7 +830,9 @@ async fn a_detached_command_keeps_its_place_while_what_it_left_runs() {
     let service = launch("second.pid").await;
     assert_eq!(refused().await.as_deref(), Some("lasting_limit"));
     tools.end_running();
-    until("the pull ended the service", || !alive(service)).await;
+    wait_gone(500, || alive(service))
+        .await
+        .unwrap_or_else(|why| panic!("service {service} after stop: {why}"));
     let mut free = false;
     for _ in 0..60 {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -1466,16 +1531,21 @@ async fn a_read_only_sandbox_writes_nothing() {
     // The write a confined write tool runs is held by the kernel as well,
     // whatever the daemon checked before it.
     let target = dir.join(&marker);
-    let (mut write, _) = agent_runtime::sandbox::command(
+    let (mut write, _, handed) = agent_runtime::sandbox::command(
         &policy,
         env!("CARGO_BIN_EXE_agent"),
         &[agent_runtime::sandbox::WRITE, target.to_str().unwrap()],
         false,
     )
     .unwrap();
-    let written = write
+    write
         .stdin(std::process::Stdio::null())
-        .output()
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let written = handed
+        .spawn(&mut write)
+        .unwrap()
+        .wait_with_output()
         .await
         .unwrap();
     assert!(!written.status.success());
@@ -1809,7 +1879,6 @@ fn protecting() -> agent_runtime::sandbox::Daemon {
 #[cfg(unix)]
 #[tokio::test]
 async fn terminals_hold_a_lasting_permit_and_end_their_whole_session() {
-    use std::time::Duration;
     let cwd = std::env::temp_dir();
     let tools = Registry::all().unwrap().with_lasting_budget(2);
     let start = |owner: i64, handle: i64, command: &str| {
@@ -1843,7 +1912,7 @@ async fn terminals_hold_a_lasting_permit_and_end_their_whole_session() {
         .unwrap()
         .parse()
         .unwrap();
-    assert!(alive(job));
+    assert!(alive(job).unwrap());
     let (started, _second) = start(1, 2, "sleep 300");
     started.await.unwrap();
     // Both permits held: another terminal or a detached command is refused,
@@ -1869,13 +1938,9 @@ async fn terminals_hold_a_lasting_permit_and_end_their_whole_session() {
     assert_eq!(error.code, "lasting_limit");
     tools.write_stdin(1, 1, "", None, true, None).await.unwrap();
     end.await.unwrap().unwrap();
-    for _ in 0..300 {
-        if !alive(job) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(!alive(job), "the job outlived its terminal");
+    wait_gone(300, || alive(job))
+        .await
+        .unwrap_or_else(|why| panic!("job {job} after its terminal: {why}"));
     // Its permit is free again.
     let (started, _third) = start(2, 3, "sleep 300");
     started.await.unwrap();

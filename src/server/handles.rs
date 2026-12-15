@@ -1002,7 +1002,7 @@ mod tests {
     #[tokio::test]
     async fn any_mode_completes_on_the_first_result_and_pends_the_rest() {
         let dir = std::env::temp_dir().join(format!("agent-any-wait-test-{}", std::process::id()));
-        let (store, _publications) = Store::open(&dir.join("state.sqlite")).await.unwrap();
+        let (store, publications) = Store::open(&dir.join("state.sqlite")).await.unwrap();
         let handles = Handles::new(mpsc::unbounded_channel().0);
         let (output, _worker) = Output::stdout();
         {
@@ -1033,7 +1033,7 @@ mod tests {
             assert!(inner.waiters.is_empty());
             assert!(inner.by_process.is_empty());
         }
-        drop(store);
+        crate::server::tests::close(store, publications).await;
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1041,7 +1041,7 @@ mod tests {
     async fn shutdown_ends_an_answer_still_reading() {
         use tokio::io::AsyncReadExt;
         let dir = std::env::temp_dir().join(format!("agent-wait-read-test-{}", std::process::id()));
-        let (store, _publications) = Store::open(&dir.join("state.sqlite")).await.unwrap();
+        let (store, publications) = Store::open(&dir.join("state.sqlite")).await.unwrap();
         let handles = Handles::new(mpsc::unbounded_channel().0);
         let (writer, mut written) = tokio::io::duplex(65536);
         {
@@ -1099,7 +1099,7 @@ mod tests {
         assert!(bytes.is_empty());
         release.send(()).unwrap();
         holder.await.unwrap().unwrap();
-        drop(store);
+        crate::server::tests::close(store, publications).await;
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1254,7 +1254,7 @@ mod tests {
     async fn a_closing_session_takes_its_own_waits_and_no_one_elses() {
         let dir =
             std::env::temp_dir().join(format!("agent-close-wait-test-{}", std::process::id()));
-        let (store, _publications) = Store::open(&dir.join("state.sqlite")).await.unwrap();
+        let (store, publications) = Store::open(&dir.join("state.sqlite")).await.unwrap();
         let handles = parked(8_000);
         let (output, _worker) = Output::stdout();
         let request = |session| Completion::Respond {
@@ -1313,29 +1313,46 @@ mod tests {
         };
         let grew = crate::doubling::outgrows(|twice| close_all(if twice { 16_000 } else { 8_000 }));
         assert_eq!(grew, None);
-        drop(store);
+        crate::server::tests::close(store, publications).await;
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    #[tokio::test]
-    async fn many_waits_on_one_handle_each_leave_at_the_same_cost() {
-        let dir =
-            std::env::temp_dir().join(format!("agent-one-handle-test-{}", std::process::id()));
-        let (store, _publications) = Store::open(&dir.join("state.sqlite")).await.unwrap();
-        // One session sends `n` waits on one command, as a controller
-        // pipelining them might, and as many parked turns wait on it too.
-        let finish = |n: u64| {
-            let handles = Handles::new(mpsc::unbounded_channel().0);
-            let output = Output::writer(tokio::io::sink());
+    #[test]
+    fn many_waits_on_one_handle_each_leave_at_the_same_cost() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "agent-one-handle-test-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let runtime = crate::runtime().unwrap();
+        let (store, publications) = runtime
+            .block_on(Store::open(&dir.join("state.sqlite")))
+            .unwrap();
+
+        // One command shared by n requests and n parked turns. The writer
+        // cannot run during this synchronous burst. Own the queues here
+        // and drain them after each timing, before starting another.
+        async fn finish(store: &Store, n: u64, sessions: usize) -> Duration {
+            let (resume, mut wakes) = mpsc::unbounded_channel();
+            let handles = Handles::new(resume);
+            let (outputs, queues): (Vec<_>, Vec<_>) =
+                (0..sessions).map(|_| Output::in_process()).unzip();
+            let capacity = outputs[0].room();
             {
                 let mut inner = handles.inner.lock().unwrap();
                 for id in 1..=n {
+                    let index = (id as usize - 1) % sessions;
+                    let session = 7 + index as u64;
                     for (waiter, completion) in [
                         (
                             Waiter::Request(id),
                             Completion::Respond {
-                                session: 7,
-                                output: output.clone(),
+                                session,
+                                output: outputs[index].clone(),
                                 request: json!(id),
                                 reader: store.reader(),
                             },
@@ -1350,7 +1367,7 @@ mod tests {
                     ] {
                         inner.by_process.entry(1).or_default().insert(waiter);
                         if let Waiter::Request(_) = waiter {
-                            inner.by_session.entry(7).or_default().insert(waiter);
+                            inner.by_session.entry(session).or_default().insert(waiter);
                         }
                         let remaining = ["proc:1".to_owned()].into();
                         inner.waiters.insert(
@@ -1378,22 +1395,65 @@ mod tests {
                 handles.take(turn);
             }
             let elapsed = started.elapsed();
-            let inner = handles.inner.lock().unwrap();
-            assert!(inner.waiters.is_empty() && inner.by_session.is_empty());
-            assert!(inner.by_process.is_empty() && inner.retained.is_empty());
+            {
+                let inner = handles.inner.lock().unwrap();
+                assert!(inner.waiters.is_empty() && inner.by_session.is_empty());
+                assert!(inner.by_process.is_empty() && inner.retained.is_empty());
+            }
+            drop(handles);
+            for turn in (2..=n as i64).step_by(2) {
+                assert_eq!(
+                    wakes.try_recv().unwrap(),
+                    ("Bob".into(), turn, WakeFor::Wait(0))
+                );
+            }
+            assert!(wakes.is_empty());
+            let overloaded = sessions == 1;
+            for output in outputs {
+                assert_eq!(
+                    *output.subscribe_closed().borrow(),
+                    overloaded,
+                    "{n} replies for {sessions} sessions"
+                );
+            }
+            let reply =
+                |id| json!({"id":id,"result":{"results":{"proc:1":{"exit_code":0}},"pending":[]}});
+            for (index, mut queue) in queues.into_iter().enumerate() {
+                let mut room = capacity;
+                let mut expected = (index as u64 + 1..=n).step_by(sessions);
+                while let Some(line) = queue.next().await {
+                    let id = expected.next().expect("no extra response");
+                    assert!(line.ends_with(b"\n"));
+                    assert_eq!(serde_json::from_slice::<Value>(&line).unwrap(), reply(id));
+                    room -= line.len() + agent_runtime::output::PACKET_BYTES;
+                }
+                if overloaded {
+                    let next = expected.next().expect("one session cannot fit all replies");
+                    let bytes = serde_json::to_vec(&reply(next)).unwrap().len() + 1;
+                    assert!(room < bytes + agent_runtime::output::PACKET_BYTES);
+                } else {
+                    assert_eq!(expected.next(), None, "missing response");
+                }
+            }
             elapsed
-        };
+        }
+        // Both measured sizes fit across two sessions. Check the old
+        // one-session overload separately, not just at the larger size
+        // of a doubling comparison.
         let n = 8_000;
-        let grew = crate::doubling::outgrows(|twice| finish(if twice { 2 * n } else { n }));
-        assert_eq!(grew, None, "{n} waits on one handle, then twice as many");
-        drop(store);
+        let grew = crate::doubling::outgrows(|twice| {
+            runtime.block_on(finish(&store, if twice { 2 * n } else { n }, 2))
+        });
+        runtime.block_on(finish(&store, 2 * n, 1));
+        runtime.block_on(crate::server::tests::close(store, publications));
         std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(grew, None, "{n} waits on one handle, then twice as many");
     }
 
     #[tokio::test]
     async fn a_waiter_attached_again_lets_go_of_what_it_held() {
         let dir = std::env::temp_dir().join(format!("agent-reattach-test-{}", std::process::id()));
-        let (store, _publications) = Store::open(&dir.join("state.sqlite")).await.unwrap();
+        let (store, publications) = Store::open(&dir.join("state.sqlite")).await.unwrap();
         let handles = Handles::new(mpsc::unbounded_channel().0);
         {
             let mut inner = handles.inner.lock().unwrap();
@@ -1443,7 +1503,7 @@ mod tests {
             let inner = handles.inner.lock().unwrap();
             assert!(inner.waiters.is_empty() && inner.by_turn.is_empty());
         }
-        drop(store);
+        crate::server::tests::close(store, publications).await;
         std::fs::remove_dir_all(dir).unwrap();
     }
 

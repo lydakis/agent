@@ -17,6 +17,8 @@ use unicode_width::UnicodeWidthStr;
 
 #[derive(Clone, Default)]
 pub struct Row {
+    /// Its history's newest node, which moves as it works.
+    pub head: Option<i64>,
     /// The agent's name in its project: `lead`, or the task's.
     pub name: String,
     /// The agent's own name, which a click on its row opens.
@@ -932,7 +934,11 @@ pub fn card_after(
                 Span::raw(heading).bold(),
                 Span::raw(format!(" · {open}")).dim(),
             ]));
-            for ask in asks {
+            for (n, ask) in asks.iter().enumerate() {
+                // One empty row between two cards, none under the heading.
+                if n > 0 {
+                    out.push(Line::default());
+                }
                 let key = ask.key();
                 let answer = (asked.answered)
                     .and_then(|(answered, label)| (answered == key).then_some(label));
@@ -1028,7 +1034,7 @@ fn question_lines(
                 Span::raw(" "),
                 mark(),
                 Span::raw(" "),
-                Span::raw(crate::transcript::cut(&question, room)),
+                Span::raw(crate::transcript::cut(&question, room)).bold(),
             ]),
             by,
         )],
@@ -1036,7 +1042,7 @@ fn question_lines(
         // the question; the asker after it on its first row.
         true => {
             let rows = crate::transcript::wrap(
-                Line::from(question),
+                Line::from(Span::raw(question).bold()),
                 room.saturating_sub(1).max(1) + 2,
                 Span::raw("? ").bold().fg(Color::Yellow),
                 Span::raw("  "),
@@ -1060,14 +1066,20 @@ fn question_lines(
         false,
         width.saturating_sub(INSET.width()),
     );
-    let options = (card.options.iter().enumerate())
-        .map(|(n, at)| ((out.len() + at).saturating_sub(card.question.end), n + 1))
-        .collect();
-    out.extend(
-        card.rows[card.question.end..]
-            .iter()
-            .map(|row| Line::from([vec![Span::raw(INSET)], row.spans.clone()].concat())),
-    );
+    // The card's rows one after another: none is its bar alone.
+    let (mut options, mut kept) = (Vec::new(), out.len());
+    for (at, row) in card.rows.iter().enumerate().skip(card.question.end) {
+        if let Some(n) = card.options.iter().position(|option| *option == at) {
+            options.push((kept, n + 1));
+        }
+        if row.to_string().trim() == crate::asks::BAR.trim() {
+            continue;
+        }
+        out.push(Line::from(
+            [vec![Span::raw(INSET)], row.spans.clone()].concat(),
+        ));
+        kept += 1;
+    }
     (out, options)
 }
 
@@ -1197,6 +1209,8 @@ pub fn found(rows: &[Row], query: &str) -> (Vec<Row>, Vec<String>) {
 /// that runs.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Listed {
+    #[serde(default)]
+    pub page: crate::agent_page::Origin,
     pub bot: String,
     pub name: String,
     pub title: String,
@@ -1257,6 +1271,7 @@ pub fn agents<R: std::borrow::Borrow<Row>>(project: &str, rows: &[R]) -> Agents 
     } = listing(rows);
     let rows: Vec<&Row> = rows.iter().map(|row| row.borrow()).collect();
     let entry = |row: &Row, helpers: Vec<Group>| Listed {
+        page: crate::agent_page::Origin::of(row),
         bot: row.bot.clone(),
         name: row.name.clone(),
         title: row.title.clone(),
@@ -1883,7 +1898,7 @@ fn run_spans(
 /// step, and with `details` its model and profile too. Short of room the
 /// time goes first, then the title is cut at a word; the mark and the
 /// name stay.
-fn row_lines(
+pub(crate) fn row_lines(
     row: &Row,
     since: u64,
     width: usize,
@@ -1932,7 +1947,7 @@ fn row_lines(
 
 /// How long `row`'s running turn has been at it, `since` seconds after
 /// it was read, or the last one took; empty with neither.
-fn time_of(row: &Row, since: u64) -> String {
+pub(crate) fn time_of(row: &Row, since: u64) -> String {
     match row.seconds {
         Some(s) if row.running => crate::transcript::elapsed(s + since),
         Some(s) => format!("took {}", crate::transcript::elapsed(s)),

@@ -83,14 +83,14 @@ def indexed(store):
         conn = sqlite3.connect(f'file:{index}?mode=ro', uri=True)
         newest = sqlite3.connect(f'file:{store}?mode=ro', uri=True)
         try:
-            to = conn.execute('SELECT indexed_to,merged FROM progress').fetchone()
+            to = conn.execute('SELECT indexed_to FROM progress').fetchone()
             top = newest.execute('SELECT max(id) FROM nodes').fetchone()[0]
         finally:
             conn.close()
             newest.close()
     except sqlite3.Error:
         return False
-    return to is not None and to[0] >= top and to[1] == 1
+    return to is not None and to[0] >= top
 
 
 def main():

@@ -401,7 +401,7 @@ fn follows() -> Value {
             its tasks made) or agents by name, each its topic: messages others write in them, questions to the \
             person, calls awaiting their approval, margin notes, each turn's end with its reply. It also hears \
             sources by name, or NAME:TOPIC, the person's and Sonny's own: the commons, each thread a topic \
-            (posting in one follows it as commons.THREAD), memory, each fact saved or removed, and links, each \
+            (posting in one follows it as commons.THREAD), memory, each fact saved or removed, resources.disk, pressure by volume, and links, each \
             linked machine coming or going. Add steer for what you own; quiet for what should not go silent, \
             as work you hold or a build you wait on; a filter or a digest only when the person asks: what a filter leaves out you never hear, a digest makes you late. Add or remove one by \
             name, as {{\"name\": \"leads\", \"agents\": [\"web.lead\"], \"sources\": [\"mail\"]}}. \
@@ -1659,11 +1659,12 @@ impl Server {
             .lock()
             .unwrap()
             .jobs
-            .retain(|_, job| match job {
+            .retain(|key, job| match job {
                 Job::Running {
                     job, again: true, ..
                 } => {
                     job.abort();
+                    crate::exec::unask(key);
                     false
                 }
                 _ => true,
@@ -1767,9 +1768,8 @@ impl Server {
             {
                 self.serving.lock().unwrap().stop(&key());
             }
-            // A script one of whose steps waits on a gate yields for a
-            // message that joined its turn.
-            Some("yield_asked") => crate::exec::yield_now(&key()),
+            // A script yields for a message that joined its turn.
+            Some("yield_asked") => self.serving.lock().unwrap().ask_yield(key()),
             // A call of Sonny's a message lifted waits on past its turn.
             Some("call_lifted") if event["data"]["waits_for"] == "answer" => {
                 self.serving.lock().unwrap().lifted.insert(key());
@@ -1871,6 +1871,11 @@ struct Calls {
     /// a listing read before may name a call of it, one Sonny never
     /// started too, and none of them starts.
     ended: HashMap<i64, u64>,
+    /// The calls asked to yield before this host took them, each with the
+    /// listing under way when it was: one taken yields at once, and one
+    /// never taken here, another host's, is forgotten once a listing begun
+    /// after has been read, which says whether it is still asked.
+    asked: HashMap<(i64, String), u64>,
     /// How many listings of the waiting calls were begun.
     looks: u64,
     /// The calls a message lifted from their turns: they wait on past
@@ -1904,6 +1909,26 @@ impl Calls {
         self.lifted.remove(key);
         self.retired.insert(key.clone(), self.looks);
         crate::exec::unask(key);
+    }
+
+    /// Have what the call `key` runs yield, or, before it runs here, once
+    /// it does.
+    fn ask_yield(&mut self, key: (i64, String)) {
+        match self.jobs.get(&key) {
+            Some(Job::Running { .. }) => crate::exec::yield_now(&key),
+            Some(Job::Answered(_)) => {}
+            None => {
+                self.asked.insert(key, self.looks);
+            }
+        }
+    }
+
+    /// Drop the job running `key`, for a later listing to take it again.
+    fn leave(&mut self, key: &(i64, String)) {
+        if matches!(self.jobs.get(key), Some(Job::Running { .. })) {
+            self.jobs.remove(key);
+            crate::exec::unask(key);
+        }
     }
 
     /// The turn `turn` ended: what its calls run stops, and no call of it
@@ -2504,6 +2529,7 @@ where
     }
     calls.retired.retain(|_, at| *at >= look);
     calls.ended.retain(|_, at| *at >= look);
+    calls.asked.retain(|_, at| *at >= look);
     calls.left = left;
     // An agent with no call waiting any more gives up the place it waits
     // for or holds, once a whole listing says so.
@@ -2534,6 +2560,8 @@ fn take<Run, Ran>(
     Run: Fn(Value, Place) -> Ran,
     Ran: std::future::Future<Output = Result<Value, (&'static str, String)>> + Send + 'static,
 {
+    // Asked to yield before it was taken: it yields once it listens.
+    let yield_asked = calls.asked.remove(&key).is_some() || call["yield_asked"] == true;
     {
         let call = call.clone();
         let (client, serving, held) = (client.clone(), serving.clone(), key.clone());
@@ -2583,11 +2611,7 @@ fn take<Run, Ran>(
                 // Looked at again soon: the host running it may be on its
                 // way out.
                 Err(_) if matches!(again, Some(crate::exec::Again::Elsewhere)) => {
-                    let mut calls = serving.lock().unwrap();
-                    if matches!(calls.jobs.get(&key), Some(Job::Running { .. })) {
-                        calls.jobs.remove(&key);
-                    }
-                    drop(calls);
+                    serving.lock().unwrap().leave(&key);
                     let serving = serving.clone();
                     tokio::spawn(async move {
                         tokio::time::sleep(RESEND).await;
@@ -2608,8 +2632,8 @@ fn take<Run, Ran>(
                     let mut calls = serving.lock().unwrap();
                     if wants_none(&error.code) {
                         calls.retire(&key);
-                    } else if matches!(calls.jobs.get(&key), Some(Job::Running { .. })) {
-                        calls.jobs.remove(&key);
+                    } else {
+                        calls.leave(&key);
                     }
                     return;
                 }
@@ -2652,6 +2676,9 @@ fn take<Run, Ran>(
             }
         });
         let job = job.abort_handle();
+        if yield_asked {
+            crate::exec::yield_now(&held);
+        }
         calls.jobs.insert(
             held,
             Job::Running {
@@ -4294,24 +4321,68 @@ mod tests {
         assert!(serving.lock().unwrap().retired.is_empty());
     }
 
+    /// A host whose daemon lists `listed`, each taken as it asks and run
+    /// until it is stopped.
+    async fn listing(listed: Value) -> (Arc<Client>, Serving, Arc<Notify>) {
+        let client = crate::tests::daemon_answering(move |asked| match asked["op"].as_str() {
+            Some("tool_calls") => json!({"calls": listed, "next_after": null}),
+            _ => json!({}),
+        })
+        .await;
+        (client, Default::default(), Arc::new(Notify::new()))
+    }
+
+    /// Run a call until it is stopped, as a script that never listens.
+    fn waits(_: Value, _: Place) -> std::future::Pending<Result<Value, (&'static str, String)>> {
+        std::future::pending()
+    }
+
     #[tokio::test]
-    async fn an_ask_to_yield_a_script_not_yet_listening_goes_with_its_turn() {
-        let mut calls = Calls::default();
+    async fn an_ask_to_yield_a_call_taken_after_it_reaches_its_script() {
         let key = (41, "setup".to_owned());
-        let job = tokio::spawn(std::future::pending::<()>()).abort_handle();
-        calls.jobs.insert(
-            key.clone(),
-            Job::Running {
-                job,
-                asked: json!({}),
-                again: true,
-            },
-        );
-        // Asked while its script sets up, which the turn's end then stops.
-        crate::exec::yield_now(&key);
-        assert!(crate::exec::asked_early(&key));
-        calls.finish(41);
+        let (client, serving, nudge) = listing(json!([{"bot": "b", "turn": 41,
+            "call_id": "setup", "name": EXEC}]))
+        .await;
+        // Asked between its start and its take: its script yields once it
+        // listens.
+        serving.lock().unwrap().ask_yield(key.clone());
         assert!(!crate::exec::asked_early(&key));
+        sweep(&client, &serving, &nudge, free, waits).await.unwrap();
+        assert!(crate::exec::asked_early(&key));
+        assert!(serving.lock().unwrap().asked.is_empty());
+        // Its turn's end lets the ask go with the call.
+        serving.lock().unwrap().finish(41);
+        assert!(!crate::exec::asked_early(&key));
+    }
+
+    #[tokio::test]
+    async fn a_call_listed_as_asked_to_yield_yields_once_taken_again() {
+        let key = (42, "setup".to_owned());
+        let (client, serving, nudge) = listing(json!([{"bot": "b", "turn": 42,
+            "call_id": "setup", "name": EXEC, "yield_asked": true}]))
+        .await;
+        // The ask was read before the connection dropped: the listing
+        // after says it still stands.
+        sweep(&client, &serving, &nudge, free, waits).await.unwrap();
+        assert!(crate::exec::asked_early(&key));
+        serving.lock().unwrap().stop(&key);
+        assert!(!crate::exec::asked_early(&key));
+    }
+
+    #[tokio::test]
+    async fn an_ask_for_a_call_this_host_never_takes_is_let_go() {
+        let (client, serving, nudge) = listing(json!([])).await;
+        // Another host's call, and one whose turn ended before it was
+        // taken: neither is on the listing.
+        let (theirs, cancelled) = ((43, "theirs".to_owned()), (44, "setup".to_owned()));
+        serving.lock().unwrap().ask_yield(theirs.clone());
+        serving.lock().unwrap().ask_yield(cancelled.clone());
+        serving.lock().unwrap().finish(44);
+        assert!(!crate::exec::asked_early(&theirs) && !crate::exec::asked_early(&cancelled));
+        // Kept until a listing begun after says neither waits here.
+        sweep(&client, &serving, &nudge, free, waits).await.unwrap();
+        assert!(serving.lock().unwrap().asked.is_empty());
+        assert!(!crate::exec::asked_early(&theirs) && !crate::exec::asked_early(&cancelled));
     }
 
     #[tokio::test]

@@ -2119,7 +2119,7 @@ async fn first_answer(
     let read = client
         .request(
             "relations",
-            json!({"bot":bot,"kinds":[crate::asks::ANSWERED],"node":node,"limit":256}),
+            json!({"bot":bot,"kinds":[crate::asks::ANSWERED],"nodes":[node],"limit":256}),
         )
         .await?;
     Ok(read["next_before"].is_null()
@@ -2832,7 +2832,7 @@ mod tests {
         let client = crate::tests::daemon_answering(move |asked| {
             let bot = asked["bot"].as_str().unwrap_or_default();
             match (asked["op"].as_str(), bot) {
-                (Some("relations"), "shop.lead") if asked["node"].is_null() => {
+                (Some("relations"), "shop.lead") if asked["nodes"].is_null() => {
                     assert_eq!(asked["kinds"], json!(["answer"]));
                     // Newest relation first, and not in the order the
                     // answers came: a backfill writes the newest answer first.
@@ -2842,11 +2842,11 @@ mod tests {
                         relation(111, "a5", 112), relation(113, "a6", 114),
                         relation(101, "a1", 108)], "next_before": 1})
                 }
-                (Some("relations"), "shop.fork") if asked["node"].is_null() => {
+                (Some("relations"), "shop.fork") if asked["nodes"].is_null() => {
                     json!({"relations": [relation(101, "a1", 102)], "next_before": null})
                 }
                 // One ask's answers, past the page too.
-                (Some("relations"), "shop.lead") => match asked["node"].as_i64() {
+                (Some("relations"), "shop.lead") => match asked["nodes"][0].as_i64() {
                     Some(101) => json!({"relations": [relation(101, "a1", 108),
                         relation(101, "a1", 102)], "next_before": null}),
                     Some(113) => json!({"relations": [relation(113, "a6", 114),

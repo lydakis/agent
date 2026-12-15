@@ -87,6 +87,11 @@ impl Keys {
         self.key(crate::find::KEY, "find")
     }
 
+    /// The agent under the pick, in each view of agents.
+    pub fn inspect(self) -> Self {
+        self.key("i", "inspect")
+    }
+
     /// Another key and what it does.
     pub fn key(mut self, key: impl Into<String>, does: impl Into<String>) -> Self {
         self.pairs.push((key.into(), does.into()));

@@ -1,5 +1,6 @@
 mod message_pairs;
 
+use super::history_index::{Moment, race};
 use super::{artifact, audit};
 /// SQL for a node's item as it was written: a packed one (`packed` holds
 /// its length) unpacked, a plain one as it is. `unpacked!(n)` reads the
@@ -2959,6 +2960,7 @@ impl Part {
 /// ([`Bot::summary_setup`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AfterTurn {
+    pub bot_id: i64,
     pub turn: i64,
     pub base: Option<i64>,
     pub setup: u64,
@@ -3094,6 +3096,8 @@ type CatchUpRow = (
 /// budget however long the backlog is.
 #[derive(Debug)]
 pub struct CatchUp {
+    bot_id: i64,
+    base: Option<i64>,
     head: i64,
     previous_cut: i64,
     /// The head's bytes, and the bytes and depth before the previous cut,
@@ -3278,6 +3282,12 @@ fn glob_prefix(pattern: &str) -> &str {
 /// in name order after `after`.
 pub enum Closing<'a> {
     Names(&'a [String]),
+    /// One exact identity, still idle after this successful turn.
+    Completed {
+        name: &'a str,
+        id: i64,
+        turn: i64,
+    },
     Pattern {
         pattern: &'a str,
         no_turn_since_ms: Option<i64>,
@@ -5074,7 +5084,7 @@ impl Database {
         conn.set_prepared_statement_cache_capacity(STATEMENTS);
         plan_stably(&conn)?;
         super::pack::unpacking(&conn)?;
-        super::history_index::attach(&conn)?;
+        super::history_index::attach_reader(&conn)?;
         conn.execute_batch(&format!(
             "PRAGMA query_only=ON; PRAGMA cache_size=-2048; PRAGMA synchronous=FULL;
             PRAGMA checkpoint_fullfsync=ON;
@@ -8016,6 +8026,17 @@ impl Database {
         let mut rows: Vec<std::result::Result<Row, String>> = Vec::new();
         let mut next = None;
         match closing {
+            Closing::Completed { name, id, .. } => {
+                let row = self
+                    .conn
+                    .prepare_cached(
+                        "SELECT name,id,created_by_id,closed_ms,running_turn FROM bots
+                         WHERE name=? AND id=? AND status!='deleting'",
+                    )?
+                    .query_row(params![name, id], read)
+                    .optional()?;
+                rows.push(row.ok_or_else(|| (*name).to_owned()));
+            }
             Closing::Names(names) => {
                 if names.is_empty()
                     || names.len() > 256
@@ -8101,11 +8122,32 @@ impl Database {
             };
             // Itself only named alone, as a bot's own socket closes itself
             // today; a selector that happens to match it leaves it open.
-            let alone = matches!(closing, Closing::Names(names) if names.len() == 1);
+            let alone = matches!(closing, Closing::Completed { .. })
+                || matches!(closing, Closing::Names(names) if names.len() == 1);
             if by.is_some_and(|by| maker != Some(by) && (by != id || !alone)) {
                 refused.push(json!({"bot":name,"error":"not_permitted",
                     "message":format!("{name} was not made by this bot, so this bot may not close it")}));
                 continue;
+            }
+            // Check after permission and in the same writer job as the
+            // mark. A ready message can precede a running turn; neither
+            // it nor another message in line should be closed over.
+            if let Closing::Completed { turn, .. } = closing {
+                let idle: bool = self
+                    .conn
+                    .prepare_cached(
+                        "SELECT EXISTS(SELECT 1 FROM bots WHERE id=?1 AND last_turn=?2
+                       AND last_status='completed' AND running_turn IS NULL
+                       AND NOT EXISTS(SELECT 1 FROM messages WHERE bot=?3 AND status='queued')
+                       AND NOT EXISTS(SELECT 1 FROM messages WHERE bot=?3 AND status='ready'))",
+                    )?
+                    .query_row(params![id, turn, name], |r| r.get(0))?;
+                if !idle {
+                    return fail_with(
+                        "close_condition_failed",
+                        format!("{name} is not idle after a successful turn {turn}"),
+                    );
+                }
             }
             if before.is_none() {
                 mark.execute(params![at, name])?;
@@ -9197,6 +9239,8 @@ impl Database {
             || head_depth - depth_before > max_items
         {
             return Ok(Some(Planning::CatchUp(CatchUp {
+                bot_id: bot.bot_id,
+                base: bot.compaction,
                 head,
                 previous_cut,
                 totals,
@@ -9353,6 +9397,8 @@ impl Database {
                 > max_items as usize
         {
             return Ok(Some(Planning::CatchUp(CatchUp {
+                bot_id: bot.bot_id,
+                base: bot.compaction,
                 head,
                 previous_cut,
                 totals,
@@ -9464,9 +9510,21 @@ impl Database {
     /// budget goes unread, up to the next prompt. Nothing when the step
     /// takes nothing off the view ([`CompactionPlan::replaces`]).
     pub fn catch_up_plan(&self, name: &str, walk: CatchUp) -> Result<Option<CompactionPlan>> {
-        let bot = self.inspect(name)?;
-        if walk.next.is_some() || bot.head != Some(walk.head) {
+        if !walk.done() {
             return fail("compaction_walk_incomplete");
+        }
+        let bot = self.inspect(name)?;
+        if bot.bot_id != walk.bot_id || bot.status == "deleting" || bot.compaction != walk.base {
+            return fail("compaction_stale");
+        }
+        if bot.head != Some(walk.head) {
+            // A post-turn walk yields between pieces. Only an extension
+            // of this same history can be overtaken by ordinary work.
+            return fail(if self.in_lineage(bot.head, walk.head)? {
+                "compaction_history_advanced"
+            } else {
+                "compaction_stale"
+            });
         }
         let CatchUp {
             totals: (head_total, before, depth_before, thinking_before),
@@ -9784,11 +9842,13 @@ impl Database {
             return fail_with("compaction_stale", "the bot is being deleted");
         }
         if let Some(ended) = ended
-            && (bot.compaction != ended.base || bot.summary_setup() != ended.setup)
+            && (bot.bot_id != ended.bot_id
+                || bot.compaction != ended.base
+                || bot.summary_setup() != ended.setup)
         {
             return fail_with(
                 "compaction_stale",
-                "another summary, model, or summarizer replaced the one this was planned for",
+                "another bot, summary, model, or summarizer replaced the one this was planned for",
             );
         }
         if let Some(head) = bot.head
@@ -10849,7 +10909,7 @@ impl Database {
                 (SELECT COALESCE(d.item,{N_ITEM}) AS item FROM nodes n LEFT JOIN declined d ON d.node=n.id WHERE n.id=?))"
         ))?;
         // Nodes the index reaches are searched in it.
-        let indexed = match super::history_index::query(query) {
+        let mut indexed = match super::history_index::query(query) {
             Some(fts) => super::history_index::indexed_to(&self.conn)?.map(|to| (fts, to)),
             None => None,
         };
@@ -10883,26 +10943,41 @@ impl Database {
                 }
             }
             let (id, turn, size, _) = piece.pop_front().expect("a piece has its nodes");
-            if let Some((fts, to)) = &indexed
+            if let Some((_, to)) = &indexed
                 && id <= *to
                 && let Some(head) = head
             {
                 if let Some(snapshot) = snapshot.take() {
                     search_piece(snapshot)?;
                 }
-                return self.search_indexed(
-                    name,
-                    query,
-                    fts,
-                    head,
-                    before,
-                    skipping,
-                    id,
-                    matches,
-                    found,
-                    looks,
-                    (&mut contains, &mut reading),
-                );
+                // The index is read in one snapshot from here, with how far
+                // it reaches: one built again since `to` was read (another
+                // layout, or a store put back) may not hold this node yet,
+                // and the walk goes on in that snapshot instead.
+                race(Moment::HandingOff);
+                let read = self.conn.unchecked_transaction()?;
+                if super::history_index::indexed_to(&self.conn)?.is_some_and(|now| id <= now)
+                    && let Some((fts, _)) = &indexed
+                {
+                    race(Moment::Asking);
+                    let searched = self.search_indexed(
+                        name,
+                        query,
+                        fts,
+                        head,
+                        before,
+                        skipping,
+                        id,
+                        matches,
+                        found,
+                        looks,
+                        (&mut contains, &mut reading),
+                    );
+                    read.commit()?;
+                    return searched;
+                }
+                snapshot = Some(read);
+                indexed = None;
             }
             if skipping {
                 if let Some(turn) = turn
@@ -12994,15 +13069,28 @@ impl Database {
         event(&self.conn, &bot.name, Some(turn), "retry", data)?;
         Ok(())
     }
+    /// Turn ids outlive event pruning and are never reused. A deletion
+    /// removes the bot's turns before its name is free. A late outcome
+    /// belongs to neither a deleting bot nor a replacement of that name.
+    /// For a still-owned turn, return whether it is the current one.
+    fn summary_owner(&self, bot: &str, turn: i64) -> Result<Option<bool>> {
+        Ok(self
+            .conn
+            .prepare_cached(
+                "SELECT b.running_turn IS ?2 FROM turns t JOIN bots b ON b.name=t.bot
+                 WHERE t.id=?2 AND b.name=?1 AND b.status!='deleting'",
+            )?
+            .query_row(params![bot, turn], |r| r.get(0))
+            .optional()?)
+    }
     /// A summary that did not apply, as `turn`'s event: the turn it ran
     /// in, or the one it was started after, which may have ended since.
     /// Its turn's `turn_finished` says so when it was that turn's last
     /// summary.
     pub fn compaction_failed(&mut self, bot: &str, turn: i64, data: Value) -> Result<()> {
-        let running: Option<i64> = self
-            .conn
-            .prepare_cached("SELECT running_turn FROM bots WHERE name=?")?
-            .query_row([bot], |r| r.get(0))?;
+        let Some(running) = self.summary_owner(bot, turn)? else {
+            return Ok(());
+        };
         // The bot keeps its newest failure if it was a refusal, apart from
         // events that retention prunes, so pruning never asks again for a
         // summary that would be refused again.
@@ -13011,7 +13099,7 @@ impl Database {
         event(&tx, bot, Some(turn), "compaction_failed", data)?;
         tx.prepare_cached("UPDATE bots SET refused_summary=? WHERE name=?")?
             .execute(params![refused, bot])?;
-        if running != Some(turn) {
+        if !running {
             retain_late(&tx, turn, bot)?;
         }
         tx.commit()?;
@@ -13020,13 +13108,12 @@ impl Database {
     /// A summary started after `turn` that came to nothing without
     /// failing, as that turn's event, with its `reason`.
     pub fn compaction_skipped(&mut self, bot: &str, turn: i64, data: Value) -> Result<()> {
-        let running: Option<i64> = self
-            .conn
-            .prepare_cached("SELECT running_turn FROM bots WHERE name=?")?
-            .query_row([bot], |r| r.get(0))?;
+        let Some(running) = self.summary_owner(bot, turn)? else {
+            return Ok(());
+        };
         let tx = self.conn.savepoint()?;
         event(&tx, bot, Some(turn), "compaction_skipped", data)?;
-        if running != Some(turn) {
+        if !running {
             retain_late(&tx, turn, bot)?;
         }
         tx.commit()?;
@@ -15766,7 +15853,9 @@ impl Database {
         // one written since is in the rows.
         let held = self.held_view();
         let mut statement = self.conn.prepare_cached(
-            "SELECT a.id,t.bot,a.turn,a.call_id,a.name,a.arguments,a.expires_ms,a.taken_ms,a.process,a.parent
+            "SELECT a.id,t.bot,a.turn,a.call_id,a.name,a.arguments,a.expires_ms,a.taken_ms,a.process,a.parent,
+                    a.process IS NULL AND EXISTS(SELECT 1 FROM events e WHERE e.turn=a.turn
+                      AND e.kind='yield_asked' AND json_extract(e.data,'$.call_id')=a.call_id)
              FROM answers a
              JOIN turns t ON t.id=a.turn LEFT JOIN tools l ON l.turn=a.turn AND l.call_id=a.call_id
              WHERE a.tag=? AND a.id>? AND a.output IS NULL
@@ -15797,6 +15886,11 @@ impl Database {
             // One a command made names the call or step that launched it.
             if let Some(parent) = r.get::<_, Option<String>>(9)? {
                 entry["parent"] = parent.into();
+            }
+            // One its client was asked to yield and has not yet, so a
+            // client that missed the ask still yields it.
+            if r.get::<_, bool>(10)? {
+                entry["yield_asked"] = true.into();
             }
             let size = crate::output::encoded_len(&entry)? + 1;
             if listed.len() == limit || (!listed.is_empty() && bytes + size > 256 * 1024) {
@@ -21342,7 +21436,7 @@ impl Database {
     /// call's daemon steps are written as it ends: while it runs, a read
     /// finds its client steps only.
     /// `after` is the last step of the page before; a page holds up to
-    /// `limit` steps, fewer past ~768 KiB.
+    /// `limit` steps, fewer past [`STEP_PAGE_BYTES`].
     pub fn step_calls(
         &self,
         name: &str,
@@ -21354,6 +21448,60 @@ impl Database {
     ) -> Result<Value> {
         let snapshot = self.conn.unchecked_transaction()?;
         let bot = self.inspect(name)?;
+        let page = self.steps_page(&bot, at, call_id, names, after, limit, None)?;
+        snapshot.commit()?;
+        Ok(json!({"steps":page.steps,"next_after":page.next}))
+    }
+    /// The first page of the steps of each of `calls`, a node of the
+    /// bot's history and a call its item answers, as [`Database::step_calls`]
+    /// reads one, in one read: in the order asked, the pages and what names
+    /// them sharing one [`STEP_PAGE_BYTES`], as they are sent. A call with
+    /// steps the bound leaves no room for has none here and `next_after`
+    /// 0, which reads it from its first.
+    pub fn calls_steps(
+        &self,
+        name: &str,
+        calls: &[(i64, String)],
+        names: Option<&[String]>,
+        limit: usize,
+    ) -> Result<Value> {
+        if calls.is_empty() || calls.len() > 400 {
+            return fail_with("invalid_step_calls", "calls names 1 to 400 calls");
+        }
+        let snapshot = self.conn.unchecked_transaction()?;
+        let bot = self.inspect(name)?;
+        let mut room = STEP_PAGE_BYTES;
+        let mut pages = Vec::with_capacity(calls.len());
+        for (node, call_id) in calls {
+            // What names the call's page, as long as it can be.
+            let mut named = json!({"node":node,"call_id":call_id,"steps":[],"next_after":i64::MIN});
+            room = room.saturating_sub(crate::output::encoded_len(&named)? + 1);
+            let at = StepsOf::Node(*node);
+            let page = self.steps_page(&bot, at, call_id, names, None, limit, Some(room))?;
+            room -= page.bytes;
+            named["steps"] = json!(page.steps);
+            named["next_after"] = json!(page.next);
+            pages.push(named);
+        }
+        snapshot.commit()?;
+        Ok(json!({"calls":pages}))
+    }
+    /// A page of the steps call `call_id` ran, as [`Database::step_calls`]
+    /// says, of up to [`STEP_PAGE_BYTES`] as they are sent, at least one
+    /// step; or, one of several read together, of up to `room`, which may
+    /// hold none, `next_after` then where it starts. With no room left,
+    /// only whether there are steps is read.
+    #[allow(clippy::too_many_arguments)]
+    fn steps_page(
+        &self,
+        bot: &Bot,
+        at: StepsOf,
+        call_id: &str,
+        names: Option<&[String]>,
+        after: Option<i64>,
+        limit: usize,
+        room: Option<usize>,
+    ) -> Result<StepsPage> {
         let head = bot.head;
         let turn = match at {
             StepsOf::Node(node) => {
@@ -21369,104 +21517,140 @@ impl Database {
                 let own = self
                     .conn
                     .prepare_cached("SELECT 1 FROM turns WHERE id=? AND bot=?")?
-                    .exists(params![turn, name])?;
+                    .exists(params![turn, bot.name])?;
                 if !own {
                     return fail("turn_not_found");
                 }
                 Some(turn)
             }
         };
-        let mut steps = Vec::new();
-        let mut next = None;
-        if let Some(turn) = turn {
-            let (from, to) = steps_range(call_id);
-            let mut read = self.conn.prepare_cached(
-                "SELECT id,call_id,name,arguments,output,failed FROM step_calls
-                 WHERE turn=?1 AND call_id>=?2 AND call_id<?3 AND id>?4
-                    AND (?6 IS NULL OR name IN (SELECT value FROM json_each(?6)))
-                 ORDER BY id LIMIT ?5",
-            )?;
-            let names = names.map(|names| json!(names).to_string());
-            let rows = read.query_map(
-                params![
-                    turn,
-                    from,
-                    to,
-                    after.unwrap_or(0),
-                    limit.clamp(1, 1000) as i64 + 1,
-                    names
-                ],
-                |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                        r.get::<_, Option<String>>(4)?,
-                        r.get::<_, Option<bool>>(5)?,
-                    ))
-                },
-            )?;
-            // The page as its own bytes bound it, then what the history
-            // holds said of each of its steps, which counts too.
-            let mut bytes = 0;
-            let mut read: Vec<(Value, usize)> = Vec::new();
-            for row in rows {
-                let (id, step, tool, arguments, output, failed) = row?;
-                if read.len() >= limit.clamp(1, 1000) {
-                    next = read.last().map(|(step, _)| step["id"].clone());
-                    break;
-                }
-                let size = step.len()
-                    + tool.len()
-                    + arguments.len()
-                    + output.as_ref().map_or(0, String::len);
-                if !read.is_empty() && bytes + size > 768 * 1024 {
-                    next = read.last().map(|(step, _)| step["id"].clone());
-                    break;
-                }
-                bytes += size;
-                let mut kept = json!({"id":id,"call_id":step,"name":tool,"arguments":arguments});
-                if let Some(output) = output {
-                    kept["output"] = json!(output);
-                    kept["failed"] = json!(failed.unwrap_or(false));
-                }
-                read.push((kept, size));
-            }
-            let from = match at {
-                StepsOf::Node(node) => Some(node),
-                StepsOf::Turn(_) => head,
-            };
-            let named: Vec<&str> = (read.iter())
-                .filter_map(|(step, _)| step["call_id"].as_str())
-                .collect();
-            let mut related = match named.is_empty() {
-                true => HashMap::new(),
-                false => self.relations_on_steps(bot.bot_id, head, from, turn, call_id, &named)?,
-            };
-            let mut bytes = 0;
-            for (mut kept, size) in read {
-                let relations = kept["call_id"]
-                    .as_str()
-                    .and_then(|step| related.remove(step));
-                let size = size
-                    + match &relations {
-                        Some(relations) => serde_json::to_vec(relations)?.len(),
-                        None => 0,
-                    };
-                if !steps.is_empty() && bytes + size > 768 * 1024 {
-                    next = steps.last().map(|step: &Value| step["id"].clone());
-                    break;
-                }
-                bytes += size;
-                if let Some(relations) = relations {
-                    kept["relations"] = json!(relations);
-                }
-                steps.push(kept);
-            }
+        let mut page = StepsPage {
+            steps: Vec::new(),
+            next: None,
+            bytes: 0,
+        };
+        let Some(turn) = turn else {
+            return Ok(page);
+        };
+        // A page may hold nothing only when it is one of several.
+        let full = |bytes: usize, read: usize| match room {
+            Some(room) => bytes > room,
+            None => bytes > STEP_PAGE_BYTES && read > 0,
+        };
+        let (from, to) = steps_range(call_id);
+        let names = names.map(|names| json!(names).to_string());
+        if room == Some(0) {
+            let some = self
+                .conn
+                .prepare_cached(
+                    "SELECT 1 FROM step_calls WHERE turn=?1 AND call_id>=?2 AND call_id<?3
+                        AND (?4 IS NULL OR name IN (SELECT value FROM json_each(?4)))",
+                )?
+                .exists(params![turn, from, to, names])?;
+            page.next = some.then(|| json!(0));
+            return Ok(page);
         }
-        snapshot.commit()?;
-        Ok(json!({"steps":steps,"next_after":next}))
+        let mut read = self.conn.prepare_cached(
+            "SELECT id,call_id,name,arguments,output,failed FROM step_calls
+             WHERE turn=?1 AND call_id>=?2 AND call_id<?3 AND id>?4
+                AND (?6 IS NULL OR name IN (SELECT value FROM json_each(?6)))
+             ORDER BY id LIMIT ?5",
+        )?;
+        let rows = read.query_map(
+            params![
+                turn,
+                from,
+                to,
+                after.unwrap_or(0),
+                limit.clamp(1, 1000) as i64 + 1,
+                names
+            ],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, Option<bool>>(5)?,
+                ))
+            },
+        )?;
+        // Where the next page starts: past the last step this one holds.
+        let resume = |steps: &[(Value, usize)]| {
+            Some(
+                steps
+                    .last()
+                    .map_or(json!(after.unwrap_or(0)), |(step, _)| step["id"].clone()),
+            )
+        };
+        // The page as its own bytes bound it, then what the history
+        // holds said of each of its steps, which counts too.
+        let mut bytes = 0;
+        let mut read: Vec<(Value, usize)> = Vec::new();
+        for row in rows {
+            let (id, step, tool, arguments, output, failed) = row?;
+            if read.len() >= limit.clamp(1, 1000) {
+                page.next = resume(&read);
+                break;
+            }
+            // What it holds, as few bytes as it can take as sent: past
+            // the room, it is not built.
+            let least =
+                step.len() + tool.len() + arguments.len() + output.as_ref().map_or(0, String::len);
+            if full(bytes + least, read.len()) {
+                page.next = resume(&read);
+                break;
+            }
+            let mut kept = json!({"id":id,"call_id":step,"name":tool,"arguments":arguments});
+            if let Some(output) = output {
+                kept["output"] = json!(output);
+                kept["failed"] = json!(failed.unwrap_or(false));
+            }
+            let size = crate::output::encoded_len(&kept)? + 1;
+            if full(bytes + size, read.len()) {
+                page.next = resume(&read);
+                break;
+            }
+            bytes += size;
+            read.push((kept, size));
+        }
+        let from = match at {
+            StepsOf::Node(node) => Some(node),
+            StepsOf::Turn(_) => head,
+        };
+        let named: Vec<&str> = (read.iter())
+            .filter_map(|(step, _)| step["call_id"].as_str())
+            .collect();
+        let mut related = match named.is_empty() {
+            true => HashMap::new(),
+            false => self.relations_on_steps(bot.bot_id, head, from, turn, call_id, &named)?,
+        };
+        for (mut kept, size) in read {
+            let relations = kept["call_id"]
+                .as_str()
+                .and_then(|step| related.remove(step));
+            let size = size
+                + match &relations {
+                    Some(relations) => {
+                        crate::output::encoded_len(relations)? + r#","relations":"#.len()
+                    }
+                    None => 0,
+                };
+            if full(page.bytes + size, page.steps.len()) {
+                page.next = Some(match page.steps.last() {
+                    Some(step) => step["id"].clone(),
+                    None => json!(after.unwrap_or(0)),
+                });
+                break;
+            }
+            page.bytes += size;
+            if let Some(relations) = relations {
+                kept["relations"] = json!(relations);
+            }
+            page.steps.push(kept);
+        }
+        Ok(page)
     }
     /// Fetch a byte-bounded batch after one ancestry walk for all requested IDs.
     pub fn history_items(&self, name: &str, wanted: &[i64]) -> Result<Value> {
@@ -22038,6 +22222,7 @@ impl Database {
             }
         }
         drop(rows);
+        drop(statement);
         let mut statement = snapshot.prepare_cached(&format!(
             "SELECT m.model,COUNT(*),SUM(m.input_tokens),SUM(m.cached_input_tokens),
                     SUM(m.output_tokens),SUM(m.cache_write_tokens),SUM(m.cache_write_1h_tokens),
@@ -22070,6 +22255,7 @@ impl Database {
             models.push((r.get(0)?, spent, r.get(5)?, r.get(6)?, key, times));
         }
         drop(rows);
+        drop(statement);
         // What the finished turns with timed calls took, by bot, from the
         // turns' own rows.
         let mut statement = snapshot.prepare_cached(&format!(
@@ -22093,6 +22279,15 @@ impl Database {
             clocks.insert(r.get(0)?, clock);
         }
         drop(rows);
+        drop(statement);
+        // All three groups are in memory. Let checkpoints advance while
+        // we rank the bots and build the reply.
+        snapshot.commit()?;
+        debug_assert_eq!(
+            self.conn.transaction_state(Some("main"))?,
+            rusqlite::TransactionState::None,
+            "usage must release its read snapshot before sorting and building the reply"
+        );
         let mut bots: Vec<(String, i64, Spent, Clock)> = bots
             .into_iter()
             .map(|(bot, (id, spent))| {
@@ -23006,6 +23201,15 @@ fn drop_step_outputs(
 pub enum StepsOf {
     Node(i64),
     Turn(i64),
+}
+/// The most bytes of steps one `step_calls` read answers with.
+const STEP_PAGE_BYTES: usize = 768 * 1024;
+/// A page of a call's steps ([`Database::steps_page`]), the bytes it
+/// holds, and where the next starts when there is more.
+struct StepsPage {
+    steps: Vec<Value>,
+    next: Option<Value>,
+    bytes: usize,
 }
 /// The keys of call `call_id`'s steps, `call_id/step`: from just past
 /// the slash to just before the character after it.
@@ -29301,16 +29505,17 @@ mod tests {
         assert_eq!(db.inspect_id(7).unwrap_err().code, "bot_not_found");
     }
 
-    /// A search through the history index that stops after looking at a
-    /// few of the nodes it names (most of them another bot's) goes on from
-    /// a turn's start, and its pages hold what the walk's pages hold, in
-    /// order, whatever the index's lag.
-    #[test]
-    fn an_indexed_search_that_stops_early_misses_and_repeats_nothing() {
-        let dir = std::env::temp_dir().join(format!("agent-index-pages-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("state.sqlite");
+    /// A store at `state.sqlite` in a private folder of its own, kept
+    /// while the [`Scratch`](agent_client::test_home::Scratch) is: a lead
+    /// whose every third turn holds "needle" twice, and a busy bot whose
+    /// every turn holds it.
+    fn needles() -> (
+        agent_client::test_home::Scratch,
+        std::path::PathBuf,
+        Database,
+    ) {
+        let root = agent_client::test_home::Scratch::new().unwrap();
+        let path = root.path().join("state.sqlite");
         let mut writer = Database::initialize(Connection::open(&path).unwrap()).unwrap();
         writer.conn.execute_batch("PRAGMA synchronous=OFF").unwrap();
         let tools = vec!["read".to_owned()];
@@ -29373,19 +29578,31 @@ mod tests {
                 writer.finish(turn, None).unwrap();
             }
         }
-        let pages = |db: &Database, own: bool, looks: usize| -> (Vec<Value>, usize) {
-            let (mut all, mut pages, mut before) = (Vec::new(), 0, None);
-            loop {
-                let page = db.search("lead", "needle", before, own, looks).unwrap();
-                pages += 1;
-                all.extend(page["matches"].as_array().unwrap().iter().cloned());
-                match page["next_before"].as_i64() {
-                    Some(next) => before = Some(next),
-                    None => return (all, pages),
-                }
+        (root, path, writer)
+    }
+
+    /// Every page of the lead's search for "needle", and how many pages.
+    fn search_pages(db: &Database, own: bool, looks: usize) -> (Vec<Value>, usize) {
+        let (mut all, mut pages, mut before) = (Vec::new(), 0, None);
+        loop {
+            let page = db.search("lead", "needle", before, own, looks).unwrap();
+            pages += 1;
+            all.extend(page["matches"].as_array().unwrap().iter().cloned());
+            match page["next_before"].as_i64() {
+                Some(next) => before = Some(next),
+                None => return (all, pages),
             }
-        };
-        let walked = pages(&writer, false, usize::MAX);
+        }
+    }
+
+    /// A search through the history index that stops after looking at a
+    /// few of the nodes it names (most of them another bot's) goes on from
+    /// a turn's start, and its pages hold what the walk's pages hold, in
+    /// order, whatever the index's lag.
+    #[test]
+    fn an_indexed_search_that_stops_early_misses_and_repeats_nothing() {
+        let (_root, path, writer) = needles();
+        let walked = search_pages(&writer, false, usize::MAX);
         assert_eq!(walked.0.len(), 20);
         let indexer = super::super::history_index::Indexer::open(&path).unwrap();
         while indexer.step().unwrap() {}
@@ -29400,9 +29617,9 @@ mod tests {
             let reader =
                 Database::reader(Connection::open(&path).unwrap(), writer.shared()).unwrap();
             for own in [false, true] {
-                let walked = pages(&writer, own, usize::MAX);
+                let walked = search_pages(&writer, own, usize::MAX);
                 for looks in [1, 4, 20] {
-                    let (indexed, count) = pages(&reader, own, looks);
+                    let (indexed, count) = search_pages(&reader, own, looks);
                     assert_eq!(indexed, walked.0, "lag {lag}, looks {looks}");
                     assert!(count > walked.1, "lag {lag}, looks {looks}: {count} pages");
                 }
@@ -29416,7 +29633,131 @@ mod tests {
                 .unwrap();
         }
         drop((indexer, writer));
-        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A search finds what the walk finds while the history index is built
+    /// again under it. A layout-1 index, made as that layout made it, is
+    /// never asked. A layout-2 index built again as a search hands it its
+    /// older nodes, before the read that asks it or while that read is
+    /// open, at each write of the rebuild: the read sees one index and how
+    /// far that one reaches, never the old reach with the new rows.
+    #[test]
+    fn a_search_across_an_index_built_again_finds_what_the_walk_finds() {
+        use super::super::history_index::{Indexer, RACE, path as index_path};
+        let (_root, path, writer) = needles();
+        let walked: Vec<_> = [false, true]
+            .map(|own| search_pages(&writer, own, usize::MAX).0)
+            .into();
+        assert_eq!(walked[0].len(), 20);
+        let index = index_path(&path);
+        let searched = |reader: &Database| {
+            for (own, walked) in [false, true].into_iter().zip(&walked) {
+                for looks in [1, 4, usize::MAX] {
+                    assert_eq!(
+                        &search_pages(reader, own, looks).0,
+                        walked,
+                        "own {own}, looks {looks}"
+                    );
+                }
+            }
+        };
+        let handed = std::rc::Rc::new(std::cell::Cell::new(0));
+        let counting = || {
+            let handed = handed.clone();
+            Box::new(move |at| {
+                if at == Moment::HandingOff {
+                    handed.set(handed.get() + 1)
+                }
+            }) as Box<dyn FnMut(Moment)>
+        };
+        // Layout 1 as it was made: every node indexed, its parts merged.
+        let v1 = Connection::open(&index).unwrap();
+        v1.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE VIRTUAL TABLE trigrams USING fts5(view,
+                content='', tokenize='trigram', detail=none);
+             CREATE TABLE progress(
+                singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                indexed_to INTEGER NOT NULL, merged INTEGER NOT NULL);
+             INSERT INTO progress VALUES (1,0,0);
+             PRAGMA user_version=1;",
+        )
+        .unwrap();
+        let views = history_views(&writer.conn, 0, usize::MAX).unwrap();
+        for (id, view) in &views {
+            v1.execute(
+                "INSERT INTO trigrams(rowid,view) VALUES (?,?)",
+                params![id, view],
+            )
+            .unwrap();
+        }
+        v1.execute_batch("INSERT INTO trigrams(trigrams,rank) VALUES('merge',-4000)")
+            .unwrap();
+        v1.execute(
+            "UPDATE progress SET indexed_to=?, merged=1",
+            [views.last().unwrap().0],
+        )
+        .unwrap();
+        drop(v1);
+        let reader = Database::reader(Connection::open(&path).unwrap(), writer.shared()).unwrap();
+        RACE.with(|race| *race.borrow_mut() = Some(counting()));
+        searched(&reader);
+        assert_eq!(handed.get(), 0, "a layout-1 index was asked");
+        // Built again from it, a write at a time.
+        let indexer = Indexer::open(&path).unwrap();
+        let mut writes = 0;
+        loop {
+            searched(&reader);
+            if !indexer.step().unwrap() {
+                break;
+            }
+            writes += 1;
+        }
+        assert!(writes > 3, "{writes} writes");
+        assert!(handed.get() > 0);
+        drop(indexer);
+        // Emptied as a search reads how far the index reaches, or as it
+        // hands over, before that read or inside it; then `kept` writes of
+        // the rebuild (None: not yet made again).
+        let moments = [Moment::Reading, Moment::HandingOff, Moment::Asking];
+        for at in moments {
+            for kept in [None, Some(0), Some(1), Some(3), Some(usize::MAX)] {
+                let fired = std::rc::Rc::new(std::cell::Cell::new(false));
+                RACE.with(|race| {
+                    let (fired, path, index) = (fired.clone(), path.clone(), index.clone());
+                    *race.borrow_mut() = Some(Box::new(move |now| {
+                        if now != at || fired.get() {
+                            return;
+                        }
+                        fired.set(true);
+                        let Some(kept) = kept else {
+                            let conn = Connection::open(&index).unwrap();
+                            conn.set_db_config(DbConfig::SQLITE_DBCONFIG_RESET_DATABASE, true)
+                                .unwrap();
+                            conn.execute_batch("VACUUM").unwrap();
+                            return;
+                        };
+                        Connection::open(&index)
+                            .unwrap()
+                            .execute_batch("PRAGMA user_version=1")
+                            .unwrap();
+                        let indexer = Indexer::open(&path).unwrap();
+                        for _ in 0..kept {
+                            if !indexer.step().unwrap() {
+                                break;
+                            }
+                        }
+                    }));
+                });
+                let found = search_pages(&reader, false, 4).0;
+                assert!(fired.get(), "{at:?}, kept {kept:?}");
+                assert_eq!(found, walked[0], "{at:?}, kept {kept:?}");
+                RACE.with(|race| *race.borrow_mut() = None);
+                let indexer = Indexer::open(&path).unwrap();
+                while indexer.step().unwrap() {}
+            }
+        }
+        drop((reader, writer));
     }
 
     #[test]
