@@ -19266,3 +19266,97 @@ ahead of one that is not held. The follow pages `p0024.*`'s `done` events
 
 The kind index is 1.4 MiB larger per 100,000 events, as each entry now
 carries its bot. The Perf workflow's screen covers the write path.
+
+## Release 0.12.15 against 0.12.14
+
+0.12.15 is a patch release, cut on the morning of 12-15 so it was out before 9 AM ET. It holds every pull request merged since 0.12.14 up to #1780, the release commit d898f7d2. #1778 missed the cutoff and goes in the next release. The protocol moves from 136 to 139 (#1935, #1946, #1963), and the schema from 128 to 131 (#1817, #1946, #1963).
+
+The full set measures v0.12.14 (163b04e) against b3a52d8, which is main with all of 0.12.15 except #1963 and #1780. Ends and conversation opens were then run again against the release commit d898f7d. The setup is the same as "Release 0.12.14 against 0.12.13", on a 4-CPU Linux cloud container.
+
+### Low end
+
+`bench.ends --end low`, twelve rounds a side on b3a52d8:
+
+| Measure | 0.12.14 median | b3a52d8 median | 0.12.14 range | b3a52d8 range |
+| --- | ---: | ---: | ---: | ---: |
+| window start, s | 0.041 | 0.043 | 0.035 to 0.052 | 0.038 to 0.061 |
+| key p99, ms | 1.52 | 1.63 | 1.24 to 3.39 | 1.21 to 4.4 |
+| turn p50, ms | 3.015 | 3.28 | 2.42 to 3.57 | 2.3 to 3.99 |
+| turn p99, ms | 12.795 | 15.775 | 11.01 to 15.6 | 12.51 to 22.2 |
+| idle daemon PSS, MiB | 22.4 | 21.8 | 21.9 to 23.2 | 21.6 to 22.6 |
+| idle window PSS, MiB | 17.15 | 16.5 | 16.8 to 17.4 | 16.2 to 17.1 |
+| idle window wakeups, /s | 5.6 | 5.6 | 5.5 to 5.7 | 5.6 to 5.8 |
+
+On the release commit, eight rounds a side:
+
+| Measure | 0.12.14 median | 0.12.15 median |
+| --- | ---: | ---: |
+| window start, s | 0.044 | 0.0445 |
+| key p99, ms | 2.285 | 1.595 |
+| turn p50, ms | 3.43 | 3.215 |
+| turn p99, ms | 12.52 | 13.855 |
+| idle daemon PSS, MiB | 22.35 | 22.1 |
+| idle window PSS, MiB | 17.1 | 16.3 |
+| idle window wakeups, /s | 5.6 | 5.6 |
+
+- Even. A turn's median moves between runs in both directions: 3.0 against 3.3 ms on b3a52d8, and 3.4 against 3.2 on the release commit. Its p99 is 1 to 3 ms higher on 0.12.15 in both runs (12.8 against 15.8, then 12.5 against 13.9), inside the spread of single rounds (11 to 23 ms). An idle window uses 0.6 to 0.8 MiB less.
+
+### High end
+
+`bench.ends --end high --windows 32 --layout spread`, four rounds a side on b3a52d8:
+
+| Measure | 0.12.14 median | b3a52d8 median | 0.12.14 range | b3a52d8 range |
+| --- | ---: | ---: | ---: | ---: |
+| turns finished | 8601 | 8587 | 8465 to 8782 | 8341 to 8914 |
+| scripts finished | 1656.5 | 1672 | 1620 to 1766 | 1469 to 1834 |
+| windows CPU, % | 5.835 | 5.88 | 5.51 to 6.16 | 4.84 to 5.99 |
+| windows PSS, MiB | 158.9 | 148.3 | 158.8 to 159.2 | 148.2 to 148.8 |
+| daemon CPU, % | 167.935 | 169.045 | 165.95 to 168.36 | 167.36 to 170.98 |
+| daemon PSS, MiB | 42.85 | 43.2 | 42.1 to 43.1 | 43 to 43.4 |
+| key p50, ms | 4.145 | 3.745 | 3.81 to 4.24 | 3.22 to 4.1 |
+| key p99, ms | 21.2 | 20.31 | 19.87 to 28.47 | 15.39 to 33.55 |
+| window start p50, ms | 13.2 | 15.05 | 11.87 to 14.6 | 12.77 to 16.23 |
+| window start p99, ms | 51.835 | 51.835 | 49.9 to 52.13 | 50.08 to 69.13 |
+
+On the release commit, two rounds a side:
+
+| Measure | 0.12.14 median | 0.12.15 median |
+| --- | ---: | ---: |
+| turns finished | 8818 | 8585 |
+| scripts finished | 1652 | 1645.5 |
+| windows CPU, % | 6.295 | 6.075 |
+| windows PSS, MiB | 158.7 | 148.15 |
+| daemon CPU, % | 165.455 | 167.645 |
+| daemon PSS, MiB | 43.2 | 43.2 |
+| key p50, ms | 3.85 | 4.31 |
+| key p99, ms | 27.82 | 23.58 |
+| window start p50, ms | 13.31 | 16.07 |
+| window start p99, ms | 49.305 | 50.165 |
+
+- The 32 windows use about 10.5 MiB less (148 against 159 MiB) in every run tonight.
+- The daemon is even: CPU 168 to 169%, PSS 43 MiB, and turns finished are within run-to-run spread.
+- The windows' start p50 is 2 to 3 ms later (15 to 16 against 13 ms), and their p99 is even (50 ms). The cause is not found yet.
+
+### Opening a busy lead's conversation
+
+`bench.conversation_open`, two rounds a side, milliseconds to the conversation's first frame (warm):
+
+| Load | 0.12.14 | b3a52d8 | 0.12.14 (2nd run) | d898f7d |
+| --- | ---: | ---: | ---: | ---: |
+| idle | 28.35 | 24.1 | 26.1 | 26.6 |
+| `--busy 4 --busy-people 4` | 56.45 | 55.55 | 62.5 | 66.95 |
+| `--delay-ms 20` | 131.25 | 108.85 | not run | not run |
+
+- When every reply is 20 ms late, the first frame comes one round trip sooner again (131 against 109 ms), from #1936. Idle and busy are even within the spread between runs.
+
+### Lead switch
+
+`bench.lead_switch`, two rounds at 50, 5,000 and 10,000 agents on b3a52d8. The median, in milliseconds, of every step until the conversation shows:
+
+| Agents | 0.12.14 | b3a52d8 |
+| ---: | ---: | ---: |
+| 50 | 17.55 | 17.65 |
+| 5,000 | 21.5 | 22.25 |
+| 10,000 | 25.85 | 25.75 |
+
+- Even at every size.
