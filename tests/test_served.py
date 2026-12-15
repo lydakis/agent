@@ -848,11 +848,12 @@ class ServedToolTests(ServedFixture):
         self.assertEqual((self.path / 'made').read_text(), 'done')
 
     def steered_script(self, command, settings=None, steer_after=1.0, waits=True, before=None, after=None,
-                       escalated=False, code=None, calls=1, **made):
+                       escalated=False, code=None, calls=1, sender=None, **made):
         """A code-mode lead runs `command` as a step of a script, and a
-        message joins its turn `steer_after` seconds in; the model then
-        waits on whatever handle its call was answered with. Every result
-        the turn's calls got, in order, and the turn's status."""
+        message joins its turn `steer_after` seconds in, from `sender`'s
+        submit fields (a person's when none); the model then waits on
+        whatever handle its call was answered with. Every result the turn's
+        calls got, in order, and the turn's status."""
         script = json.loads(subprocess.run([str(self.sonny), 'mcp', 'tool'], env={**clean_env(), 'HOME': str(self.path)},
                                            check=True, capture_output=True, text=True).stdout)
         shell = {'command': command}
@@ -881,7 +882,7 @@ class ServedToolTests(ServedFixture):
             if calls > 1 and handles and not said.get('results') and waits:
                 return [['wait', {'handles': handles, 'timeout_ms': 20000}]]
             handle = said.get('handle') or next(iter(said.get('pending', [])), None)
-            if handle and waits and len(outputs) < 6:
+            if handle and waits and len(outputs) < 6 and not said.get('steered'):
                 return [['wait', {'handles': [handle], 'timeout_ms': 20000}]]
             return 'done'
         self.model.respond = respond
@@ -895,7 +896,9 @@ class ServedToolTests(ServedFixture):
         if before:
             before(turn)
         time.sleep(steer_after)
-        self.daemon.request('submit', bot='calc.lead', request_id='steer', prompt='steer:look', delivery='steer')
+        steered = self.daemon.request('submit', bot='calc.lead', request_id='steer', prompt='steer:look',
+                                      delivery='steer', **(sender or {}))
+        self.assertIn('result', steered, steered)
         if after:
             after(turn)
         status = self.daemon.finished(turn, 30)['data']['status']
@@ -950,16 +953,18 @@ class ServedToolTests(ServedFixture):
         self.assertEqual(status, 'completed')
         self.assertIn('ran', results[-1][1])
 
+    STEPS = ('for (let n = 0; n < 5; n++) {\n'
+             '  const r = await tools.shell({command: `sleep 0.5; echo ${n} >> steps`});\n'
+             '  if (r.isError) { text(r.content[0].text); break; }\n'
+             '  text(`step ${n}`);\n'
+             '}\ntext("all");')
+
     def test_a_message_yields_a_running_script_with_its_output_so_far(self):
-        # As Codex's exec yields a running script once a message comes: the
-        # model has its handle and output so far at once, and the script
-        # runs on to its end, every step of it run, its result collected.
-        code = ('for (let n = 0; n < 5; n++) {\n'
-                '  const r = await tools.shell({command: `sleep 0.5; echo ${n} >> steps`});\n'
-                '  if (r.isError) { text(r.content[0].text); break; }\n'
-                '  text(`step ${n}`);\n'
-                '}\ntext("all");')
-        results, status = self.steered_script('', code=code)
+        # As Codex's exec yields a running script once the person's input
+        # comes: the model has its handle and output so far at once, and
+        # the script runs on to its end, every step of it run, its result
+        # collected.
+        results, status = self.steered_script('', code=self.STEPS)
         self.assertEqual(status, 'completed')
         yielded = json.loads(results[0][1])
         self.assertTrue(yielded['yielded'], yielded)
@@ -971,6 +976,73 @@ class ServedToolTests(ServedFixture):
         events = self.daemon.request('events', bot='calc.lead', after=0, limit=256)['result']['events']
         lifted = [e['data'] for e in events if e['event'] == 'call_lifted']
         self.assertEqual([d.get('yielded') for d in lifted], [True])
+
+    def assert_yields(self, sender):
+        """A message from `sender` joins while a script runs: it yields at
+        once with its output so far, as Codex's exec yields to the
+        person's input."""
+        results, status = self.steered_script('', code=self.STEPS, sender=sender)
+        self.assertEqual(status, 'completed')
+        yielded = json.loads(results[0][1])
+        self.assertTrue(yielded['yielded'], yielded)
+        self.assertFalse(yielded['output'].endswith('all'), yielded)
+
+    def test_a_named_person_s_message_yields_a_running_script(self):
+        # A person's words a client relays (Slack, ACP) are theirs.
+        self.assert_yields({'person': 'Dana'})
+
+    def test_an_automation_s_message_sent_in_the_person_s_place_yields_a_running_script(self):
+        # As Codex's scheduled input is the user's.
+        self.assert_yields({'origin': 'automation', 'as_person': True})
+
+    def assert_runs_on(self, sender):
+        """A message from `sender` joins while a script runs: the script is
+        not cut short, but runs to its end in its own call, and the turn
+        takes the message after, as Codex's exec runs on past mail and
+        injected items."""
+        results, status = self.steered_script('', code=self.STEPS, sender=sender)
+        self.assertEqual(status, 'completed')
+        whole = results[0][1]
+        self.assertTrue(whole.startswith('Script completed\n') and whole.endswith('step 4\nall'), whole)
+        self.assertEqual((self.path / 'steps').read_text(), '0\n1\n2\n3\n4\n')
+        events = self.daemon.request('events', bot='calc.lead', after=0, limit=256)['result']['events']
+        self.assertEqual([e for e in events if e['event'] in ('yield_asked', 'call_lifted')], [])
+
+    def test_a_lookout_note_leaves_a_running_script_to_end_in_its_call(self):
+        self.assert_runs_on({'origin': 'lookout'})
+
+    def test_a_commons_note_leaves_a_running_script_to_end_in_its_call(self):
+        self.assert_runs_on({'origin': 'commons'})
+
+    def test_another_agent_s_message_leaves_a_running_script_to_end_in_its_call(self):
+        self.daemon.request('create', bot='calc.fix', workspace=str(self.path), model='openai/synthetic-model',
+                            instructions='Task.')
+        turn = self.daemon.request('submit', bot='calc.fix', request_id='hers', prompt='hers')['result']['message']
+        self.assert_runs_on({'from': {'bot': 'calc.fix', 'turn': turn}})
+
+    def waited_script(self, sender):
+        """A script yields on its own time; the model waits on its handle,
+        and a message from `sender` comes during that wait. The wait's
+        result."""
+        code = ('// @exec: {"yield_time_ms": 300}\ntext("started");\n'
+                'const r = await tools.shell({command: "sleep 3; echo ran"});\n'
+                'text(JSON.parse(r.content[0].text).stdout.trim());')
+        results, status = self.steered_script('', code=code, steer_after=1.5, sender=sender)
+        self.assertEqual(status, 'completed')
+        self.assertTrue(json.loads(results[0][1])['yielded'], results[0])
+        return json.loads(results[1][1])
+
+    def test_a_note_during_a_wait_on_a_yielded_script_leaves_the_wait_to_its_end(self):
+        # As Codex's wait on a running cell yields only to the person's input.
+        waited = self.waited_script({'origin': 'lookout'})
+        self.assertFalse(waited.get('steered'), waited)
+        whole = next(iter(waited['results'].values()))['answer']
+        self.assertTrue(whole.endswith('Output:\nstarted\nran'), whole)
+
+    def test_a_person_s_message_during_a_wait_on_a_yielded_script_ends_the_wait(self):
+        waited = self.waited_script(None)
+        self.assertTrue(waited.get('steered'), waited)
+        self.assertTrue(waited.get('pending'), waited)
 
     def test_a_message_during_two_scripts_of_one_round_leaves_both_running(self):
         code = ('const r = await tools.shell({command: "sleep 2; echo CALL >> made; echo ran CALL"});\n'

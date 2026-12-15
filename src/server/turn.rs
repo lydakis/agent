@@ -41,7 +41,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed},
     },
     time::Duration,
 };
@@ -401,37 +401,64 @@ pub struct Turn {
 }
 
 /// A steer waiting for the running turn's next boundary. Armed by `steer`
-/// delivery alone and cleared where the boundary reads steers. A client's
-/// call of a tool that yields is yielded by its client, asked once, as
-/// Codex's `exec` yields once a message comes. It never moves any other
-/// running call: a command or a client's call runs until it ends or
-/// yields on its own time, as Codex's do, and the steer joins at the next
-/// model request. What waits on someone rather than on work goes at once:
-/// a `wait` ends with what resolved, and a call waiting on its verdict, or
-/// one whose step does, moves to the background.
+/// delivery alone and cleared where the boundary reads steers.
+///
+/// Only a person's steer cuts a running script short: its client is asked,
+/// once, to yield the call, as only Codex's user input makes a running
+/// `exec` yield. Another agent's message or a client's note lets the
+/// script run on. No steer moves any other running call: a command or a
+/// client's call runs until it ends or yields on its own time, as Codex's
+/// do, and the steer joins at the next model request.
+///
+/// What waits on someone rather than on work goes at once: a `wait` ends
+/// with what resolved, and a call waiting on its verdict, or one whose
+/// step does, moves to the background. A `wait` on yielded scripts alone
+/// ends only for a person's steer, as Codex's `wait` on a running cell
+/// yields only to user input.
 #[derive(Default)]
 pub struct Lift {
-    armed: AtomicBool,
+    /// 0 for no steer, else the highest [`Steerer`] among those that wait.
+    armed: AtomicU8,
     notify: Notify,
 }
+/// Who wrote the steers that wait for the turn's next boundary, which
+/// says what they cut short ([`Lift`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Steerer {
+    /// Anyone: another agent, a client's note, or a person.
+    Anyone = 1,
+    /// A person, among them ([`agent_runtime::store::Database::person_steer`]).
+    Person = 2,
+}
+impl Steerer {
+    /// `Person` when a person's steer is among those that wait.
+    pub fn by(person: bool) -> Self {
+        match person {
+            true => Steerer::Person,
+            false => Steerer::Anyone,
+        }
+    }
+}
 impl Lift {
-    pub fn arm(&self) {
-        self.armed.store(true, Relaxed);
+    pub fn arm(&self, by: Steerer) {
+        self.armed.fetch_max(by as u8, Relaxed);
         self.notify.notify_waiters();
     }
     fn clear(&self) {
-        self.armed.store(false, Relaxed);
+        self.armed.store(0, Relaxed);
     }
-    fn is_armed(&self) -> bool {
-        self.armed.load(Relaxed)
+    /// Whether the steers that wait include `by`'s: any steer for
+    /// `Anyone`, a person's for `Person`.
+    fn is_armed(&self, by: Steerer) -> bool {
+        self.armed.load(Relaxed) >= by as u8
     }
-    /// Once armed.
-    async fn armed(&self) {
+    /// Once [`Lift::is_armed`] for `by`.
+    async fn armed(&self, by: Steerer) {
         loop {
             let notified = self.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if self.armed.load(Relaxed) {
+            if self.is_armed(by) {
                 break;
             }
             notified.await;
@@ -445,6 +472,8 @@ enum Lifting {
     Lifted(i64, Option<u64>),
     /// Its client is asked to yield it ([`agent_runtime::store::Database::ask_yield`]).
     YieldAsked,
+    /// Its client yields it, to a person's message only: it runs on.
+    Yields,
     /// Neither: it is decided or answered by now, and the next check takes
     /// it.
     Taken,
@@ -3709,7 +3738,7 @@ impl Turn {
                         // time ran out meanwhile, or its client is asked to
                         // yield it, which the wait below takes.
                         CallAnswer::Pending { gated: true, .. }
-                            if self.lift.is_armed()
+                            if self.lift.is_armed(Steerer::Anyone)
                                 && matches!(
                                     self.lift_call(&waiting.call_id, None, Vec::new()).await?,
                                     Lifting::Lifted(..)
@@ -3723,7 +3752,7 @@ impl Turn {
                         // gate by now, so the turn waits on for its answer
                         // and takes the message after.
                         CallAnswer::Pending { .. }
-                            if self.lift.is_armed() && !self.lapsed().await? =>
+                            if self.lift.is_armed(Steerer::Anyone) && !self.lapsed().await? =>
                         {
                             let mut rest = waiting.pending.clone().into_iter();
                             let (route, retry) =
@@ -5957,7 +5986,7 @@ impl Turn {
                     yield_ms,
                     kill: false,
                 }) if chars.is_empty()
-                    && !self.lift.is_armed()
+                    && !self.lift.is_armed(Steerer::Anyone)
                     && yield_ms.unwrap_or(POLL_YIELD_MS) > self.settings().approval_hold_ms() =>
                 {
                     let yield_ms = yield_ms.unwrap_or(POLL_YIELD_MS);
@@ -6563,7 +6592,7 @@ impl Turn {
             // it ends a `wait`: the call waits on someone, not on work, so
             // the turn takes the message, and the call waits on for its
             // verdict.
-            if self.lift.is_armed() {
+            if self.lift.is_armed(Steerer::Anyone) {
                 let served = self.hub.serving(
                     (record.gates.iter())
                         .filter(|gate| record.holds(gate, &call.name))
@@ -6579,7 +6608,7 @@ impl Turn {
                 tokio::select! {
                     () = notify.notified() => continue,
                     () = tokio::time::sleep_until(wake) => {}
-                    () = self.lift.armed() => continue,
+                    () = self.lift.armed(Steerer::Anyone) => continue,
                 }
             }
             // A lapsed gate is judged by the next check.
@@ -6717,7 +6746,8 @@ impl Turn {
 
     /// Lift `call_id`, waiting on its verdict or its client's answer, to
     /// the background for a message that joins the turn; a client's call
-    /// its client yields is asked to yield instead ([`agent_runtime::store::Database::ask_yield`]).
+    /// its client yields is asked to yield instead, for a person's message
+    /// only ([`agent_runtime::store::Database::ask_yield`]).
     /// `served`: the tags of its gates a reviewer serves, which say who
     /// holds a call waiting on its verdict.
     async fn lift_call(
@@ -6727,11 +6757,16 @@ impl Turn {
         served: Vec<String>,
     ) -> Result<Lifting> {
         let (turn, id, call) = (self.turn, call_id.to_owned(), call.cloned());
+        let person = self.lift.is_armed(Steerer::Person);
         let lifting = self
             .store
             .op("lift", move |db| {
-                if call.is_none() && db.ask_yield(turn, &id)? {
-                    return Ok(Lifting::YieldAsked);
+                if call.is_none() {
+                    match db.ask_yield(turn, &id, person)? {
+                        Some(true) => return Ok(Lifting::YieldAsked),
+                        Some(false) => return Ok(Lifting::Yields),
+                        None => {}
+                    }
                 }
                 let lifted = db.lift(turn, &id, call.as_ref(), None, &served, now_ms())?;
                 Ok(lifted.map_or(Lifting::Taken, |(process, lapse)| {
@@ -6772,8 +6807,9 @@ impl Turn {
         let hold =
             started + Duration::from_millis(self.settings().approval_hold_ms().min(ANSWER_HOLD_MS));
         // Its client asked to yield it, or found running with a client that
-        // does not yield it: a message for the turn does nothing more.
-        let (mut yield_asked, mut runs_on) = (false, false);
+        // does not yield it: a message for the turn does nothing more. One
+        // its client yields waits for a person's message.
+        let (mut yield_asked, mut runs_on, mut by) = (false, false, Steerer::Anyone);
         loop {
             let id = call_id.to_owned();
             let (notify, expires_ms, gated) = match self
@@ -6792,14 +6828,16 @@ impl Turn {
                     gated,
                 } => (notify, expires_ms, gated),
             };
-            // A message for the turn has its client asked to yield the
-            // call, or lifts it to the background while a step of it waits
-            // on a gate: its answer comes later, as the command's result.
+            // A person's message for the turn has its client asked to
+            // yield the call; any message lifts one its client does not
+            // yield to the background while a step of it waits on a gate:
+            // its answer comes later, as the command's result.
             let movable = !yield_asked && (gated || !runs_on);
-            if movable && self.lift.is_armed() {
+            if movable && self.lift.is_armed(by) {
                 match self.lift_call(call_id, None, Vec::new()).await? {
                     Lifting::Lifted(..) => return Ok(ControlFlow::Continue(None)),
                     Lifting::YieldAsked => yield_asked = true,
+                    Lifting::Yields => by = Steerer::Person,
                     Lifting::Taken if gated => continue,
                     Lifting::Taken => runs_on = true,
                 }
@@ -6811,7 +6849,7 @@ impl Turn {
             let wake = lapse.map_or(hold, |lapse| lapse.min(hold));
             let lifted = async {
                 match movable {
-                    true => self.lift.armed().await,
+                    true => self.lift.armed(by).await,
                     false => std::future::pending().await,
                 }
             };
@@ -6825,7 +6863,7 @@ impl Turn {
             // A call out of time is answered by the next check, and one a
             // message came for is moved by it.
             if lapse.is_some_and(|lapse| tokio::time::Instant::now() >= lapse)
-                || (movable && self.lift.is_armed())
+                || (movable && self.lift.is_armed(by))
             {
                 continue;
             }
@@ -7936,12 +7974,16 @@ impl Turn {
             return Ok(ControlFlow::Continue(failure(refused)));
         }
         // A steer waiting for the next boundary makes the wait a poll: it
-        // reports what resolved, and the rest pending.
-        let timeout_ms = if self.lift.is_armed() {
-            Some(0)
-        } else {
-            timeout_ms
-        };
+        // reports what resolved, and the rest pending. On scripts that
+        // yielded, and nothing else, only a person's does.
+        let polls = self.lift.is_armed(Steerer::Person)
+            || self.lift.is_armed(Steerer::Anyone) && {
+                let handles = handles.clone();
+                !(self.store)
+                    .read("yielded_calls", move |db| db.yielded_calls(&handles))
+                    .await?
+            };
+        let timeout_ms = if polls { Some(0) } else { timeout_ms };
         // Only move the remaining calls once this wait can actually park.
         let pending: Vec<ToolCall> = calls.collect();
         let deadline_ms = timeout_ms.map(|t| now_ms() + t);
@@ -11494,7 +11536,7 @@ mod tests {
         };
         // One that answers is its answer, though a steer already waits
         // for the boundary.
-        task.lift.arm();
+        task.lift.arm(Steerer::Anyone);
         let read = task.on_folder("/somewhere", || Ok(7)).await.unwrap();
         assert_eq!(read, 7);
         // One that never answers waits, with no time of its own...
@@ -11513,7 +11555,7 @@ mod tests {
         );
         // ...until a steer for the turn comes, which ends it, naming the
         // folder it read.
-        task.lift.arm();
+        task.lift.arm(Steerer::Anyone);
         let error = tokio::time::timeout(Duration::from_secs(5), waiting)
             .await
             .expect("a steer ends the wait")
@@ -11538,7 +11580,7 @@ mod tests {
                 .await
                 .is_err()
         );
-        task.lift.arm();
+        task.lift.arm(Steerer::Anyone);
         let error = again.await.unwrap_err();
         assert_eq!(error.code, "folder_unanswered");
         assert!(!started.load(Relaxed), "no second read started");
