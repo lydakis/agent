@@ -53,6 +53,8 @@ def histogram_quantiles(operation, buckets_us, which=('answered',)):
     counts = operation[which[0]]
     total = sum(counts)
     out = {}
+    if not total:
+        return out
     for name, q in (('p50', .5), ('p99', .99), ('p999', .999)):
         need, seen = q * total, 0
         for bound, count in zip(list(buckets_us) + [float('inf')], counts):
@@ -174,11 +176,10 @@ def run(binary, agents, active, prompt_kb, steady, pin, after, history):
     started_over = next((s[0] - released_at for s in later
                          if s[0] - released_at > 0 and s[2]['log_frames'] < peak_frames / 4), None)
     buckets = marks['end'][1]['buckets_us']
-    operations = lambda mark: marks[mark][1]['operations']
-
-    def ops(name, frm, to):
-        return operations(to)[name]['count'] - operations(frm)[name].get('count', 0) \
-            if name in operations(frm) else operations(to).get(name, {}).get('count', 0)
+    # `stats` lists only operations that have run.
+    nothing = {'count': 0, 'answered': [0] * (len(buckets) + 1), 'ran': [0] * (len(buckets) + 1)}
+    operation = lambda mark, name: marks[mark][1]['operations'].get(name, nothing)
+    ops = lambda name, frm, to: operation(to, name)['count'] - operation(frm, name)['count']
     steady_minutes = (marks['pin'][0] - marks['steady'][0]) / 60
     read_ms = lambda lo, hi: [ms for at, ms in reads if lo <= at < hi]
     quantiles = lambda values: {name: round(sorted(values)[min(len(values) - 1, int(len(values) * q))], 1)
@@ -192,11 +193,11 @@ def run(binary, agents, active, prompt_kb, steady, pin, after, history):
         'steady_checkpoints_per_min': round(ops('checkpoint', 'steady', 'pin') / steady_minutes, 1),
         'steady_writer_checkpoints_per_min': round(ops('writer_checkpoint', 'steady', 'pin') / steady_minutes, 1),
         'steady_commits_per_min': round(ops('commit', 'steady', 'pin') / steady_minutes, 1),
-        'commit_steady_ms': histogram_quantiles(minus(operations('pin')['commit'], operations('steady')['commit']), buckets),
-        'commit_after_release_ms': histogram_quantiles(minus(operations('end')['commit'], operations('release')['commit']), buckets),
+        'commit_steady_ms': histogram_quantiles(minus(operation('pin', 'commit'), operation('steady', 'commit')), buckets),
+        'commit_after_release_ms': histogram_quantiles(minus(operation('end', 'commit'), operation('release', 'commit')), buckets),
         'writer_checkpoints_while_pinned': ops('writer_checkpoint', 'pin', 'release'),
         'writer_checkpoint_while_pinned_ms': histogram_quantiles(
-            minus(operations('release')['writer_checkpoint'], operations('pin')['writer_checkpoint'], 'ran'),
+            minus(operation('release', 'writer_checkpoint'), operation('pin', 'writer_checkpoint'), 'ran'),
             buckets, ('ran',)),
         'read_steady_ms': quantiles(read_ms(marks['steady'][0], marks['pin'][0])),
         'read_after_release_ms': quantiles(read_ms(released, marks['end'][0])),
