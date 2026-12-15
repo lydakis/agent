@@ -47,13 +47,48 @@ pub const TIMEOUT: Duration = Duration::from_secs(600);
 const YIELD_TIME: Duration = Duration::from_secs(30);
 /// Past any call's own time: a bound on one that has none.
 const CALL_BOUND: Duration = Duration::from_secs(24 * 3600);
-/// Scripts alive at once in the tool host, running or waiting, each on
-/// its own thread: Codex's `MAX_ACTIVE_CELLS`, its host's one bound,
-/// shared by every agent. One past it is refused at once, as Codex's is,
-/// never kept waiting.
+/// The fewest scripts alive at once in the tool host, running or waiting:
+/// Codex's `MAX_ACTIVE_CELLS`, its host's one bound, shared by every agent.
 const LIVE: usize = 2_048;
-static ALIVE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(LIVE);
-/// What a script past [`LIVE`] answers: Codex's words, of its cells.
+/// What a waiting script holds: about 220 KiB measured, rounded up.
+const SCRIPT_COST: usize = 256 << 10;
+/// Scripts alive at once: as many as an eighth of the machine's memory
+/// holds at [`SCRIPT_COST`], as Linux bounds its threads by their stacks
+/// (`set_max_threads`), at least [`LIVE`], and at most half the files the
+/// host may hold open, since each keeps its journal open. One past it is
+/// refused at once, as Codex's is, never kept waiting.
+static ALIVE: std::sync::LazyLock<tokio::sync::Semaphore> =
+    std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(live(memory(), open_files())));
+
+fn live(memory: usize, open_files: usize) -> usize {
+    (memory / 8 / SCRIPT_COST).min(open_files / 2).max(LIVE)
+}
+
+/// The machine's physical memory in bytes.
+fn memory() -> usize {
+    // SAFETY: sysconf reads system constants.
+    let (pages, size) = unsafe {
+        (
+            libc::sysconf(libc::_SC_PHYS_PAGES),
+            libc::sysconf(libc::_SC_PAGESIZE),
+        )
+    };
+    usize::try_from(pages)
+        .unwrap_or(0)
+        .saturating_mul(usize::try_from(size).unwrap_or(0))
+}
+
+/// How many files this process may hold open.
+fn open_files() -> usize {
+    // SAFETY: a zeroed rlimit is valid; getrlimit fills it.
+    let mut limit: libc::rlimit = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid pointer to an rlimit this function owns.
+    match unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } {
+        0 => usize::try_from(limit.rlim_cur).unwrap_or(usize::MAX),
+        _ => 0,
+    }
+}
+/// What a script past [`ALIVE`]'s bound answers: Codex's words, of its cells.
 const TOO_MANY: &str = "code-mode host has too many active scripts";
 
 /// A script's place among those alive, or [`TOO_MANY`] at once.
@@ -1907,25 +1942,29 @@ async fn run_keeping(
         Arc::clone(&run.calls),
         Arc::clone(&run.pictures),
     );
-    let clock = Arc::clone(&run.clock);
-    // Each script on a thread of its own, as each of Codex's cells is, so
-    // none waits behind another for a thread.
-    let (done, ran) = tokio::sync::oneshot::channel();
-    std::thread::Builder::new()
-        .name("exec".into())
-        .spawn(move || {
-            let _ = done.send(script_thread(
-                run,
-                script.code,
-                (clock, alive),
-                started,
-                calls,
-                output,
-            ));
-        })
-        .map_err(|e| e.to_string())?;
-    let (text, sent) = ran.await.map_err(|e| e.to_string())??;
+    let ended = run.drive(script.code, alive).await?;
     drop(yielder);
+    let calls = calls.lock().unwrap().clone();
+    let blank = || Output::new(0, &Whole::Saved(None));
+    // A script that ended at its call's time may still hold its output on
+    // a worker, writing it or waiting for its command to read a line: wait
+    // for it off the runtime, which hands those lines on.
+    let taken = (output.try_lock().ok()).map(|mut held| std::mem::replace(&mut *held, blank()));
+    let output = match taken {
+        Some(output) => output,
+        None => tokio::task::spawn_blocking(move || {
+            std::mem::replace(&mut *output.lock().unwrap(), blank())
+        })
+        .await
+        .map_err(|e| e.to_string())?,
+    };
+    let (text, sent) = if output.needs_io() {
+        tokio::task::spawn_blocking(move || said(&ended, started, &calls, output))
+            .await
+            .map_err(|e| e.to_string())?
+    } else {
+        said(&ended, started, &calls, output)
+    };
     if let (Whole::Sent(_, cut), Some(sent)) = (whole, sent) {
         *cut.lock().unwrap() = Some(sent);
     }
@@ -2154,33 +2193,6 @@ pub fn sweep(journals: PathBuf, waiting: std::collections::HashSet<(i64, String)
 /// A place among a script's calls in flight, held until its result is the
 /// script's.
 type Place = tokio::sync::OwnedSemaphorePermit;
-
-/// A script's whole run on its thread: what it said once it ended.
-fn script_thread(
-    run: Run,
-    code: String,
-    held: (Arc<Clock>, tokio::sync::SemaphorePermit<'static>),
-    started: Instant,
-    calls: Arc<Mutex<BTreeMap<String, usize>>>,
-    output: Arc<Mutex<Output>>,
-) -> Result<(String, Option<String>), String> {
-    // Its place is held until the script's runtime is gone, so an
-    // interrupted turn frees it only once its script has stopped.
-    let _alive = held;
-    let ended = tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .build()
-        .map_err(|e| e.to_string())?
-        .block_on(run.script(code))?;
-    // Here, off the runtime: the end of a saved output is written and
-    // its file closed.
-    let calls = calls.lock().unwrap().clone();
-    let output = std::mem::replace(
-        &mut *output.lock().unwrap(),
-        Output::new(0, &Whole::Saved(None)),
-    );
-    Ok(said(&ended, started, &calls, output))
-}
 
 /// Mark where an `image()` call's picture goes in the output, opening and
 /// closing its number: characters of the private use area, taken out of
@@ -2703,9 +2715,16 @@ impl Output {
             if text.starts_with(OPEN) || self.broken.is_some() {
                 return;
             }
-            // Waits while the command reads what came before; fails at
-            // once when the command is gone or its call stopped.
-            if lines.send(text.to_owned()).is_err() {
+            // Waits while the command reads what came before, on a worker
+            // of its own; fails at once when the command is gone or its
+            // call stopped.
+            let sent = match lines.try_send(text.to_owned()) {
+                Err(std::sync::mpsc::TrySendError::Full(line)) => {
+                    JS_POOL.blocking(|| lines.send(line).is_ok())
+                }
+                sent => sent.is_ok(),
+            };
+            if !sent {
                 self.broken = Some("its command no longer reads its output".into());
                 return;
             }
@@ -2781,11 +2800,14 @@ impl Output {
             Sink::File(dir, saving) => {
                 // A folder or a file that cannot be made leaves the output
                 // unsaved, as no home does, and says so.
-                let mut opened = Saving::open(dir);
-                if let Ok(saving) = &mut opened {
-                    saving.write(head, 0);
-                }
-                *saving = Some(opened);
+                // Files, which may stall: on a worker handed on meanwhile.
+                *saving = Some(JS_POOL.blocking(|| {
+                    let mut opened = Saving::open(dir);
+                    if let Ok(saving) = &mut opened {
+                        saving.write(head, 0);
+                    }
+                    opened
+                }));
             }
             Sink::Sent(_, whole, _) => *whole = Some(head.to_owned()),
             Sink::Printed | Sink::Streamed(_) => {}
@@ -2795,7 +2817,7 @@ impl Output {
     fn save(&mut self, text: &str, at: u64) {
         match &mut self.sink {
             Sink::Dropped => {}
-            Sink::File(_, Some(Ok(saving))) => saving.write(text, at),
+            Sink::File(_, Some(Ok(saving))) => JS_POOL.blocking(|| saving.write(text, at)),
             Sink::File(..) => {}
             Sink::Sent(_, Some(whole), full @ false) => {
                 let room = LENT_BYTES.saturating_sub(whole.len());
@@ -2818,6 +2840,12 @@ impl Output {
         let tail = &self.tail[ceil(&self.tail, self.tail.len().saturating_sub(half))..];
         let cut = (self.total - (self.head.len() + tail.len()) as u64).div_ceil(4);
         format!("{}\n…{cut} tokens truncated…\n{tail}", self.head)
+    }
+
+    /// Whether [`Output::finish`] needs blocking file I/O to flush and close a
+    /// spilled output file.
+    fn needs_io(&self) -> bool {
+        self.total as usize != self.head.len() && matches!(self.sink, Sink::File(_, Some(Ok(_))))
     }
 
     /// What the model is shown, the bytes cut from between its halves
@@ -3400,46 +3428,509 @@ fn told(thrown: rquickjs::Value<'_>, error: rquickjs::Error) -> Ended {
     Ended::Failed(text)
 }
 
-impl Run {
-    async fn script(self, code: String) -> Result<Ended, String> {
-        let runtime = Runtime::new().map_err(|e| e.to_string())?;
-        runtime.set_memory_limit(MEMORY);
-        let (halt, clock) = (Arc::clone(&self.halt), Arc::clone(&self.clock));
-        runtime.set_interrupt_handler(Some(Box::new(move || halt.is_stopped() || clock.check())));
-        let context = Context::full(&runtime).map_err(|e| e.to_string())?;
-        let ended = self.drive(&context, &code).await;
-        Ok(match ended {
-            // An interrupt ends the evaluation as an uncatchable error.
-            Ended::Failed(_) if self.halt.is_stopped() => {
-                Ended::Terminated("its turn ended".into())
-            }
-            Ended::Failed(_) if self.clock.out() => Ended::Terminated("it ran out of time".into()),
-            ended => ended,
-        })
+/// The threads every `exec` script's JavaScript runs on: a few for the
+/// whole tool host, where each script held a thread and a runtime of its
+/// own. A script's runtime waits in `cells` between its turns, and each
+/// turn runs on whichever thread is free, so no script waits behind
+/// another that holds the thread it ran on before.
+struct JsPool {
+    jobs: std::sync::mpsc::Sender<Job>,
+    taken: Arc<Mutex<std::sync::mpsc::Receiver<Job>>>,
+    cells: Mutex<HashMap<u64, JsCell>>,
+    next_id: AtomicU64,
+    #[cfg(test)]
+    workers: usize,
+}
+
+/// What a worker needs to make one script's runtime.
+struct CellInit {
+    listed: Arc<str>,
+    shown: Arc<BTreeMap<String, Nested>>,
+    store: Option<PathBuf>,
+    said: Arc<Mutex<Output>>,
+    pictures: Arc<Mutex<Vec<Picture>>>,
+    halt: Arc<Halt>,
+    clock: Arc<Clock>,
+    yielding: Arc<tokio::sync::Notify>,
+    journal: Option<Arc<Journal>>,
+    shared: Arc<Shared>,
+    alive: tokio::sync::SemaphorePermit<'static>,
+}
+
+/// A script's runtime between its turns.
+struct JsCell {
+    // `context` goes before `_runtime`, and `_alive` last, so the script's
+    // place among those alive is given up once QuickJS's memory is freed.
+    context: Context,
+    _runtime: Runtime,
+    shared: Arc<Shared>,
+    halt: Arc<Halt>,
+    clock: Arc<Clock>,
+    _alive: tokio::sync::SemaphorePermit<'static>,
+}
+
+/// How a turn of a script's JavaScript ended.
+enum Turn {
+    /// The script waits on a call; its runtime is kept for the next turn.
+    Suspended,
+    /// The script ended; its runtime is gone.
+    Ended(Ended),
+}
+
+enum Job {
+    Init {
+        id: u64,
+        init: Box<CellInit>,
+        code: String,
+        /// The script's time stands while the job waits for a worker.
+        queued: Stopped,
+        reply: tokio::sync::oneshot::Sender<Result<Turn, String>>,
+    },
+    /// A call's result, or a timer due (`timer`, `call` its id).
+    Deliver {
+        id: u64,
+        call: u64,
+        timer: bool,
+        raw: String,
+        queued: Stopped,
+        reply: tokio::sync::oneshot::Sender<Turn>,
+    },
+    Drop(u64),
+}
+
+static JS_POOL: std::sync::LazyLock<JsPool> = std::sync::LazyLock::new(JsPool::new);
+
+thread_local! {
+    /// On a pool worker: whether it gave its place to a new worker, having
+    /// blocked in its job, and leaves once that job is done.
+    static WORKER: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+impl JsPool {
+    fn new() -> Self {
+        let workers = std::thread::available_parallelism()
+            .map_or(2, |n| n.get())
+            .clamp(2, 8);
+        let (jobs, taken) = std::sync::mpsc::channel::<Job>();
+        let taken = Arc::new(Mutex::new(taken));
+        for _ in 0..workers {
+            Self::worker(Arc::clone(&taken));
+        }
+        Self {
+            jobs,
+            taken,
+            cells: Mutex::default(),
+            next_id: AtomicU64::new(1),
+            #[cfg(test)]
+            workers,
+        }
     }
 
-    /// Run the script: its JavaScript until it waits on a call, then the
-    /// next result given to it, one at a time, so that what it does
-    /// depends only on what it is given and in what order. An earlier
-    /// run's results come first, from the journal, checked against the
-    /// calls it makes again; then those of the calls a restart cut off,
-    /// as errors; then the live ones as they come, among them those of
-    /// the daemon steps a restart cut off, rejoined.
-    async fn drive(&self, context: &Context, code: &str) -> Ended {
+    fn worker(taken: Arc<Mutex<std::sync::mpsc::Receiver<Job>>>) {
+        std::thread::Builder::new()
+            .name("exec-js".into())
+            .spawn(move || {
+                WORKER.set(Some(false));
+                loop {
+                    let job = taken.lock().unwrap().recv();
+                    match job {
+                        Ok(job) => JS_POOL.run(job),
+                        Err(_) => return,
+                    }
+                    if WORKER.get() == Some(true) {
+                        return;
+                    }
+                }
+            })
+            .expect("spawn exec QuickJS worker");
+    }
+
+    /// Run `f`, which may block for long outside JavaScript (a file, or a
+    /// command that reads slowly): on a worker, a new worker takes the
+    /// queue first and this one leaves once its job is done, as Go's
+    /// scheduler hands a thread's work on when it blocks in a system call.
+    /// One handoff covers the rest of the job.
+    fn blocking<T>(&self, f: impl FnOnce() -> T) -> T {
+        if WORKER.get() == Some(false) {
+            WORKER.set(Some(true));
+            Self::worker(Arc::clone(&self.taken));
+        }
+        f()
+    }
+
+    fn send(&self, job: Job) {
+        // The workers live as long as the process.
+        let _ = self.jobs.send(job);
+    }
+
+    fn run(&self, job: Job) {
+        match job {
+            Job::Init {
+                id,
+                init,
+                code,
+                queued,
+                reply,
+            } => {
+                drop(queued);
+                let _ = reply.send(self.begin(id, *init, &code));
+            }
+            Job::Deliver {
+                id,
+                call,
+                timer,
+                raw,
+                queued,
+                reply,
+            } => {
+                drop(queued);
+                let _ = reply.send(self.deliver(id, call, timer, raw));
+            }
+            Job::Drop(id) => {
+                let cell = self.cells.lock().unwrap().remove(&id);
+                drop(cell);
+            }
+        }
+    }
+
+    /// Keep a script's runtime for its next turn, unless the script was
+    /// let go while this turn ran: that drop came before, and found none.
+    fn keep(&self, id: u64, cell: JsCell) {
+        let mut cells = self.cells.lock().unwrap();
+        if !cell.halt.is_stopped() {
+            cells.insert(id, cell);
+        }
+    }
+
+    fn begin(&self, id: u64, init: CellInit, code: &str) -> Result<Turn, String> {
+        if init.halt.is_stopped() {
+            return Ok(Turn::Ended(Ended::Terminated("its turn ended".into())));
+        }
+        if init.clock.out() {
+            return Ok(Turn::Ended(Ended::Terminated("it ran out of time".into())));
+        }
+        let runtime = Runtime::new().map_err(|e| e.to_string())?;
+        runtime.set_memory_limit(MEMORY);
+        let (halt, clock) = (Arc::clone(&init.halt), Arc::clone(&init.clock));
+        runtime.set_interrupt_handler(Some(Box::new(move || halt.is_stopped() || clock.check())));
+        let context = Context::full(&runtime).map_err(|e| e.to_string())?;
         let begun = context.with(|ctx| {
-            self.globals(&ctx)
+            install_globals(&init, &ctx)
                 .and_then(|()| prelude(&ctx))
                 .map_err(|error| caught(&ctx, error))?;
-            // The script on the wrapper's first line, so its line numbers
-            // hold.
+            // The script on the wrapper's first line, so its line numbers hold.
             let wrapped = format!(
                 "(async () => {{{code}\n}})().then(() => __ended_with(null), (e) => __ended_with(__ended(e)))"
             );
             ctx.eval::<(), _>(wrapped)
-                .map_err(|error| caught(&ctx, error))
+                .map_err(|error| caught(&ctx, error))?;
+            ctx.drain_jobs().map_err(|failed| job_failed(&ctx, &failed))
         });
-        if let Err(ended) = begun {
-            return ended;
+        if let Some(ended) = finish_turn(begun, &init.shared, &init.halt, &init.clock) {
+            return Ok(Turn::Ended(ended));
+        }
+        let cell = JsCell {
+            context,
+            _runtime: runtime,
+            shared: init.shared,
+            halt: init.halt,
+            clock: init.clock,
+            _alive: init.alive,
+        };
+        self.keep(id, cell);
+        Ok(Turn::Suspended)
+    }
+
+    fn deliver(&self, id: u64, call: u64, timer: bool, raw: String) -> Turn {
+        let cell = self.cells.lock().unwrap().remove(&id);
+        let Some(cell) = cell else {
+            return Turn::Ended(Ended::Terminated("its turn ended".into()));
+        };
+        if cell.halt.is_stopped() {
+            return Turn::Ended(Ended::Terminated("its turn ended".into()));
+        }
+        if cell.clock.out() {
+            return Turn::Ended(Ended::Terminated("it ran out of time".into()));
+        }
+        let step = cell.context.with(|ctx| {
+            let handed = match timer {
+                true => (ctx.globals().get::<_, Function>("__fire"))
+                    .and_then(|fire| fire.call::<_, ()>((call as f64,))),
+                false => (ctx.globals().get::<_, Function>("__deliver"))
+                    .and_then(|deliver| deliver.call::<_, ()>((call as f64, raw))),
+            };
+            handed.map_err(|error| caught(&ctx, error))?;
+            ctx.drain_jobs().map_err(|failed| job_failed(&ctx, &failed))
+        });
+        match finish_turn(step, &cell.shared, &cell.halt, &cell.clock) {
+            Some(ended) => Turn::Ended(ended),
+            None => {
+                self.keep(id, cell);
+                Turn::Suspended
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn live_cells(&self) -> usize {
+        self.cells.lock().unwrap().len()
+    }
+}
+
+/// Lets go of a script's runtime however its drive ends, a dropped
+/// future included.
+struct CellGuard {
+    id: u64,
+    halt: Arc<Halt>,
+    /// The runtime ended with the script's last turn: nothing to let go.
+    ended: bool,
+}
+
+impl Drop for CellGuard {
+    fn drop(&mut self) {
+        // Stopped first, so a turn running now does not keep the runtime.
+        self.halt.stop();
+        if !self.ended {
+            JS_POOL.send(Job::Drop(self.id));
+        }
+    }
+}
+
+fn finish_turn(
+    step: Result<(), Ended>,
+    shared: &Shared,
+    halt: &Halt,
+    clock: &Clock,
+) -> Option<Ended> {
+    let ended = match step {
+        Err(ended) => ended,
+        Ok(()) => match shared.ended.lock().unwrap().take() {
+            Some(None) => Ended::Completed,
+            Some(Some(error)) => Ended::Failed(error),
+            None => return None,
+        },
+    };
+    Some(match ended {
+        // An interrupt ends the evaluation as an uncatchable error.
+        Ended::Failed(_) if halt.is_stopped() => Ended::Terminated("its turn ended".into()),
+        Ended::Failed(_) if clock.out() => Ended::Terminated("it ran out of time".into()),
+        ended => ended,
+    })
+}
+
+/// Journal work, off the tool host's runtime: a record can hold a whole
+/// result.
+async fn journaled<T: Send + 'static>(
+    journal: &Arc<Journal>,
+    work: impl FnOnce(&Journal) -> T + Send + 'static,
+) -> T {
+    let journal = Arc::clone(journal);
+    match tokio::task::spawn_blocking(move || work(&journal)).await {
+        Ok(done) => done,
+        Err(failed) => std::panic::resume_unwind(failed.into_panic()),
+    }
+}
+
+fn install_globals<'js>(init: &CellInit, ctx: &rquickjs::Ctx<'js>) -> rquickjs::Result<()> {
+    let globals = ctx.globals();
+    let exit = rquickjs::Object::new(ctx.clone())?;
+    globals.set("__exit", exit)?;
+    let listed = Arc::clone(&init.listed);
+    globals.set(
+        "__tools",
+        Function::new(ctx.clone(), move || listed.to_string())?,
+    )?;
+    let shared = Arc::clone(&init.shared);
+    globals.set(
+        "__ended_with",
+        Function::new(ctx.clone(), move |error: Option<String>| {
+            // The first way it ended holds: a timer's error, before
+            // the body it let on ends too.
+            shared.ended.lock().unwrap().get_or_insert(error);
+        })?,
+    )?;
+    let said = Arc::clone(&init.said);
+    globals.set(
+        "__text",
+        Function::new(ctx.clone(), move |text: String| {
+            let mut said = said.lock().unwrap();
+            said.push(&text.replace([OPEN, CLOSE], ""));
+            // Said where it cannot go: the script stops on it.
+            said.broken.clone()
+        })?,
+    )?;
+    let shared = Arc::clone(&init.shared);
+    globals.set(
+        "__start",
+        Function::new(ctx.clone(), move |id: String, arguments: String| -> f64 {
+            let n = shared.count.fetch_add(1, Ordering::SeqCst) + 1;
+            shared.made.lock().unwrap().push((n, id, arguments));
+            n as f64
+        })?,
+    )?;
+    let shown = Arc::clone(&init.shown);
+    globals.set(
+        "__search",
+        Function::new(ctx.clone(), move |arguments: String| {
+            search(&shown, &arguments).to_string()
+        })?,
+    )?;
+    let shared = Arc::clone(&init.shared);
+    globals.set(
+        "__now",
+        Function::new(ctx.clone(), move || {
+            shared.now_ms.load(Ordering::SeqCst) as f64
+        })?,
+    )?;
+    let shared = Arc::clone(&init.shared);
+    globals.set(
+        "__timer",
+        Function::new(ctx.clone(), move |id: f64, delay: f64| {
+            let (id, delay, at_ms) = (id as u64, delay as u64, now_ms());
+            (shared.timed.lock().unwrap()).push(Timing::Set { id, delay, at_ms });
+        })?,
+    )?;
+    let shared = Arc::clone(&init.shared);
+    globals.set(
+        "__clear",
+        Function::new(ctx.clone(), move |id: f64| {
+            shared.timed.lock().unwrap().push(Timing::Clear(id as u64));
+        })?,
+    )?;
+    let seed = init.shared.seed;
+    globals.set("__seed", Function::new(ctx.clone(), move || seed as f64)?)?;
+    let (said, pictures) = (Arc::clone(&init.said), Arc::clone(&init.pictures));
+    globals.set(
+        "__image",
+        Function::new(ctx.clone(), move |item: String| {
+            said_of(image(&item).and_then(|picture| {
+                let mut pictures = pictures.lock().unwrap();
+                let bytes: usize = pictures.iter().map(|p| p.bytes).sum();
+                if pictures.len() == PICTURES || bytes + picture.bytes > PICTURE_BYTES {
+                    return Err(format!(
+                        "image() refused: a result holds up to {PICTURES} images, {} MB together",
+                        PICTURE_BYTES >> 20
+                    ));
+                }
+                let mark = format!("{OPEN}{}{CLOSE}", pictures.len());
+                pictures.push(picture);
+                said.lock().unwrap().push(&mark);
+                Ok("shown".to_owned())
+            }))
+        })?,
+    )?;
+    // What `store()` said is recorded, and a script run again is told
+    // it without writing again: a later script may have changed the key.
+    let (store, halt, journal) = (
+        init.store.clone(),
+        Arc::clone(&init.halt),
+        init.journal.clone(),
+    );
+    globals.set(
+        "__store",
+        Function::new(ctx.clone(), move |key: String, value: String| {
+            if let Some(journal) = &journal
+                && let Some(said) = journal.replay.lock().unwrap().stores.pop_front()
+            {
+                return said;
+            }
+            // Files, which may stall: on a worker handed on meanwhile.
+            JS_POOL.blocking(|| {
+                let said = said_of(
+                    (halt.refuse("store()"))
+                        .and_then(|()| store.as_deref().ok_or("no HOME".into()))
+                        .and_then(|file| keep(file, &key, &value))
+                        .map(|()| "stored".to_owned()),
+                );
+                if let Some(journal) = &journal {
+                    journal.stored(&said);
+                }
+                said
+            })
+        })?,
+    )?;
+    let yielding = Arc::clone(&init.yielding);
+    globals.set(
+        "__yield",
+        Function::new(ctx.clone(), move || yielding.notify_one())?,
+    )?;
+    // What `load()` read is recorded, as nothing else keeps it: a script
+    // run again reads what it read the first time.
+    let (store, journal) = (init.store.clone(), init.journal.clone());
+    globals.set(
+        "__load",
+        Function::new(ctx.clone(), move |key: String| -> Option<String> {
+            if let Some(journal) = &journal
+                && let Some(read) = journal.replay.lock().unwrap().loads.pop_front()
+            {
+                return read;
+            }
+            JS_POOL.blocking(|| {
+                let read = store
+                    .as_deref()
+                    .and_then(|store| kept(store).get(&key).map(Value::to_string));
+                if let Some(journal) = &journal {
+                    journal.load(&read);
+                }
+                read
+            })
+        })?,
+    )?;
+    Ok(())
+}
+
+impl Run {
+    /// Run the script: its JavaScript on the shared [`JsPool`] until it
+    /// waits on a call, then the next result given to it, one at a time,
+    /// so that what it does depends only on what it is given and in what
+    /// order. An earlier run's results come first, from the journal,
+    /// checked against the calls it makes again; then those of the calls a
+    /// restart cut off, as errors; then the live ones as they come, among
+    /// them those of the daemon steps a restart cut off, rejoined.
+    async fn drive(
+        self,
+        code: String,
+        alive: tokio::sync::SemaphorePermit<'static>,
+    ) -> Result<Ended, String> {
+        let id = JS_POOL.next_id.fetch_add(1, Ordering::Relaxed);
+        let mut cell = CellGuard {
+            id,
+            halt: Arc::clone(&self.halt),
+            ended: false,
+        };
+        let init = Box::new(CellInit {
+            listed: Arc::clone(&self.listed),
+            shown: Arc::clone(&self.shown),
+            store: self.store.clone(),
+            said: Arc::clone(&self.said),
+            pictures: Arc::clone(&self.pictures),
+            halt: Arc::clone(&self.halt),
+            clock: Arc::clone(&self.clock),
+            yielding: Arc::clone(&self.yielding),
+            journal: self.journal.clone(),
+            shared: Arc::clone(&self.shared),
+            alive,
+        });
+        let (reply, begun) = tokio::sync::oneshot::channel();
+        JS_POOL.send(Job::Init {
+            id,
+            init,
+            code,
+            queued: self.clock.wait(),
+            reply,
+        });
+        match self.turn(begun).await {
+            Ok(Ok(Turn::Suspended)) => {}
+            Ok(Ok(Turn::Ended(ended))) => {
+                cell.ended = true;
+                return Ok(ended);
+            }
+            // No runtime was made.
+            Ok(Err(error)) => {
+                cell.ended = true;
+                return Err(error);
+            }
+            Err(ended) => return Ok(ended),
         }
         let (given, mut results) = tokio::sync::mpsc::unbounded_channel();
         let mut flying: HashMap<u64, Abort<()>> = HashMap::new();
@@ -3454,20 +3945,10 @@ impl Run {
         // for a server's tool: it waits on them.
         let (mut due, mut timers) = (BTreeSet::new(), HashMap::new());
         let mut waiting: Option<Stopped> = None;
-        loop {
-            let drained =
-                context.with(|ctx| ctx.drain_jobs().map_err(|failed| job_failed(&ctx, &failed)));
-            if let Err(ended) = drained {
-                return ended;
-            }
-            if let Some(ended) = self.shared.ended.lock().unwrap().take() {
-                return match ended {
-                    None => Ended::Completed,
-                    Some(error) => Ended::Failed(error),
-                };
-            }
+        let ended = loop {
             let made = std::mem::take(&mut *self.shared.made.lock().unwrap());
             let (mut fresh, mut rejoined) = (Vec::new(), Vec::new());
+            let (mut diverged_at, mut set) = (None, Vec::new());
             {
                 let replay = self
                     .journal
@@ -3488,15 +3969,20 @@ impl Run {
                                 None => cut.push_back((n, tool)),
                             }
                         }
-                        Some(_) => return diverged(&format!("tools.{tool}")),
+                        Some(_) => {
+                            diverged_at = Some(format!("tools.{tool}"));
+                            break;
+                        }
                         None if replay.as_ref().is_some_and(|r| !r.results.is_empty()) => {
-                            return diverged(&format!("tools.{tool}"));
+                            diverged_at = Some(format!("tools.{tool}"));
+                            break;
                         }
                         None => fresh.push((n, tool, arguments, hash)),
                     }
                 }
                 // A timer run again is due when it first was.
-                for timing in std::mem::take(&mut *self.shared.timed.lock().unwrap()) {
+                let timed = std::mem::take(&mut *self.shared.timed.lock().unwrap());
+                for timing in timed.into_iter().take_while(|_| diverged_at.is_none()) {
                     let (id, delay, at_ms) = match timing {
                         Timing::Clear(id) => {
                             if let Some(at) = timers.remove(&id) {
@@ -3509,15 +3995,17 @@ impl Run {
                     let before = replay.as_ref().and_then(|r| r.timers.get(id as usize - 1));
                     let at = match before {
                         Some(&(was, at)) if was == delay => at,
-                        Some(_) => return diverged("setTimeout"),
+                        Some(_) => {
+                            diverged_at = Some("setTimeout".to_owned());
+                            break;
+                        }
                         None if replay.as_ref().is_some_and(|r| !r.results.is_empty()) => {
-                            return diverged("setTimeout");
+                            diverged_at = Some("setTimeout".to_owned());
+                            break;
                         }
                         None => {
                             let at = at_ms.saturating_add(delay);
-                            if let Some(journal) = &self.journal {
-                                journal.timer(id, delay, at);
-                            }
+                            set.push((id, delay, at));
                             at
                         }
                     };
@@ -3529,15 +4017,28 @@ impl Run {
                 true => waiting = None,
                 false => waiting = waiting.or_else(|| Some(self.clock.wait())),
             }
+            if let Some(at) = diverged_at {
+                break diverged(&at);
+            }
+            // Recorded before they start or fire, so a host that runs the
+            // script again knows every call and timer this one made.
+            if let Some(journal) = &self.journal
+                && !(fresh.is_empty() && set.is_empty())
+            {
+                let made: Vec<_> = (fresh.iter())
+                    .map(|(n, tool, _, hash)| (*n, tool.clone(), hash.clone()))
+                    .collect();
+                journaled(journal, move |journal| {
+                    for (id, delay, at) in set {
+                        journal.timer(id, delay, at);
+                    }
+                    if !made.is_empty() {
+                        journal.calls(&made);
+                    }
+                })
+                .await;
+            }
             if !fresh.is_empty() {
-                // Recorded before they start, so a host that runs the
-                // script again knows every call this one made.
-                if let Some(journal) = &self.journal {
-                    let made: Vec<_> = (fresh.iter())
-                        .map(|(n, tool, _, hash)| (*n, tool.clone(), hash.clone()))
-                        .collect();
-                    journal.calls(&made);
-                }
                 for (n, tool, arguments, _) in fresh {
                     let (caller, given) = (self.caller(), given.clone());
                     let call = self.host.spawn(async move {
@@ -3555,10 +4056,15 @@ impl Run {
                 });
                 flying.insert(n, Abort(call));
             }
-            let replayed = (self.journal.as_ref()).and_then(|journal| journal.next_result());
+            let replayed = match &self.journal {
+                Some(journal) if !journal.replay.lock().unwrap().results.is_empty() => {
+                    journaled(journal, Journal::next_result).await
+                }
+                _ => None,
+            };
             let next = match replayed {
                 Some(None) => {
-                    return Ended::Terminated(
+                    break Ended::Terminated(
                         "it ran again after Sonny's tool host restarted, and a result it was given \
                          could not be read back from its journal; each call before that ran once"
                             .into(),
@@ -3566,14 +4072,14 @@ impl Run {
                 }
                 Some(Some(given)) if given.timer => {
                     let Some(at) = timers.remove(&given.call) else {
-                        return diverged(&format!("its timer {}", given.call));
+                        break diverged(&format!("its timer {}", given.call));
                     };
                     due.remove(&(at, given.call));
                     given
                 }
                 Some(Some(given)) => {
                     if given.call > self.shared.count.load(Ordering::SeqCst) {
-                        return diverged(&format!("its call {}", given.call));
+                        break diverged(&format!("its call {}", given.call));
                     }
                     if let Some(counted) = &given.counted {
                         *self
@@ -3614,33 +4120,57 @@ impl Run {
                                     let now_ms = now_ms().max(at);
                                     Given { call: id, timer: true, now_ms, raw: String::new(), counted: None }
                                 }
-                                _ = clock.run_out() => return Ended::Terminated("it ran out of time".into()),
-                                _ = halt.stopped() => return Ended::Terminated("its turn ended".into()),
+                                _ = clock.run_out() => break Ended::Terminated("it ran out of time".into()),
+                                _ = halt.stopped() => break Ended::Terminated("its turn ended".into()),
                             }
                         }
                     };
                     // Recorded before the script sees it.
-                    if let Some(journal) = &self.journal {
-                        journal.result(&given);
+                    match &self.journal {
+                        Some(journal) => {
+                            journaled(journal, move |journal| {
+                                journal.result(&given);
+                                given
+                            })
+                            .await
+                        }
+                        None => given,
                     }
-                    given
                 }
             };
             self.shared.now_ms.fetch_max(next.now_ms, Ordering::SeqCst);
-            let handed = context.with(|ctx| match next.timer {
-                true => {
-                    (ctx.globals().get::<_, Function>("__fire"))?.call::<_, ()>((next.call as f64,))
-                }
-                false => {
-                    let deliver: Function = ctx.globals().get("__deliver")?;
-                    deliver.call::<_, ()>((next.call as f64, next.raw))
-                }
+            let (reply, turn) = tokio::sync::oneshot::channel();
+            JS_POOL.send(Job::Deliver {
+                id,
+                call: next.call,
+                timer: next.timer,
+                raw: next.raw,
+                queued: self.clock.wait(),
+                reply,
             });
-            if let Err(error) = handed {
-                return context.with(|ctx| caught(&ctx, error));
-            }
+            let turn = self.turn(turn).await;
             // The script has the result: its place goes to the next call.
             drop(held.take());
+            match turn {
+                Ok(Turn::Suspended) => {}
+                Ok(Turn::Ended(ended)) => {
+                    cell.ended = true;
+                    break ended;
+                }
+                Err(ended) => break ended,
+            }
+        };
+        Ok(ended)
+    }
+
+    /// A turn handed to the pool, or the script's call running out of time
+    /// or its turn ending while it waits for a free worker.
+    async fn turn<T>(&self, turn: tokio::sync::oneshot::Receiver<T>) -> Result<T, Ended> {
+        tokio::select! {
+            biased;
+            turn = turn => turn.map_err(|_| Ended::Failed("its worker stopped".into())),
+            _ = self.clock.run_out() => Err(Ended::Terminated("it ran out of time".into())),
+            _ = self.halt.stopped() => Err(Ended::Terminated("its turn ended".into())),
         }
     }
 
@@ -3657,149 +4187,6 @@ impl Run {
             at_once: Arc::clone(&self.at_once),
             halt: Arc::clone(&self.halt),
         }
-    }
-
-    fn globals<'js>(&self, ctx: &rquickjs::Ctx<'js>) -> rquickjs::Result<()> {
-        let globals = ctx.globals();
-        let exit = rquickjs::Object::new(ctx.clone())?;
-        globals.set("__exit", exit)?;
-        let listed = Arc::clone(&self.listed);
-        globals.set(
-            "__tools",
-            Function::new(ctx.clone(), move || listed.to_string())?,
-        )?;
-        let shared = Arc::clone(&self.shared);
-        globals.set(
-            "__ended_with",
-            Function::new(ctx.clone(), move |error: Option<String>| {
-                // The first way it ended holds: a timer's error, before
-                // the body it let on ends too.
-                shared.ended.lock().unwrap().get_or_insert(error);
-            })?,
-        )?;
-        let said = Arc::clone(&self.said);
-        globals.set(
-            "__text",
-            Function::new(ctx.clone(), move |text: String| {
-                let mut said = said.lock().unwrap();
-                said.push(&text.replace([OPEN, CLOSE], ""));
-                // Said where it cannot go: the script stops on it.
-                said.broken.clone()
-            })?,
-        )?;
-        let shared = Arc::clone(&self.shared);
-        globals.set(
-            "__start",
-            Function::new(ctx.clone(), move |id: String, arguments: String| -> f64 {
-                let n = shared.count.fetch_add(1, Ordering::SeqCst) + 1;
-                shared.made.lock().unwrap().push((n, id, arguments));
-                n as f64
-            })?,
-        )?;
-        let shown = Arc::clone(&self.shown);
-        globals.set(
-            "__search",
-            Function::new(ctx.clone(), move |arguments: String| {
-                search(&shown, &arguments).to_string()
-            })?,
-        )?;
-        let shared = Arc::clone(&self.shared);
-        globals.set(
-            "__now",
-            Function::new(ctx.clone(), move || {
-                shared.now_ms.load(Ordering::SeqCst) as f64
-            })?,
-        )?;
-        let shared = Arc::clone(&self.shared);
-        globals.set(
-            "__timer",
-            Function::new(ctx.clone(), move |id: f64, delay: f64| {
-                let (id, delay, at_ms) = (id as u64, delay as u64, now_ms());
-                (shared.timed.lock().unwrap()).push(Timing::Set { id, delay, at_ms });
-            })?,
-        )?;
-        let shared = Arc::clone(&self.shared);
-        globals.set(
-            "__clear",
-            Function::new(ctx.clone(), move |id: f64| {
-                shared.timed.lock().unwrap().push(Timing::Clear(id as u64));
-            })?,
-        )?;
-        let seed = self.shared.seed;
-        globals.set("__seed", Function::new(ctx.clone(), move || seed as f64)?)?;
-        let (said, pictures) = (Arc::clone(&self.said), Arc::clone(&self.pictures));
-        globals.set(
-            "__image",
-            Function::new(ctx.clone(), move |item: String| {
-                said_of(image(&item).and_then(|picture| {
-                    let mut pictures = pictures.lock().unwrap();
-                    let bytes: usize = pictures.iter().map(|p| p.bytes).sum();
-                    if pictures.len() == PICTURES || bytes + picture.bytes > PICTURE_BYTES {
-                        return Err(format!(
-                            "image() refused: a result holds up to {PICTURES} images, {} MB together",
-                            PICTURE_BYTES >> 20
-                        ));
-                    }
-                    let mark = format!("{OPEN}{}{CLOSE}", pictures.len());
-                    pictures.push(picture);
-                    said.lock().unwrap().push(&mark);
-                    Ok("shown".to_owned())
-                }))
-            })?,
-        )?;
-        // What `store()` said is recorded, and a script run again is told
-        // it without writing again: a later script may have changed the key.
-        let (store, halt, journal) = (
-            self.store.clone(),
-            Arc::clone(&self.halt),
-            self.journal.clone(),
-        );
-        globals.set(
-            "__store",
-            Function::new(ctx.clone(), move |key: String, value: String| {
-                if let Some(journal) = &journal
-                    && let Some(said) = journal.replay.lock().unwrap().stores.pop_front()
-                {
-                    return said;
-                }
-                let said = said_of(
-                    (halt.refuse("store()"))
-                        .and_then(|()| store.as_deref().ok_or("no HOME".into()))
-                        .and_then(|file| keep(file, &key, &value))
-                        .map(|()| "stored".to_owned()),
-                );
-                if let Some(journal) = &journal {
-                    journal.stored(&said);
-                }
-                said
-            })?,
-        )?;
-        let yielding = Arc::clone(&self.yielding);
-        globals.set(
-            "__yield",
-            Function::new(ctx.clone(), move || yielding.notify_one())?,
-        )?;
-        // What `load()` read is recorded, as nothing else keeps it: a script
-        // run again reads what it read the first time.
-        let (store, journal) = (self.store.clone(), self.journal.clone());
-        globals.set(
-            "__load",
-            Function::new(ctx.clone(), move |key: String| -> Option<String> {
-                if let Some(journal) = &journal
-                    && let Some(read) = journal.replay.lock().unwrap().loads.pop_front()
-                {
-                    return read;
-                }
-                let read = store
-                    .as_deref()
-                    .and_then(|store| kept(store).get(&key).map(Value::to_string));
-                if let Some(journal) = &journal {
-                    journal.load(&read);
-                }
-                read
-            })?,
-        )?;
-        Ok(())
     }
 }
 
@@ -4351,6 +4738,7 @@ fn keep(file: &Path, key: &str, value: &str) -> Result<(), String> {
 mod tests {
     use super::*;
     use agent_client::config::McpServer;
+    use std::sync::atomic::AtomicUsize;
 
     #[test]
     fn a_recorded_step_sends_only_the_start_of_large_arguments() {
@@ -5635,6 +6023,13 @@ text(ALL_TOOLS.some(t => t.name === "wait"));"#;
     #[test]
     fn a_script_past_those_alive_is_refused_at_once() {
         assert_eq!(LIVE, 2_048);
+        const GIB: usize = 1 << 30;
+        assert_eq!(live(16 * GIB, 1 << 20), 8_192);
+        assert_eq!(live(64 * GIB, 1 << 20), 32_768);
+        assert_eq!(live(256 * GIB, 1 << 20), 131_072);
+        assert_eq!(live(4 * GIB, 1 << 20), LIVE);
+        assert_eq!(live(256 * GIB, 61_440), 30_720);
+        assert_eq!(live(256 * GIB, 256), LIVE);
         let alive: &'static tokio::sync::Semaphore =
             Box::leak(Box::new(tokio::sync::Semaphore::new(2)));
         let held = (admit(alive).unwrap(), admit(alive).unwrap());
@@ -6901,5 +7296,452 @@ text(pages.join(","));"#;
         assert_eq!(sessions.lines().count(), 1, "{sessions}");
         hub.stop().await;
         let _ = child.kill();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn process_threads() -> Option<usize> {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        status.lines().find_map(|line| {
+            line.strip_prefix("Threads:")
+                .and_then(|rest| rest.trim().parse().ok())
+        })
+    }
+
+    /// Held by the tests that keep the pool's workers busy, so they don't
+    /// slow each other's timed scripts.
+    static POOL_HEAVY: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// `n` scripts that keep a worker each busy until aborted.
+    fn spinners(hub: &Hub, dir: &Path, n: usize) -> Vec<tokio::task::JoinHandle<String>> {
+        (0..n)
+            .map(|_| {
+                let (hub, dir) = (hub.clone(), dir.to_owned());
+                tokio::spawn(async move {
+                    ran(
+                        &hub,
+                        &dir,
+                        "// @exec: {\"timeout_ms\": 5000}\nwhile (true) {}",
+                    )
+                    .await
+                })
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_waiting_script_resumes_on_any_free_worker() {
+        let _heavy = POOL_HEAVY.lock().await;
+        let dir = scratch("pool-resume");
+        let hub = Hub::new(Some(dir.join("mcp")));
+        let (client, _steps) = gate(&dir, Duration::ZERO, None).await;
+        let parked = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (parked_cb, release_cb) = (Arc::clone(&parked), Arc::clone(&release));
+        let own = Own {
+            digest: Some("pool-resume".into()),
+            tools: vec![json!({
+                "name": "park",
+                "description": "Wait until released.",
+                "parameters": {"type": "object", "properties": {}},
+                "answered_by": crate::served::TAG,
+                "steps": true,
+            })]
+            .into(),
+            held: Vec::new().into(),
+            run: Arc::new(move |_call: Value| {
+                let (parked, release) = (Arc::clone(&parked_cb), Arc::clone(&release_cb));
+                Box::pin(async move {
+                    let wait = release.notified();
+                    tokio::pin!(wait);
+                    wait.as_mut().enable();
+                    parked.fetch_add(1, Ordering::AcqRel);
+                    wait.await;
+                    Ok(Value::String("resumed".into()))
+                })
+            }),
+        };
+        let steps = Steps::new(client, "shop.lead".into(), 1, "a".into()).with_own(own);
+        let waiting = {
+            let (hub, dir) = (hub.clone(), dir.clone());
+            tokio::spawn(async move {
+                let script = "const r = await tools.park({});\ntext(r.content[0].text);";
+                run(
+                    &hub,
+                    Some(&dir),
+                    "shop.lead",
+                    script,
+                    Duration::from_secs(30),
+                    Some(steps),
+                )
+                .await
+            })
+        };
+        while parked.load(Ordering::Acquire) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Every worker but one spins, most likely the one the script ran on.
+        let spinning = spinners(&hub, &dir, JS_POOL.workers - 1);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let released = Instant::now();
+        release.notify_waiters();
+        let said = waiting.await.unwrap().unwrap();
+        let said = said.as_str().unwrap();
+        assert!(said.ends_with("Output:\nresumed"), "{said}");
+        assert!(
+            released.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            released.elapsed()
+        );
+        for spinner in spinning {
+            spinner.abort();
+        }
+        hub.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_script_its_command_stopped_reading_holds_up_no_other() {
+        let _heavy = POOL_HEAVY.lock().await;
+        let dir = scratch("pool-blocked-output");
+        let hub = Hub::new(Some(dir.join("mcp")));
+        // As many scripts as workers, each blocked on a command that reads
+        // none of its lines past the first.
+        let mut unread = Vec::new();
+        let mut blocked = Vec::new();
+        for _ in 0..JS_POOL.workers {
+            let (lines, said) = std::sync::mpsc::sync_channel::<String>(1);
+            unread.push(said);
+            let (hub, dir) = (hub.clone(), dir.clone());
+            blocked.push(tokio::spawn(async move {
+                let whole = Whole::Streamed(lines);
+                let script = "for (let i = 0; i < 3; i++) text('line');";
+                run_keeping(
+                    &hub,
+                    Some(&dir),
+                    &whole,
+                    "shop.lead",
+                    script,
+                    Duration::from_secs(30),
+                    None,
+                    None,
+                )
+                .await
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(blocked.iter().all(|script| !script.is_finished()));
+        let said = tokio::time::timeout(
+            Duration::from_secs(2),
+            ran(&hub, &dir, "text('meanwhile');"),
+        )
+        .await
+        .expect("held up behind scripts whose commands stopped reading");
+        assert!(said.ends_with("Output:\nmeanwhile"), "{said}");
+        // Read on: each ends, keeping every line, in order.
+        for said in &unread {
+            for _ in 0..3 {
+                assert_eq!(said.recv_timeout(Duration::from_secs(5)).unwrap(), "line");
+            }
+        }
+        for script in blocked {
+            script.await.unwrap().unwrap();
+        }
+        hub.stop().await;
+    }
+
+    #[test]
+    fn a_script_out_of_time_while_its_command_reads_slowly_leaves_the_host_running() {
+        // As the tool host serves `sonny mcp exec`: one thread runs the
+        // script's answer and hands its lines on to the command.
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let host = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let said = host.block_on(async {
+                let _heavy = POOL_HEAVY.lock().await;
+                let dir = scratch("pool-slow-reader");
+                let hub = Hub::new(Some(dir.join("mcp")));
+                let (lines, said) = std::sync::mpsc::sync_channel::<String>(1);
+                let (sender, mut taken) = tokio::sync::mpsc::channel::<String>(1);
+                std::thread::spawn(move || {
+                    while let Ok(line) = said.recv() {
+                        if sender.blocking_send(line).is_err() {
+                            break;
+                        }
+                    }
+                });
+                let whole = Whole::Streamed(lines);
+                let ran = run_keeping(
+                    &hub,
+                    Some(&dir),
+                    &whole,
+                    "shop.lead",
+                    "for (;;) text('line');",
+                    Duration::from_millis(300),
+                    None,
+                    None,
+                );
+                // The command reads nothing until well past the call's time.
+                let read = async {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    while taken.recv().await.is_some() {}
+                    std::future::pending::<()>().await;
+                };
+                let said = tokio::select! {
+                    said = ran => said,
+                    () = read => unreachable!(),
+                };
+                hub.stop().await;
+                said
+            });
+            let _ = done.send(said);
+        });
+        let said = (finished.recv_timeout(Duration::from_secs(10)))
+            .expect("the host's thread stopped")
+            .unwrap();
+        let said = said.as_str().unwrap();
+        assert!(
+            said.starts_with("Script terminated: it ran out of time"),
+            "{said}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_script_waiting_for_a_worker_ends_at_its_call_time() {
+        let _heavy = POOL_HEAVY.lock().await;
+        let dir = scratch("pool-deadline");
+        let hub = Hub::new(Some(dir.join("mcp")));
+        let spinning = spinners(&hub, &dir, JS_POOL.workers);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let began = Instant::now();
+        let said = run(
+            &hub,
+            Some(&dir),
+            "shop.lead",
+            "text('late');",
+            Duration::from_millis(300),
+            None,
+        )
+        .await
+        .unwrap();
+        let said = said.as_str().unwrap().to_owned();
+        let waited = began.elapsed();
+        for spinner in spinning {
+            spinner.abort();
+        }
+        assert!(
+            said.starts_with("Script terminated: it ran out of time"),
+            "{said}"
+        );
+        assert!(waited < Duration::from_secs(2), "{waited:?}");
+        hub.stop().await;
+    }
+
+    #[tokio::test]
+    async fn five_hundred_concurrent_yielded_scripts_share_fixed_worker_pool_and_clean_up() {
+        let _heavy = POOL_HEAVY.lock().await;
+        let dir = scratch("pool-500");
+        let hub = Hub::new(Some(dir.join("mcp")));
+        let (client, _steps) = gate(&dir, Duration::ZERO, None).await;
+        let parked = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (parked_cb, release_cb) = (Arc::clone(&parked), Arc::clone(&release));
+        let park_tool = json!({
+            "name": "park",
+            "description": "Wait until released.",
+            "parameters": {"type": "object", "properties": {"id": {"type": "number"}}},
+            "answered_by": crate::served::TAG,
+            "steps": true,
+        });
+        let own = Own {
+            digest: Some("pool-500".into()),
+            tools: vec![park_tool].into(),
+            held: Vec::new().into(),
+            run: Arc::new(move |call: Value| {
+                let (parked, release) = (Arc::clone(&parked_cb), Arc::clone(&release_cb));
+                Box::pin(async move {
+                    let wait = release.notified();
+                    tokio::pin!(wait);
+                    wait.as_mut().enable();
+                    parked.fetch_add(1, Ordering::AcqRel);
+                    wait.await;
+                    Ok(Value::String(format!(
+                        "ok-{}",
+                        call["arguments"]["id"].as_u64().unwrap_or(0)
+                    )))
+                })
+            }),
+        };
+
+        // Warm the pool once so we measure steady-state thread delta.
+        let warmup = ran(&hub, &dir, "text('warm');").await;
+        assert!(warmup.ends_with("Output:\nwarm"), "{warmup}");
+        assert!(
+            (2..=8).contains(&JS_POOL.workers),
+            "workers={}",
+            JS_POOL.workers
+        );
+        #[cfg(target_os = "linux")]
+        let threads_before = process_threads().unwrap();
+
+        const N: usize = 512;
+        let mut running = Vec::with_capacity(N);
+        for i in 0..N {
+            let hub = hub.clone();
+            let dir = dir.clone();
+            let steps = Steps::new(client.clone(), "shop.lead".into(), 1, format!("p{i}"))
+                .with_own(own.clone());
+            let script = format!(
+                "yield_control();\nconst r = await tools.park({{id: {i}}});\ntext(r.content[0].text);"
+            );
+            running.push(tokio::spawn(async move {
+                run(
+                    &hub,
+                    Some(&dir),
+                    "shop.lead",
+                    &script,
+                    Duration::from_secs(30),
+                    Some(steps),
+                )
+                .await
+            }));
+        }
+
+        // Also run 8 scripts that time out and 8 scripts that are cancelled mid-wait.
+        let mut timed_out = Vec::new();
+        for _ in 0..8 {
+            let (hub, dir) = (hub.clone(), dir.clone());
+            timed_out.push(tokio::spawn(async move {
+                ran(
+                    &hub,
+                    &dir,
+                    "// @exec: {\"timeout_ms\": 150}\nawait new Promise(() => {});",
+                )
+                .await
+            }));
+        }
+        let mut cancelled = Vec::new();
+        for _ in 0..8 {
+            let (hub, dir) = (hub.clone(), dir.clone());
+            cancelled.push(tokio::spawn(async move {
+                let _ = ran(&hub, &dir, "await new Promise(() => {});").await;
+            }));
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while parked.load(Ordering::Acquire) < N {
+            assert!(
+                Instant::now() < deadline,
+                "only {}/{} parked",
+                parked.load(Ordering::Acquire),
+                N
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // All 512 scripts are concurrently live/suspended on the fixed worker pool.
+        assert!(
+            JS_POOL.live_cells() >= N,
+            "live_cells={}",
+            JS_POOL.live_cells()
+        );
+        #[cfg(target_os = "linux")]
+        {
+            let threads_now = process_threads().unwrap();
+            assert!(
+                threads_now.saturating_sub(threads_before) < 64,
+                "threads grew from {threads_before} to {threads_now} for {N} concurrent scripts"
+            );
+        }
+
+        // Cancel the 8 suspended tasks and wait for the 8 timed-out tasks.
+        for handle in &cancelled {
+            handle.abort();
+        }
+        for handle in cancelled {
+            let _ = handle.await;
+        }
+        for handle in timed_out {
+            let said = handle.await.unwrap();
+            assert!(
+                said.starts_with("Script terminated: it ran out of time"),
+                "{said}"
+            );
+        }
+
+        // Release all 512 parked scripts and confirm every one finishes cleanly.
+        release.notify_waiters();
+        for (i, handle) in running.into_iter().enumerate() {
+            let said = handle.await.unwrap().unwrap();
+            let said = said.as_str().unwrap();
+            assert!(
+                said.starts_with("Script completed") && said.ends_with(&format!("Output:\nok-{i}")),
+                "script {i}: {said}"
+            );
+        }
+
+        // Fire-and-forget Work::Drop from aborted tasks drains promptly.
+        let cleanup_deadline = Instant::now() + Duration::from_secs(5);
+        while JS_POOL.live_cells() >= 16 && Instant::now() < cleanup_deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            JS_POOL.live_cells() < 16,
+            "cells leaked: {}",
+            JS_POOL.live_cells()
+        );
+        hub.stop().await;
+    }
+
+    #[tokio::test]
+    async fn infinite_loop_script_hits_timeout_without_hanging_other_scripts() {
+        let _heavy = POOL_HEAVY.lock().await;
+        let dir = scratch("pool-spin");
+        let hub = Hub::new(Some(dir.join("mcp")));
+        // Warm the pool first.
+        assert!(
+            ran(&hub, &dir, "text('ready');")
+                .await
+                .ends_with("Output:\nready")
+        );
+
+        let (hub_spin, dir_spin) = (hub.clone(), dir.clone());
+        let spinner = tokio::spawn(async move {
+            ran(
+                &hub_spin,
+                &dir_spin,
+                "// @exec: {\"timeout_ms\": 400}\nwhile (true) {}",
+            )
+            .await
+        });
+
+        // Give the spinning script a moment to occupy its shard.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // While the spinning script is still running, other scripts route to
+        // idle shard(s) and finish well before the spinner's timeout.
+        let fast_start = Instant::now();
+        let mut fast = tokio::task::JoinSet::new();
+        for i in 0..16 {
+            let (hub, dir) = (hub.clone(), dir.clone());
+            fast.spawn(async move { ran(&hub, &dir, &format!("text('fast-{i}');")).await });
+        }
+        let fast_results = fast.join_all().await;
+        let fast_elapsed = fast_start.elapsed();
+        assert!(
+            fast_elapsed < Duration::from_millis(350),
+            "fast scripts waited behind spinner: {fast_elapsed:?}"
+        );
+        for said in fast_results {
+            assert!(said.starts_with("Script completed"), "{said}");
+        }
+
+        let spun = spinner.await.unwrap();
+        assert!(
+            spun.starts_with("Script terminated: it ran out of time"),
+            "{spun}"
+        );
+        hub.stop().await;
     }
 }

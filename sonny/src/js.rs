@@ -4,10 +4,8 @@
 //! first picture that needs it, into an engine on its own thread; every
 //! later picture only renders, which takes milliseconds.
 use std::{
-    cell::Cell,
-    rc::Rc,
     sync::{
-        Mutex, OnceLock,
+        Arc, Mutex, OnceLock,
         mpsc::{self, Sender},
     },
     time::{Duration, Instant},
@@ -76,17 +74,17 @@ impl Engine {
 /// An engine whose job failed may be left half changed (stopped
 /// mid-render for time or memory), so the job after loads it again.
 fn serve(what: &str, bundle: &str, limit: Duration, jobs: mpsc::Receiver<Job>) {
-    let deadline = Rc::new(Cell::new(Instant::now()));
+    let deadline = Arc::new(Mutex::new(Instant::now()));
     let mut loaded: Option<(Runtime, Context)> = None;
     for (expression, reply) in jobs {
-        deadline.set(Instant::now() + limit);
+        *deadline.lock().unwrap() = Instant::now() + limit;
         let out = match loaded.take().map_or_else(|| load(bundle, &deadline), Ok) {
             Ok((runtime, context)) => {
                 let out = context.with(|ctx| {
                     ctx.eval::<String, _>(expression)
                         .map_err(|error| caught(&ctx, error))
                 });
-                if Instant::now() > deadline.get() {
+                if Instant::now() > *deadline.lock().unwrap() {
                     Err(format!("{what} took longer than {}s", limit.as_secs_f32()))
                 } else {
                     if out.is_ok() {
@@ -101,12 +99,14 @@ fn serve(what: &str, bundle: &str, limit: Duration, jobs: mpsc::Receiver<Job>) {
     }
 }
 
-fn load(bundle: &str, deadline: &Rc<Cell<Instant>>) -> Result<(Runtime, Context), String> {
+fn load(bundle: &str, deadline: &Arc<Mutex<Instant>>) -> Result<(Runtime, Context), String> {
     let runtime = Runtime::new().map_err(|e| e.to_string())?;
     runtime.set_memory_limit(MEMORY);
     runtime.set_max_stack_size(STACK);
-    let deadline = Rc::clone(deadline);
-    runtime.set_interrupt_handler(Some(Box::new(move || Instant::now() > deadline.get())));
+    let deadline = Arc::clone(deadline);
+    runtime.set_interrupt_handler(Some(Box::new(move || {
+        Instant::now() > *deadline.lock().unwrap()
+    })));
     let context = Context::full(&runtime).map_err(|e| e.to_string())?;
     context.with(|ctx| {
         ctx.eval::<(), _>(bundle)
