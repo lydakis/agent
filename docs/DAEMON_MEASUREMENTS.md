@@ -18192,6 +18192,105 @@ failed on store startup: 6 to 14 `bots` requests, past 1.86 × 1.25.
 The aggregate cannot identify which calls varied. #1851 adds evidence
 for that boundary without changing the threshold.
 
+## Open-bot indexes, schema 129 (#1817, 2026-12-12)
+
+[Hosted Linux release screen](https://github.com/lydakis/agent/actions/runs/49032193486/job/150818565772):
+main `b96e3809` with the activity filter against `127574f8`, the pull
+request merge with the same tree as `fb7a9ed5`. Medians from two alternating
+base/head rounds on one runner: five admission and completion bursts each,
+two footprint runs and one 32-bot socket echo lifecycle per side per round.
+
+| Measure | Base | Open-bot indexes |
+| --- | ---: | ---: |
+| Admission lone submit CPU, ms | 44.301 | 44.425 |
+| Admission burst submit p99, ms | 5.218 | 5.366 |
+| Completion release to terminal p99, ms | 12.132 | 12.085 |
+| Footprint idle RSS, MiB | 21.301 | 21.309 |
+| Footprint per idle bot, KiB | 2.330 | 2.212 |
+| Footprint RSS after a turn each, MiB | 39.494 | 39.062 |
+| Footprint CPU per turn, ms | 1.084 | 1.081 |
+| Footprint written per turn, KiB | 44.984 | 43.828 |
+| Lifecycle CPU, s | 0.695 | 0.700 |
+| Lifecycle turn p95, ms | 577.803 | 577.145 |
+| Lifecycle peak RSS, MiB | 32.557 | 32.824 |
+
+The store-work gate passed. This is a regression screen, not an estimate
+of listing speed. It does not isolate sparse, dense or empty open ranges,
+the cost of creating and reopening bots, or the time and disk space needed
+to add both indexes to an existing store.
+
+The separate [counted growth check](https://github.com/lydakis/agent/actions/runs/49032193486/job/150818566083)
+on that tree failed because a known growth disappeared. With four times as
+many agents (extra agents closed), the Projects open-name query
+(`66206750`) took at most 1,061 SQLite VM steps per execution at both
+sizes. With four times as many projects, that query still grew from 1,061
+to 4,157. The lead suffix query (`6be63958`) still grew on both axes.
+Only the first exception was removed: growth there is now a failure.
+
+### At George's shape, 2026-12-15
+
+Linux container (4 cores), release builds of main `4b603c4a`, this branch
+`50099cb1`, and this branch without `bots_open_maker`, all from one cargo
+command. Objective: the open listing Sonny pages through (Projects, switch,
+the tool host) gets faster. Guardrails: creating, closing and reopening
+agents and opening an upgraded store cost no more. One seed made by main
+(schema 128): 300 projects, each a lead and the tasks it made, 22,000 agents,
+every lead and every 72nd task open (602 open), 61 MiB. Each side opens a
+copy, so its open time includes its upgrade. Three alternating rounds;
+listings are the median of 20 walks of 256-row pages, store time is the
+daemon's own `list` time per walk.
+
+| Measure | Main | Name index | Both indexes |
+| --- | ---: | ---: | ---: |
+| Every open agent (602), ms | 10.4-11.0 | 4.6-5.0 | 5.0-5.2 |
+| ... store time, ms | 7.5-8.2 | 2.0-2.3 | 2.1-2.2 |
+| Sparse open prefix (22 rows), ms | 0.49-0.79 | 0.28-0.33 | 0.29-0.35 |
+| Empty open prefix, ms | 0.13-0.14 | 0.12-0.15 | 0.13 |
+| Open `*.lead` suffix (Projects, 300), ms | 3.5-3.9 | 3.6-3.8 | 3.8-4.0 |
+| Open by an empty maker, ms | 0.13-0.20 | 0.14-0.15 | 0.13-0.15 |
+| Create 64, store ms | 20-24 | 17-24 | 23-25 |
+| Close 64, store ms | 11-14 | 11-15 | 14-61 |
+| Reopen turns, store ms per turn | 0.75-0.80 | 0.73-1.53 | 0.66-1.20 |
+| Open with upgrade, ms (rounds 1, 2, 3) | 24.5, 27.1, 28.0 | 38.1, 24.6, 24.6 | 41.2, 24.7, 26.7 |
+
+Then a heavy maker on the same shape: `p000.lead` made 5,000 more agents
+(18 of its 5,073 open). Five rounds each, medians:
+
+| Measure | Main | Name index | Both indexes |
+| --- | ---: | ---: | ---: |
+| Open agents by the heavy maker, ms | 0.80 | 0.88 | 0.29 |
+| ... store time, ms | 0.60 | 0.65 | 0.05 |
+| Create 64, store ms | 21 | 20 | 19 |
+| Close 64, store ms | 14 | 12 | 12 |
+
+Close 64 had outliers on every side (worst 121, 59 and 52 ms); the 52 and
+61 ms closes with both indexes in the first run did not repeat. The name
+index alone takes the open listing from about 11 ms to about 5 ms; the
+maker index costs nothing measurable on writes and cuts a heavy maker's
+open listing about three times, so both stay. Adding them is part of the
+upgrade (`ADDS_ONLY`, no store copy): they cover the `bots` rows only, so
+the time does not grow with a store's events. The first round's upgrade was
+about 15 ms slower on both branch builds (also in an earlier two-way run:
+20.2 against 44.6 ms), later rounds even; at most a few tens of
+milliseconds, once.
+
+[Hosted Linux release screen](https://github.com/lydakis/agent/actions/runs/49456260720/job/152241924750)
+on `50099cb1` (main `4b603c4a` merged in) against main, same runner, passed:
+
+| Measure | Base | Open-bot indexes |
+| --- | ---: | ---: |
+| Admission lone submit CPU, ms | 41.719 | 42.324 |
+| Admission burst submit p99, ms | 4.733 | 4.823 |
+| Completion release to terminal p99, ms | 11.624 | 10.413 |
+| Footprint idle RSS, MiB | 21.586 | 21.570 |
+| Footprint per idle bot, KiB | 2.182 | 2.182 |
+| Footprint RSS after a turn each, MiB | 39.633 | 39.633 |
+| Footprint CPU per turn, ms | 0.953 | 0.947 |
+| Footprint written per turn, KiB | 41.184 | 41.636 |
+| Lifecycle CPU, s | 0.615 | 0.605 |
+| Lifecycle turn p95, ms | 575.895 | 572.550 |
+| Lifecycle peak RSS, MiB | 32.600 | 32.029 |
+
 ## A daemon step outlives the session that asked for it (protocol 132), 2026-12-12
 
 Linux container (4 cores), release builds of main dd542b2 and this branch
@@ -18906,6 +19005,37 @@ build, Linux x86_64:
 
 Nothing on the turn path changes, so the Perf workflow's screen is the
 check there.
+
+## Stats beside the loop, its telemetry, lazy transport shards, 2026-12-15
+
+`stats` read its counts on the storage worker and the loop waited for the
+answer. With another connection holding the store's write lock for 3 s,
+one `stats` on main 4b603c4 held the loop for 5 s, so even `tools`, which
+reads no store, went unanswered, and then failed with `storage_error`.
+Now it reads them from a reader, as of the worker's last commit, through
+the observation lane: 2 ms, with the loop answering throughout.
+
+Release builds, 3 alternating rounds of the Perf workflow's benches (7 for
+footprint), main 4b603c4 against this change, on a 4-CPU container:
+
+| Bench | Measure | Main | Change | Difference |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 34.649 | 32.675 | -5.7% |
+| admission | burst submit p99, ms | 3.942 | 4.180 | +6.0% |
+| completion | release to terminal p99, ms | 9.475 | 9.590 | +1.2% |
+| footprint | idle RSS, MiB | 21.559 | 21.754 | +0.9% |
+| footprint | per idle bot, KiB | 2.142 | 2.042 | -4.7% |
+| footprint | CPU per turn, ms (14 runs) | 0.821 | 0.855 | +4.2% |
+| lifecycle | CPU, s | 0.570 | 0.500 | -12.3% |
+| lifecycle | p95 turn, ms | 575.355 | 574.622 | -0.1% |
+| lifecycle | peak RSS, MiB | 32.629 | 32.680 | +0.2% |
+
+Footprint CPU per turn ranged 0.685 to 0.972 ms on main and 0.711 to 1.0
+on this change. Heap alone (smaps `Anonymous`), which file pages don't
+move: idle 4,568 KiB on main, 4,544 here; 1.06 KiB per idle agent on both.
+Lazy shards save no idle heap at the default `--max-active` (64 shards'
+clients cost about 2 KiB) and about 250 KiB at `--max-active 16384`
+(256 shards).
 
 ## The log copied back soon after a long read, 2026-12-15
 
