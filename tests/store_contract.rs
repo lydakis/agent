@@ -331,6 +331,8 @@ fn historical_fork_and_exact_resume_preserve_independent_lineage() {
         origin: None,
         person: None,
         spoken: false,
+        transcript: None,
+        as_person: false,
         quotes: Vec::new(),
         kept: None,
         budget_tokens: None,
@@ -436,6 +438,97 @@ fn submission_is_idempotent_and_conflicting_or_overlapping_work_is_rejected() {
         db.append(started.turn, vec![assistant("late")], &[], None)
             .is_err()
     );
+}
+
+#[test]
+fn only_a_person_s_steer_cuts_a_running_script_short() {
+    // As only Codex's user input preempts a running cell: another agent's
+    // message and a client's note join the turn, but are not a person's;
+    // a person's own, named or not, is.
+    let steer = |db: &mut Database, id: &str, options: TurnOptions| {
+        let options = TurnOptions {
+            delivery: Delivery::Steer,
+            ..options
+        };
+        db.begin("Bob", id, id, true, &options, allow_provider)
+            .unwrap()
+    };
+    let mut db = db();
+    db.create("Bob", Some("/synthetic"), binding()).unwrap();
+    db.create("Ann", Some("/synthetic"), binding()).unwrap();
+    db.begin(
+        "Bob",
+        "work",
+        "work",
+        true,
+        &TurnOptions::default(),
+        allow_provider,
+    )
+    .unwrap();
+    let hers = db
+        .begin(
+            "Ann",
+            "hers",
+            "hers",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap();
+    for (id, options) in [
+        (
+            "note",
+            TurnOptions {
+                origin: Some("lookout".into()),
+                ..TurnOptions::default()
+            },
+        ),
+        (
+            "mail",
+            TurnOptions {
+                from: Some(("Ann".into(), hers.turn)),
+                ..TurnOptions::default()
+            },
+        ),
+    ] {
+        let joined = steer(&mut db, id, options);
+        assert!(joined.joins && !joined.person, "{id}");
+    }
+    // An automation's, which a client sends in the person's place, is
+    // theirs, as Codex's scheduled input is the user's.
+    let scheduled = steer(
+        &mut db,
+        "scheduled",
+        TurnOptions {
+            origin: Some("automation".into()),
+            as_person: true,
+            ..TurnOptions::default()
+        },
+    );
+    assert!(scheduled.joins && scheduled.person);
+
+    let mut db = self::db();
+    db.create("Bob", Some("/synthetic"), binding()).unwrap();
+    db.begin(
+        "Bob",
+        "work",
+        "work",
+        true,
+        &TurnOptions::default(),
+        allow_provider,
+    )
+    .unwrap();
+    assert!(!db.person_steer("Bob").unwrap());
+    let named = steer(
+        &mut db,
+        "named",
+        TurnOptions {
+            person: Some("Dana".into()),
+            ..TurnOptions::default()
+        },
+    );
+    assert!(named.joins && named.person);
+    assert!(db.person_steer("Bob").unwrap());
 }
 
 #[test]
@@ -4933,6 +5026,141 @@ fn spoken_words_read_as_a_transcript_and_every_read_says_so() {
     );
 }
 
+/// A spoken message's voice conversation, as the client wrote it, reads
+/// after its words and the line saying they were spoken, as Codex's agent
+/// reads a spoken request's `transcript_delta`: on a turn's first message
+/// and on a steer, escaped so the talk can't close the block. The words
+/// alone stay the message's first part, which is what a client draws.
+#[test]
+fn a_spoken_message_reads_its_voice_conversation_after_its_words() {
+    const SPOKEN: &str =
+        ", spoken: a transcript that may be unpunctuated or contain recognition errors.]";
+    let mut db = db();
+    db.create("Bob", Some("/synthetic"), binding()).unwrap();
+    let talk = TurnOptions {
+        spoken: true,
+        transcript: Some(
+            "user: the branch in the footer\nassistant: And the PR number?\nuser: yes".into(),
+        ),
+        ..TurnOptions::default()
+    };
+    let started = (db.begin(
+        "Bob",
+        "t1",
+        "Show the branch and PR number in the footer",
+        true,
+        &talk,
+        allow_provider,
+    ))
+    .unwrap();
+    let turn = started.turn;
+    let node = started.entry.unwrap()["data"]["node"].as_i64().unwrap();
+    assert_eq!(
+        read_item(&db, "Bob", node).unwrap()["content"],
+        json!([{"type":"input_text","text":"Show the branch and PR number in the footer"},
+            {"type":"input_text","text":format!("[Message Bob/{turn}{SPOKEN}")},
+            {"type":"input_text","text":"<transcript_delta>user: the branch in the footer\nassistant: And the PR number?\nuser: yes</transcript_delta>"}])
+    );
+    // Sent again (the reply lost on the way): the same message, once,
+    // unless its talk differs.
+    let again = (db.begin(
+        "Bob",
+        "t1",
+        "Show the branch and PR number in the footer",
+        true,
+        &talk,
+        allow_provider,
+    ))
+    .unwrap();
+    assert!(!again.fresh);
+    assert_eq!(again.turn, turn);
+    let other = TurnOptions {
+        transcript: Some("user: yes".into()),
+        ..talk.clone()
+    };
+    let changed = (db.begin(
+        "Bob",
+        "t1",
+        "Show the branch and PR number in the footer",
+        true,
+        &other,
+        allow_provider,
+    ))
+    .err()
+    .unwrap();
+    assert_eq!(changed.code, "idempotency_conflict");
+    assert_eq!(changed.facts.unwrap()["field"], "transcript");
+    let steer = TurnOptions {
+        delivery: Delivery::Steer,
+        spoken: true,
+        transcript: Some("user: color it <red> & bold".into()),
+        ..TurnOptions::default()
+    };
+    let said = (db.begin(
+        "Bob",
+        "t2",
+        "Color it red and bold",
+        true,
+        &steer,
+        allow_provider,
+    ))
+    .unwrap()
+    .turn;
+    let absorbed = db
+        .absorb(
+            turn,
+            None,
+            8 << 20,
+            4096,
+            ContextUsage::default(),
+            false,
+            true,
+        )
+        .unwrap();
+    let node = (absorbed.entries.iter())
+        .find(|e| e["event"] == "steered")
+        .and_then(|e| e["data"]["node"].as_i64())
+        .unwrap();
+    assert_eq!(
+        read_item(&db, "Bob", node).unwrap()["content"],
+        json!([{"type":"input_text","text":"Color it red and bold"},
+            {"type":"input_text","text":format!("[Message Bob/{said}{SPOKEN}")},
+            {"type":"input_text","text":"<transcript_delta>user: color it &lt;red&gt; &amp; bold</transcript_delta>"}])
+    );
+}
+
+/// Schema 130 lets a spoken message carry its voice conversation: a store
+/// from 129 comes forward with none, with no copy taken first, and keeps
+/// it for those sent after.
+#[test]
+fn schema_130_lets_a_spoken_message_carry_its_voice_conversation() {
+    let (_root, path) = store_path();
+    Database::initialize(Connection::open(&path).unwrap())
+        .unwrap()
+        .create("Bob", Some("/synthetic"), binding())
+        .unwrap();
+    // As 129 wrote it: what release/store_down.py's step leaves.
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch("ALTER TABLE messages DROP COLUMN transcript; PRAGMA user_version=129;")
+        .unwrap();
+    assert!(Database::only_adds(129));
+    let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+    let talk = TurnOptions {
+        spoken: true,
+        transcript: Some("user: run the tests".into()),
+        ..TurnOptions::default()
+    };
+    let started = db
+        .begin("Bob", "t1", "Run the tests", true, &talk, allow_provider)
+        .unwrap();
+    let node = started.entry.unwrap()["data"]["node"].as_i64().unwrap();
+    assert_eq!(
+        read_item(&db, "Bob", node).unwrap()["content"][2]["text"],
+        "<transcript_delta>user: run the tests</transcript_delta>"
+    );
+}
+
 /// Schema 125 lets a message say its words were spoken: a store from 124
 /// comes forward with none said so, and says so of those sent after.
 #[test]
@@ -7310,6 +7538,8 @@ fn turn_options_are_recorded_and_part_of_idempotency() {
         origin: None,
         person: None,
         spoken: false,
+        transcript: None,
+        as_person: false,
         quotes: Vec::new(),
         kept: None,
         budget_tokens: None,
@@ -7450,6 +7680,8 @@ fn a_bot_without_a_default_workspace_needs_one_per_submission() {
         origin: None,
         person: None,
         spoken: false,
+        transcript: None,
+        as_person: false,
         quotes: Vec::new(),
         kept: None,
         budget_tokens: None,
@@ -8076,6 +8308,103 @@ fn bot_pages_filter_by_name_pattern_and_activity() {
         )
         .unwrap();
     assert!(plan.contains("bots_running"), "{plan}");
+}
+
+#[test]
+fn open_pages_follow_close_and_reopen_without_losing_a_makers_closed_children() {
+    let mut db = db();
+    let lead = db
+        .create("lead", Some("/synthetic"), binding())
+        .unwrap()
+        .0
+        .bot_id;
+    for name in ["lead.a", "lead.b", "lead.c", "lead.d"] {
+        let mut made = binding();
+        made.created_by = Some("lead");
+        made.created_by_id = Some(lead);
+        db.create(name, Some("/synthetic"), made).unwrap();
+    }
+    db.close("lead.a", 11).unwrap();
+    db.close("lead.c", 12).unwrap();
+    let first = db
+        .list(None, 1, None, false, Some(lead), true, None)
+        .unwrap();
+    assert_eq!(first["bots"][0]["name"], "lead.b");
+    assert_eq!(first["next_after"], "lead.b");
+    let rest = db
+        .list(Some("lead.b"), 1, Some("lead.*"), false, None, true, None)
+        .unwrap();
+    assert_eq!(rest["bots"][0]["name"], "lead.d");
+    assert!(rest["next_after"].is_null());
+    db.close("lead.d", 13).unwrap();
+    let empty = db
+        .list(Some("lead.b"), 1, None, false, Some(lead), true, None)
+        .unwrap();
+    assert_eq!(empty["bots"], json!([]));
+    db.begin(
+        "lead.c",
+        "r1",
+        "work",
+        true,
+        &TurnOptions::default(),
+        allow_provider,
+    )
+    .unwrap();
+    for active in [true, false] {
+        let page = db
+            .list(Some("lead.b"), 1, None, active, Some(lead), true, None)
+            .unwrap();
+        assert_eq!(page["bots"][0]["name"], "lead.c");
+        assert!(page["next_after"].is_null());
+    }
+    // The recent-turn predicate includes an open bot whose turn ended,
+    // but not one that closed, and is distinct from the active filter.
+    let done = db
+        .begin(
+            "lead.b",
+            "r2",
+            "done",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    db.finish(done, None).unwrap();
+    let recent = |db: &Database, active| {
+        let reply = db
+            .list_json(
+                None,
+                8,
+                Some("lead.*"),
+                active,
+                Some(lead),
+                true,
+                Some(0),
+                None,
+            )
+            .unwrap();
+        let page = match reply {
+            agent_runtime::output::Reply::Json(json) => {
+                serde_json::from_slice::<Value>(&json).unwrap()
+            }
+            agent_runtime::output::Reply::Value(value) => value,
+        };
+        page["bots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|bot| bot["name"].clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(recent(&db, false), ["lead.b", "lead.c"]);
+    assert_eq!(recent(&db, true), ["lead.c"]);
+    db.close("lead.b", 14).unwrap();
+    assert_eq!(recent(&db, false), ["lead.c"]);
+    let all = db
+        .list(None, 8, None, false, Some(lead), false, None)
+        .unwrap();
+    assert_eq!(all["bots"].as_array().unwrap().len(), 4);
 }
 
 #[test]
@@ -9812,6 +10141,8 @@ fn forks_start_at_any_answered_message_and_default_to_the_head() {
                 origin: None,
                 person: None,
                 spoken: false,
+                transcript: None,
+                as_person: false,
                 quotes: Vec::new(),
                 kept: None,
                 budget_tokens: None,
@@ -12480,7 +12811,12 @@ fn start_next_ready_claims_in_one_job_and_defers_only_pending_configure() {
     )
     .unwrap();
     match db.start_next_ready(|_, _| Ok(())).unwrap() {
-        NextReady::Started { bot, turn, steers } => {
+        NextReady::Started {
+            bot,
+            turn,
+            steers,
+            ready_lag: _,
+        } => {
             assert_eq!((bot.as_str(), turn, steers), ("Bob", queued.turn, true));
         }
         _ => panic!("expected Started for Bob"),
@@ -12523,7 +12859,11 @@ fn start_next_ready_claims_in_one_job_and_defers_only_pending_configure() {
         db.finish(turn, None).unwrap();
     }
     match db.start_next_ready(|_, _| Ok(())).unwrap() {
-        NextReady::Configure { bot, turn } => {
+        NextReady::Configure {
+            bot,
+            turn,
+            ready_lag: _,
+        } => {
             assert_eq!((bot.as_str(), turn), ("Carol", pending.turn));
         }
         _ => panic!("expected Configure for Carol"),
@@ -17537,6 +17877,7 @@ fn merged_schema_preserves_stores_from_both_published_branches() {
                     .unwrap();
                 conn.older(
                     "DROP INDEX bots_maker;
+                    DROP INDEX bots_open_maker;
                     ALTER TABLE bots DROP COLUMN created_by;
                     ALTER TABLE bots DROP COLUMN created_by_id;
                     PRAGMA user_version=24;",
@@ -21423,6 +21764,73 @@ fn usage_keeps_one_snapshot_through_the_model_and_timing_reads() {
     assert_eq!(next["models"][0]["input_tokens"], 17);
     assert_eq!(next["time"]["turns"], 1);
     drop(reader);
+}
+
+#[test]
+fn usage_clocks_only_finished_timed_turns_across_buckets_and_origins() {
+    let (_root, path, mut db) = file_db();
+    db.create("a", Some("/synthetic"), binding()).unwrap();
+    db.create("b", Some("/synthetic"), binding()).unwrap();
+    let t1 = begun(&mut db, "a", "a1");
+    db.finish(t1, None).unwrap();
+    let t2 = begun(&mut db, "a", "a2");
+    db.finish(t2, None).unwrap();
+    // Still running: counts as a turn, but not on the clock.
+    let t3 = begun(&mut db, "b", "b1");
+    let raw = Connection::open(&path).unwrap();
+    raw.execute_batch(&format!(
+        "UPDATE messages SET origin='cli' WHERE id={t1};
+         UPDATE messages SET origin='hook' WHERE id={t2};
+         UPDATE turns SET started_ms=1000, finished_ms=1500, tool_calls=2, tool_ms=80,
+            paced_ms=10, summary_ms=5, daemon_ms=15, timed_rounds=1, timed_output_tokens=40,
+            model_ms=300, first_token_ms=50 WHERE id={t1};
+         UPDATE turns SET started_ms=2000, finished_ms=2800, tool_calls=3, tool_ms=120,
+            paced_ms=20, summary_ms=15, daemon_ms=25, timed_rounds=2, timed_output_tokens=60,
+            model_ms=500, first_token_ms=70 WHERE id={t2};
+         UPDATE turns SET started_ms=2100, finished_ms=NULL, daemon_ms=9, timed_rounds=1,
+            model_ms=999 WHERE id={t3};"
+    ))
+    .unwrap();
+
+    let report = db
+        .usage(&agent_runtime::store::UsageQuery {
+            name: None,
+            names: None,
+            since_ms: 500,
+            until_ms: Some(4000),
+            bucket_ms: Some(1000),
+            limit: 64,
+        })
+        .unwrap();
+    assert_eq!(report["turns"], 3);
+    assert_eq!(report["daemon_ms"], 15 + 25 + 9);
+    assert_eq!(
+        report["time"],
+        json!({
+            "turns": 2,
+            "turn_ms": 500 + 800,
+            "tool_calls": 5,
+            "tool_ms": 200,
+            "paced_ms": 30,
+            "summary_ms": 20,
+            "daemon_ms": 40,
+            "timed_rounds": 3,
+            "timed_output_tokens": 100,
+            "model_ms": 800,
+            "first_token_ms": 120,
+        })
+    );
+    let bot = |name: &str| {
+        report["bots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["bot"] == name)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(bot("a")["time"], report["time"]);
+    assert_eq!(bot("b")["time"]["turns"], 0);
 }
 
 #[test]
@@ -27053,7 +27461,9 @@ fn schema_105_bots_that_message_with_tools_make_and_close_agents_too() {
     // the store was already at 104.
     let old = Connection::open(&path).unwrap();
     old.before_107(
-        "ALTER TABLE bots DROP COLUMN closed_ms;
+        "DROP INDEX bots_open;
+         DROP INDEX bots_open_maker;
+         ALTER TABLE bots DROP COLUMN closed_ms;
          UPDATE bots SET tools='shell,wait,history,send_message,list_agents,pause_agents' WHERE name='Bob';
          UPDATE bots SET tools='shell,read' WHERE name='Carol';
          PRAGMA user_version=104;",

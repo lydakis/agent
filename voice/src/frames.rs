@@ -1,12 +1,14 @@
 //! The frames the window and the helper trade over the helper's stdin and
 //! stdout, as Codex's voice host frames its control messages: a big-endian
 //! u32 length, then one JSON object tagged by `"type"`.
+use agent_client::TRANSCRIPT_BYTES;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-/// The protocol `start` names: one other than this is refused.
-pub const PROTOCOL: u64 = 3;
+/// The protocol `start` names: one other than this is refused. 4 since a
+/// call to send carries the talk that led to it.
+pub const PROTOCOL: u64 = 4;
 /// The longest frame either side takes.
 pub const MAX_FRAME: usize = 1 << 20;
 
@@ -175,14 +177,21 @@ pub enum ToWindow {
         mic: u8,
         voice: u8,
     },
+    /// A call of the voice model's. A call to send carries the talk that
+    /// led to it: what was said on both sides since the last send.
     Tool {
         id: String,
         name: String,
         input: Value,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        talk: String,
     },
     /// The next connection is opening to continue the talk: the window
     /// sends its agent's conversation as it stands.
     Background,
+    /// The window's [`FromWindow::Name`] is taken: what was said to the
+    /// agent before is let go, and what follows is for the one named.
+    Named,
     Error {
         code: String,
         detail: String,
@@ -193,6 +202,36 @@ pub enum ToWindow {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         to: Option<String>,
     },
+}
+
+/// The talk since the last send as Codex writes its `transcript_delta`,
+/// one `user: ...` or `assistant: ...` line each: the newest
+/// [`TRANSCRIPT_BYTES`] kept, after a `…`, as each line comes.
+#[derive(Debug, Default)]
+pub struct Talk(String);
+
+impl Talk {
+    /// `text`, said by `who` (`user` or `assistant`).
+    pub fn push(&mut self, who: &str, text: &str) {
+        if !self.0.is_empty() {
+            self.0.push('\n');
+        }
+        self.0.push_str(who);
+        self.0.push_str(": ");
+        self.0.push_str(text);
+        if self.0.len() > TRANSCRIPT_BYTES {
+            let mut start = self.0.len() - (TRANSCRIPT_BYTES - '…'.len_utf8());
+            while !self.0.is_char_boundary(start) {
+                start += 1;
+            }
+            self.0 = format!("…{}", &self.0[start..]);
+        }
+    }
+
+    /// What was said since it was last taken.
+    pub fn take(&mut self) -> String {
+        std::mem::take(&mut self.0)
+    }
 }
 
 impl ToWindow {
@@ -277,6 +316,23 @@ pub async fn write<W: AsyncWrite + Unpin, T: Serialize>(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn the_talk_keeps_its_newest_4_kib_as_codex_does() {
+        let mut talk = Talk::default();
+        talk.push("user", "hi");
+        talk.push("assistant", "hello");
+        assert_eq!(talk.take(), "user: hi\nassistant: hello");
+        assert_eq!(talk.take(), "");
+        for _ in 0..100 {
+            talk.push("user", &"é".repeat(3000));
+            assert!(talk.0.len() <= TRANSCRIPT_BYTES, "{}", talk.0.len());
+        }
+        talk.push("assistant", "done");
+        let kept = talk.take();
+        assert!(kept.len() <= TRANSCRIPT_BYTES, "{}", kept.len());
+        assert!(kept.starts_with('…') && kept.ends_with("é\nassistant: done"));
+    }
 
     #[tokio::test]
     async fn frames_are_a_length_then_json_tagged_by_type() {

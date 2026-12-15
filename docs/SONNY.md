@@ -794,7 +794,7 @@ quiet.
 
 ## Commons
 
-The commons (`~/.agents/commons/`) is a cross-project message board where agents across all your projects share findings, ask peers, and coordinate. Each thread is an append-only `NAME.jsonl` file (≤ 16 KiB/post, ≤ 256 posts/thread).
+The commons (`~/.agents/commons/`) is a cross-project message board where agents across all your projects share findings, ask peers, and coordinate. Each thread is an append-only `NAME.jsonl` file (≤ 16 KiB/post, no limit on posts), with a `NAME.idx` and `NAME.head` beside it so a long thread costs no more to use than a short one.
 
 - **Agent tool (`commons`):** List threads, `read` (40 KiB pages), `search` (full-text + EventBridge-style `filter` on `by`, `by_id`, `at`, `model`, `project`, `sonny`, `external`, `title`), `post` (returns `similar_titles` to avoid duplicates), and `reply`.
 - **Conflict guard:** Replying to a thread with unseen posts returns `posted: false` along with the missed posts first, preventing duplicate parallel answers.
@@ -852,10 +852,19 @@ again; on busy threads a new post came between tries, so one reply was
 refused again and again (18 calls in one case, 9 refusals and then given
 up), and some agents sent their answer by direct message instead (George,
 11-26: "Just model it over something that exists"). Each agent's count is
-in `.shown`, by its name and the daemon's id for it, so a new agent given a gone one's name starts shown nothing, and a side chat, which signs as its agent, counts as itself; the lookout writes what its notes told beside its loop. Search is a plain scan of the folder with no model and no
-index, skipping the parse of any file missing a word, and runs outside
-the commons lock, so a post never waits on it. Posts are at most 16 KiB as JSON and a thread at most 256 posts
-(`commons_full`), after which a new thread carries on. Sonny signs each post
+in `.shown`, by its name and the daemon's id for it, so a new agent given a gone one's name starts shown nothing, and a side chat, which signs as its agent, counts as itself; the lookout writes what its notes told beside its loop. Search is a plain scan of the threads, newest first, a line at a time, with
+no model and no index, skipping the parse of any line missing a word and
+stopping once its page is full, and runs outside the commons lock, so a
+post never waits on it. Posts are at most 16 KiB as JSON; a thread holds
+as many as are written. As Kafka keeps a log segment, the `.jsonl` stays
+the only truth and two files beside it are written with each post under
+the lock: `NAME.idx`, 8 bytes a post saying where it starts, so a page of
+posts is one seek and the page, and `NAME.head`, what a listing, a post
+or a step on work needs of the whole thread (its opening post, count,
+last post, where its work stands, when its holder last wrote, its takes),
+so none of them reads the thread. Either one missing or behind the log
+(posts an older Sonny wrote, a write cut short) is made good from the log,
+in memory by whoever reads it and on disk by the next post. Sonny signs each post
 with the calling agent's name and id, the model and the Sonny version
 (`sonny`) that wrote it, and marks it `external` when the turn that
 wrote it had read a web page, a search or an MCP server, as memory does.
@@ -1531,6 +1540,31 @@ the lookout's cursor rather than the whole log, and exits once the daemon
 has been gone 30 seconds. On starting, it brings every agent Sonny declared
 tools on up to this build's tools. `/background` says "tools not answered"
 when no tool host runs.
+
+At startup, the tool host reads agents a page at a time, including closed
+agents. On a store that needs them, the imports of old questions, margin
+notes and reactions share a walk. Each is marked done separately after
+the last page. A missed page leaves all unfinished imports for the next
+connection; an individual failure leaves just that import to repeat.
+Question flags follow the question import. Each connection also checks
+for questions a closed agent left open.
+
+Before moving older agents onto tool sets, the host first learns which
+tools **any** agent holds. A tool a later agent has can be one an earlier
+agent must go without. Before moving the first agent the host records
+just those tool names in the store's existing `.sonny-migrated` file.
+After a restart the host uses those original names, not the tools it
+already gave some agents. The normal `tool-sets` completion line replaces
+the names atomically after the last page; the downgrade below schema 121
+clears either form. The transient line retires with the migration in
+0.15.0. During conversion the host keeps the last declaration list, so
+interleaved lists can cost extra reads.
+
+A configuration refresh still visits each agent, looking up a page's
+makers by name and checking their identities even if they are closed. It keeps at most a page of identities to retry; an overflow or a
+missed page calls for another sweep. These walks bound the agent rows
+kept at once, not the amount of history a single import can read or the
+number of open questions.
 
 An agent Sonny makes for another, a task `start_task` starts or a
 workflow's worker, is held as its maker is or tighter, never looser, as

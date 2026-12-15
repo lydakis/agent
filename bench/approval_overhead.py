@@ -208,10 +208,8 @@ def run(binary, arm, *, bots, turns, fsync=False):
             # Time the storage worker and reader spent running each job.
             worker_ms = {label: (after[label]['ran_ms'] - before.get(label, {}).get('ran_ms', 0)) / count
                          for label in after}
-            # The two stats reads: the first one's group commit falls inside
-            # the window, and the second one's `counts` job does.
+            # The second stats read's own `counts` read falls inside the window.
             jobs['counts'] -= 1 / count
-            jobs['commit'] -= 1 / count
             event_bytes, waited = 0, []
             for name in names:
                 cursor = 0

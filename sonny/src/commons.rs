@@ -21,10 +21,13 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+mod log;
+pub(crate) use log::{Head, Log};
+#[cfg(test)]
+mod scale;
+
 /// The most of one post.
 const POST_BYTES: usize = 16 * 1024;
-/// The most posts a thread holds; a longer conversation starts a new one.
-pub(crate) const POSTS: usize = 256;
 /// The most of one read's posts, so a read fits a served tool's answer:
 /// the rest come with `from`.
 const READ_BYTES: usize = 40 * 1024;
@@ -463,7 +466,7 @@ fn when(epoch: i64) -> String {
 
 /// The folder's lock, held from a thread's first read to its last write,
 /// so two replies at once both land.
-pub(crate) fn lock(dir: &Path) -> Result<std::fs::File, String> {
+pub(crate) fn lock(dir: &Path) -> Result<Held, String> {
     let failed = |e: std::io::Error| format!("commons_failed: {}: {e}", dir.display());
     std::fs::create_dir_all(dir).map_err(failed)?;
     let file = std::fs::OpenOptions::new()
@@ -473,7 +476,28 @@ pub(crate) fn lock(dir: &Path) -> Result<std::fs::File, String> {
         .open(dir.join(".lock"))
         .map_err(failed)?;
     file.lock().map_err(failed)?;
-    Ok(file)
+    HELD.set(Some(dir.to_path_buf()));
+    Ok(Held(file))
+}
+
+thread_local! {
+    /// The folder whose lock ([`lock`]) this thread holds.
+    static HELD: std::cell::RefCell<Option<std::path::PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The folder's lock, held until dropped.
+pub(crate) struct Held(#[allow(dead_code)] std::fs::File);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        HELD.set(None);
+    }
+}
+
+/// Whether this thread holds `dir`'s lock.
+fn held(dir: &Path) -> bool {
+    HELD.with_borrow(|held| held.as_deref() == Some(dir))
 }
 
 /// A thread's posts, opening post first.
@@ -494,7 +518,8 @@ pub(crate) fn posts(path: &Path) -> Result<Vec<Value>, String> {
         .collect()
 }
 
-fn append(path: &Path, post: &Value) -> Result<(), String> {
+/// `post` added to the file at `path` as a line: where the line ends.
+fn append(path: &Path, post: &Value) -> Result<u64, String> {
     let failed = |e: std::io::Error| format!("commons_failed: {}: {e}", path.display());
     let mut file = {
         use std::os::unix::fs::OpenOptionsExt;
@@ -506,7 +531,8 @@ fn append(path: &Path, post: &Value) -> Result<(), String> {
             .map_err(failed)?
     };
     file.write_all(format!("{post}\n").as_bytes())
-        .map_err(failed)
+        .map_err(failed)?;
+    std::io::Seek::stream_position(&mut file).map_err(failed)
 }
 
 pub(crate) fn start(
@@ -543,7 +569,7 @@ pub(crate) fn start_locked(
     }
     let mut first = post.clone();
     first["title"] = json!(title);
-    append(&path, &first)?;
+    Log::new(&path).append(&first)?;
     saw(dir, name, post["by"].as_str().unwrap_or_default());
     show(dir, name, reader, 1);
     let mut started = json!({"thread": name, "posts": 1});
@@ -1406,13 +1432,13 @@ pub async fn mention(
 ) -> Vec<String> {
     let thread = said["thread"].as_str().unwrap_or_default().to_owned();
     let n = said["posts"].as_u64().unwrap_or(1).saturating_sub(1) as usize;
-    let Ok(posts) = posts(&dir(home).join(format!("{thread}.jsonl"))) else {
+    let Ok(log) = Log::open(&dir(home).join(format!("{thread}.jsonl"))) else {
         return Vec::new();
     };
-    let Some(post) = posts.get(n) else {
+    let Some(Ok(post)) = (n < log.posts()).then(|| log.post(n)) else {
         return Vec::new();
     };
-    let title = posts[0]["title"].as_str().unwrap_or_default();
+    let title = log.head.title().as_str().unwrap_or_default();
     let text = post["text"].as_str().unwrap_or_default();
     let board = (said["work"]["board"].as_str()).or(said["board"].as_str());
     let mut told = Vec::new();
@@ -1526,22 +1552,22 @@ pub async fn listed(client: &agent_client::Client, name: &str) -> Option<Value> 
 }
 
 /// The news that asks `name` to take work kept for it: an `asked` event
-/// to it, from `author`, as `posts`, its thread's posts so far, stand.
+/// to it, from `author`, as `head`, its thread's so far, says.
 fn asked(
     author: &str,
     name: &str,
     id: Option<i64>,
     thread: &str,
-    posts: &[Value],
+    head: &Head,
     work: &Value,
 ) -> Addressed {
     let title = (work["title"].as_str())
-        .or(posts[0]["title"].as_str())
+        .or(head.title().as_str())
         .unwrap_or_default();
     let board = work["board"].as_str().unwrap_or_default();
     Addressed {
         event: "asked",
-        id: format!("{thread}/{}/asked/{}", posts.len(), whom(name, id)),
+        id: format!("{thread}/{}/asked/{}", head.posts, whom(name, id)),
         to: name.to_owned(),
         to_id: id,
         from: Some(author.to_owned()),
@@ -1570,10 +1596,10 @@ pub async fn ask_for(
     let mut projects: HashMap<String, Vec<Value>> = HashMap::new();
     let mut said = Vec::new();
     for thread in threads {
-        let Ok(posts) = posts(&dir(home).join(format!("{thread}.jsonl"))) else {
+        let Ok(log) = Log::open(&dir(home).join(format!("{thread}.jsonl"))) else {
             continue;
         };
-        let Some(work) = crate::board::standing(&posts) else {
+        let Some(work) = log.head.work.clone() else {
             continue;
         };
         if work["state"] != "open" || !work["for"].is_array() {
@@ -1602,7 +1628,7 @@ pub async fn ask_for(
             if address(
                 home,
                 store,
-                &asked(author, &name, id, thread, &posts, &work),
+                &asked(author, &name, id, thread, &log.head, &work),
             ) {
                 told.push(name);
             }
@@ -1646,14 +1672,14 @@ pub fn ask_started(
     starter: &str,
 ) {
     for thread in threads {
-        let Ok(posts) = posts(&dir(home).join(format!("{thread}.jsonl"))) else {
+        let Ok(log) = Log::open(&dir(home).join(format!("{thread}.jsonl"))) else {
             continue;
         };
-        let Some(work) = crate::board::standing(&posts) else {
+        let Some(work) = log.head.work.clone() else {
             continue;
         };
         let by = work["by"].as_str().unwrap_or(starter);
-        address(home, store, &asked(by, name, id, thread, &posts, &work));
+        address(home, store, &asked(by, name, id, thread, &log.head, &work));
     }
 }
 
@@ -1668,34 +1694,32 @@ fn invite_submit(bot: &str, request: &str, note: String, golden: bool) -> Value 
 fn add(dir: &Path, name: &str, post: &Value, reader: &str) -> Result<Value, String> {
     valid_name(name)?;
     let _lock = lock(dir)?;
-    add_locked(dir, name, post, reader, true)
+    add_locked(dir, name, post, reader)
 }
 
-/// `add`, under the lock the caller holds, its name checked; `capped`,
-/// refused once the thread holds [`POSTS`].
+/// `add`, under the lock the caller holds, its name checked.
 pub(crate) fn add_locked(
     dir: &Path,
     name: &str,
     post: &Value,
     reader: &str,
-    capped: bool,
 ) -> Result<Value, String> {
-    let path = dir.join(format!("{name}.jsonl"));
-    let earlier = posts(&path)?;
-    if capped && earlier.len() >= POSTS {
-        return Err(format!(
-            "commons_full: {name} holds {POSTS} posts; start a new thread that names it"
-        ));
-    }
+    let mut log = Log::open(&dir.join(format!("{name}.jsonl")))?;
+    let earlier = log.posts();
     let by = post["by"].as_str().unwrap_or_default();
     let who = reader;
     let upto = shown(dir, name, who);
     // What it missed, as `read` gives it from there, its first page now
     // shown; a later page stays unshown until read.
-    let missed = (upto < earlier.len())
+    let missed = (upto < earlier)
         .then(|| read_locked(dir, name, by, who, upto))
         .transpose()?;
-    append(&path, post)?;
+    // Where its work stood before this post, and the board it is on.
+    let (title, work) = (log.head.title().clone(), log.head.work.clone());
+    let board = (log.head.board())
+        .or(post["board"].as_str())
+        .map(str::to_owned);
+    log.append(post)?;
     if missed.is_none() {
         saw(dir, name, by);
     }
@@ -1703,11 +1727,10 @@ pub(crate) fn add_locked(
         .as_ref()
         .is_none_or(|missed| missed["next"].is_null())
     {
-        show(dir, name, who, earlier.len() + 1);
+        show(dir, name, who, earlier + 1);
     }
     answered(dir, name, by);
-    let title = earlier.first().map_or(Value::Null, |p| p["title"].clone());
-    let mut said = json!({"thread": name, "title": title, "posts": earlier.len() + 1});
+    let mut said = json!({"thread": name, "title": title, "posts": earlier + 1});
     if let Some(mut missed) = missed {
         if let Some(fields) = missed.as_object_mut() {
             fields.remove("thread");
@@ -1716,16 +1739,12 @@ pub(crate) fn add_locked(
         said["missed"] = missed;
     }
     // A thread on a board says so, so its writer follows it as one.
-    let board = (crate::board::standing(&earlier)
-        .and_then(|it| it["board"].as_str().map(str::to_owned)))
-    .or_else(|| earlier.first()?["board"].as_str().map(str::to_owned))
-    .or_else(|| post["board"].as_str().map(str::to_owned));
     if let Some(board) = board {
         said["board"] = json!(board);
     }
     // Its work as it stands, which a reply moving nothing leaves as it was,
     // so its holder still follows it as its holder.
-    if let Some(work) = crate::board::standing(&earlier) {
+    if let Some(work) = work {
         said["work"] = crate::board::shown(dir, work);
     }
     Ok(said)
@@ -1852,45 +1871,47 @@ pub fn starter(home: &Path, thread: &str) -> Option<(String, Option<i64>)> {
     Some((by, post["by_id"].as_i64()))
 }
 
-/// A thread as the tool shows it, read by no one yet.
-fn thread(dir: &Path, name: &str) -> Result<Value, String> {
+/// A thread as the tool shows it, its posts aside, and its log.
+fn thread(dir: &Path, name: &str) -> Result<(Value, Log), String> {
     valid_name(name)?;
-    let posts = posts(&dir.join(format!("{name}.jsonl")))?;
-    let title = posts.first().map_or(Value::Null, |p| p["title"].clone());
-    let shown: Vec<Value> = posts
-        .iter()
-        .map(|post| {
-            let mut shown =
-                json!({"by": post["by"], "when": when(post["at"].as_i64().unwrap_or(0))});
-            // A board step alone has no text.
-            if post["text"].is_string() {
-                shown["text"] = post["text"].clone();
-            }
-            if post["external"] == true {
-                shown["external"] = json!(true);
-            }
-            for key in ["model", "project", "sonny"] {
-                if post[key].is_string() {
-                    shown[key] = post[key].clone();
-                }
-            }
-            // What a board's post did, as the work's history.
-            for key in ["do", "board", "needs", "labels", "for", "took_from"]
-                .into_iter()
-                .chain(crate::board::MADE)
-            {
-                if !post[key].is_null() {
-                    shown[key] = post[key].clone();
-                }
-            }
-            shown
-        })
-        .collect();
-    let mut shown = json!({"thread": name, "title": title, "posts": shown});
-    if let Some(item) = crate::board::standing(&posts) {
+    let log = Log::open(&dir.join(format!("{name}.jsonl")))?;
+    let mut shown = json!({"thread": name, "title": log.head.title()});
+    if let Some(item) = log.head.work.clone() {
         shown["work"] = crate::board::shown(dir, item);
     }
-    Ok(shown)
+    Ok((shown, log))
+}
+
+/// A post as a read shows it.
+fn shown_post(post: &Value) -> Value {
+    let mut shown = json!({"by": post["by"], "when": when(post["at"].as_i64().unwrap_or(0))});
+    // A board step alone has no text.
+    if post["text"].is_string() {
+        shown["text"] = post["text"].clone();
+    }
+    if post["external"] == true {
+        shown["external"] = json!(true);
+    }
+    for key in ["model", "project", "sonny"] {
+        if post[key].is_string() {
+            shown[key] = post[key].clone();
+        }
+    }
+    // What a board's post did, as the work's history.
+    for key in ["do", "board", "needs", "labels", "for", "took_from"]
+        .into_iter()
+        .chain(crate::board::MADE)
+    {
+        if !post[key].is_null() {
+            shown[key] = post[key].clone();
+        }
+    }
+    shown
+}
+
+/// How many bytes `post` takes in a read's answer.
+fn size(post: &Value) -> usize {
+    post.to_string().len()
 }
 
 /// An agent's read of a thread from its post `from`, as many posts as
@@ -1917,66 +1938,69 @@ fn read(dir: &Path, name: &str, author: &str, who: &str, from: usize) -> Result<
 /// from the start only when it returns the opening post.
 fn read_unseen(dir: &Path, name: &str, author: &str, who: &str) -> Result<Value, String> {
     let _lock = lock(dir)?;
-    let mut shown = thread(dir, name)?;
-    let all = shown["posts"].take();
-    let all = all.as_array().map_or(&[][..], Vec::as_slice);
-    let size = |post: &Value| post.to_string().len();
-    let upto = self::shown(dir, name, who).min(all.len());
-    // Where a page that ends with the newest post and holds `bytes`
-    // starts, at least one post and never before `first`.
-    let newest = |first: usize, bytes: usize| {
-        let (mut start, mut held) = (all.len(), 0);
-        while start > first {
-            held += size(&all[start - 1]);
-            if start < all.len() && held > bytes {
+    let (mut shown, log) = thread(dir, name)?;
+    let all = log.posts();
+    let upto = self::shown(dir, name, who).min(all);
+    let unseen = all - upto;
+    // Read only until a page is full, so a long thread costs a page.
+    let (mut page, mut held, mut fits) = (Vec::new(), 0, true);
+    for post in log.from(upto)? {
+        let post = shown_post(&post?);
+        held += size(&post);
+        if unseen > 1 && held > READ_BYTES {
+            fits = false;
+            break;
+        }
+        page.push(post);
+    }
+    // The page that ends with the newest post and holds `bytes`, at least
+    // one post and none before `first`, oldest first; a post read above is
+    // not read again.
+    let newest = |first: usize, bytes: usize| -> Result<Vec<Value>, String> {
+        let (mut newest, mut held) = (Vec::new(), 0);
+        for n in (first..all).rev() {
+            let post = match n.checked_sub(upto).and_then(|k| page.get(k)) {
+                Some(post) => post.clone(),
+                None => shown_post(&log.post(n)?),
+            };
+            held += size(&post);
+            if !newest.is_empty() && held > bytes {
                 break;
             }
-            start -= 1;
+            newest.push(post);
         }
-        start
+        newest.reverse();
+        Ok(newest)
     };
-    let unseen = &all[upto..];
-    // Sized only until a page is full, so a long thread costs a page.
-    let mut held = 0;
-    let fits = unseen.len() <= 1
-        || unseen.iter().all(|post| {
-            held += size(post);
-            held <= READ_BYTES
-        });
-    let (start, hidden) = if upto == all.len() {
-        (newest(0, READ_BYTES), 0)
+    let (posts, start, hidden) = if upto == all {
+        let page = newest(0, READ_BYTES)?;
+        let start = all - page.len();
+        (page, start, 0)
     } else if fits {
-        (upto, 0)
+        (page, upto, 0)
     } else {
-        let opening = all.first().map_or(0, size);
+        let opening = shown_post(&log.post(0)?);
+        let mut page = newest(1, READ_BYTES.saturating_sub(size(&opening)))?;
+        let start = all - page.len();
+        page.insert(0, opening);
         // The newest page right after the opening post hides nothing.
-        match newest(1, READ_BYTES.saturating_sub(opening)) {
-            ..=1 => (0, 0),
-            start => (start, start - 1),
+        match start {
+            1 => (page, 0, 0),
+            start => (page, start, start - 1),
         }
     };
-    let mut posts: Vec<Value> = Vec::new();
-    if hidden > 0 {
-        posts.push(all[0].clone());
-    }
-    posts.extend(all[start..].iter().cloned());
     shown["posts"] = json!(posts);
-    shown["unseen"] = json!(unseen.len());
+    shown["unseen"] = json!(unseen);
     if hidden > 0 {
         shown["hidden"] = json!(hidden);
         shown["next"] = json!(1);
-        shown["of"] = json!(all.len());
+        shown["of"] = json!(all);
     } else if start > 0 {
         shown["from"] = json!(start);
     }
     saw(dir, name, author);
     // The hidden posts stay unshown: shown runs unbroken from the first.
-    show(
-        dir,
-        name,
-        who,
-        if hidden > 0 { upto.max(1) } else { all.len() },
-    );
+    show(dir, name, who, if hidden > 0 { upto.max(1) } else { all });
     if start == 0 || hidden > 0 {
         count_reads(dir, &[name]);
     }
@@ -1991,25 +2015,24 @@ fn read_locked(
     who: &str,
     from: usize,
 ) -> Result<Value, String> {
-    let mut shown = thread(dir, name)?;
-    let all = shown["posts"].take();
-    let all = all.as_array().map_or(&[][..], Vec::as_slice);
+    let (mut shown, log) = thread(dir, name)?;
     let (mut posts, mut bytes) = (Vec::new(), 0);
-    for post in all.iter().skip(from) {
-        bytes += post.to_string().len();
+    for post in log.from(from)? {
+        let post = shown_post(&post?);
+        bytes += size(&post);
         if !posts.is_empty() && bytes > READ_BYTES {
             break;
         }
-        posts.push(post.clone());
+        posts.push(post);
     }
     let next = from + posts.len();
     shown["posts"] = json!(posts);
     if from > 0 {
         shown["from"] = json!(from);
     }
-    if next < all.len() {
+    if next < log.posts() {
         shown["next"] = json!(next);
-        shown["of"] = json!(all.len());
+        shown["of"] = json!(log.posts());
     }
     saw(dir, name, author);
     // Only from where it had been shown on: a later page read alone
@@ -2054,76 +2077,12 @@ pub(crate) type Summaries = HashMap<String, (crate::kept::Stamp, Value)>;
 /// Where a summary keeps its first post's fields, for a filter.
 const OPENING: &str = "opening";
 
-/// A thread's line in a listing, from its first and last posts and its
-/// count of lines, decoding no post between them but a board's actions:
-/// an item's, under `item`, as [`crate::board::standing`] reads its posts.
+/// A thread's line in a listing, from its head ([`Head::summary`]): an
+/// item's work under `work`, as [`crate::board::standing`] reads its
+/// posts. None for a thread that will not read.
 pub(crate) fn summary(name: &str, path: &Path) -> Option<Value> {
-    summary_of(name, &std::fs::read(path).ok()?)
-}
-
-/// [`summary`] of a thread's file as read, `text`.
-pub(crate) fn summary_of(name: &str, text: &[u8]) -> Option<Value> {
-    let all: Vec<&[u8]> = (text.split(|b| *b == b'\n'))
-        .filter(|line| !line.iter().all(u8::is_ascii_whitespace))
-        .collect();
-    let mut lines = all.iter().copied();
-    let first: Value = serde_json::from_slice(lines.next()?).ok()?;
-    let (mut count, mut last) = (1, None);
-    // Only a line holding `"do":` can be an action: in a post's text the
-    // quotes are escaped, so no text passes for one.
-    let marked = |line: &[u8]| line.windows(5).any(|w| w == br#""do":"#);
-    // The first post always, an action or not, so a later reply that
-    // opens the thread as work is never taken for its first post.
-    let mut actions = vec![first.clone()];
-    for line in lines {
-        count += 1;
-        last = Some(line);
-        if marked(line)
-            && let Ok(post) = serde_json::from_slice::<Value>(line)
-        {
-            actions.push(post);
-        }
-    }
-    let last: Value = match last {
-        Some(line) => serde_json::from_slice(line).ok()?,
-        None => first.clone(),
-    };
-    let mut summary = json!({
-        "thread": name,
-        "title": first["title"],
-        "started_by": first["by"],
-        "posts": count,
-        "last_by": last["by"],
-        "at": last["at"],
-    });
-    // A thread is the project's its first post was written in.
-    if first["project"].is_string() {
-        summary["project"] = first["project"].clone();
-    }
-    // A plain thread on a board is listed beside its work.
-    if first["board"].is_string() && first["do"].is_null() {
-        summary["board"] = first["board"].clone();
-    }
-    if let Some(mut item) = crate::board::standing(&actions) {
-        // When its holder last wrote there, which its board shows: a key
-        // in a post's text has its quotes escaped, so none passes for it.
-        if let Some(holder) = item["holder"].as_str() {
-            let by = format!("\"by\":{}", json!(holder));
-            let wrote = (all.iter().rev())
-                .find(|line| line.windows(by.len()).any(|w| w == by.as_bytes()))
-                .and_then(|line| serde_json::from_slice::<Value>(line).ok());
-            if let Some(at) = wrote.as_ref().and_then(|post| post["at"].as_i64()) {
-                item["holder_at"] = json!(at);
-            }
-        }
-        summary["work"] = item;
-    }
-    // Its first post but its text, which a filter on the listing matches
-    // and the listing leaves out.
-    let mut opening = first;
-    opening.as_object_mut().map(|post| post.remove("text"));
-    summary[OPENING] = opening;
-    Some(summary)
+    let log = Log::open(path).ok()?;
+    (log.posts() > 0).then(|| log.head.summary(name))
 }
 
 /// The threads from the `from`th newest, as many as `bytes` holds, with
@@ -2252,12 +2211,11 @@ fn search_words(text: &str) -> Vec<String> {
 /// The threads whose title or posts hold every word of `text`, case
 /// aside, newest first, from the `from`th, as many as `bytes` holds, each
 /// with the posts that hold them all (a title that does makes every post
-/// match), cut to `SNIPPET_CHARS`. One plain scan of the folder: a file
-/// missing a word is read but never parsed, and only the newest that may
-/// match are parsed, until the page is full, so a search costs the
-/// folder's bytes plus one page: about 10 ms for a thousand threads of
-/// 20 KB, 45 ms for five thousand, measured; an index waits until that
-/// matters. A thread whose every post is shown whole
+/// match), cut to `SNIPPET_CHARS`. One plain scan of the threads, the
+/// newest first, a line at a time: a line missing a word is never parsed,
+/// and the scan stops once the page is full, so a search costs the bytes
+/// it reads through plus one page; an index waits until that matters.
+/// A thread whose every post is shown whole
 /// counts as read by `author`, as `read` from its start does; the rest are
 /// left for `read`. `filter` sees work as `taker` can take it or not.
 #[allow(clippy::too_many_arguments)]
@@ -2286,9 +2244,8 @@ fn search(
         let text = text.to_lowercase();
         words.iter().all(|word| text.contains(word.as_str()))
     };
-    // Each file that holds every word somewhere, by when it last changed:
-    // its last post.
-    let mut maybe: Vec<(std::time::SystemTime, String, PathBuf)> = Vec::new();
+    // Each thread by when it last changed: its last post.
+    let mut threads: Vec<(std::time::SystemTime, String, PathBuf)> = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
         let Some(name) = (path.file_name().and_then(|n| n.to_str()))
@@ -2298,28 +2255,24 @@ fn search(
         else {
             continue;
         };
-        let Ok(raw) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        if holds(&raw) {
-            let at = (entry.metadata()).map_or(std::time::UNIX_EPOCH, |m| {
-                m.modified().unwrap_or(std::time::UNIX_EPOCH)
-            });
-            maybe.push((at, name, path));
-        }
+        let at = (entry.metadata()).map_or(std::time::UNIX_EPOCH, |m| {
+            m.modified().unwrap_or(std::time::UNIX_EPOCH)
+        });
+        threads.push((at, name, path));
     }
-    maybe.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    threads.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     let (mut shown, mut size, mut read, mut found) = (Vec::new(), 0, Vec::new(), 0);
     let mut next = None;
-    for (_, name, path) in &maybe {
-        let Ok(posts) = posts(path) else { continue };
-        let Some(first) = posts.first() else { continue };
-        let title = first["title"].as_str().unwrap_or_default();
+    for (_, name, path) in &threads {
+        let Ok(log) = Log::open(path) else { continue };
+        let Ok(lines) = log.lines(0) else { continue };
+        let head = &log.head;
+        let title = head.title().as_str().unwrap_or_default();
         let every = holds(title);
         let mut whole = true;
         // An item's posts each show where it stands, as the listing's
         // first post does, waiting while a need is not done.
-        let item = crate::board::standing(&posts).map(|item| crate::board::shown(dir, item));
+        let item = head.work.clone().map(|item| crate::board::shown(dir, item));
         let seen = |post: &Value| match (&item, post) {
             (Some(Value::Object(item)), Value::Object(fields)) => {
                 // The post's own fields stand, by being who wrote it, but
@@ -2340,17 +2293,30 @@ fn search(
             _ => matched(filter, post),
         };
         // A thread's matches fit a page on their own: past that, how many
-        // more there are and the post to read from.
+        // more there are and the post to read from. A line is parsed only
+        // when it holds every word somewhere, or the title does.
         let (mut matches, mut held, mut more) = (Vec::new(), 0, None);
-        let hits = (posts.iter().enumerate())
-            .filter(|(_, post)| every || holds(post["text"].as_str().unwrap_or_default()))
-            .filter(|(_, post)| seen(post));
-        for (n, post) in hits {
+        let mut broken = false;
+        for (n, line) in lines.enumerate() {
+            let Ok(line) = line else {
+                broken = true;
+                break;
+            };
+            if !every && !holds(&String::from_utf8_lossy(&line)) {
+                continue;
+            }
+            let Ok(post) = serde_json::from_slice::<Value>(&line) else {
+                broken = true;
+                break;
+            };
+            let text = post["text"].as_str().unwrap_or_default();
+            if !(every || holds(text)) || !seen(&post) {
+                continue;
+            }
             if let Some((count, _)) = &mut more {
                 *count += 1;
                 continue;
             }
-            let text = post["text"].as_str().unwrap_or_default();
             let cut = snippet(text);
             let mut shown = json!({"post": n, "by": post["by"],
                 "when": when(post["at"].as_i64().unwrap_or(0)), "text": cut});
@@ -2372,19 +2338,17 @@ fn search(
             matches.push(shown);
         }
         // The words may sit in different posts, or outside any text.
-        if matches.is_empty() {
+        if broken || matches.is_empty() {
             continue;
         }
         found += 1;
         if found <= from {
             continue;
         }
-        let last = posts.last().unwrap_or(first);
-        let at = last["at"].as_i64().unwrap_or(0);
-        whole &= matches.len() == posts.len();
-        let mut thread = json!({"thread": name, "title": title, "started_by": first["by"],
-            "posts": posts.len(), "last_by": last["by"], "last_when": when(at),
-            "matches": matches});
+        whole &= matches.len() == head.posts;
+        let mut thread = json!({"thread": name, "title": title, "started_by": head.opening["by"],
+            "posts": head.posts, "last_by": head.last_by,
+            "last_when": when(head.at.as_i64().unwrap_or(0)), "matches": matches});
         if let Some(item) = &item {
             thread["work"] = item.clone();
         }
@@ -2398,7 +2362,7 @@ fn search(
             break;
         }
         if whole {
-            read.push((name.clone(), posts.len()));
+            read.push((name.clone(), head.posts));
         }
         shown.push(thread);
     }
@@ -2772,22 +2736,22 @@ pub fn news(home: &Path, cursor: &Path) -> News {
         if had["bytes"].as_u64() == Some(bytes) {
             continue;
         }
-        let Ok(posts) = posts(&file) else {
+        let Ok(log) = Log::open(&file) else {
             continue;
         };
         let had = had["posts"].as_u64().unwrap_or(0) as usize;
-        let title = posts
-            .first()
-            .and_then(|p| p["title"].as_str())
-            .unwrap_or_default();
+        // Only the posts past what was read, each parsed once; on a first
+        // look, none.
+        let from = if first { log.posts() } else { had };
+        let Ok(posts) = (log.from(from)).and_then(|posts| posts.collect::<Result<Vec<_>, _>>())
+        else {
+            continue;
+        };
+        let title = log.head.title().as_str().unwrap_or_default();
         // Its board, which a follow of the board hears it by: work's, or
         // a plain thread's on a board.
-        let board = (posts.iter().any(|post| post["do"].is_string()))
-            .then(|| crate::board::standing(&posts))
-            .flatten()
-            .and_then(|item| item["board"].as_str().map(str::to_owned))
-            .or_else(|| (posts.first()?["board"].as_str()).map(str::to_owned));
-        for (n, post) in posts.iter().enumerate().skip(had).filter(|_| !first) {
+        let board = log.head.board().map(str::to_owned);
+        for (n, post) in (from..).zip(&posts) {
             // A board step alone, with no text, ends at its title.
             let text = match post["text"].as_str() {
                 Some(text) => format!(": {text}"),
@@ -2822,7 +2786,7 @@ pub fn news(home: &Path, cursor: &Path) -> News {
             // one event.
             if let Some(board) = &board {
                 line["board"] = json!(board);
-                line["event"] = json!(crate::board::event_of(&posts, n, &thread));
+                line["event"] = json!(crate::board::event_of(post, n, &thread));
             }
             if !post["do"].is_null() {
                 line["do"] = post["do"].clone();
@@ -2862,7 +2826,11 @@ pub fn news(home: &Path, cursor: &Path) -> News {
                 lines.push(line.to_string());
             }
         }
-        read.insert(thread, json!({"posts": posts.len(), "bytes": bytes}));
+        // Whole lines only: a line still being written is news to come.
+        read.insert(
+            thread,
+            json!({"posts": log.posts(), "bytes": log.head.bytes}),
+        );
         changed = true;
     }
     // What the commons addressed to one agent, each line as it was kept;
@@ -6362,6 +6330,8 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         line["at"] = json!(line["at"].as_i64().unwrap() - 60);
         std::fs::write(&path, format!("{line}\n")).unwrap();
+        // History rewritten in place: its head no longer says it.
+        std::fs::remove_file(path.with_extension("head")).unwrap();
         view.reload();
         let listed = text(view.card(60).0);
         let at = |needle: &str| listed.iter().position(|l| l.contains(needle)).unwrap();
@@ -6512,7 +6482,7 @@ mod tests {
     }
 
     #[test]
-    fn an_external_post_says_so_and_a_full_thread_sends_on() {
+    fn an_external_post_says_so() {
         let home = &home("an_external_post_say");
         let post =
             json!({"post": {"name": "t", "title": "T", "text": "from a page", "external": true}});
@@ -6525,11 +6495,6 @@ mod tests {
             caught_up(home, "b.y", None, None, &json!({"read": "t"})).unwrap()["posts"][1]["external"]
                 .is_null()
         );
-        for _ in 2..POSTS {
-            caught_up(home, "b.y", None, None, &reply).unwrap();
-        }
-        let full = caught_up(home, "b.y", None, None, &reply).unwrap_err();
-        assert!(full.starts_with("commons_full"), "{full}");
     }
 
     #[test]
