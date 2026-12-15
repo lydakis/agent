@@ -153,9 +153,17 @@ impl Family {
             Family::Responses | Family::Anthropic => &["low", "medium", "high", "xhigh", "max"],
         }
     }
-    /// Refuse a level this family does not take, naming the ones it does.
+    /// Refuse a level no model of this family takes, naming the ones
+    /// they do. Responses also takes `persistent`, on the models a
+    /// provider says serve it (`Provider::check_effort`).
     pub fn check_effort(self, level: &str) -> Result<()> {
-        let efforts = self.efforts();
+        if self == Family::Responses && level == crate::provider::PERSISTENT {
+            return Ok(());
+        }
+        Self::check_effort_in(self.efforts(), level)
+    }
+    /// Refuse a level not in `efforts`, naming them.
+    pub fn check_effort_in(efforts: &[&str], level: &str) -> Result<()> {
         if efforts.contains(&level) {
             return Ok(());
         }

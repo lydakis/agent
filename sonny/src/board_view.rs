@@ -1707,7 +1707,14 @@ pub(crate) mod tests {
     fn find_in_the_list_keeps_a_board_with_its_matching_items_hung_under_it() {
         let home = &commons("find");
         let mut view = View::open(home, "shop".into());
-        let before = picked(&mut view, 80);
+        // The picked board's row ends in its age, which can tick over a
+        // second while the test runs: compare the row without it.
+        let unaged = |row: String| {
+            row.trim_end()
+                .rsplit_once(' ')
+                .map_or(row.clone(), |(rest, _)| rest.trim_end().to_string())
+        };
+        let before = unaged(picked(&mut view, 80));
         ctrl_f(&mut view);
         typed(&mut view, "enum");
         let lines = card(&mut view, 80);
@@ -1744,7 +1751,7 @@ pub(crate) mod tests {
         assert!(!lines.iter().any(|l| l.contains("Boards")), "{lines:#?}");
         // esc drops the find first, the pick as it was; then closes.
         press(&mut view, KeyCode::Esc);
-        assert_eq!(picked(&mut view, 80), before);
+        assert_eq!(unaged(picked(&mut view, 80)), before);
         assert_eq!(view.field(), None);
         assert_eq!(press(&mut view, KeyCode::Esc), crate::commons::Key::Close);
         let _ = std::fs::remove_dir_all(home);

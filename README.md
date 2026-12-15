@@ -192,13 +192,13 @@ tools of its own that its bots call.
 ## Sonny
 
 [Sonny](sonny/README.md) is a terminal client for coordinating several tasks.
-Open it in a project folder and talk to that project's **lead**. The lead
-starts tasks, hears their updates, and brings you questions and decisions.
+Start with one **Superlead** for a workspace, or open each project's **lead**
+in its own folder. Leads start tasks, hear their updates, and bring you decisions.
 Tasks can work in separate worktrees and open in Rex, Herdr, or cmux.
 
 ```sh
 brew install lydakis/agent/sonny
-sonny  # from your project's folder
+sonny  # choose a starting place; sonny . always opens this folder
 ```
 
 First-run setup helps you connect a provider, choose a model, and import MCP

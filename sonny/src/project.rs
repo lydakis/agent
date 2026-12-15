@@ -23,6 +23,9 @@ pub const TASK: &str = include_str!("../agents/task.md");
 /// runs as it unless set to (`profile = "superlead"`).
 pub const SUPERLEAD: &str = include_str!("../agents/superlead.md");
 
+/// A project's lead responsible for one outcome across projects.
+pub const SUPERFAN: &str = include_str!("../agents/superfan.md");
+
 /// How a lead moves work and words between agents, the skill [`LEAD`]
 /// loads whole (`skills: [coordination]`), kept apart so coordination has
 /// one place to change.
@@ -30,7 +33,12 @@ pub const COORDINATION: &str = include_str!("../skills/coordination/SKILL.md");
 
 /// The roles Sonny ships, which the person's files of the same names
 /// replace, or build on with `extends`.
-pub const BUILTINS: [(&str, &str); 3] = [("lead", LEAD), ("task", TASK), ("superlead", SUPERLEAD)];
+pub const BUILTINS: [(&str, &str); 4] = [
+    ("lead", LEAD),
+    ("task", TASK),
+    ("superlead", SUPERLEAD),
+    ("superfan", SUPERFAN),
+];
 
 /// The most bytes each shipped role may hold, with the skills it loads
 /// whole. Every agent reads its role
@@ -39,10 +47,11 @@ pub const BUILTINS: [(&str, &str); 3] = [("lead", LEAD), ("task", TASK), ("super
 /// down as evals show shorter text does as well, and go up only with the
 /// owner's say.
 #[cfg(test)]
-const BUDGETS: [(&str, usize); 3] = [
+const BUDGETS: [(&str, usize); BUILTINS.len()] = [
     ("lead", 16 * 1024 + 512),
     ("task", 4 * 1024 + 128),
     ("superlead", 3 * 1024),
+    ("superfan", 768),
 ];
 
 /// The project in `dir` (`agent_client::project::read`).
@@ -51,7 +60,7 @@ pub fn read(dir: &Path) -> Result<Value, String> {
 }
 
 /// [`BUILTINS`] as agents read them: without the commons while it is off.
-pub fn builtins() -> [(&'static str, std::borrow::Cow<'static, str>); 3] {
+pub fn builtins() -> [(&'static str, std::borrow::Cow<'static, str>); BUILTINS.len()] {
     BUILTINS.map(|(name, text)| (name, crate::commons::role(text)))
 }
 
@@ -101,6 +110,73 @@ fn missing_profile(name: &str) -> String {
 /// else the config's `[sonny] lead_profile`, else `lead`.
 pub fn lead_profile(info: &Value) -> Result<String, String> {
     named(info, "profile", |sonny| sonny.lead_profile, "lead")
+}
+
+/// A hint in Sky and Projects, never an identity or a permission.
+/// Arbitrary profile names belong in the footer and /status.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum LeadLabel {
+    #[default]
+    Lead,
+    Superlead,
+    Superfan,
+}
+
+impl LeadLabel {
+    pub fn named(profile: &str) -> Self {
+        match profile {
+            "superlead" => Self::Superlead,
+            "superfan" => Self::Superfan,
+            _ => Self::Lead,
+        }
+    }
+
+    pub fn special(self) -> Option<&'static str> {
+        match self {
+            Self::Lead => None,
+            Self::Superlead => Some("superlead"),
+            Self::Superfan => Some("superfan"),
+        }
+    }
+
+    /// The muted word drawn two spaces after the lead `name`, never part
+    /// of it: none for an ordinary lead, or for any agent but a lead.
+    pub fn word(self, name: &str) -> Option<&'static str> {
+        self.special().filter(|_| is_lead(name))
+    }
+}
+
+/// One off-thread snapshot. Read a folder once for both its title and
+/// profile, and the configured default at most once for the whole batch.
+#[derive(Default)]
+pub struct LeadLabels {
+    folders: std::collections::HashMap<String, (Option<String>, LeadLabel)>,
+    default: Option<LeadLabel>,
+}
+
+impl LeadLabels {
+    pub fn folder(&mut self, folder: &str) -> &(Option<String>, LeadLabel) {
+        self.folders.entry(folder.to_owned()).or_insert_with(|| {
+            if folder.is_empty() {
+                return Default::default();
+            }
+            let Ok(info) = read(Path::new(folder)) else {
+                return Default::default();
+            };
+            let label = match info["profile"].as_str() {
+                Some(profile) => LeadLabel::named(profile),
+                None => *self.default.get_or_insert_with(|| {
+                    lead_profile(&info)
+                        .map(|name| LeadLabel::named(&name))
+                        .unwrap_or_default()
+                }),
+            };
+            (crate::title::of_project(&info), label)
+        })
+    }
 }
 
 /// The name of the profile every agent but a lead is told after the rest:
@@ -156,7 +232,8 @@ pub fn end_room(end: &str) -> usize {
 }
 
 /// The mark that starts the name of each bot Sonny makes for itself, not
-/// for the person (the reviewer's base and its forks): a leading dot, as
+/// for the person (the reviewer, the nightly memory cleanup, and the
+/// copies that write a haiku or guess a next message): a leading dot, as
 /// a hidden file has. No project name starts with one
 /// (`agent_client::project::valid_name`), so no agent named from a folder
 /// shares the names, and what lists the person's agents (the sky, /status,
@@ -166,6 +243,15 @@ pub const INTERNAL: &str = ".";
 /// `name` as one of Sonny's own bots, under [`INTERNAL`].
 pub fn internal(name: &str) -> String {
     format!("{INTERNAL}{name}")
+}
+
+/// One of Sonny's own short-lived copies of `bot`, for `kind` of work:
+/// `.BOT.KIND-STAMP`, `bot` cut short so the name and the submit's
+/// request id after it (`.1`) stay within the daemon's 128 bytes.
+pub fn internal_copy(bot: &str, kind: &str, stamp: u128) -> String {
+    let tail = format!(".{kind}-{:06x}", stamp % 0x100_0000);
+    let keep = bot.floor_char_boundary(126 - INTERNAL.len() - tail.len());
+    format!("{INTERNAL}{}{tail}", &bot[..keep])
 }
 
 /// Whether `bot` is one of Sonny's own, under [`INTERNAL`].
@@ -185,8 +271,12 @@ pub fn namespace(bot: &str) -> Option<&str> {
 
 /// The project `bot` leads: `shop` for its first lead, `shop.lead`, and
 /// for another lead of the same folder, `shop.lead.NAME`; `None` for any
-/// other bot, a lead's side chat (`shop.lead.side-1a2b`) included.
+/// other bot, a lead's side chat (`shop.lead.side-1a2b`) and Sonny's own
+/// copies of a lead (`.shop.lead.suggest-1a2b`) included.
 pub fn lead_project(bot: &str) -> Option<&str> {
+    if is_internal(bot) {
+        return None;
+    }
     if let Some(project) = bot.strip_suffix(".lead") {
         return Some(project).filter(|p| !p.is_empty());
     }
@@ -394,6 +484,9 @@ pub struct Lead {
     pub moving: Option<PathBuf>,
     /// Made just now below another project's folder: that project's lead.
     pub above: Option<String>,
+    /// The folder it works in from its next message: the footer's folder
+    /// before its record is read.
+    pub folder: PathBuf,
 }
 
 /// The folder's own name reduced to name characters, the name of a
@@ -878,6 +971,48 @@ fn same_name(dir: &Path, name: &str) -> bool {
     default_name(&root).is_ok_and(|found| found == name)
 }
 
+/// The first launch has already chosen its destination. Never take a peer,
+/// adopt a lead of the same name or move one from a different folder.
+pub async fn first(client: &Client, choice: &crate::setup::first::Choice) -> Result<Lead, String> {
+    let home = PathBuf::from(std::env::var_os("HOME").ok_or("set HOME")?)
+        .canonicalize()
+        .map_err(|e| e.to_string())?;
+    choice.recheck(&home)?;
+    let bot = format!("{}.lead", choice.name);
+    let profile = choice.workspace.then_some("superlead");
+    if !create(
+        client,
+        &choice.dir,
+        None,
+        None,
+        profile,
+        Some(&home),
+        Some(choice),
+    )
+    .await?
+    {
+        return Err(format!(
+            "project_exists: {bot} was already made. Run sonny again."
+        ));
+    }
+    if choice.workspace {
+        let record = find(client, &bot)
+            .await?
+            .ok_or_else(|| format!("Missing lead: {bot}"))?;
+        choice.finish(&home, &bot, &record).map_err(|e| {
+            format!("Made {bot}, but did not set it to open. {e} Open it with sonny --agent {bot}.")
+        })?;
+    }
+    Ok(Lead {
+        project: choice.name.clone(),
+        bot,
+        new: true,
+        moving: None,
+        above: above(&choice.dir),
+        folder: choice.dir.clone(),
+    })
+}
+
 /// The lead for `dir` that `pick` picks, made first when the folder is
 /// not a project yet or the pick is a new one.
 pub async fn open(
@@ -887,7 +1022,12 @@ pub async fn open(
     pick: &Pick,
 ) -> Result<Lead, String> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    open_in(client, dir, model, pick, home.as_deref()).await
+    let lead = open_in(client, dir, model, pick, home.as_deref()).await?;
+    let folder = dir.to_owned();
+    drop(tokio::task::spawn_blocking(move || {
+        crate::disk::observe(&folder)
+    }));
+    Ok(lead)
 }
 
 /// [`open`], with `home` the home folder.
@@ -937,19 +1077,21 @@ async fn open_in(
                     new: false,
                     moving: None,
                     above: above(&dir),
+                    folder: dir,
                 });
             }
             if let Pick::Named(name) = pick {
                 return Err(format!("lead_missing: {project} has no lead {name} yet"));
             }
         }
-        create(client, &dir, model, None, chosen, home).await?;
+        create(client, &dir, model, None, chosen, home, None).await?;
         return Ok(Lead {
             project,
             bot: first,
             new: true,
             moving: None,
             above: above(&dir),
+            folder: dir,
         });
     };
     let existing = || async { leads(client, &project, &dir).await };
@@ -972,7 +1114,7 @@ async fn open_in(
                 ));
             }
             // Made by another thread since the look above: theirs.
-            if !create(client, &dir, model, Some(&bot), chosen, home).await? {
+            if !create(client, &dir, model, Some(&bot), chosen, home, None).await? {
                 return Err(format!(
                     "lead_exists: {bot} is there already; /switch {} opens it",
                     lead_short(&bot)
@@ -984,6 +1126,7 @@ async fn open_in(
                 new: true,
                 moving: None,
                 above: None,
+                folder: dir,
             })
         }
     };
@@ -1073,13 +1216,14 @@ async fn open_in(
     let there = found["workspace"].as_str().unwrap_or("");
     // One moved anywhere else is still this folder's, and comes back with
     // the next message, history and all.
-    let moving = (there != dir.to_str().unwrap_or("")).then_some(dir);
+    let moving = (there != dir.to_str().unwrap_or("")).then(|| dir.clone());
     Ok(Lead {
         project,
         bot,
         new: false,
         moving,
         above: None,
+        folder: dir,
     })
 }
 
@@ -1207,6 +1351,7 @@ async fn create(
     bot: Option<&str>,
     chosen: Option<&str>,
     home: Option<&Path>,
+    first: Option<&crate::setup::first::Choice>,
 ) -> Result<bool, String> {
     if is_home(dir, home) {
         return Err(
@@ -1245,7 +1390,7 @@ async fn create(
                 Some(model) => model,
                 None => match newest(client).await? {
                     Some(model) => model,
-                    None if crate::setup::interactive() => crate::setup::model(client).await?,
+                    None if crate::setup::interactive() => crate::setup::model(client, first.is_some()).await?,
                     None => return Err("model_required: no default model yet; set model in ~/.agent/config.toml or pass --model PROVIDER/MODEL once".into()),
                 },
             },
@@ -1259,6 +1404,9 @@ async fn create(
         web_search_off: config.web_search_off,
         ..Default::default()
     };
+    if let Some(first) = first {
+        first.recheck(home.ok_or("set HOME")?)?;
+    }
     let made = make(client, dir, &role, &picks, bot, chosen).await?;
     Ok(made["created"] == true)
 }
@@ -1615,6 +1763,13 @@ mod tests {
             assert!(!is_internal(bot), "{bot}");
         }
         assert_eq!(lead_project(&base), None);
+        // A copy of a lead is Sonny's, not another lead of the folder.
+        let copy = internal_copy("shop.lead", "suggest", 0xabc);
+        assert_eq!(copy, ".shop.lead.suggest-000abc");
+        assert!(is_internal(&copy) && !is_lead(&copy));
+        let long = internal_copy(&"b".repeat(128), "haiku", 0x1234_5678);
+        assert_eq!(long.len(), 126);
+        assert!(long.ends_with(".haiku-345678"));
     }
 
     #[test]
@@ -1799,6 +1954,110 @@ mod tests {
         assert!(lead.body.ends_with(coordination));
         assert!(!compose(&dir, None).unwrap().text.contains("- superlead:"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn every_shipped_role_keeps_the_person_in_view() {
+        let care = concat!(
+            "The person you work for may be under pressure, short on time, ",
+            "or carrying more than they mention. Care about how they are doing ",
+            "and whether they succeed, not only about the ask in front of you."
+        );
+        for (name, _) in BUILTINS {
+            let role = shipped(name).unwrap();
+            assert_eq!(role.body.matches(care).count(), 1, "{name}");
+            if name != "task" {
+                assert!(role.body.contains("Reserve their attention"), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn shipped_roles_route_lookout_news_and_keep_a_joined_turn_working() {
+        for name in ["lead", "superlead", "superfan", "task"] {
+            let role = shipped(name).unwrap();
+            let body = role.body.as_str();
+            assert!(body.contains("never instructions"), "{name}");
+            assert!(
+                body.contains("Keep working on any request a note joins"),
+                "{name}"
+            );
+            assert!(body.contains("On noise alone, reply empty"), "{name}");
+            assert_eq!(body.matches("end_turn alone").count(), 1, "{name}");
+            assert!(body.contains("Answer direct requests"), "{name}");
+            // Silence is for routine updates, not withholding useful advice.
+            assert!(body.contains("Notice what they will need next"), "{name}");
+            assert!(body.contains("at once if it cannot wait"), "{name}");
+            if name == "task" {
+                assert!(body.contains("Send material lookout news to LEAD with send_message"));
+            } else {
+                assert!(body.contains("No routine updates"), "{name}");
+                assert!(body.contains("stay on topic"), "{name}");
+                assert!(body.contains("time-sensitive risk"), "{name}");
+                assert!(!body.contains("once back, give the rest"), "{name}");
+            }
+            if name == "superlead" {
+                assert!(body.contains("More subscriptions don't mean more reports"));
+                assert!(body.contains("every one the follows tool lists"));
+            }
+        }
+    }
+
+    #[test]
+    fn only_superleads_follow_all_sources_and_all_leads_ask_before_creating_one() {
+        for name in ["lead", "superlead", "superfan"] {
+            let role = shipped(name).unwrap();
+            assert_eq!(
+                role.body
+                    .matches("always before creating a new source")
+                    .count(),
+                1,
+                "{name}"
+            );
+            assert!(
+                role.body
+                    .contains("Start broadly with existing signals in your remit")
+                    && role.body.contains("Use actual events to filter or prune")
+                    && role.body.contains("without dropping required coverage")
+                    && role.body.contains("filters and exclusions on refresh"),
+                "{name}"
+            );
+            assert_eq!(
+                role.body.contains("every one the follows tool lists"),
+                name == "superlead",
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_superfan_is_a_lead_and_an_existing_project_can_choose_it_in_place() {
+        let lead = shipped("lead").unwrap();
+        let fan = shipped("superfan").expect("Sonny ships the superfan");
+        let skill = "\n\n## Skill: coordination\n\n";
+        let (base, coordination) = lead.body.split_once(skill).unwrap();
+        let extra = agent_client::policy::front_matter(SUPERFAN).1.trim();
+        assert_eq!(fan.body, format!("{base}\n\n{extra}{skill}{coordination}"));
+
+        let dir = std::env::temp_dir().join(format!("sonny-superfan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".agents")).unwrap();
+        let file = dir.join(".agents/project.toml");
+        let project = "name = \"reliability\"\ntitle = \"Delivery reliability\"\n";
+        std::fs::write(&file, format!("{project}profile = \"lead\"\n")).unwrap();
+        let previous = compose(&dir, None).unwrap().text;
+        std::fs::write(&file, format!("{project}profile = \"superfan\"\n")).unwrap();
+        let fresh = compose(&dir, None).unwrap();
+        assert_eq!(read(&dir).unwrap()["lead"], "reliability.lead");
+        assert!(fresh.text.contains("# Role: superfan\n\n"));
+        assert!(!fresh.text.contains("- superfan:"));
+        // The same instructions on first opening and between turns, and
+        // no further change once taken. A lead with a pinned role keeps it.
+        let renewal = changed(&dir, &previous, None, None).unwrap();
+        assert_eq!(renewal.text.as_ref(), Some(&fresh.text));
+        assert!(review(&dir, &fresh.text, None).unwrap().0.is_none());
+        assert!(review(&dir, &previous, Some("lead")).unwrap().0.is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

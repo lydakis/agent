@@ -83,10 +83,12 @@ class Connection:
 
 
 class SocketClient:
-    def __init__(self, binary, path, url, tools, extra=(), settings=None, env=None):
+    def __init__(self, binary, path, url, tools, extra=(), settings=None, env=None, socket_path=None):
         # Keep AF_UNIX paths short even in deep remote snapshot directories.
         self.directory = tempfile.TemporaryDirectory(prefix='agent-bench-', dir='/tmp')
-        self.socket_path = Path(self.directory.name) / 'daemon.sock'
+        # A daemon started again where the one before it listened, so the
+        # clients that follow it connect again.
+        self.socket_path = socket_path or Path(self.directory.name) / 'daemon.sock'
         self.followers, self.turns = {}, {}
         self.control = None
         self.process = subprocess.Popen(

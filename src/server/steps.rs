@@ -10,14 +10,17 @@
 //! with no task and no timer; a task exists only while its tool runs.
 //!
 //! The order a step runs in, written down: steps start from the line
-//! first come, first served, across every call and bot. A bot's steps in
-//! flight, across its calls, are at most one round's width, so no bot's
-//! steps wait in line behind its own. A command, or a confined change to
-//! files whose sandbox helper runs as a process, starts only with a process
-//! slot in hand, taken from the registry's semaphore, shared with the
-//! turns' own commands, before its task exists; while none is free, one
-//! waiter for the whole line stands in the semaphore's fair line beside
-//! theirs. No command starts while the load gate holds new commands back.
+//! first come, first served, across every call and bot. A call may have
+//! several steps in flight, each by its own id; its client orders those
+//! that depend on one another by awaiting the earlier one's answer. A
+//! bot's steps in flight, across its calls, are at most one round's width,
+//! as a round's calls are: the rest wait their turn, first come first
+//! served, so no bot's steps wait in line behind its own. A command, or a
+//! confined change to files whose sandbox helper runs as a process, starts
+//! only with a process slot in hand, taken from the registry's semaphore,
+//! shared with the turns' own commands, before its task exists; while none
+//! is free, one waiter for the whole line stands in the semaphore's fair
+//! line beside theirs. No command starts while the load gate holds new commands back.
 //! Past the line's bounds a step is refused, and asking again is the only
 //! way back in.
 use super::{
@@ -37,7 +40,7 @@ use agent_runtime::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     path::PathBuf,
     sync::Arc,
 };
@@ -56,8 +59,10 @@ const STORE_WINDOW: usize = 64;
 /// How long the line waits for the load gate before it looks again.
 const LOAD_RETRY: std::time::Duration = std::time::Duration::from_millis(250);
 
-/// A call, by its turn and id: one step of it at a time.
-type Key = (i64, Box<str>);
+/// A call, by its turn and id.
+type Call = (i64, Box<str>);
+/// A step, by its call and its own id.
+pub(super) type Key = (i64, Box<str>, Box<str>);
 
 /// A line of steps, first come first served. A step stopped while in it
 /// leaves its entry where it stands, passed over when the line reaches it,
@@ -87,18 +92,16 @@ impl Queue {
 /// The step coordinator's state, kept by the service.
 #[derive(Default)]
 pub(super) struct Steps {
-    /// Every step asked and not yet answered, by its call.
-    flights: HashMap<Key, Flight>,
+    /// Every step asked and not yet answered, ordered by its call, so a
+    /// call's end visits only its own.
+    flights: BTreeMap<Key, Flight>,
     /// What each call captured at its first step, kept while it may ask
     /// for more: until it ends.
-    captured: HashMap<Key, Arc<Capture>>,
-    /// Each bot's steps in flight.
-    by_bot: HashMap<Box<str>, usize>,
-    /// The calls of each turn with a step in flight or a capture, so a
-    /// turn's end visits only its own.
-    by_turn: HashMap<i64, HashSet<Box<str>>>,
-    /// The calls each session has a step in flight for, so its closing
-    /// visits only its own.
+    captured: HashMap<Call, Arc<Capture>>,
+    /// Each bot's steps in flight, and those waiting for room among them.
+    by_bot: HashMap<Box<str>, (usize, Queue)>,
+    /// The steps each session has in flight, so its closing visits only
+    /// its own.
     by_session: HashMap<u64, HashSet<Key>>,
     /// Steps waiting for their decision's store job.
     asking: Queue,
@@ -110,6 +113,8 @@ pub(super) struct Steps {
     bytes: usize,
     /// Commands started and not ended.
     commands: usize,
+    /// A bot's steps in flight at most, as the registry last said.
+    wide: usize,
     /// A process slot the line's waiter got, for the step at its front.
     spare: Option<Slot>,
     /// The line's waiter, while it stands in the semaphore's line.
@@ -142,11 +147,49 @@ struct Flight {
     prepared: Option<Prepared>,
     bytes: usize,
     state: State,
-    /// Why it was stopped, once it was, and whether its asker left.
-    stopped: Option<(&'static str, bool)>,
+    /// Why it was stopped, once it was.
+    stopped: Option<&'static str>,
+    /// Its asker left: it runs on for as long as its call waits, told to
+    /// no one until a client rejoins it (`rejoin_step`).
+    orphaned: bool,
+    /// Rejoined while its end was being kept, its reply perhaps framed for
+    /// the asker before: told its end as the store keeps it instead.
+    retold: bool,
+}
+
+impl Flight {
+    fn new(
+        session: u64,
+        output: &Output,
+        request: Value,
+        ask: StepAsk,
+        prepared: Option<Prepared>,
+        state: State,
+    ) -> Flight {
+        let bytes = ask.arguments.len()
+            + ask.call_id.len()
+            + ask.step.len()
+            + ask.bot.len()
+            + STEP_OVERHEAD;
+        Flight {
+            serial: 0,
+            session,
+            output: output.clone(),
+            request,
+            ask,
+            prepared,
+            bytes,
+            state,
+            stopped: None,
+            orphaned: false,
+            retold: false,
+        }
+    }
 }
 
 enum State {
+    /// Waiting for its bot's steps in flight to leave it room.
+    Waiting,
     /// Waiting for room for its decision's store job.
     Asked,
     /// Its store job decides it.
@@ -202,7 +245,12 @@ pub(super) enum Answer {
 
 /// The key the line's waiter brings its slot back under: no call's.
 fn waiter_key() -> Key {
-    (i64::MIN, "".into())
+    (i64::MIN, "".into(), "".into())
+}
+
+/// The call of step `key`.
+fn call_of((turn, call, _): &Key) -> Call {
+    (*turn, call.clone())
 }
 
 /// What a step's tool runs with: its sandbox, folder and environment.
@@ -227,37 +275,28 @@ struct Running {
 impl Steps {
     /// Steps in flight, in line, and commands running, for `stats`.
     pub(super) fn counts(&self) -> Value {
-        json!({"in_flight":self.flights.len(),"asked":self.asking.live,"in_line":self.line.live,
+        let waiting: usize = self.by_bot.values().map(|(_, queue)| queue.live).sum();
+        json!({"in_flight":self.flights.len(),"waiting":waiting,"asked":self.asking.live,"in_line":self.line.live,
             "commands":self.commands,"bytes":self.bytes,"ran":self.ran,"refused":self.refused})
     }
 
-    /// Call `key` has a flight or a capture now.
-    fn index(&mut self, (turn, call): &Key) {
-        self.by_turn.entry(*turn).or_default().insert(call.clone());
+    /// Let call `call`'s capture go.
+    fn forget(&mut self, call: &Call) {
+        self.captured.remove(call);
     }
 
-    /// Call `key` may have neither a flight nor a capture now.
-    fn unindex(&mut self, key: &Key) {
-        if self.flights.contains_key(key) || self.captured.contains_key(key) {
-            return;
-        }
-        if let Some(calls) = self.by_turn.get_mut(&key.0) {
-            calls.remove(&key.1);
-            if calls.is_empty() {
-                self.by_turn.remove(&key.0);
-            }
-        }
-    }
-
-    /// Let call `key`'s capture go.
-    fn forget(&mut self, key: &Key) {
-        self.captured.remove(key);
-        self.unindex(key);
+    /// The steps of call `call` in flight.
+    fn of_call(&self, (turn, call): &Call) -> Vec<Key> {
+        let from: Key = (*turn, call.clone(), "".into());
+        (self.flights.range(from..))
+            .map(|(key, _)| key)
+            .take_while(|key| key.0 == *turn && key.1 == *call)
+            .cloned()
+            .collect()
     }
 
     fn take(&mut self, key: &Key) -> Option<Flight> {
         let flight = self.flights.remove(key)?;
-        self.unindex(key);
         if let Some(keys) = self.by_session.get_mut(&flight.session) {
             keys.remove(key);
             if keys.is_empty() {
@@ -265,13 +304,85 @@ impl Steps {
             }
         }
         self.bytes -= flight.bytes;
-        if let Some(count) = self.by_bot.get_mut(flight.ask.bot.as_str()) {
-            *count -= 1;
-            if *count == 0 {
-                self.by_bot.remove(flight.ask.bot.as_str());
+        let bot = flight.ask.bot.as_str();
+        if let Some((flying, waiting)) = self.by_bot.get_mut(bot) {
+            if matches!(flight.state, State::Waiting) {
+                let flights = &self.flights;
+                waiting.left(|entry| Steps::waiting(flights, entry));
+            } else {
+                *flying -= 1;
+            }
+            // Its room goes to the first of the bot's that waits for it.
+            while *flying < self.wide
+                && let Some(entry) = waiting.entries.pop_front()
+            {
+                if !Steps::waiting(&self.flights, &entry) {
+                    continue;
+                }
+                let next = self.flights.get_mut(&entry.0).expect("a flight");
+                waiting.live -= 1;
+                *flying += 1;
+                next.state = State::Asked;
+                self.asking.push(entry.0, entry.1);
+            }
+            if *flying == 0 && waiting.live == 0 {
+                self.by_bot.remove(bot);
             }
         }
         Some(flight)
+    }
+
+    /// Take `flight` among those in flight, unless the same step is in
+    /// flight or the line is full. One that `asks` is asked now when its bot
+    /// has fewer than `wide` steps in flight, else waits for them to leave
+    /// it room; any other, a rejoin, which runs nothing, takes its place
+    /// at once.
+    fn fly(&mut self, mut flight: Flight, wide: usize, asks: bool) -> Result<(Key, u64)> {
+        let ask = &flight.ask;
+        let key: Key = (
+            ask.turn,
+            ask.call_id.as_str().into(),
+            ask.step.as_str().into(),
+        );
+        if self.flights.contains_key(&key) {
+            self.refused += 1;
+            return Err(Error::with(
+                "step_in_flight",
+                format!("step {} of {} is in flight already", ask.step, ask.call_id),
+            ));
+        }
+        if self.flights.len() >= MAX_STEPS || self.bytes + flight.bytes > MAX_STEP_BYTES {
+            self.refused += 1;
+            return Err(Error::with(
+                "step_line_full",
+                "the daemon holds as many daemon steps as it may; ask again once some end",
+            )
+            .facts(json!({"in_flight":self.flights.len(),"bytes":self.bytes})));
+        }
+        self.serial += 1;
+        flight.serial = self.serial;
+        self.bytes += flight.bytes;
+        self.wide = wide;
+        let (flying, waiting) = (self.by_bot)
+            .entry(flight.ask.bot.as_str().into())
+            .or_default();
+        match asks {
+            false => *flying += 1,
+            true if *flying < wide => {
+                *flying += 1;
+                self.asking.push(key.clone(), self.serial);
+            }
+            true => {
+                flight.state = State::Waiting;
+                waiting.push(key.clone(), self.serial);
+            }
+        }
+        self.by_session
+            .entry(flight.session)
+            .or_default()
+            .insert(key.clone());
+        self.flights.insert(key.clone(), flight);
+        Ok((key, self.serial))
     }
 
     /// Whether `key`'s job result is for the flight there now.
@@ -279,15 +390,23 @@ impl Steps {
         self.flights.get(key).is_some_and(|f| f.serial == serial)
     }
 
+    /// Whether a bot's waiting entry is the flight there now, still
+    /// `Waiting`.
+    fn waiting(flights: &BTreeMap<Key, Flight>, (key, serial): &(Key, u64)) -> bool {
+        flights
+            .get(key)
+            .is_some_and(|f| f.serial == *serial && matches!(f.state, State::Waiting))
+    }
+
     /// Whether a line's entry is the flight there now, still `Asked`.
-    fn asked(flights: &HashMap<Key, Flight>, (key, serial): &(Key, u64)) -> bool {
+    fn asked(flights: &BTreeMap<Key, Flight>, (key, serial): &(Key, u64)) -> bool {
         flights
             .get(key)
             .is_some_and(|f| f.serial == *serial && matches!(f.state, State::Asked))
     }
 
     /// Whether a line's entry is the flight there now, still `Lined`.
-    fn lined(flights: &HashMap<Key, Flight>, (key, serial): &(Key, u64)) -> bool {
+    fn lined(flights: &BTreeMap<Key, Flight>, (key, serial): &(Key, u64)) -> bool {
         flights
             .get(key)
             .is_some_and(|f| f.serial == *serial && matches!(f.state, State::Lined { .. }))
@@ -297,10 +416,15 @@ impl Steps {
 /// A step's reply, sent now when its session has room, else from a task
 /// that waits for room, its bytes counted until it is sent.
 fn reply(steps: &mut Steps, flight: &Flight, result: Result<Value>) {
-    if flight.stopped.is_some_and(|(_, gone)| gone) {
+    if flight.orphaned {
         return;
     }
-    let (output, request) = (flight.output.clone(), flight.request.clone());
+    respond(steps, flight.output.clone(), flight.request.clone(), result);
+}
+
+/// Answer `request` on `output`: at once, later within the daemon's bound
+/// when the session lags, or past it by closing the session.
+fn respond(steps: &mut Steps, output: Output, request: Value, result: Result<Value>) {
     match output.try_respond(request.clone(), result.clone()) {
         Err(error) if error.code == "output_lagged" => {
             let bytes = match &result {
@@ -326,7 +450,7 @@ fn reply(steps: &mut Steps, flight: &Flight, result: Result<Value>) {
 
 /// A step's reply already encoded as its line, sent as `reply` sends one.
 fn send_line(steps: &mut Steps, flight: &Flight, frame: output::Frame) {
-    if flight.stopped.is_some_and(|(_, gone)| gone) {
+    if flight.orphaned {
         return;
     }
     let output = flight.output.clone();
@@ -349,9 +473,9 @@ fn send_line(steps: &mut Steps, flight: &Flight, frame: output::Frame) {
 
 impl Service {
     /// Take a `run_step`: refused at once while the daemon is held, while
-    /// the call has a step in flight, while its bot has a round's width in
-    /// flight, or while the line is full; otherwise decided in a store job
-    /// the run loop does not wait on, and answered once it ends.
+    /// the same step is in flight, or while the line is full; otherwise
+    /// decided in a store job the run loop does not wait on, once its bot
+    /// has fewer than a round's width in flight, and answered once it ends.
     pub(super) fn run_step(
         &mut self,
         session: u64,
@@ -366,69 +490,69 @@ impl Service {
                 "no step runs while the daemon is held; ask again after resume",
             );
         }
-        let key: Key = (ask.turn, ask.call_id.as_str().into());
-        let steps = &mut self.steps;
-        if let Some(flight) = steps.flights.get(&key) {
-            steps.refused += 1;
-            return Err(Error::with(
-                "step_in_flight",
-                format!(
-                    "step {} of {} has not ended: one daemon step at a time a call",
-                    flight.ask.step, ask.call_id
-                ),
-            ));
-        }
-        let wide = self.registry.wide(turn::PARALLEL_CALLS);
-        if steps.by_bot.get(ask.bot.as_str()).copied().unwrap_or(0) >= wide {
-            steps.refused += 1;
-            return Err(Error::with(
-                "steps_full",
-                format!(
-                    "{} has {wide} daemon steps in flight, the most it may",
-                    ask.bot
-                ),
-            )
-            .facts(json!({"in_flight":wide})));
-        }
-        let bytes = ask.arguments.len()
-            + ask.call_id.len()
-            + ask.step.len()
-            + ask.bot.len()
-            + STEP_OVERHEAD;
-        if steps.flights.len() >= MAX_STEPS || steps.bytes + bytes > MAX_STEP_BYTES {
-            steps.refused += 1;
-            return Err(Error::with(
-                "step_line_full",
-                "the daemon holds as many daemon steps as it may; ask again once some end",
-            )
-            .facts(json!({"in_flight":steps.flights.len(),"bytes":steps.bytes})));
-        }
-        steps.serial += 1;
-        let serial = steps.serial;
-        steps.bytes += bytes;
-        *steps.by_bot.entry(ask.bot.as_str().into()).or_default() += 1;
-        steps.flights.insert(
-            key.clone(),
-            Flight {
-                serial,
-                session,
-                output: output.clone(),
-                request,
-                ask,
-                prepared: Some(prepared),
-                bytes,
-                state: State::Asked,
-                stopped: None,
-            },
-        );
-        steps.index(&key);
-        steps
-            .by_session
-            .entry(session)
-            .or_default()
-            .insert(key.clone());
-        steps.asking.push(key, serial);
+        self.steps.fly(
+            Flight::new(session, output, request, ask, Some(prepared), State::Asked),
+            self.registry.wide(turn::PARALLEL_CALLS),
+            true,
+        )?;
         self.ask_steps();
+        Err(Error::new("deferred"))
+    }
+
+    /// Take a `rejoin_step`: step `step` of `bot`'s call, which a client
+    /// asked for and left, as a script run again after its tool host
+    /// restarted asks for its step again. Still running, or waiting on its
+    /// gate or for a place, it is this client's now, answered once it ends,
+    /// and a client still waiting on it is told `step_rejoined`; ended, it
+    /// is answered with how it ended, as its call keeps it.
+    pub(super) fn rejoin_step(
+        &mut self,
+        session: u64,
+        output: &Output,
+        request: Value,
+        ask: StepAsk,
+    ) -> Result<Value> {
+        let (wide, store) = (self.registry.wide(turn::PARALLEL_CALLS), self.store.clone());
+        let key: Key = (
+            ask.turn,
+            ask.call_id.as_str().into(),
+            ask.step.as_str().into(),
+        );
+        let steps = &mut self.steps;
+        if let Some(flight) = steps.flights.get_mut(&key)
+            && flight.ask.bot == ask.bot
+        {
+            // Taken from whoever asked for it last, as one owner at a time
+            // waits on a step: an asker still there is told so.
+            let asker = std::mem::replace(&mut flight.output, output.clone());
+            let asked = std::mem::replace(&mut flight.request, request);
+            let left = std::mem::replace(&mut flight.session, session);
+            let waiting = !std::mem::replace(&mut flight.orphaned, false);
+            flight.retold = matches!(flight.state, State::Ending);
+            if waiting {
+                if let Some(keys) = steps.by_session.get_mut(&left) {
+                    keys.remove(&key);
+                }
+                let taken = Error::with("step_rejoined", "another request took up this step");
+                respond(steps, asker, asked, Err(taken));
+            }
+            steps.by_session.entry(session).or_default().insert(key);
+            return Err(Error::new("deferred"));
+        }
+        let (bot, turn, id) = (ask.bot.clone(), ask.turn, ask.id());
+        let (key, serial) = steps.fly(
+            Flight::new(session, output, request, ask, None, State::Ending),
+            wide,
+            false,
+        )?;
+        steps.storing += 1;
+        steps.jobs.spawn(async move {
+            let ended = store
+                .op("step_end", move |db| db.step_end(&bot, turn, &id))
+                .await
+                .map(Answer::Value);
+            (key, serial, Done::Closed(ended, None))
+        });
         Err(Error::new("deferred"))
     }
 
@@ -448,7 +572,7 @@ impl Service {
             flight.state = State::Deciding;
             steps.storing += 1;
             let (asked, serial) = (flight.ask.clone(), flight.serial);
-            let captured = steps.captured.get(&key).cloned();
+            let captured = steps.captured.get(&call_of(&key)).cloned();
             let store = self.store.clone();
             steps.jobs.spawn(async move {
                 let mut asked = asked;
@@ -513,11 +637,21 @@ impl Service {
                 }
                 let flight = self.steps.take(&key).expect("a flight");
                 let closed = match flight.stopped {
-                    Some((why, _)) if closed.is_ok() => Err(stopped(why)),
+                    Some(why) if closed.is_ok() => Err(stopped(why)),
                     _ => closed,
                 };
                 self.steps.ran += 1;
                 match closed {
+                    Ok(Answer::Line(_)) if flight.retold && !flight.orphaned => {
+                        let (bot, id, store) =
+                            (flight.ask.bot.clone(), flight.ask.id(), self.store.clone());
+                        let (output, request) = (flight.output.clone(), flight.request.clone());
+                        tokio::spawn(async move {
+                            let ended =
+                                store.op("step_end", move |db| db.step_end(&bot, key.0, &id));
+                            let _ = output.respond(request, ended.await).await;
+                        });
+                    }
                     Ok(Answer::Line(frame)) => send_line(&mut self.steps, &flight, frame),
                     Ok(Answer::Value(value)) => reply(&mut self.steps, &flight, Ok(value)),
                     Err(error) => reply(&mut self.steps, &flight, Err(error)),
@@ -560,8 +694,7 @@ impl Service {
         if let Some(capture) = capture
             && !stopped
         {
-            self.steps.captured.entry(key.clone()).or_insert(capture);
-            self.steps.index(&key);
+            self.steps.captured.entry(call_of(&key)).or_insert(capture);
         }
         match opened {
             Ok(StepOpened::Run { capture, confined }) => self.line_step(key, capture, confined),
@@ -597,7 +730,6 @@ impl Service {
                 if wake {
                     self.handles.wake(flight.ask.bot.clone(), key.0);
                 }
-                let gone = flight.stopped.is_some_and(|(_, gone)| gone);
                 self.stepping.insert(
                     approval,
                     Stepping {
@@ -607,7 +739,7 @@ impl Service {
                         bot: flight.ask.bot.clone(),
                         turn: key.0,
                         id: flight.ask.id(),
-                        gone,
+                        gone: false,
                         checking: false,
                         again: false,
                         daemon: Some(key),
@@ -615,13 +747,13 @@ impl Service {
                 );
                 // Its verdict may have come before it was registered here,
                 // its notice then passed over: one look at what is stored.
-                self.check_steps(vec![approval], gone);
+                self.check_steps(vec![approval], false);
             }
             Err(error) => {
                 // A call no longer waiting takes no more steps.
                 // Another bot's asking of it, refused, leaves it be.
                 let flight = self.steps.take(&key).expect("a flight");
-                let owner = (self.steps.captured.get(&key))
+                let owner = (self.steps.captured.get(&call_of(&key)))
                     .is_none_or(|capture| capture.bot.name == flight.ask.bot);
                 if owner
                     && matches!(
@@ -632,7 +764,7 @@ impl Service {
                             | "turn_not_found"
                     )
                 {
-                    self.steps.forget(&key);
+                    self.steps.forget(&call_of(&key));
                 }
                 self.steps.refused += 1;
                 reply(&mut self.steps, &flight, Err(error));
@@ -654,7 +786,7 @@ impl Service {
             .as_ref()
             .is_ok_and(|decided| decided["decision"] == "allow");
         if allowed {
-            let capture = self.steps.captured.get(&key).cloned();
+            let capture = self.steps.captured.get(&call_of(&key)).cloned();
             match capture {
                 Some(capture) => self.line_step(key, capture, confined),
                 None => {
@@ -673,7 +805,7 @@ impl Service {
             decided
         });
         let result = match flight.stopped {
-            Some((why, _)) => Err(stopped(why)),
+            Some(why) => Err(stopped(why)),
             None => result,
         };
         self.steps.ran += 1;
@@ -689,9 +821,9 @@ impl Service {
         let flight = self.steps.flights.get_mut(&key).expect("a flight");
         // Held, it is stopped as any stop does, and answers so.
         if flight.stopped.is_none() {
-            flight.stopped = held.map(|why| (why, false));
+            flight.stopped = held;
         }
-        if let Some((why, _)) = flight.stopped {
+        if let Some(why) = flight.stopped {
             flight.state = State::Ending;
             self.close_step(key, Err(stopped(why)));
             return;
@@ -732,6 +864,8 @@ impl Service {
     /// served; one that runs with a process slot only once it has one in
     /// hand, and a command only while the load gate lets one start.
     pub(super) fn pump_steps(&mut self) {
+        // A step that ended left its bot's room to the next it asked.
+        self.ask_steps();
         // A slot the waiter brought back and nothing takes goes back.
         let mut spare = self.steps.spare.take();
         if self.held().is_some() {
@@ -838,7 +972,7 @@ impl Service {
     /// runs out. One stopped meanwhile ends so.
     fn step_parks(&mut self, key: Key, parks: Parks, deadline_ms: Option<u64>) {
         let flight = self.steps.flights.get_mut(&key).expect("a flight");
-        if let Some((why, _)) = flight.stopped {
+        if let Some(why) = flight.stopped {
             flight.state = State::Ending;
             self.close_step(key, Err(stopped(why)));
             return;
@@ -954,7 +1088,7 @@ impl Service {
             + agent_runtime::output::encoded_len(&flight.request).unwrap_or(usize::MAX / 2);
         let shell = flight.ask.tool == "shell";
         let request = flight.request.clone();
-        let capture = self.steps.captured.get(&key).cloned();
+        let capture = self.steps.captured.get(&call_of(&key)).cloned();
         let outputs = capture.as_ref().and_then(|capture| {
             let root = PathBuf::from(capture.workspace.as_deref().unwrap_or_default());
             turn::Outputs::of(&capture.bot, root, self.registry.daemon())
@@ -1065,18 +1199,13 @@ impl Service {
         });
     }
 
-    /// Stop the step of call `key`, for `why`: dropped from the line or
-    /// stopped as it runs, its end recorded so. `gone` when its asker left,
-    /// which is then told nothing.
-    pub(super) fn stop_step(&mut self, key: &Key, why: &'static str, gone: bool) {
+    /// Stop step `key`, for `why`: dropped from the line or stopped as it
+    /// runs, its end recorded so.
+    pub(super) fn stop_step(&mut self, key: &Key, why: &'static str) {
         let Some(flight) = self.steps.flights.get_mut(key) else {
             return;
         };
-        if flight.stopped.is_none() {
-            flight.stopped = Some((why, gone));
-        } else if gone {
-            flight.stopped = flight.stopped.map(|(why, _)| (why, true));
-        }
+        flight.stopped.get_or_insert(why);
         match &mut flight.state {
             // Nothing of it was recorded: dropped, and answered so.
             // Its entry in `asking` is passed over where it stands.
@@ -1084,6 +1213,12 @@ impl Service {
                 let flight = self.steps.take(key).expect("a flight");
                 let flights = &self.steps.flights;
                 (self.steps.asking).left(|entry| Steps::asked(flights, entry));
+                reply(&mut self.steps, &flight, Err(stopped(why)));
+                self.ask_steps();
+            }
+            // Its bot's waiting entry is passed over where it stands.
+            State::Waiting => {
+                let flight = self.steps.take(key).expect("a flight");
                 reply(&mut self.steps, &flight, Err(stopped(why)));
             }
             State::Lined { .. } => {
@@ -1111,25 +1246,29 @@ impl Service {
         }
     }
 
-    /// Bot `bot` answers call `key`: its step stopped first, as
+    /// Bot `bot` answers call `call_id`: its steps stopped first, as
     /// [`call_ended`](Self::call_ended), only when the call is that bot's;
     /// another's answer, which the store refuses, stops nothing.
     pub(super) fn call_answered(&mut self, bot: &str, turn: i64, call_id: &str) {
-        let key: Key = (turn, call_id.into());
-        let owner = match self.steps.flights.get(&key) {
+        let call: Call = (turn, call_id.into());
+        let flying = self.steps.of_call(&call);
+        let owner = match flying.first().and_then(|key| self.steps.flights.get(key)) {
             Some(flight) => Some(flight.ask.bot.as_str()),
-            None => self.steps.captured.get(&key).map(|c| c.bot.name.as_str()),
+            None => self.steps.captured.get(&call).map(|c| c.bot.name.as_str()),
         };
         if owner.is_none_or(|owner| owner == bot) {
             self.call_ended(turn, call_id, "the call was answered");
         }
     }
 
-    /// An answered call ended: its step stopped, and what it captured let go.
+    /// An answered call ended: its steps stopped, and what it captured let
+    /// go.
     pub(super) fn call_ended(&mut self, turn: i64, call_id: &str, why: &'static str) {
-        let key: Key = (turn, call_id.into());
-        self.steps.forget(&key);
-        self.stop_step(&key, why, false);
+        let call: Call = (turn, call_id.into());
+        self.steps.forget(&call);
+        for key in self.steps.of_call(&call) {
+            self.stop_step(&key, why);
+        }
     }
 
     /// The answered calls the store ended since the last look: each one's
@@ -1141,16 +1280,25 @@ impl Service {
         }
     }
 
-    /// The daemon is held, paused or stopping: steps asking, in line or
-    /// running are stopped, and answer `step_stopped` for `why` as every
-    /// stop does, a running one's tool ending as the pull of the cord ends
-    /// it. One decided or gated meanwhile is stopped before it can start.
+    /// The daemon is held or paused: steps asking, in line or running are
+    /// stopped, and answer `step_stopped` for `why` as every stop does, a
+    /// running one's tool ending as the pull of the cord ends it. One
+    /// decided or gated meanwhile is stopped before it can start.
     pub(super) fn steps_held(&mut self, why: &'static str) {
+        self.stop_steps(why, true);
+    }
+
+    /// [`steps_held`](Self::steps_held), running commands too when
+    /// `commands`: as the daemon stops, a command ends itself with what it
+    /// wrote, as a direct call's does.
+    pub(super) fn stop_steps(&mut self, why: &'static str, commands: bool) {
         let flights = &self.steps.flights;
         let running = flights
             .iter()
-            .filter(|(_, flight)| {
-                matches!(flight.state, State::Running { .. } | State::Parked { .. })
+            .filter(|(_, flight)| match flight.state {
+                State::Running { command, .. } => commands || !command,
+                State::Parked { .. } | State::Waiting => true,
+                _ => false,
             })
             .map(|(key, _)| key.clone());
         let lined: Vec<Key> = (self.steps.asking.entries.iter())
@@ -1160,28 +1308,31 @@ impl Service {
             .chain(running)
             .collect();
         for key in lined {
-            self.stop_step(&key, why, false);
+            self.stop_step(&key, why);
         }
     }
 
-    /// A session closed: its steps dropped from the line or stopped, and
-    /// told nothing.
+    /// A session closed: its steps run on, each for as long as its call
+    /// waits, as an activity outlives the worker that asked for it, told to
+    /// no one until a client rejoins it. Its call's end stops it.
     pub(super) fn steps_session_closed(&mut self, session: u64) {
-        let Some(keys) = self.steps.by_session.get(&session) else {
+        let Some(keys) = self.steps.by_session.remove(&session) else {
             return;
         };
-        let keys: Vec<Key> = keys.iter().cloned().collect();
         for key in keys {
-            self.stop_step(&key, "its asker left", true);
+            if let Some(flight) = self.steps.flights.get_mut(&key) {
+                flight.orphaned = true;
+            }
         }
     }
 
     /// The daemon stops: the line's waiter goes, and the steps still running
     /// are seen to their ends and recorded, a change to files already begun
-    /// finishing, the rest ended by the stop the registry says. Bounded, as
-    /// the daemon's other drains are.
+    /// finishing, and a command ending with what it wrote, as a direct
+    /// call's does; the rest ended by the stop the registry says. Bounded,
+    /// as the daemon's other drains are.
     pub(super) async fn steps_stopping(&mut self) {
-        self.steps_held("the daemon is stopping");
+        self.stop_steps("the daemon is stopping", false);
         if let Some(waiter) = self.steps.waiter.take() {
             waiter.abort();
         }
@@ -1302,6 +1453,13 @@ async fn run(
     let lasting = matches!(
         prepared,
         Prepared::Write { .. } | Prepared::Edit { .. } | Prepared::ApplyPatch(_)
+    );
+    let command = matches!(
+        prepared,
+        Prepared::Shell {
+            background: false,
+            ..
+        }
     );
     let ready = async {
         Ok::<_, Error>(match confined {
@@ -1785,10 +1943,18 @@ async fn run(
     if lasting {
         return work.await.map(Ran::Ended);
     }
+    // A command ends itself as the daemon stops, with what it wrote, as a
+    // direct call's does.
+    let work = async {
+        match command {
+            true => cord.until_paused(work).await,
+            false => cord.until_pulled(work).await,
+        }
+    };
     tokio::select! {
         biased;
         Ok(why) = &mut stopping => Err(stopped(why)),
-        ran = cord.until_pulled(work) => ran.map(Ran::Ended),
+        ran = work => ran.map(Ran::Ended),
     }
 }
 
@@ -2047,8 +2213,12 @@ mod tests {
         Ended,
         /// The daemon was paused.
         Paused,
-        /// The session that asked closed.
+        /// The session that asked closed, and another rejoined the step.
+        Rejoined,
+        /// The session that asked closed, and none rejoined the step.
         Left,
+        /// The session that asked closed, then its bot answered the call.
+        LeftAnswered,
     }
 
     #[derive(Clone, Copy, Debug)]
@@ -2099,7 +2269,7 @@ mod tests {
         });
         let mut service = bare_service(&store);
         let (output, lines) = Output::in_process();
-        let key: Key = (turn, "c".into());
+        let key: Key = (turn, "c".into(), "s".into());
         let (state, prepared, stop) = match phase {
             Phase::Asked => (State::Asked, Prepared::Echo("hi".into()), None),
             Phase::Deciding => (State::Deciding, Prepared::Echo("hi".into()), None),
@@ -2160,13 +2330,18 @@ mod tests {
                 bytes: 0,
                 state,
                 stopped: None,
+                orphaned: false,
+                retold: false,
             },
         );
-        steps.index(&key);
         (steps.by_session.entry(1).or_default()).insert(key.clone());
-        *steps.by_bot.entry("Bob".into()).or_default() += 1;
+        steps.by_bot.entry("Bob".into()).or_default().0 += 1;
         match phase {
-            Phase::Asked => steps.asking.push(key.clone(), serial),
+            // It waits for room among the store's jobs, all under way.
+            Phase::Asked => {
+                steps.asking.push(key.clone(), serial);
+                steps.storing = STORE_WINDOW;
+            }
             Phase::Lined => steps.line.push(key.clone(), serial),
             // Its decision's store job, or its end's, is under way.
             Phase::Deciding | Phase::Ending => steps.storing += 1,
@@ -2174,7 +2349,7 @@ mod tests {
         }
         // Decided, it has captured its call.
         if !matches!(phase, Phase::Asked | Phase::Deciding) {
-            steps.captured.insert(key.clone(), capture.clone());
+            steps.captured.insert(call_of(&key), capture.clone());
         }
         Bench {
             service,
@@ -2200,7 +2375,19 @@ mod tests {
                 service.paused = Some(json!({}));
                 service.steps_held("the pause stopped it");
             }
+            Cause::Rejoined => {
+                service.steps_session_closed(1);
+                let (output, lines) = Output::in_process();
+                bench.lines = lines;
+                let ask = service.steps.flights[&bench.key].ask.clone();
+                let rejoined = service.rejoin_step(2, &output, json!(7), ask);
+                assert_eq!(rejoined.unwrap_err().code, "deferred");
+            }
             Cause::Left => service.steps_session_closed(1),
+            Cause::LeftAnswered => {
+                service.steps_session_closed(1);
+                service.call_answered("Bob", turn, &call);
+            }
         }
     }
 
@@ -2280,6 +2467,54 @@ mod tests {
         }
     }
 
+    /// A step taken from an asker whose session is not reading tells it
+    /// so once it reads again, or past the daemon's bound closes it: never
+    /// a request left unanswered. The step runs once, for whoever took it.
+    #[tokio::test]
+    async fn an_asker_that_lags_is_told_its_step_was_taken_or_closed() {
+        let root = std::env::temp_dir().join(format!("agent-step-taken-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for overloaded in [false, true] {
+            let dir = root.join(overloaded.to_string());
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut bench = bench(&dir, Phase::Running).await;
+            let asker = bench.service.steps.flights[&bench.key].output.clone();
+            // Its budget taken to the last byte any line could use.
+            let mut pads = 0;
+            for pad in [json!({"pad": "x".repeat(64 << 10)}), json!({})] {
+                while asker.try_send(pad.clone()).is_ok() {
+                    pads += 1;
+                }
+            }
+            if overloaded {
+                bench.service.steps.bytes = MAX_STEP_BYTES;
+            }
+            let (output, lines) = Output::in_process();
+            let ask = bench.service.steps.flights[&bench.key].ask.clone();
+            let rejoined = bench.service.rejoin_step(2, &output, json!(7), ask);
+            assert_eq!(rejoined.unwrap_err().code, "deferred");
+            let mut left = std::mem::replace(&mut bench.lines, lines);
+            go_on(&mut bench, Phase::Running);
+            assert_eq!(end(&mut bench).await, End::Ran);
+            let more = tokio::time::timeout(Duration::from_millis(100), bench.lines.next()).await;
+            assert!(more.is_err(), "answered once");
+            if overloaded {
+                assert!(*asker.subscribe_closed().borrow(), "closed past the bound");
+                continue;
+            }
+            for _ in 0..pads {
+                left.next().await.unwrap();
+            }
+            let told = tokio::time::timeout(Duration::from_secs(5), left.next()).await;
+            let told: Value = serde_json::from_slice(&told.unwrap().unwrap()).unwrap();
+            assert_eq!(
+                (told["id"].clone(), told["error"].clone()),
+                (json!(7), json!("step_rejoined"))
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[tokio::test]
     async fn every_state_against_every_cause_that_stops_a_step() {
         use Cause::*;
@@ -2288,21 +2523,50 @@ mod tests {
         const ENDED: End = Stopped("its call ended");
         const PAUSED: End = Stopped("the pause stopped it");
         const HELD: End = Stopped("the daemon was held before it started");
-        // Each state's row: Answered, Others, Ended, Paused, Left. One
-        // paused while decided or gated is stopped before it can start; one
-        // ending has its end with the store already.
-        let table: [(Phase, [End; 5]); 6] = [
-            (Phase::Asked, [ANSWERED, Asking, ENDED, PAUSED, Silent]),
-            (Phase::Deciding, [ANSWERED, Started, ENDED, HELD, Silent]),
-            (Phase::Gated, [ANSWERED, Started, ENDED, HELD, Silent]),
-            (Phase::Lined, [ANSWERED, Started, ENDED, PAUSED, Silent]),
-            (Phase::Running, [ANSWERED, Ran, ENDED, PAUSED, Silent]),
-            (Phase::Ending, [ANSWERED, Ran, ENDED, Ran, Silent]),
+        // Each state's row: Answered, Others, Ended, Paused, Rejoined,
+        // Left, LeftAnswered. One paused while decided or gated is stopped
+        // before it can start; one ending has its end with the store
+        // already. One whose asker left runs on, told to whoever rejoins
+        // it, until its call ends.
+        let table: [(Phase, [End; 7]); 6] = [
+            (
+                Phase::Asked,
+                [ANSWERED, Asking, ENDED, PAUSED, Asking, Asking, Silent],
+            ),
+            (
+                Phase::Deciding,
+                [ANSWERED, Started, ENDED, HELD, Started, Started, Silent],
+            ),
+            (
+                Phase::Gated,
+                [ANSWERED, Started, ENDED, HELD, Started, Started, Silent],
+            ),
+            (
+                Phase::Lined,
+                [ANSWERED, Started, ENDED, PAUSED, Started, Started, Silent],
+            ),
+            (
+                Phase::Running,
+                [ANSWERED, Ran, ENDED, PAUSED, Ran, Silent, Silent],
+            ),
+            (
+                Phase::Ending,
+                [ANSWERED, Ran, ENDED, Ran, Ran, Silent, Silent],
+            ),
         ];
         let root = std::env::temp_dir().join(format!("agent-step-stops-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         for (phase, row) in table {
-            for (cause, want) in [Answered, Others, Ended, Paused, Left].into_iter().zip(row) {
+            let causes = [
+                Answered,
+                Others,
+                Ended,
+                Paused,
+                Rejoined,
+                Left,
+                LeftAnswered,
+            ];
+            for (cause, want) in causes.into_iter().zip(row) {
                 let dir = root.join(format!("{phase:?}-{cause:?}"));
                 std::fs::create_dir_all(&dir).unwrap();
                 let mut bench = bench(&dir, phase).await;
@@ -2310,15 +2574,21 @@ mod tests {
                 // A running step is sent its stop at once, when stopped.
                 if let Some(stopping) = &mut bench.stop {
                     let sent = stopping.try_recv().ok();
-                    let stopped = !matches!(cause, Others);
+                    let stopped = !matches!(cause, Others | Rejoined | Left);
                     assert_eq!(sent.is_some(), stopped, "{phase:?} {cause:?}: {sent:?}");
                 }
                 go_on(&mut bench, phase);
                 let got = end(&mut bench).await;
                 assert_eq!(got, want, "{phase:?} stopped by {cause:?}");
                 // Stopped by its call's end, its capture went with it.
-                if matches!(cause, Answered | Ended) {
-                    assert!(!bench.service.steps.captured.contains_key(&bench.key));
+                if matches!(cause, Answered | Ended | LeftAnswered) {
+                    assert!(
+                        !bench
+                            .service
+                            .steps
+                            .captured
+                            .contains_key(&call_of(&bench.key))
+                    );
                 }
                 // An ended step holds nothing.
                 if !matches!(got, Asking | Started) {

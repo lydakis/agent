@@ -212,22 +212,18 @@ pub struct Activity {
     /// Turns that closed their task.
     resolving: crate::resolved::Own,
     /// Margin calls under way: the note's id and whether it goes.
-    #[serde(with = "super::pairs")]
-    margin_calls: HashMap<(String, String), (String, bool)>,
+    margin_calls: super::pending::Pending<(String, String), (String, bool)>,
     /// Ask calls under way: what they asked.
-    #[serde(with = "super::pairs")]
-    ask_calls: HashMap<(String, String), crate::asks::Ask>,
+    ask_calls: super::pending::Pending<(String, String), crate::asks::Ask>,
     /// Margin and ask calls under way whose arguments the daemon cut
     /// before they say what they are: the tool, its arguments read whole
     /// once the call ends.
-    #[serde(default, with = "super::pairs")]
-    cut_calls: HashMap<(String, String), String>,
+    #[serde(default)]
+    cut_calls: super::pending::Pending<(String, String), String>,
     /// Calls told as waiting on the person, so one asked twice is one event.
-    approvals: HashSet<(String, String)>,
+    #[serde(with = "super::pending::approvals")]
+    approvals: super::pending::Pending<(String, String), ()>,
 }
-
-/// The most calls of each kind kept under way: past it they are let go.
-const CALLS: usize = 4096;
 
 impl Activity {
     pub fn new(lead: &str) -> Self {
@@ -238,10 +234,10 @@ impl Activity {
             queued: HashSet::new(),
             briefs: HashMap::new(),
             resolving: Default::default(),
-            margin_calls: HashMap::new(),
-            ask_calls: HashMap::new(),
-            cut_calls: HashMap::new(),
-            approvals: HashSet::new(),
+            margin_calls: Default::default(),
+            ask_calls: Default::default(),
+            cut_calls: Default::default(),
+            approvals: Default::default(),
         }
     }
 
@@ -257,9 +253,9 @@ impl Activity {
         self.steers.retain(|(task, _), _| task != name);
         self.queued.retain(|(task, _)| task != name);
         self.briefs.remove(name);
-        self.margin_calls.retain(|(task, _), _| task != name);
-        self.ask_calls.retain(|(task, _), _| task != name);
-        self.cut_calls.retain(|(task, _), _| task != name);
+        self.margin_calls.retain(|(task, _)| task != name);
+        self.ask_calls.retain(|(task, _)| task != name);
+        self.cut_calls.retain(|(task, _)| task != name);
         self.approvals.retain(|(task, _)| task != name);
     }
 
@@ -400,9 +396,6 @@ impl Activity {
                 let key = (task.to_owned(), call.to_owned());
                 match crate::margin::called(data) {
                     Some(called) => {
-                        if self.margin_calls.len() >= CALLS {
-                            self.margin_calls.clear();
-                        }
                         self.margin_calls.insert(key, called);
                     }
                     None => self.cut(data, key),
@@ -418,9 +411,6 @@ impl Activity {
                     .and_then(|arguments| crate::asks::call("", &arguments));
                 match asked {
                     Some(asked) => {
-                        if self.ask_calls.len() >= CALLS {
-                            self.ask_calls.clear();
-                        }
                         self.ask_calls.insert(key, asked);
                     }
                     None => self.cut(data, key),
@@ -604,18 +594,13 @@ impl Activity {
         if data["arguments_truncated"] != true {
             return;
         }
-        if self.cut_calls.len() >= CALLS {
-            self.cut_calls.clear();
-        }
         self.cut_calls.insert(key, name.to_owned());
     }
 
     /// Whether a call waiting on the person is told now: once a turn.
     fn approval(&mut self, task: &str, call: &str) -> bool {
-        if self.approvals.len() >= CALLS {
-            self.approvals.clear();
-        }
-        self.approvals.insert((task.to_owned(), call.to_owned()))
+        self.approvals
+            .insert((task.to_owned(), call.to_owned()), ())
     }
 }
 
@@ -1866,5 +1851,52 @@ mod tests {
             Some("calc.docs replied, completed, closed itself")
         );
         assert_eq!(made.fields["done"], true);
+    }
+
+    #[test]
+    fn a_checkpoint_keeps_only_live_keys_in_arrival_order() {
+        let mut activity = Activity::new("calc.lead");
+        for task in ["z", "gone", "a", "z"] {
+            activity
+                .cut_calls
+                .insert((task.into(), "call".into()), "ask".into());
+            activity.approval(task, "call");
+        }
+        activity.gone("gone");
+        let saved = serde_json::to_value(&activity).unwrap();
+        assert_eq!(
+            saved["cut_calls"],
+            json!([[["z", "call"], "ask"], [["a", "call"], "ask"]])
+        );
+        assert_eq!(saved["approvals"], json!([["z", "call"], ["a", "call"]]));
+    }
+
+    #[test]
+    fn calls_and_approvals_evict_in_live_order_after_restart() {
+        let mut activity = Activity::new("calc.lead");
+        let key = |n: usize| ("calc.docs".to_owned(), format!("m-{n}"));
+        let limit = super::super::pending::LIMIT;
+        for n in 0..limit {
+            activity
+                .margin_calls
+                .insert(key(n), (format!("note-{n}"), false));
+            assert!(activity.approval("calc.docs", &key(n).1));
+        }
+        // A completed call whose ID is reused now belongs at the back.
+        let first = activity.margin_calls.remove(&key(0)).unwrap();
+        activity.margin_calls.insert(key(0), first);
+        assert!(!activity.approval("calc.docs", "m-0"));
+        let json = serde_json::to_vec(&activity).unwrap();
+        let mut activity: Activity = serde_json::from_slice(&json).unwrap();
+        activity
+            .margin_calls
+            .insert(key(limit), ("last".into(), false));
+        assert!(activity.approval("calc.docs", &key(limit).1));
+        for n in 0..=limit {
+            assert_eq!(activity.margin_calls.contains_key(&key(n)), n != 1);
+            assert_eq!(activity.approvals.contains_key(&key(n)), n != 0);
+        }
+        let completed = ev("calc.docs", 1, "tool_completed", json!({"call_id":"m-0"}));
+        assert_eq!(activity.event(&completed, None, 1).len(), 1);
     }
 }
