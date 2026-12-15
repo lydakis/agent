@@ -361,8 +361,10 @@ async fn follow_config(client: Arc<Client>, store: PathBuf) {
         async {
             if !crate::upgrade::done(&record, MAKERS_FOLLOW)
                 && follow_made(&client, store.clone()).await
+                && let Err(error) =
+                    crate::upgrade::record_steps(&record, vec![MAKERS_FOLLOW.to_owned()]).await
             {
-                crate::upgrade::add(&record, &[MAKERS_FOLLOW.to_owned()]);
+                say(json!({"event":"migration_unwritten","error":error}));
             }
         },
     );
