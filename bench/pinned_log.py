@@ -46,6 +46,8 @@ def finish(connection, bot, prompt):
     handle = f'{bot}/{message}'
     answer = connection.request('wait', handles=[handle], timeout_ms=60000)
     assert 'result' in answer, answer
+    found = answer['result']['results'][handle]
+    assert not found.get('pending') and found.get('status') == 'completed', found
 
 
 def histogram_quantiles(operation, buckets_us, which=('answered',)):
