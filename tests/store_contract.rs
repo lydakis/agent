@@ -21426,6 +21426,73 @@ fn usage_keeps_one_snapshot_through_the_model_and_timing_reads() {
 }
 
 #[test]
+fn usage_clocks_only_finished_timed_turns_across_buckets_and_origins() {
+    let (_root, path, mut db) = file_db();
+    db.create("a", Some("/synthetic"), binding()).unwrap();
+    db.create("b", Some("/synthetic"), binding()).unwrap();
+    let t1 = begun(&mut db, "a", "a1");
+    db.finish(t1, None).unwrap();
+    let t2 = begun(&mut db, "a", "a2");
+    db.finish(t2, None).unwrap();
+    // Still running: counts as a turn, but not on the clock.
+    let t3 = begun(&mut db, "b", "b1");
+    let raw = Connection::open(&path).unwrap();
+    raw.execute_batch(&format!(
+        "UPDATE messages SET origin='cli' WHERE id={t1};
+         UPDATE messages SET origin='hook' WHERE id={t2};
+         UPDATE turns SET started_ms=1000, finished_ms=1500, tool_calls=2, tool_ms=80,
+            paced_ms=10, summary_ms=5, daemon_ms=15, timed_rounds=1, timed_output_tokens=40,
+            model_ms=300, first_token_ms=50 WHERE id={t1};
+         UPDATE turns SET started_ms=2000, finished_ms=2800, tool_calls=3, tool_ms=120,
+            paced_ms=20, summary_ms=15, daemon_ms=25, timed_rounds=2, timed_output_tokens=60,
+            model_ms=500, first_token_ms=70 WHERE id={t2};
+         UPDATE turns SET started_ms=2100, finished_ms=NULL, daemon_ms=9, timed_rounds=1,
+            model_ms=999 WHERE id={t3};"
+    ))
+    .unwrap();
+
+    let report = db
+        .usage(&agent_runtime::store::UsageQuery {
+            name: None,
+            names: None,
+            since_ms: 500,
+            until_ms: Some(4000),
+            bucket_ms: Some(1000),
+            limit: 64,
+        })
+        .unwrap();
+    assert_eq!(report["turns"], 3);
+    assert_eq!(report["daemon_ms"], 15 + 25 + 9);
+    assert_eq!(
+        report["time"],
+        json!({
+            "turns": 2,
+            "turn_ms": 500 + 800,
+            "tool_calls": 5,
+            "tool_ms": 200,
+            "paced_ms": 30,
+            "summary_ms": 20,
+            "daemon_ms": 40,
+            "timed_rounds": 3,
+            "timed_output_tokens": 100,
+            "model_ms": 800,
+            "first_token_ms": 120,
+        })
+    );
+    let bot = |name: &str| {
+        report["bots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["bot"] == name)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(bot("a")["time"], report["time"]);
+    assert_eq!(bot("b")["time"]["turns"], 0);
+}
+
+#[test]
 fn usage_sums_turns_by_bot_model_and_bucket_from_where_each_started() {
     let (_root, path) = store_path();
     let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
