@@ -1078,17 +1078,22 @@ pub fn refusal(held: &[&str], arguments: &Value) -> Option<(&'static str, String
             .as_str()
             .is_some_and(|file| !file.trim().is_empty())
         || live(arguments).is_some();
-    let drawn = (arguments["markdown"].as_str())
-        .filter(|_| !shows)
-        .map_or(0, rows);
-    if drawn > most_lines() {
+    let markdown = (arguments["markdown"].as_str()).filter(|_| !shows);
+    let drawn = markdown.map_or(0, rows);
+    if let Some(markdown) = markdown
+        && drawn > most_lines()
+    {
         return Some((
             "margin_note_too_long",
             format!(
                 "the note draws {drawn} rows in the margin and a note holds at most {}: a note \
                  is state in a few rows, such as what waits on the person and its links. Put \
-                 anything longer in your reply, or in a file your reply names",
-                most_lines()
+                 anything longer in your reply, or in a file your reply names{}",
+                most_lines(),
+                match long_lines(markdown) {
+                    long if long.is_empty() => long,
+                    long => format!(". {long}"),
+                }
             ),
         ));
     }
@@ -1111,10 +1116,58 @@ pub fn refusal(held: &[&str], arguments: &Value) -> Option<(&'static str, String
 /// a terminal that draws them lays them out: the same count in every
 /// window, and in the tool host, which has no terminal.
 pub fn rows(markdown: &str) -> usize {
+    drawn(markdown).len()
+}
+
+/// The line of `markdown` each row it draws in the margin is drawn from,
+/// as [`rows`] counts them.
+fn drawn(markdown: &str) -> Vec<usize> {
+    let (first, rest) = leads();
     crate::term::measuring(|| {
-        let mut drawn = Markdown::default();
-        crate::transcript::markdown(&mut drawn, markdown, WIDTH, leads()).len()
+        crate::transcript::markdown_lines(&Markdown::default(), markdown, WIDTH, (&first, &rest))
     })
+}
+
+/// Each line of `markdown` that draws more than one row in the margin,
+/// counted from 1, as `Line 4 draws 3 rows, lines 6-8 draw 5 rows`: what
+/// a note too long has to cut. A line that draws none, as a table's
+/// first, goes with the next that does; the blank row a blank line before
+/// a block draws is that blank line's.
+fn long_lines(markdown: &str) -> String {
+    let lines: Vec<&str> = markdown.lines().collect();
+    let blank = |at: usize| {
+        let line = lines.get(at).copied().unwrap_or("");
+        line.trim_matches(|c: char| c.is_whitespace() || c == '>')
+            .is_empty()
+    };
+    let drawn = drawn(markdown);
+    // The lines each run of rows is drawn from, first and last, and its rows.
+    let mut runs: Vec<(usize, usize, usize)> = Vec::new();
+    for (at, &line) in drawn.iter().enumerate() {
+        if at > 0 && line > 0 && drawn[at - 1] < line - 1 && blank(line - 1) {
+            continue;
+        }
+        match runs.last_mut() {
+            Some((_, last, rows)) if *last == line => *rows += 1,
+            last => {
+                let after = last.map_or(0, |(_, last, _)| *last + 1);
+                let mut first = line;
+                while first > after && !blank(first - 1) {
+                    first -= 1;
+                }
+                runs.push((first, line, 1));
+            }
+        }
+    }
+    let long = runs.into_iter().filter(|(_, _, rows)| *rows > 1);
+    let named = long.enumerate().map(|(at, (first, last, rows))| {
+        let word = if at == 0 { "Line" } else { "line" };
+        match first == last {
+            true => format!("{word} {} draws {rows} rows", last + 1),
+            false => format!("{word}s {}-{} draw {rows} rows", first + 1, last + 1),
+        }
+    });
+    named.collect::<Vec<_>>().join(", ")
 }
 
 /// The bot and the note a `from` names, as `bot/id`.
@@ -3714,6 +3767,36 @@ mod tests {
     }
 
     #[test]
+    fn a_note_too_long_names_the_lines_that_draw_more_than_one_row() {
+        set_limits(6, 4);
+        let long = "a line long enough to wrap in a margin as narrow";
+        assert_eq!(rows(long), 2);
+        let note = format!("one\n{long}\n\ntwo\nthree\n- {long}");
+        let (code, why) =
+            refusal(&[], &json!({"kind": "pinned", "id": "a", "markdown": note})).unwrap();
+        assert_eq!(code, "margin_note_too_long");
+        assert!(
+            why.ends_with("in a file your reply names. Line 2 draws 2 rows, line 6 draws 2 rows"),
+            "{why}"
+        );
+        // A table's rows go with all its lines; blank rows with none.
+        let table = "| a | b |\n|---|---|\n| 1 | 2 |\n\nafter";
+        assert_eq!(long_lines(table), "Lines 1-3 draw 5 rows");
+        let quote = "# Head\ntext\n\n> q\n>\n> r\n\n\n\nend";
+        assert_eq!(long_lines(quote), "");
+        // A blank line in code is a row of its own.
+        assert_eq!(long_lines("```\na\n\nb\n```\nc"), "");
+        // Short lines alone name none.
+        let short = ["one"; 8].join("\n");
+        let (_, why) = refusal(
+            &[],
+            &json!({"kind": "pinned", "id": "a", "markdown": short}),
+        )
+        .unwrap();
+        assert!(why.ends_with("in a file your reply names"), "{why}");
+    }
+
+    #[test]
     fn a_paragraph_note_short_in_text_is_refused_by_the_rows_it_draws() {
         set_limits(6, 6);
         let paragraph = "A paragraph long enough to wrap across several rows of a margin as \
@@ -3731,7 +3814,8 @@ mod tests {
             format!(
                 "the note draws {drawn} rows in the margin and a note holds at most 6: a note \
                  is state in a few rows, such as what waits on the person and its links. Put \
-                 anything longer in your reply, or in a file your reply names"
+                 anything longer in your reply, or in a file your reply names. Line 1 draws \
+                 5 rows, line 3 draws 5 rows, line 5 draws 5 rows"
             )
         );
         // Counted at the margin's own width, whatever the window's.
