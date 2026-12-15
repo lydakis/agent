@@ -19037,7 +19037,6 @@ Lazy shards save no idle heap at the default `--max-active` (64 shards'
 clients cost about 2 KiB) and about 250 KiB at `--max-active 16384`
 (256 shards).
 
-
 ## Only the model's output renews the stall bound, 2026-12-15
 
 [Hosted Perf screen](https://github.com/lydakis/agent/actions/runs/49461200571/job/152258413091)
@@ -19068,7 +19067,6 @@ the overlap the gate allows. Sonny is untouched; its quiet-window CPU read
 the [runtime tests](https://github.com/lydakis/agent/actions/runs/49461200661/job/152258413758)
 check that status, metadata and unknown events end a call at the bound over
 HTTP and WebSocket, and that a tool call's arguments keep it going.
-
 
 ## The log copied back soon after a long read, 2026-12-15
 
