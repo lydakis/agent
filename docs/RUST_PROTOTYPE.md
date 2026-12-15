@@ -29,9 +29,12 @@ checks and, after a release build of the daemon and Sonny, the runtime suite
 with `tests.run` on Linux ([test.yml](../.github/workflows/test.yml)).
 
 The Rust tests of the daemon, the client and Sonny run in a home of their
-own: each test binary is given a fresh, empty folder as `HOME` before its
-first test and removes it as it exits, so no test reads the person's
-settings or writes among their things
+own: each test binary gets a fresh, empty `HOME` inside an exclusively
+created private directory or stops before running tests. On normal exit
+it removes the home only if both directories still match the ones it
+opened, and removes the parent only if empty. Crashes and moved homes can
+leave files behind; another run never adopts them. This isolates test
+settings, not untrusted code running as the same user
 ([test_home.rs](../client/src/test_home.rs)). A process started with
 `AGENT_TEST_HOME` set keeps the `HOME` it was given; set it by hand to run
 an ignored tool against the person's own home.
@@ -792,9 +795,12 @@ A model reference is `PROVIDER/MODEL`. A provider spec is
 | `responses` | OpenAI Responses API, streaming SSE | `openai` → `https://api.openai.com/v1`, `OPENAI_API_KEY`; `openrouter` → `https://openrouter.ai/api/v1`, `OPENROUTER_API_KEY`; `chatgpt` → `https://api.openai.com/v1`, the ChatGPT plan login `agent login chatgpt` saved; `bedrock-openai` → `https://bedrock-mantle.{region}.api.aws/openai/v1`, SigV4 or `AWS_BEARER_TOKEN_BEDROCK`; `bedrock-openai-runtime` → `https://bedrock-runtime.{region}.amazonaws.com/openai/v1`, SigV4 or `AWS_BEARER_TOKEN_BEDROCK` |
 | `anthropic` | Anthropic Messages API, streaming SSE | `anthropic` → `https://api.anthropic.com/v1`, `ANTHROPIC_API_KEY`; `bedrock` → `https://bedrock-runtime.{region}.amazonaws.com/anthropic/v1`, SigV4 or `AWS_BEARER_TOKEN_BEDROCK` |
 
-Protocol 127: use `ready.providers.NAME.efforts` or `provider_models`'s
+Protocol 130: use `ready.providers.NAME.efforts` or `provider_models`'s
 `efforts` for the whole family. The provider decides whether a given model
-accepts the requested level. [OpenRouter's catalog](https://openrouter.ai/api/v1/models)
+accepts the requested level. `persistent` lists, by exact id, the models
+that also take the `persistent` effort on that binding (every instance of
+it): `gpt-6.3-astra` on OpenAI's endpoint and the ChatGPT plan, none on
+Bedrock. [OpenRouter's catalog](https://openrouter.ai/api/v1/models)
 separates batch-only entries; they are not listed as Responses models.
 
 A Responses request carries the bot's instructions as the input's first
@@ -1048,7 +1054,8 @@ to recognize arbitrary encodings of secrets or unknown credentials.
 History items are stored in the family's native encoding and streamed into
 requests by reference, without translation. A bot is therefore bound to its
 provider family at creation; `create` accepts `model`, `instructions`, and
-`effort` (`low`, `medium`, `high`, `xhigh`, `max`), and a
+`effort` (`low`, `medium`, `high`, `xhigh`, `max`, and `persistent` on a
+model its provider lists under `persistent`), and a
 fork inherits its source's binding.
 A turn may override the model within the same family (`submit` with `model`, or
 `run --model` on an existing bot); a different family is rejected with
@@ -1301,8 +1308,24 @@ or `openrouter/openai/gpt-6.3-astra`. The model supports fixed efforts through
 `max`. The OpenAI API speed catalog lists [Fast](https://developers.openai.com/api/docs/guides/fast-mode)
 (priority); the ChatGPT
 plan uses its own catalog and listing. [Bedrock](BEDROCK.md#gpt-63-astra)
-uses the profile or model id it lists. These are fixed efforts, not the
-separate experimental Persistent API.
+uses the profile or model id it lists.
+
+`persistent` runs a turn in GPT-6.3 Astra's persistent mode, as Codex does
+(openai/codex 2c8b08b): the request names effort `disabled`, the
+Responses name for it, as does an effort mark. Codex's words for the
+model, verbatim (its catalog's `persistent_instructions` and
+`persistent_turn_budget`), go as developer messages: the mode's
+instructions ahead of the prompt of the turn where it starts and a notice
+where it stops; ahead of each persistent turn's prompt, its budget and a
+deadline a day after the prompt was written; and after the window on each
+call of a persistent turn, the time (`<current_time_reminder>`), with a
+fresh deadline once twelve hours have passed. All but the time are
+written again the same on every call, so the cache holds. Since the time
+is never stored, a persistent turn's calls go whole rather than continued
+over a socket, which would keep each call's time on the server. A model or
+route that does not serve it, Bedrock's included, refuses it with
+`invalid_effort` at `create` or a change of model, and a turn that asks
+for it fails with that error before any call.
 
 A turn at another effort than its bot's, on a model that takes a change of
 effort inside the conversation, keeps the bot's effort on every request, so
@@ -1529,8 +1552,13 @@ session, so one client's deep history read or search across every bot
 holds up no other client's submit, interrupt or pause. The session that
 asked waits for its read's answer before its next request is taken, so its
 own requests keep their order and each session has at most one read
-running or waiting. At shutdown, reads still running get a few seconds to
-answer. A read whose task fails answers `observation_failed`. HTTP client internal buffers,
+running or waiting. A client that hangs up, closing its end of the
+socket rather than only shutting it for writing, can take no answer:
+its read still waiting for a seat is dropped unread, as an HTTP server
+drops a request whose client left, so whatever asks next does not wait
+behind it; a read already running ends as it would, and one from a
+client that only stopped sending is still answered. At shutdown, reads
+still running get a few seconds to answer. A read whose task fails answers `observation_failed`. HTTP client internal buffers,
 active histories, allocator retention, and filesystem cache remain part of the
 memory accounting.
 
@@ -1756,6 +1784,27 @@ matches: [{bot, turn, handle, type, text}], done, next_before}`, up to 20 matche
 pass `next_before` as `before` for older ones. Like `usage` it reads off the
 dispatch path. Sonny's commons uses it to find a bot whose history touches a new
 thread.
+
+A bot's search reads the history index (schema 128) where it has one: the
+daemon keeps every node's view, as `history_read` pages it, in an FTS5
+trigram index without positions in a file beside the store, `STORE-index`,
+written in node ID order by a thread of its own that the store wakes after
+its commits, never by a turn's commit.
+A search reads the nodes past the index's reach as before and asks the index
+for the rest, so an old ID is one call however far back it is. It answers
+exactly as the walk does: the index names the nodes holding every three
+characters of the query, and each node's view decides. A query under three
+characters walks, and a page ends at a turn's start after 65,536 nodes the
+index names (they are every bot's), as a walk's ends after 64 MiB read. A
+freed node's ID is never another's, so an indexed row stays true. A store
+brought forward is indexed in the background while its searches walk;
+release/store_down.py removes the index on the way back and when it puts a
+copy back, and the daemon builds it again. An index whose header SQLite
+rejects is moved aside as the store opens, kept with its WAL as
+`STORE-index.damaged-MS`, and a fresh one is built in the background while
+searches walk. A move that fails leaves it in place. If SQLite rejects one only at attach time, the reader leaves
+it alone and walks the primary store instead. Errors reading the primary
+still fail the open. A pattern's search still walks.
 
 `history_nodes` lists immutable node references in a bot's lineage, newest first,
 including inherited fork history. `from` is an inclusive node ID and defaults to
@@ -2053,10 +2102,19 @@ sees none of that one's. Filtered pages page and bound like any
 other. `bots` and `turns` run on the store's reader connections, beside the
 service loop ([observation reads](#observation-reads)), so a listing never
 waits behind, or holds up, the writer or another client.
+Protocol 133 adds `turn_since_ms` (Unix ms, 0 or more), which keeps the bots
+with a turn running or whose last turn ended (or, ending, started) at or
+after it, closed or not: a filter on the rows the name's range reads, as
+`open` is (an index of turn times would have each page rebuild the whole
+set of recent names, quadratic across a listing). It is
+`close`'s `no_turn_since_ms` turned around. Sonny's Projects reads open
+agents and those with a turn in the last seven days, so a project whose
+recent work was done by an agent since closed is not counted idle.
 
-Protocol 23 adds `usage`, what bots' turns spent, also a read on the reader
-connection: one grouped statement over `turns`, so one snapshot. `name` keeps
-the bots a `bots` GLOB would (absent is every bot), and `since_ms` the turns
+Protocol 23 adds `usage`, what bots' turns spent. The reader takes spend,
+model and timing totals from one snapshot and releases it before ranking
+bots and building the reply. `name` keeps the bots a `bots` GLOB would
+(absent is every bot), and `since_ms` the turns
 started at or after it (absent or 0 is all of them); a turn counts wholly where
 it started, compaction calls included, since they are recorded on
 it. The answer has the totals (`turns`, `input_tokens`, `cached_input_tokens`,
@@ -3644,6 +3702,16 @@ exiting 1 when any was refused or its stop failed, and `close_agent` takes `name
 `no_turn_since_ms`, `after` and `limit` and answers the same; it closes
 what its agent made, as Codex's does, never the agent itself.
 
+Protocol 136 lets a client close one agent only if it is still idle after
+the turn it waited for:
+`{"op":"close","bot":"job","bot_id":7,"if_completed_turn":42}`. It needs
+`bot_id`, so an agent made again under the same name is `bot_not_found`.
+The agent closes only when turn 42 is still its latest and completed, no
+turn runs, and no message waits; otherwise the answer is
+`close_condition_failed` and nothing changes. Asking again after a lost
+answer keeps the first close time. This close never interrupts. Without
+`if_completed_turn`, close works as above.
+
 `shell` runs a noninteractive command with `/bin/bash -c` (`/bin/sh` where
 bash is not installed) in the bot workspace, or in `workdir` when the call
 names one, read against the workspace unless absolute, as Codex's
@@ -4432,7 +4500,8 @@ a client's call when its client yields it (`yield_call`, below; Sonny's
 on someone rather than on work still ends on a steer at once: a `wait`
 (`steered: true`, its handles pending), a call waiting for its approval,
 and a client's call one of whose steps waits on a gate, each lifted to
-the background as before; parked, a steer resumes the turn only for
+the background as before (one its client yields is yielded, protocol
+129, and while it runs too, protocol 131); parked, a steer resumes the turn only for
 those, and a step that starts waiting on a gate while a steer waits wakes
 it (or the live turn) then. What a client may yield is declared
 `"yields": true` in place of `lift`.
@@ -4456,6 +4525,35 @@ call ends; a lifted call's steps keep theirs the same way. Only a waiting
 call of a tool declared `yields` (protocol 92; `lift` before) yields: any
 other tool's is `call_not_yieldable`, and one answered, lifted or out of time already is
 `no_pending_call`.
+
+Protocol version 129 has a steer yield such a call, and 131 one that
+runs too: a call of a tool declared `yields` still waiting for its
+answer, running (131) or with a step waiting on a gate (129), has its
+client asked to yield it. Before, a steer left a running script alone
+until its `yield_time_ms`, and lifted one whose step waited on a gate
+with the bare `{"handle","background":true,
+"steered":true,"waits_for":"answer"}`, which told the model nothing of
+what the script had done, so it learned which of a script's sends had
+gone only from a later `wait`. The daemon writes `yield_asked`
+`{call_id}`, once a call, for its client to yield it with `yield_call`
+and its output so far, as a time-slice yield does, and the turn waits for
+that, live or parked (a steer resumes a turn parked on such a call to
+ask), as for the call's answer. Codex's code mode does the same: a
+message arriving mid-turn cancels the turn's `preempt` token, and a
+running cell watching it yields early with the ordinary yield result
+(checked 2026-12-12: `core/src/session/turn.rs` `watch_user_input`,
+`code-mode/src/grpc_session/operations.rs` `watch_yield`). A step waiting
+on a gate keeps its place there, as a lifted call's does. A call of any
+other tool, with no output of its own to yield, is lifted as before while
+a step of it waits on a gate, and otherwise answered first. The daemon
+asks over the event stream its client already reads (`call_lifted`,
+`lifted_ended`) rather than through a step's own `approve_step` reply,
+which must stay open for the verdict; a client that never yields leaves
+the call to yield on its own time, as Codex's older code-mode hosts do.
+Protocol version 134 has `tool_calls` list such a call with
+`"yield_asked":true` until it yields, so a client that read the ask and
+lost its connection before yielding, and so follows on from past it,
+still yields the call it takes again, and the daemon asks no second time.
 
 Protocol version 85 also gives `wait` `terminate: true`: each handle,
 every one a `proc:N` (a `BOT/N` is `invalid_handle`), is stopped first as
@@ -4632,9 +4730,15 @@ apply, and its own audit row. Output past the preview is an artifact under
 `CALL/STEP`, read with `artifact` while the call waits, and dropped when the
 call ends.
 
-A step waits for its decision, and then, when it takes a process slot,
-for its place, in daemon-wide lines, first come first served, holding its
-request and no task or timer. One that takes none (`echo`, `read`,
+A call may have several steps in flight, each by its own name, so a
+script's independent commands run at the same time; its client orders
+the steps that depend on one another by awaiting the earlier one's
+answer. A bot's steps in flight, across its calls, are at most one
+round's width (4, or half the process budget, at least one), as a round
+of its calls runs at most that many at once: the rest wait their turn,
+first come first served. A step waits for that, for its decision, and
+then, when it takes a process slot, for its place, in daemon-wide lines,
+first come first served, holding its request and no task or timer. One that takes none (`echo`, `read`,
 `web_fetch`, an unconfined change to files, a background, detached or
 terminal command, `write_stdin`) starts once allowed, never
 behind a command waiting for a slot. At most 64 steps' store jobs are under way at once, so a fleet's
@@ -4644,19 +4748,39 @@ turns' commands share before its task exists; while none is free, one
 waiter for the whole line stands in that semaphore's fair line, and a
 command also waits for the load gate. A step stopped in line is passed
 over where it stands, so a bulk stop costs one pass. Refused at once: while the daemon is held (`daemon_paused`,
-`daemon_draining`), a second step of a call while one is in flight
-(`step_in_flight`), a bot's steps past the width of one round
-(`steps_full`), and the line past 65,536 steps or 64 MiB (`step_line_full`).
+`daemon_draining`), a step whose name is in flight already
+(`step_in_flight`), and the line past 65,536 steps or 64 MiB (`step_line_full`).
 A reply its session has no room for waits in the coordinator, its bytes
 counted. A step is stopped, and answered `step_stopped` with why, when its
 call is answered, runs out of time or is interrupted with its turn, when a
 lifted call's handle stops (a lifted call keeps its steps past its turn),
-when the daemon is paused or stops, and when the session that asked
-closes. `stats` reports `steps`: `in_flight`, `asked`, `in_line`, `commands`,
-`bytes`, `ran`, `refused` (`asked` waits for its decision, `in_line` for its place). Schema 102 adds `steps`, a row per daemon step
+and when the daemon is paused or stops (until protocol 132, also when the
+session that asked closed). `stats` reports `steps`: `in_flight`, `waiting`, `asked`, `in_line`, `commands`,
+`bytes`, `ran`, `refused` (`waiting` waits for its bot's turn, `asked` for its decision, `in_line` for its place). Schema 102 adds `steps`, a row per daemon step
 until its call ends; a step the daemon was running when it stopped is
 closed at the next open as `tool_outcome_unknown`. A bot's own socket may
 not ask for steps.
+
+Protocol version 132 binds a daemon step's life to its call, not to the
+session that asked for it, as a workflow engine keeps an activity's result
+for whichever worker replays the workflow. When that session closes (its
+tool host restarted or gave way to another build), its steps run on, in
+line, on a gate or running, for as long as their calls wait, and are told
+to no one. `{"op":"rejoin_step","bot","turn","call_id","step"}` takes one
+up again: still in flight, it is the new session's, answered once it ends,
+and a session still waiting on it is answered `step_rejoined` (a host's
+request connection can outlive its event connection); ended, it is
+answered at once with `{"call_id","output","failed"}`, its output as its
+call keeps it, a command's stream kept apart null and named
+(`STREAM_artifact` or `STREAM_file`) as its script's reply had it.
+`step_not_started` says the daemon never
+started that step, as for one sent as the daemon stopped, so the client may
+run it now; `tool_outcome_unknown` says it started and its end was lost, as
+for one a crashed daemon was running. It is admitted as
+`run_step` is (`step_in_flight` while a step of that name and another
+bot is in flight), but never waits for its bot's turn: it runs nothing. A foreground command step the daemon's stop ends now ends as a
+direct call's does, with what it wrote and `daemon_shutdown`, so a script
+run again after the daemon restarted reads the command's output so far.
 
 Protocol version 81 lets a client keep tools for its scripts. A bot's
 setting `steps_only` lists tools left out of what its model is shown and
@@ -4727,7 +4851,17 @@ and any written early; one of the two (else `invalid_step_calls`). `names`
 keeps only steps of those tools. A page holds up to `limit` (default 200,
 at most 1,000) steps and 768 KiB: `{"steps":[{"id","call_id","name",
 "arguments","output"?,"failed"?}],"next_after"}`, `next_after` passed as
-`after` reading the next. A `history` step reads as the bot reads with
+`after` reading the next. From protocol 135,
+`{"op":"step_calls","bot","calls":[{"node","call_id"}],"names"?,"limit"?}`
+reads the first page of each of up to 400 calls kept in the history at
+once (alone, without `node`, `turn`, `call_id` or `after`, else
+`invalid_step_calls`), so a client drawing a page whose scripts ran
+steps reads them in one request rather than one a call:
+`{"calls":[{"node","call_id","steps","next_after"}]}` in the order asked,
+the pages together within one page's 768 KiB, counted as sent (escaped,
+with each call's envelope). A call with steps the
+bound leaves no room for has none there and `next_after` 0, read on from
+its first. A `history` step reads as the bot reads with
 its direct call, in whole pages of 64 KiB, since its script and not its
 model's context reads them. A `wait` step checks its handles as the
 direct call does (a message's turn never the step's own, a command one
@@ -4793,14 +4927,18 @@ relations of the entry they copy, both ways. Each `history_items` entry
 carries the relations it is the target of, oldest first, in `relations`,
 read for the whole page in one statement; past 64 it says
 `relations_more: true`. Each step of `step_calls` carries those about it,
-up to 64. `{"op":"relations","bot","kinds","node"?,"before"?,"limit"?}`
+up to 64. `{"op":"relations","bot","kinds","nodes"?,"before"?,"limit"?}`
 lists the relations of `kinds` (1 to 16) the bot's history holds, newest
 first, up to `limit` (default 64, at most 256, else
 `invalid_relation_page`) looked at: `{"relations","next_before"}`,
-`next_before` passed as `before` reading the next. With `node` (protocol
-version 119) it lists only those about that entry, as its
-`history_items` entry would carry them, so a client reads the rest of an
-entry that says `relations_more` without reading the whole history.
+`next_before` passed as `before` reading the next. With `nodes` (1 to 400,
+protocol version 135, where 119 to 134 took one `node`) it lists only those about
+those entries, each with `node` naming the entry asked for as its
+`history_items` entry would carry it, so a client reads the rest of
+every entry of a page that says `relations_more` in one read, without
+reading the whole history. An entry asked for twice is listed once, and
+such a page stops between relations at half a response (512 KiB), its
+`next_before` reading on.
 From protocol 122 `bot` may be a GLOB pattern, as `messages` takes one:
 the page then lists the relations of `kinds` every bot it names holds,
 each with the `bot` that holds it, so a relation a fork reads from its
@@ -4809,7 +4947,7 @@ newest first, looks at up to `limit` of the named bots' (here at most
 1024) and holds as many as fit in half a response, at least one. It
 goes past at most 16,384 relations of bots the pattern leaves out, so a
 page may list none and still give `next_before`, which goes on.
-`node` names one bot's entry, so it takes no pattern
+`nodes` names one bot's entries, so it takes no pattern
 (`invalid_relation_page`). Schema 124 adds `relations` and `forks` (which bots a
 fork reads relations of, and the last relation of each it reads, filled
 at migration from the `forked` events kept). `release/store_down.py` takes it back, writing both to
@@ -5643,6 +5781,8 @@ when it goes in, `compaction_failed` (one without `"fallback": true`)
 when it fails or is refused going in, or `compaction_skipped` when it
 comes to nothing without failing, with its `reason`:
 `nothing_to_summarize` when planned again it finds nothing to cut,
+`history_advanced` when the next turn extended the same history before
+an after-turn catch-up walk could choose its span (no call was sent),
 `parked` (with `until`, Unix milliseconds) when its pool held it,
 `paused` when a `pause` stopped it, or `shutdown` when the daemon was
 stopping before it sent its call. A client waiting for the view a

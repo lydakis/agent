@@ -519,7 +519,7 @@ impl Registry {
                 return Err(super::not_started_by_shutdown());
             }
             let (master, slave) = open()?;
-            let (mut process, ended) = sh(
+            let (mut process, ended, handed) = sh(
                 &["-c", &command],
                 &workspace,
                 self,
@@ -542,7 +542,9 @@ impl Registry {
                     Ok(())
                 });
             }
-            let child = (process.spawn()).map_err(|e| super::not_started(e, &workspace))?;
+            let child = handed
+                .spawn(&mut process)
+                .map_err(|e| super::not_started(e, &workspace))?;
             // The parent's copies of the terminal's far end close here, so
             // the master reads its end once the command's do, and so does
             // its copy of the pipe that tells when its sandbox is gone,

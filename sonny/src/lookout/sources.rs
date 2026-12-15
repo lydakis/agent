@@ -133,9 +133,11 @@ pub fn names() -> Vec<String> {
 pub fn configured() -> Result<Vec<Source>, String> {
     let config = crate::kept::config()?.sonny;
     let commons = config.commons;
+    let disk = config.own_source(crate::disk::SOURCE);
     let mut sources = config.sources;
     sources.extend(crate::mcp::sources(&config.mcp_servers));
     let own = (config.own_sources.into_iter())
+        .chain([disk])
         .filter(|source| commons || source.name != agent_client::config::COMMONS_SOURCE)
         .map(|source| Source {
             every: Some(OWN_EVERY.into()),
@@ -1052,6 +1054,7 @@ fn own_news(source: &str, home: &Path, cursor: &Path) -> News {
         agent_client::config::COMMONS_SOURCE => crate::commons::news(home, cursor),
         agent_client::config::MEMORY_SOURCE => super::memory::news(home, cursor),
         agent_client::config::LINKS_SOURCE => crate::link::news(cursor),
+        crate::disk::SOURCE => crate::disk::news(cursor),
         _ => News::default(),
     }
 }
@@ -2837,8 +2840,7 @@ mod tests {
 
     #[test]
     fn each_topics_newest_event_is_kept_past_the_day() {
-        let dir = std::env::temp_dir().join(format!("lookout-topics-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let (_fixture, dir) = crate::testing::fixture();
         let file = recent_file(&dir, "prs");
         let now = super::super::epoch_ms();
         let day = RECENT_SPAN.as_millis();
@@ -2870,7 +2872,6 @@ mod tests {
         // The day's events, and #1's last word from before it and the
         // source's own, in order.
         assert_eq!(left, ["#1 green", "no topic", "#2 merged", "#3 opened"]);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2905,8 +2906,7 @@ mod tests {
 
     #[test]
     fn a_sources_status_is_each_topics_newest_word_till_it_is_cleared() {
-        let dir = std::env::temp_dir().join(format!("lookout-status-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let (_fixture, dir) = crate::testing::fixture();
         let store = dir.join("state.sqlite");
         let file = recent_file(&super::super::beside(&store, ".sources"), "prs");
         let now = super::super::epoch_ms();
@@ -2969,7 +2969,6 @@ mod tests {
             "lookout": true, "at_ms": now as u64, "seq": 2});
         add_lines(&file, &format!("{back}\n"));
         assert_eq!(status(&store, "prs", |_| true).1, None);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3317,8 +3316,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_source_starts_again_when_its_command_file_changes() {
-        let dir = std::env::temp_dir().join(format!("lookout-restart-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let (_fixture, dir) = crate::testing::fixture();
         std::fs::create_dir_all(&dir).unwrap();
         let script = dir.join("poll.sh");
         std::fs::write(&script, "echo '{\"text\": \"v1\", \"id\": \"1\"}'\n").unwrap();
@@ -3360,7 +3358,6 @@ mod tests {
             .unwrap();
         runner.set(vec![source]);
         assert_eq!(next_event(&mut got).await.text, "v2");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -3937,8 +3934,7 @@ mod tests {
 
     #[test]
     fn a_shape_keeps_the_topics_named_lately_newest_first() {
-        let dir = std::env::temp_dir().join(format!("lookout-topics-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let (_fixture, dir) = crate::testing::fixture();
         let file = shape_file(&dir, "chat");
         let mut shape = Shape::read(file.clone());
         shape.saw(&json!({"text": "a", "topic": "eng"}), Some("eng"));
@@ -3972,6 +3968,5 @@ mod tests {
             shape.saw(&json!({"text": "y"}), Some("t0"));
         }
         assert_eq!(shape.topics.keys().collect::<Vec<_>>(), ["t0"]);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

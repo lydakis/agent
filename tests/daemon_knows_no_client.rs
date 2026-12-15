@@ -53,6 +53,17 @@ fn the_daemon_names_no_client_terminal_or_tool() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut files = Vec::new();
     sources(&root.join("src"), &mut files);
+    // What the daemon and a client both measure must not depend on how
+    // a client observes, configures or reports it.
+    let disk = root.join("client/src/disk.rs");
+    let text = std::fs::read_to_string(&disk).unwrap();
+    for forbidden in ["config::", "resources.disk", "volumes.json", "Policy"] {
+        assert!(
+            !code(&text).contains(forbidden),
+            "disk primitive knows {forbidden}"
+        );
+    }
+    files.push(disk);
     let mut named = Vec::new();
     for file in files {
         let relative = file

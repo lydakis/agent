@@ -175,6 +175,76 @@ class DaemonStepTests(ModelFixture):
             left = [db.execute(f'SELECT count(*) FROM {table}').fetchone()[0] for table in ('step_calls', 'stepped_calls')]
         self.assertEqual(left, [0, 0])
 
+    def test_many_calls_steps_are_read_at_once_in_one_bound(self):
+        client, turn = self.script()
+        # Seven steps of about 120 KiB each (the words, then their echo):
+        # more than one bound holds.
+        big = 'x' * (60 * 1024)
+        for step in range(1, 8):
+            self.assertIn('result', self.step(client, turn, step=str(step), arguments={'text': big}))
+        self.answer(client, turn)
+        self.assertEqual(client.finished(turn)['data']['status'], 'completed')
+        nodes = client.request('history_nodes', bot='Lead', limit=64)['result']['nodes']
+        items = client.request('history_items', bot='Lead', nodes=[n['node'] for n in nodes])['result']['items']
+        [node] = [entry['node'] for entry in items if 'stepped' in entry]
+        # Each call's first page, in the order asked: one with no steps
+        # kept has none; one the page's bound leaves no room for has none
+        # and goes on from its first.
+        calls = [{'node': node, 'call_id': 'script-0'}, {'node': node, 'call_id': 'other'},
+                 {'node': node, 'call_id': 'script-0'}]
+        read = client.request('step_calls', bot='Lead', calls=calls)['result']['calls']
+        first = client.request('step_calls', bot='Lead', node=node, call_id='script-0')['result']
+        self.assertEqual([(c['node'], c['call_id'], [s['call_id'] for s in c['steps']], c['next_after'])
+                          for c in read],
+                         [(node, 'script-0', [s['call_id'] for s in first['steps']], first['next_after']),
+                          (node, 'other', [], None), (node, 'script-0', [], 0)])
+        self.assertLess(len(first['steps']), 7)
+        rest = client.request('step_calls', bot='Lead', node=node, call_id='script-0', after=0)['result']
+        self.assertEqual(rest, first)
+        # Only steps of the tools named, and at most `limit` a call.
+        named = client.request('step_calls', bot='Lead', calls=calls[:1], names=['shell'])['result']
+        self.assertEqual(named['calls'][0]['steps'], [])
+        # The calls must be the bot's, and named alone.
+        client.request('create', bot='Other', workspace=str(self.path))
+        self.assertEqual(client.request('step_calls', bot='Other', calls=calls)['error'], 'item_not_in_bot_history')
+        for asked in [dict(calls=[]), dict(calls=calls, call_id='script-0'), dict(calls=calls, after=1),
+                      dict(calls=calls * 134)]:
+            self.assertEqual(client.request('step_calls', bot='Lead', **asked)['error'], 'invalid_step_calls', asked)
+
+    def test_steps_full_of_quotes_are_bounded_as_they_are_sent(self):
+        client, turn = self.script()
+        # Each quote takes two bytes as sent, and an argument's, kept as
+        # JSON already, four: kept, the eight steps would fit one bound.
+        quoted = '"' * (40 * 1024)
+        for step in range(1, 9):
+            self.assertIn('result', self.step(client, turn, step=str(step), arguments={'text': quoted}))
+        self.answer(client, turn)
+        self.assertEqual(client.finished(turn)['data']['status'], 'completed')
+        nodes = client.request('history_nodes', bot='Lead', limit=64)['result']['nodes']
+        items = client.request('history_items', bot='Lead', nodes=[n['node'] for n in nodes])['result']['items']
+        [node] = [entry['node'] for entry in items if 'stepped' in entry]
+
+        def walk(page):
+            steps = list(page['steps'])
+            while page['next_after'] is not None:
+                page = client.request('step_calls', bot='Lead', node=node, call_id='script-0',
+                                      after=page['next_after'])['result']
+                self.assertTrue(page['steps'])
+                steps += page['steps']
+            return steps
+
+        alone = walk(client.request('step_calls', bot='Lead', node=node, call_id='script-0')['result'])
+        self.assertEqual([s['call_id'] for s in alone], [f'script-0/{n}' for n in range(1, 9)])
+        self.assertEqual(alone[0]['output'], quoted)
+        calls = [{'node': node, 'call_id': 'script-0'}, {'node': node, 'call_id': 'script-0'}]
+        read = client.request('step_calls', bot='Lead', calls=calls)
+        self.assertIn('result', read, read)
+        self.assertLess(len(json.dumps(read)), 1024 * 1024)
+        first, second = read['result']['calls']
+        self.assertTrue(first['steps'])
+        self.assertEqual(walk(first), alone)
+        self.assertEqual(walk(second), alone)
+
     def test_wait_and_history_run_as_steps_as_their_direct_calls(self):
         client, turn = self.script(tools='echo,shell,wait,history')
         started = self.step(client, turn, name='shell',
@@ -405,8 +475,8 @@ class DaemonStepTests(ModelFixture):
                               ({'call_id': 'nope'}, 'no_pending_call'), ({'bot': 'Other'}, 'turn_not_found'),
                               ({'call_id': ''}, 'invalid_call_id')]:
             self.assertEqual(client.request('run_step', **(ask | change))['error'], error, change)
-        # One daemon step of a call at a time.
-        request = self.ask(client, turn)
+        # A step's name is in flight once.
+        request = self.ask(client, turn, step='2')
         self.running(client)
         self.assertEqual(client.request('run_step', **(ask | {'step': '2'}))['error'], 'step_in_flight')
         self.answer(client, turn)
@@ -415,7 +485,34 @@ class DaemonStepTests(ModelFixture):
         self.assertEqual(client.request('run_step', **ask)['error'], 'stale_turn')
         self.assertEqual(client.request('stats')['result']['steps']['in_flight'], 0)
         # Nothing was recorded for a step refused at once.
-        self.assertEqual([d['call_id'] for d in self.events(client, turn, 'step_decided')], ['script-0/1'])
+        self.assertEqual([d['call_id'] for d in self.events(client, turn, 'step_decided')], ['script-0/2'])
+
+    def test_a_call_s_steps_run_at_once_and_past_its_bot_s_width_wait_their_turn(self):
+        client, turn = self.script(client=self.client('echo,shell', extra=('--max-processes', '0')))
+
+        def width(commands, waiting):
+            deadline = time.monotonic() + 5
+            while (steps := client.request('stats')['result']['steps'])['commands'] < commands \
+                    or steps['waiting'] < waiting:
+                self.assertLess(time.monotonic(), deadline, steps)
+                time.sleep(.01)
+            self.assertEqual((steps['commands'], steps['waiting']), (commands, waiting))
+        # Four commands of one call run together, a round's width; the
+        # fifth waits its turn and runs once one ends: two seconds, not five.
+        started = time.monotonic()
+        asked = [self.ask(client, turn, step=str(n), arguments={'command': 'sleep 1'}) for n in range(1, 6)]
+        width(4, 1)
+        for request in asked:
+            self.assertIn('result', self.reply(client, request, timeout=10))
+        self.assertLess(time.monotonic() - started, 3.5)
+        asked = [self.ask(client, turn, step=str(n)) for n in range(6, 11)]
+        width(4, 1)
+        # The call's answer stops every one of them, the waiting one too.
+        self.answer(client, turn)
+        for request in asked:
+            self.assertEqual(self.reply(client, request, timeout=10)['error'], 'step_stopped')
+        steps = client.request('stats')['result']['steps']
+        self.assertEqual((steps['in_flight'], steps['waiting']), (0, 0))
 
     def test_a_step_needs_a_tool_the_bot_may_call_and_a_call_that_takes_steps(self):
         client, turn = self.script(tools='echo')
@@ -796,8 +893,10 @@ class DaemonStepTests(ModelFixture):
                          [('', 'unknown'), ('1', 'interrupted')])
         client.request('resume')
 
-    def test_a_step_goes_with_the_session_that_asked(self):
-        daemon = SocketClient(self.binary, self.path / 'state.sqlite', self.url, 'echo,shell')
+    def script_for_others(self, tools):
+        """A daemon whose bot `Lead` waits on its script call `script-0`,
+        which the test answers as a tool host would, and the turn."""
+        daemon = SocketClient(self.binary, self.path / 'state.sqlite', self.url, tools)
         self.addCleanup(daemon.close)
         daemon.request('create', bot='Lead', workspace=str(self.path), declare=[EXEC])
         self.model.call_script = [('exec', {'code': 'run()'})]
@@ -806,53 +905,76 @@ class DaemonStepTests(ModelFixture):
         while not daemon.request('tool_calls', tag='sonny')['result']['calls']:
             self.assertLess(time.monotonic(), deadline)
             time.sleep(.01)
+        return daemon, turn
+
+    def left(self, daemon, turn, step, arguments, started=None):
+        """Step `step` of `script-0` asked on a session of its own, which
+        closes once it has `started`, as a tool host that restarts leaves
+        its steps."""
         asker = Connection(daemon.socket_path)
         asker.socket.sendall((json.dumps(dict(id=1, op='run_step', bot='Lead', turn=turn, call_id='script-0',
-                                              step='1', name='shell', arguments={'command': 'sleep 30'})) + '\n').encode())
-        while daemon.request('stats')['result']['steps']['commands'] == 0:
+                                              step=step, name='shell', arguments=arguments)) + '\n').encode())
+        started = started or (lambda: daemon.request('stats')['result']['steps']['commands'])
+        deadline = time.monotonic() + 5
+        while not started():
             self.assertLess(time.monotonic(), deadline)
             time.sleep(.01)
         asker.close()
-        done = self.ended(daemon, turn, 'script-0/1')
-        self.assertEqual(done['error'], 'step_stopped')
+
+    def test_a_step_outlives_the_session_that_asked_until_its_call_ends(self):
+        daemon, turn = self.script_for_others('echo,shell')
+        self.left(daemon, turn, '1', {'command': 'sleep 1; echo ran'})
+        # It runs on, and a client that rejoins it is told how it ended.
+        rejoin = dict(bot='Lead', turn=turn, call_id='script-0', step='1')
+        rejoined = daemon.request('rejoin_step', **rejoin)['result']
+        self.assertEqual(json.loads(rejoined['output'])['stdout'], 'ran\n')
+        # Ended, it is told as its call keeps it; one never asked is not.
+        self.assertEqual(daemon.request('rejoin_step', **rejoin)['result']['output'], rejoined['output'])
+        self.assertEqual(daemon.request('rejoin_step', **{**rejoin, 'step': '9'})['error'], 'step_not_started')
+        # One no client rejoins goes with its call.
+        self.left(daemon, turn, '2', {'command': 'sleep 30'})
+        self.assertIn('result', daemon.request('tool_result', bot='Lead', turn=turn, call_id='script-0', output='ok'))
+        self.assertEqual(self.ended(daemon, turn, 'script-0/2')['error'], 'step_stopped')
         self.assertEqual(daemon.request('stats')['result']['steps']['in_flight'], 0)
+        self.assertEqual(daemon.finished(turn)['data']['status'], 'completed')
+
+    def test_a_step_rejoined_while_its_asker_waits_is_taken_from_it_and_read_as_its_script_reads_it(self):
+        daemon, turn = self.script_for_others('echo,shell')
+        asker = Connection(daemon.socket_path)
+        self.addCleanup(asker.close)
+        asker.socket.sendall((json.dumps(dict(id=1, op='run_step', bot='Lead', turn=turn, call_id='script-0',
+                                              step='1', name='shell',
+                                              arguments={'command': 'sleep 1; seq 1 60000'})) + '\n').encode())
+        deadline = time.monotonic() + 5
+        while not daemon.request('stats')['result']['steps']['commands']:
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(.01)
+        rejoin = dict(bot='Lead', turn=turn, call_id='script-0', step='1')
+        rejoined = daemon.request('rejoin_step', **rejoin)['result']
+        # The asker still there is told another took it up.
+        self.assertEqual(asker.receive(lambda m: m.get('id') == 1)['error'], 'step_rejoined')
+        # Its reply is its script's, its stdout whole.
+        whole = ''.join(f'{n}\n' for n in range(1, 60001))
+        self.assertTrue(json.loads(rejoined['output'])['stdout'] == whole)
+        # Rejoined once ended, the stream kept apart reads null and named,
+        # never cut as the history shows it.
+        read = json.loads(daemon.request('rejoin_step', **rejoin)['result']['output'])
+        self.assertIsNone(read['stdout'], read.keys())
+        self.assertTrue(read.get('stdout_artifact') or read.get('stdout_file'), read.keys())
         self.assertIn('result', daemon.request('tool_result', bot='Lead', turn=turn, call_id='script-0', output='ok'))
         self.assertEqual(daemon.finished(turn)['data']['status'], 'completed')
 
-    def test_a_terminal_step_stopped_in_its_yield_leaves_what_it_wrote_for_a_later_read(self):
-        daemon = SocketClient(self.binary, self.path / 'state.sqlite', self.url, 'echo,shell,write_stdin')
-        self.addCleanup(daemon.close)
-        daemon.request('create', bot='Lead', workspace=str(self.path), declare=[EXEC])
-        self.model.call_script = [('exec', {'code': 'run()'})]
-        turn = daemon.request('submit', bot='Lead', request_id='t', prompt='script')['result']['message']
-        deadline = time.monotonic() + 5
-        while not daemon.request('tool_calls', tag='sonny')['result']['calls']:
-            self.assertLess(time.monotonic(), deadline)
-            time.sleep(.01)
-        asker = Connection(daemon.socket_path)
-        asker.socket.sendall((json.dumps(dict(id=1, op='run_step', bot='Lead', turn=turn, call_id='script-0',
-                                              step='1', name='shell',
-                                              arguments={'command': 'printf ready; exec sleep 600', 'tty': True,
-                                                         'yield_time_ms': 1500})) + '\n').encode())
-
+    def test_a_terminal_step_its_asker_left_in_its_yield_is_read_by_the_client_that_rejoins_it(self):
+        daemon, turn = self.script_for_others('echo,shell,write_stdin')
         def listed():
             return daemon.request('processes', bot='Lead')['result']['processes']
-        while not listed():
-            self.assertLess(time.monotonic(), deadline, 'the terminal never started')
-            time.sleep(.01)
+        self.left(daemon, turn, '1', {'command': 'printf ready; exec sleep 600', 'tty': True, 'yield_time_ms': 1500},
+                  started=listed)
         [terminal] = listed()
-        time.sleep(.3)
-        # Its asker leaves during the yield: the step stops, the terminal
-        # runs on, and what it wrote waits for the next read.
-        asker.close()
-        self.assertEqual(self.ended(daemon, turn, 'script-0/1')['error'], 'step_stopped')
-        # Past the yield it was stopped in, nothing has read it meanwhile.
-        time.sleep(2)
-        read = daemon.request('run_step', bot='Lead', turn=turn, call_id='script-0', step='2', name='write_stdin',
-                              arguments={'handle': terminal['handle'], 'yield_time_ms': 0})['result']
+        read = daemon.request('rejoin_step', bot='Lead', turn=turn, call_id='script-0', step='1')['result']
         said = json.loads(read['output'])
         self.assertEqual((said['output'], said['running']), ('ready', True), said)
-        killed = daemon.request('run_step', bot='Lead', turn=turn, call_id='script-0', step='3', name='write_stdin',
+        killed = daemon.request('run_step', bot='Lead', turn=turn, call_id='script-0', step='2', name='write_stdin',
                                 arguments={'handle': terminal['handle'], 'kill': True})['result']
         self.assertIn('exit_code', json.loads(killed['output']))
         self.assertIn('result', daemon.request('tool_result', bot='Lead', turn=turn, call_id='script-0', output='ok'))

@@ -177,14 +177,14 @@ async fn helper(
             &unbridged
         }
     };
-    let (mut command, ended) = crate::sandbox::command(policy, helper, args, false)?;
+    let (mut command, ended, handed) = crate::sandbox::command(policy, helper, args, false)?;
     command
         .env_clear()
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let mut child = command.spawn()?;
+    let mut child = handed.spawn(&mut command)?;
     // Its sandbox is held until it is gone, not only the helper.
     drop(command);
     if let Some(held) = held {

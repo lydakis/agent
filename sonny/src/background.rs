@@ -349,18 +349,19 @@ fn since_of(ms: u128) -> String {
     }
 }
 
-/// The person's own agents, which no project names, as the one the nightly
-/// memory cleanup starts: what fails for them is the person's to know in
-/// every window.
+/// The person's own agents, which no project names: what fails for them
+/// is the person's to know in every window.
 pub fn personal(bot: &str) -> bool {
     !bot.contains('.')
 }
 
 /// Whether a window of `scope` shows `item`: one of its agents is the
-/// scope's, or it failed and is the person's own.
+/// scope's, or it failed and is the person's own or the nightly memory
+/// cleanup.
 pub fn shown(scope: &Scope, item: &Item) -> bool {
     item.bots.iter().any(|bot| scope.takes(bot))
-        || (item.failed.is_some() && item.bots.iter().all(|bot| personal(bot)))
+        || (item.failed.is_some()
+            && (item.kind == Kind::Cleanup || item.bots.iter().all(|bot| personal(bot))))
 }
 
 /// What a window of `scope` lists: its triggers and subscriptions, the
@@ -410,8 +411,7 @@ fn nightly(home: &Path) -> Option<Item> {
 }
 
 /// The nightly memory cleanup's row: what its last night found, and how
-/// its agent's turn ended. The person's own, as its agents are: a window
-/// shows it when it failed.
+/// its agent's turn ended. Every window shows it when it failed.
 fn cleanup_item(row: &Value) -> Item {
     let ago_of = |ms: &Value| {
         ms.as_u64()
@@ -5015,7 +5015,7 @@ pub(crate) mod tests {
         let now = now_ms();
         let row = json!({"when": "cron 30 3 * * *", "model": "openai/gpt-6.2", "effort": null,
             "looked": {"found": "changed", "at_ms": now - 3_600_000}, "running": null,
-            "last": {"n": 4, "bot": "memory-cleanup-4", "ended": "failed: provider_failed: login expired",
+            "last": {"n": 4, "bot": ".memory-cleanup-4", "ended": "failed: provider_failed: login expired",
                 "ended_ms": now - 3_600_000}});
         let mut view = view_of(std::env::temp_dir(), vec![cleanup_item(&row)]);
         view.key(
@@ -5026,13 +5026,13 @@ pub(crate) mod tests {
             page_text(&mut view, 70),
             [
                 "memory-cleanup",
-                "Sonny's nightly memory cleanup · last night in memory-cleanup-4",
+                "Sonny's nightly memory cleanup · last night in .memory-cleanup-4",
                 "",
                 "✗ provider_failed: login expired",
                 "",
                 &*page_text(&mut view, 70)[5],
                 "runs  a new agent each night on GPT 6.2",
-                "      memory-cleanup-4 failed 1h ago",
+                "      .memory-cleanup-4 failed 1h ago",
             ]
         );
         // When it runs next, as an automation's page says it.
@@ -5041,7 +5041,7 @@ pub(crate) mod tests {
         assert_eq!((local.hour, local.minute), (3, 30));
         assert!(page_text(&mut view, 70)[5].starts_with("when  cron 30 3 * * * · next 03:30, in "));
         let links = &view.page.as_ref().unwrap().links;
-        assert_eq!(links[0].3, Target::Agent("memory-cleanup-4".into()));
+        assert_eq!(links[0].3, Target::Agent(".memory-cleanup-4".into()));
         // Before its first night it names no agent.
         let fresh = json!({"when": "cron 30 3 * * *", "model": "openai/gpt-6.2",
             "looked": null, "running": null, "last": null});
@@ -5221,6 +5221,16 @@ pub(crate) mod tests {
         assert!(!shown(&scope, &cleanup));
         cleanup.failed = Some("provider_failed".into());
         assert!(shown(&scope, &cleanup));
+        // The nightly cleanup's agent is Sonny's own, and its failure the person's.
+        let mut night = item(
+            Kind::Cleanup,
+            "memory-cleanup",
+            &[".memory-cleanup-4"],
+            false,
+        );
+        assert!(!shown(&scope, &night));
+        night.failed = Some("provider_failed".into());
+        assert!(shown(&scope, &night));
         let mut other = item(Kind::Trigger, "digest", &["web.lead"], false);
         other.failed = Some("bot_busy".into());
         assert!(!shown(&scope, &other));

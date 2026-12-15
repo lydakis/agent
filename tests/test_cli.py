@@ -1,4 +1,5 @@
 """The agent command: daemon startup, run/follow/ls, peers, and socket rendezvous."""
+import contextlib
 from contextlib import closing
 import fcntl
 import functools
@@ -1843,6 +1844,21 @@ class CliTests(ModelFixture):
             if pipe is not None:
                 pipe.close()
 
+    def test_client_disk_policy_is_not_required_by_agent_tool(self):
+        home = self.path / '.agent'
+        home.mkdir(exist_ok=True)
+        for invalid in ('[sonny.disk]\ncritical_bytes=10\nresume_bytes=1', '[sonny]\ndisk=false'):
+            (home / 'config.toml').write_text(invalid)
+            # The one-call CLI reads the shared settings but refuses background
+            # commands before needing any host sandbox or starting a process.
+            ran = subprocess.run([str(self.binary), 'tool', 'shell',
+                                  json.dumps({'command': 'true', 'background': True})],
+                                 env={**clean_env(), 'HOME': str(self.path)}, cwd=self.path,
+                                 capture_output=True, text=True, timeout=10)
+            self.assertEqual(ran.returncode, 0, ran.stderr)
+            self.assertEqual(json.loads(json.loads(ran.stdout)['output'])['error'], 'tool_refused')
+            self.assertFalse((home / 'run/volumes.json').exists())
+
     def test_cli_follow_keeps_the_terminal_event_when_a_turn_finishes_during_attach(self):
         for status, expected_code in [('completed', 0), ('failed', 1)]:
             with self.subTest(status=status), tempfile.TemporaryDirectory(dir='/tmp') as directory:
@@ -2162,6 +2178,27 @@ class CliTests(ModelFixture):
                     self.assertIn(b'daemon_protocol_mismatch', stderr)
                     self.assertIsNone(daemon.poll())
 
+    def stop_replaced(self, daemon, server, owned, store, path):
+        # The stand-in goes first, its socket and locks with it, so the
+        # socket left is the replacement's, if one started. That one is
+        # asked to stop (shutdown waits for its process to exit), and the
+        # store and socket are let go before the case's folder is removed.
+        self.stop_process(daemon)
+        if server.is_alive():
+            # Wakes its accept, which then sees the stand-in gone.
+            with contextlib.suppress(OSError), socket.socket(socket.AF_UNIX) as poke:
+                poke.connect(str(path))
+        server.join(timeout=10)
+        self.assertFalse(server.is_alive())
+        for lock in owned:
+            lock.close()
+        subprocess.run([str(self.binary), 'shutdown', '--store', str(store), '--socket', str(path)],
+                       env=clean_env(), capture_output=True, timeout=30)
+        for place in (store, path):
+            with open(f'{place}.owner-lock', 'a') as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.assertFalse(path.exists())
+
     def test_start_replaces_an_older_daemon_once_its_turns_end(self):
         # An upgrade leaves the older daemon running. Starting asks it to
         # stop with a grace for its running turns (SIGTERM when it refuses
@@ -2179,8 +2216,10 @@ class CliTests(ModelFixture):
                  ('ok', False, provider, 'ls'), ('ok', True, provider, 'ls'),
                  ('ok', False, provider, 'ls --no-spawn'), ('ok', False, provider, 'ls elsewhere'))
         for answer, inside, flags, command in cases:
+            # The stack closes inside the folder: each case's daemons are
+            # gone before its folder is, whether the case passed or failed.
             with self.subTest(answer=answer, inside=inside, provider=bool(flags), command=command), \
-                    tempfile.TemporaryDirectory(dir='/tmp') as directory:
+                    tempfile.TemporaryDirectory(dir='/tmp') as directory, contextlib.ExitStack() as stack:
                 store = Path(directory)/'state.db'
                 # The older daemon's store, which `ls` never creates.
                 store.touch()
@@ -2191,7 +2230,7 @@ class CliTests(ModelFixture):
                 path = Path(directory)/('state.db.sock' if own else 'daemon.sock')
                 extra = [flag for flag in extra if flag.startswith('--')]
                 daemon = subprocess.Popen(['sleep', '30'])
-                self.addCleanup(self.stop_process, daemon)
+                stack.callback(self.stop_process, daemon)
                 env = {**clean_env(), **({'AGENT_BOT_ID': '7'} if inside else {})}
                 if command == 'ls':
                     # A command on the bots takes its provider as a default,
@@ -2248,6 +2287,7 @@ class CliTests(ModelFixture):
                             lock.close()
                 server = threading.Thread(target=older, daemon=True)
                 server.start()
+                stack.callback(self.stop_replaced, daemon, server, owned, store, path)
                 result = subprocess.run([str(self.binary), command, '--store', str(store), '--socket', str(path), *flags, *extra],
                                         env=env, capture_output=True, timeout=40)
                 if inside or extra or not own and command == 'ls' or not (flags or command == 'ls'):
@@ -2256,11 +2296,7 @@ class CliTests(ModelFixture):
                     self.assertIn(b'nothing was sent', result.stderr.lower())
                     self.assertIsNone(daemon.poll())
                     self.assertEqual(asked, [])
-                    for lock in owned:
-                        lock.close()
                     continue
-                self.addCleanup(subprocess.run, [str(self.binary), 'shutdown', '--store', str(store), '--socket', str(path)],
-                                env=clean_env(), capture_output=True, timeout=30)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 server.join(timeout=5)
                 if answer == 'replaced':

@@ -1,3 +1,4 @@
+use agent_client::test_home::Scratch;
 use agent_runtime::{
     Error, Result,
     codec::Family,
@@ -7,6 +8,7 @@ use agent_runtime::{
         Counts, Database, Decision, Delivery, Fork, Gate, Gated, Halt, Halted, Joined, Lifted,
         Limit, PACK_IDLE_MS, Pack, Planning, ProcessKind, QuoteRef, Reclaim, Retained, Settings,
         Store, Strip, Switch, Trailer, TurnBudget, TurnOptions, Unproven, Waiting, Wake,
+        history_index,
     },
     tools::{Declared, Inherit, Outcome, ToolList},
 };
@@ -17,6 +19,35 @@ use serde_json::{Value, json};
 #[path = "support/schema_90.rs"]
 mod schema_90;
 use schema_90::Older;
+
+#[path = "support/store_path.rs"]
+mod store_path;
+use store_path::store_path;
+
+#[test]
+fn two_live_stores_with_the_same_filename_reopen_independently() {
+    let (first, a) = store_path();
+    let (_second, b) = store_path();
+    assert_eq!(a.file_name(), b.file_name());
+    assert_ne!(a.parent(), b.parent());
+    for (path, name) in [(&a, "Bob"), (&b, "Carol")] {
+        let mut db = Database::initialize(Connection::open(path).unwrap()).unwrap();
+        db.create(name, Some("/synthetic"), binding()).unwrap();
+    }
+    let read = |path: &std::path::Path| {
+        Connection::open(path)
+            .unwrap()
+            .query_row("SELECT name FROM bots", [], |row| row.get::<_, String>(0))
+            .unwrap()
+    };
+    assert_eq!(read(&a), "Bob");
+    let keep = b.with_file_name("keep");
+    std::fs::write(&keep, "untouched").unwrap();
+    drop(first);
+    assert!(!a.parent().unwrap().try_exists().unwrap());
+    assert_eq!(read(&b), "Carol");
+    assert_eq!(std::fs::read(&keep).unwrap(), b"untouched");
+}
 
 // These tests isolate store contracts; runtime tests cover provider admission.
 fn allow_provider(_: &Bot, _: Option<&str>) -> Result<()> {
@@ -112,7 +143,7 @@ fn result(output: &str) -> Outcome {
 
 #[test]
 fn running_context_on_reader_matches_writer_pins_across_commit_and_rollback() {
-    let (mut writer, path) = file_db("reader-running-context-pins");
+    let (_root, path, mut writer) = file_db();
     let reader = Database::reader(Connection::open(&path).unwrap(), writer.shared()).unwrap();
     let v1 = ToolList::new(vec![tool_named("alpha")]).unwrap();
     let v2 = ToolList::new(vec![tool_named("beta")]).unwrap();
@@ -184,7 +215,6 @@ fn running_context_on_reader_matches_writer_pins_across_commit_and_rollback() {
 
     drop(reader);
     drop(writer);
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
@@ -604,12 +634,7 @@ fn restart_repairs_unanswered_tools_once_including_previously_blocked_bots() {
         (Family::Responses, "pruned"),
         (Family::Anthropic, "pruned"),
     ] {
-        let path = std::env::temp_dir().join(format!(
-            "agent-repair-{}-{}-{state}.sqlite",
-            std::process::id(),
-            family.name()
-        ));
-        let _ = std::fs::remove_file(&path);
+        let (_root, path) = store_path();
         let turn;
         {
             let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
@@ -713,9 +738,6 @@ fn restart_repairs_unanswered_tools_once_including_previously_blocked_bots() {
                 allow_provider,
             )
             .unwrap();
-        }
-        for suffix in ["", "-wal", "-shm"] {
-            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
         }
     }
 }
@@ -1955,9 +1977,7 @@ fn held_verdicts_follow_the_group_that_holds_them() {
 
 #[test]
 fn a_reader_lists_approvals_with_the_verdicts_the_writer_held_at_its_last_commit() {
-    let path =
-        std::env::temp_dir().join(format!("agent-held-reader-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     let mut writer = Database::initialize(Connection::open(&path).unwrap()).unwrap();
     let reader = Database::reader(Connection::open(&path).unwrap(), writer.shared()).unwrap();
     let turn = gated_turn(&mut writer, None);
@@ -2008,18 +2028,11 @@ fn a_reader_lists_approvals_with_the_verdicts_the_writer_held_at_its_last_commit
         assert_eq!(listed(&reader, tag), ["s2"]);
     }
     drop((reader, writer));
-    for suffix in ["", "-wal", "-shm"] {
-        let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
-    }
 }
 
 #[test]
 fn the_announced_call_count_follows_the_rows() {
-    let path = std::env::temp_dir().join(format!(
-        "agent-approval-count-{}.sqlite",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
     let reader = Connection::open(&path).unwrap();
     let rows = || -> i64 {
@@ -2082,7 +2095,6 @@ fn the_announced_call_count_follows_the_rows() {
     db.finish(turn, Some(&Error::new("cancelled"))).unwrap();
     assert_eq!((db.approval_requests(), rows()), (0, 0));
     drop((db, reader));
-    let _ = std::fs::remove_file(&path);
 }
 
 /// What a serving approver would get: each approval publication since the
@@ -2421,8 +2433,7 @@ fn a_verdict_that_leaves_a_call_waiting_says_who_holds_it_now() {
 
 #[test]
 fn schema_104_says_who_holds_a_call_parked_before_it() {
-    let path = std::env::temp_dir().join(format!("agent-holder-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     let (turn, announced) = {
         let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
         let turn = gated_turn(&mut db, None);
@@ -2467,8 +2478,6 @@ fn schema_104_says_who_holds_a_call_parked_before_it() {
         view
     );
     drop(db);
-    let _ = std::fs::remove_file(&path);
-    let _ = std::fs::remove_file(path.with_extension("sqlite.schema-102.backup"));
 }
 
 #[test]
@@ -2633,8 +2642,7 @@ fn each_gate_keeps_its_own_handoff_to_a_person() {
 
 #[test]
 fn schema_53_denial_counts_become_the_newest_of_a_window() {
-    let path = std::env::temp_dir().join(format!("agent-schema53-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
     let turn = gated_turn(&mut db, None);
     drop(db);
@@ -2671,8 +2679,7 @@ fn schema_53_denial_counts_become_the_newest_of_a_window() {
 
 #[test]
 fn schema_49_waiting_calls_were_not_handed_to_anyone() {
-    let path = std::env::temp_dir().join(format!("agent-schema49-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     Database::initialize(Connection::open(&path).unwrap()).unwrap();
     Connection::open(&path)
         .unwrap()
@@ -2704,8 +2711,7 @@ fn schema_49_waiting_calls_were_not_handed_to_anyone() {
 
 #[test]
 fn schema_62_had_no_steps_and_no_paused_calls() {
-    let path = std::env::temp_dir().join(format!("agent-schema62-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     Database::initialize(Connection::open(&path).unwrap()).unwrap();
     Connection::open(&path)
         .unwrap()
@@ -3530,8 +3536,7 @@ fn a_bot_with_no_trailer_reads_quoted_words_without_their_lines() {
 
 #[test]
 fn schema_64_had_no_people_and_no_quotes() {
-    let path = std::env::temp_dir().join(format!("agent-schema64-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     Database::initialize(Connection::open(&path).unwrap()).unwrap();
     Connection::open(&path)
         .unwrap()
@@ -3638,11 +3643,7 @@ fn a_finished_turns_reply_outlives_retention() {
 
 #[test]
 fn schema_69_finds_each_finished_turns_reply() {
-    let path = std::env::temp_dir().join(format!(
-        "agent-schema69-reply-{}.sqlite",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     let (asked, node, silent) = {
         let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
         db.create("Bob", Some("/synthetic"), binding()).unwrap();
@@ -3681,11 +3682,7 @@ fn schema_69_finds_each_finished_turns_reply() {
 
 #[test]
 fn schema_75_keeps_waiting_notes_waiting_with_no_limit() {
-    let path = std::env::temp_dir().join(format!(
-        "agent-schema75-attached-{}.sqlite",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     let attach = TurnOptions {
         delivery: Delivery::Attach,
         ..TurnOptions::default()
@@ -3995,9 +3992,7 @@ fn an_ordinary_retry_between_holds_keeps_when_they_began() {
 
 #[test]
 fn schema_77_holds_a_refused_start_in_line() {
-    let path =
-        std::env::temp_dir().join(format!("agent-schema77-held-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     {
         let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
         db.create("Bob", Some("/synthetic"), binding()).unwrap();
@@ -4016,12 +4011,17 @@ fn schema_77_holds_a_refused_start_in_line() {
     std::fs::remove_file(path).unwrap();
 }
 
-/// A store at schema 77 on disk, in a folder of its own: its path.
-fn store_at_77(name: &str) -> std::path::PathBuf {
-    let folder = std::env::temp_dir().join(format!("agent-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&folder);
-    std::fs::create_dir_all(&folder).unwrap();
-    let path = folder.join("state.sqlite");
+/// For cases requiring a successful teardown, check the guard removed
+/// the fixture rather than recursively removing an unchecked path.
+fn cleaned(root: Scratch) {
+    let path = root.path().to_owned();
+    drop(root);
+    assert!(!path.try_exists().unwrap());
+}
+
+/// A store at schema 77 on disk, in a folder of its own.
+fn store_at_77() -> (Scratch, std::path::PathBuf) {
+    let (root, path) = store_path();
     {
         let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
         db.create("Bob", Some("/synthetic"), binding()).unwrap();
@@ -4030,7 +4030,7 @@ fn store_at_77(name: &str) -> std::path::PathBuf {
         .unwrap()
         .older("DROP INDEX turns_held; ALTER TABLE turns DROP COLUMN held; PRAGMA user_version=77;")
         .unwrap();
-    path
+    (root, path)
 }
 
 /// An empty file at `path`, as if written `hours` ago.
@@ -4045,8 +4045,8 @@ fn written_before(path: &std::path::Path, hours: u64) {
 /// and an older copy of its own schema does not take the other place.
 #[test]
 fn the_copy_just_taken_and_the_newest_of_another_schema_are_kept() {
-    let path = store_at_77("backup-kept");
-    let folder = path.parent().unwrap().to_path_buf();
+    let (root, path) = store_at_77();
+    let folder = root.path();
     // Copies at 78 and 79 from before the store went back, and a plain one
     // at 77 an older release took.
     for (file, hours) in [
@@ -4057,7 +4057,7 @@ fn the_copy_just_taken_and_the_newest_of_another_schema_are_kept() {
         written_before(&folder.join(file), hours);
     }
     drop(Database::initialize(Connection::open(&path).unwrap()).unwrap());
-    let mut left: Vec<String> = std::fs::read_dir(&folder)
+    let mut left: Vec<String> = std::fs::read_dir(folder)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .filter(|name| name.contains(".backup"))
@@ -4077,13 +4077,13 @@ fn the_copy_just_taken_and_the_newest_of_another_schema_are_kept() {
             .len()
             > 0
     );
-    std::fs::remove_dir_all(folder).unwrap();
+    cleaned(root);
 }
 
 #[test]
 fn an_older_store_is_copied_and_checked_before_it_migrates_and_two_copies_are_kept() {
-    let path = store_at_77("backup");
-    let folder = path.parent().unwrap().to_path_buf();
+    let (root, path) = store_at_77();
+    let folder = root.path();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -4136,7 +4136,7 @@ fn an_older_store_is_copied_and_checked_before_it_migrates_and_two_copies_are_ke
     }
     // The two newest copies are kept, packed or from before copies were;
     // no plain copy is left beside the packed one.
-    let mut left: Vec<String> = std::fs::read_dir(&folder)
+    let mut left: Vec<String> = std::fs::read_dir(folder)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .filter(|name| name.contains(".backup"))
@@ -4156,7 +4156,7 @@ fn an_older_store_is_copied_and_checked_before_it_migrates_and_two_copies_are_ke
         std::fs::metadata(&copy).unwrap().modified().unwrap(),
         before
     );
-    std::fs::remove_dir_all(folder).unwrap();
+    cleaned(root);
 }
 
 /// A store whose every step to the current schema only adds is migrated
@@ -4166,10 +4166,8 @@ fn an_older_store_is_copied_and_checked_before_it_migrates_and_two_copies_are_ke
 /// key, so a store from 116 is copied once a release has that step.
 #[test]
 fn a_store_whose_steps_only_add_is_migrated_with_no_copy() {
-    let folder = std::env::temp_dir().join(format!("agent-adds-only-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&folder);
-    std::fs::create_dir_all(&folder).unwrap();
-    let path = folder.join("state.sqlite");
+    let (root, path) = store_path();
+    let folder = root.path();
     {
         let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
         db.create("Bob", Some("/synthetic"), binding()).unwrap();
@@ -4197,20 +4195,20 @@ fn a_store_whose_steps_only_add_is_migrated_with_no_copy() {
         .query_row("SELECT COUNT(*) FROM bots", [], |r| r.get(0))
         .unwrap();
     assert_eq!((at, added, bots), (Database::SCHEMA, 2, 1));
-    let copies: Vec<String> = std::fs::read_dir(&folder)
+    let copies: Vec<String> = std::fs::read_dir(folder)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .filter(|name| name.contains(".backup"))
         .collect();
     assert_eq!(copies.is_empty(), Database::only_adds(116), "{copies:?}");
     drop(conn);
-    std::fs::remove_dir_all(folder).unwrap();
+    cleaned(root);
 }
 
 #[test]
 fn a_store_that_cannot_be_copied_is_not_migrated() {
-    let path = store_at_77("backup-fails");
-    let folder = path.parent().unwrap().to_path_buf();
+    let (root, path) = store_at_77();
+    let folder = root.path();
     // Something already stands where the copy is written.
     std::fs::create_dir(folder.join("state.sqlite.schema-77.backup.partial")).unwrap();
     let Err(failed) = Database::initialize(Connection::open(&path).unwrap()) else {
@@ -4229,13 +4227,13 @@ fn a_store_that_cannot_be_copied_is_not_migrated() {
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
     assert_eq!(at, 77);
-    std::fs::remove_dir_all(folder).unwrap();
+    cleaned(root);
 }
 
 #[test]
 fn a_copy_that_cannot_be_packed_leaves_no_plain_copy_and_no_migration() {
-    let path = store_at_77("backup-pack-fails");
-    let folder = path.parent().unwrap().to_path_buf();
+    let (root, path) = store_at_77();
+    let folder = root.path();
     // The copy is taken and checked, but something stands where it is packed.
     std::fs::create_dir(folder.join("state.sqlite.schema-77.backup.zst.partial")).unwrap();
     let Err(failed) = Database::initialize(Connection::open(&path).unwrap()) else {
@@ -4260,16 +4258,12 @@ fn a_copy_that_cannot_be_packed_leaves_no_plain_copy_and_no_migration() {
             .exists()
     );
     assert!(!folder.join("state.sqlite.schema-77.backup.zst").exists());
-    std::fs::remove_dir_all(folder).unwrap();
+    cleaned(root);
 }
 
 #[test]
 fn an_older_store_counts_each_bot_s_depth_along_its_makers() {
-    let path = std::env::temp_dir().join(format!(
-        "agent-schema82-depth-{}.sqlite",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     {
         let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
         let mut maker: Option<Bot> = None;
@@ -4301,16 +4295,11 @@ fn an_older_store_counts_each_bot_s_depth_along_its_makers() {
         [0, 0, 1, 0, 0]
     );
     drop(db);
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
 fn a_turn_keeps_the_schema_its_reply_follows() {
-    let path = std::env::temp_dir().join(format!(
-        "agent-schema80-output-schema-{}.sqlite",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     let schema = r#"{"type":"object"}"#;
     let shaped = |schema: Option<&str>| TurnOptions {
         output_schema: schema.map(Into::into),
@@ -4383,11 +4372,7 @@ fn a_turn_keeps_the_schema_its_reply_follows() {
 
 #[test]
 fn schema_78_counts_a_call_left_unanswered_before_the_upgrade_as_taken() {
-    let path = std::env::temp_dir().join(format!(
-        "agent-schema78-taken-{}.sqlite",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     // An older host was serving calls when the upgrade came: what it did
     // with them is not known.
     let turn = {
@@ -4476,11 +4461,7 @@ fn schema_78_counts_a_call_left_unanswered_before_the_upgrade_as_taken() {
 
 #[test]
 fn schema_70_finds_each_attached_message_from_its_event() {
-    let path = std::env::temp_dir().join(format!(
-        "agent-schema70-attached-{}.sqlite",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     let nodes: Vec<i64> = {
         let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
         db.create("Bob", Some("/synthetic"), binding()).unwrap();
@@ -4537,8 +4518,7 @@ fn schema_70_finds_each_attached_message_from_its_event() {
 
 #[test]
 fn events_keep_when_they_were_written_and_a_time_finds_its_cursor() {
-    let path = std::env::temp_dir().join(format!("agent-written-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
     // An empty store starts a follow from the beginning, whatever the time.
     assert_eq!(db.cursor_since(0).unwrap(), 0);
@@ -4615,8 +4595,7 @@ fn events_keep_when_they_were_written_and_a_time_finds_its_cursor() {
 
 #[test]
 fn an_event_is_never_written_before_the_one_before_it() {
-    let path = std::env::temp_dir().join(format!("agent-clock-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
     db.create("Bob", Some("/synthetic"), binding()).unwrap();
     drop(db);
@@ -4644,8 +4623,7 @@ fn an_event_is_never_written_before_the_one_before_it() {
 
 #[test]
 fn a_follow_of_every_bot_of_some_kinds_pages_the_streams_own_events_of_them() {
-    let path = std::env::temp_dir().join(format!("agent-kinds-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
     db.create("Ann", Some("/synthetic"), binding()).unwrap();
     db.create("Bob", Some("/synthetic"), binding()).unwrap();
@@ -4708,8 +4686,7 @@ fn a_follow_of_every_bot_of_some_kinds_pages_the_streams_own_events_of_them() {
 
 #[test]
 fn schema_68_events_had_no_times() {
-    let path = std::env::temp_dir().join(format!("agent-schema69-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
     db.create("Bob", Some("/synthetic"), binding()).unwrap();
     drop(db);
@@ -4960,8 +4937,7 @@ fn spoken_words_read_as_a_transcript_and_every_read_says_so() {
 /// comes forward with none said so, and says so of those sent after.
 #[test]
 fn schema_125_lets_a_message_say_its_words_were_spoken() {
-    let path = std::env::temp_dir().join(format!("agent-schema125-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     let typed = {
         let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
         db.create("Bob", Some("/synthetic"), binding()).unwrap();
@@ -5002,7 +4978,6 @@ fn schema_125_lets_a_message_say_its_words_were_spoken() {
         true
     );
     drop(db);
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
@@ -5516,8 +5491,7 @@ fn a_prompts_read_names_the_files_its_left_out_calls_wrote() {
 
 #[test]
 fn schema_38_reads_every_stored_prompt_as_a_persons() {
-    let path = std::env::temp_dir().join(format!("agent-authors-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     let turn = {
         let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
         gated_turn(&mut db, None)
@@ -5545,8 +5519,7 @@ fn schema_38_reads_every_stored_prompt_as_a_persons() {
 
 #[test]
 fn schema_40_keeps_each_bot_written_prompts_sender_with_its_node() {
-    let path = std::env::temp_dir().join(format!("agent-senders-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     let (person, turn) = {
         let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
         let person = gated_turn(&mut db, None);
@@ -5663,8 +5636,7 @@ fn schema_40_keeps_each_bot_written_prompts_sender_with_its_node() {
 
 #[test]
 fn schema_39_records_the_folder_each_earlier_turn_ran_in() {
-    let path = std::env::temp_dir().join(format!("agent-folders-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     let (turn, steer) = {
         let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
         let turn = gated_turn(&mut db, None);
@@ -5754,8 +5726,7 @@ fn schema_39_records_the_folder_each_earlier_turn_ran_in() {
 
 #[test]
 fn schema_40_gives_every_existing_bot_the_defaults_and_completes_parked_turns() {
-    let path = std::env::temp_dir().join(format!("agent-settings-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     let turn = {
         let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
         db.create("Bob", Some("/synthetic"), binding()).unwrap();
@@ -5824,8 +5795,7 @@ fn schema_40_gives_every_existing_bot_the_defaults_and_completes_parked_turns() 
 
 #[test]
 fn schema_41_turns_ran_at_their_bots_effort() {
-    let path = std::env::temp_dir().join(format!("agent-effort-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     {
         let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
         db.create(
@@ -5896,8 +5866,7 @@ fn schema_41_turns_ran_at_their_bots_effort() {
 
 #[test]
 fn schema_44_turns_report_no_summary_time_and_count_it_after() {
-    let path = std::env::temp_dir().join(format!("agent-summary-ms-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     let turn = {
         let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
         db.create("Bob", Some("/synthetic"), binding()).unwrap();
@@ -5939,12 +5908,7 @@ fn schema_44_turns_report_no_summary_time_and_count_it_after() {
 #[test]
 fn schema_42_backfills_absorbed_effort_or_rolls_back_when_history_is_missing() {
     for missing in [None, Some("event"), Some("turn")] {
-        let path = std::env::temp_dir().join(format!(
-            "agent-effort-backfill-{}-{}.sqlite",
-            std::process::id(),
-            missing.unwrap_or("complete")
-        ));
-        let _ = std::fs::remove_file(&path);
+        let (_root, path) = store_path();
         let (running, first_steer, long_steer);
         {
             let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
@@ -6631,8 +6595,7 @@ fn waiting_calls_page_past_held_answers_and_an_answer_out_of_time_is_refused() {
 
 #[test]
 fn a_reader_lists_waiting_calls_past_the_answers_the_writer_held_at_its_last_commit() {
-    let path = std::env::temp_dir().join(format!("agent-held-calls-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     let mut writer = Database::initialize(Connection::open(&path).unwrap()).unwrap();
     let reader = Database::reader(Connection::open(&path).unwrap(), writer.shared()).unwrap();
     let start = Declared {
@@ -6717,16 +6680,11 @@ fn a_reader_lists_waiting_calls_past_the_answers_the_writer_held_at_its_last_com
     assert_eq!(listed(&writer), ["c2", "c3"]);
     assert_eq!(listed(&reader), ["c2", "c3"]);
     drop((reader, writer));
-    for suffix in ["", "-wal", "-shm"] {
-        let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
-    }
 }
 
 #[test]
 fn a_parked_answer_s_pictures_are_stored_once_its_result_is() {
-    let path =
-        std::env::temp_dir().join(format!("agent-parked-parts-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
     let start = Declared {
         name: "start".into(),
@@ -6815,8 +6773,7 @@ fn a_parked_answer_s_pictures_are_stored_once_its_result_is() {
 
 #[test]
 fn schema_52_bots_declare_no_tools() {
-    let path = std::env::temp_dir().join(format!("agent-declared-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     {
         let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
         db.create("Bob", Some("/synthetic"), binding()).unwrap();
@@ -6878,8 +6835,7 @@ fn a_served_listing_pages_only_to_where_serving_began() {
 
 #[test]
 fn schema_35_starts_every_bot_with_no_denials() {
-    let path = std::env::temp_dir().join(format!("agent-denials-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     {
         let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
         gated_turn(&mut db, None);
@@ -6906,8 +6862,7 @@ fn schema_35_starts_every_bot_with_no_denials() {
 
 #[test]
 fn a_group_waits_for_a_write_lock_another_connection_holds() {
-    let path = std::env::temp_dir().join(format!("agent-group-lock-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
     // The daemon's reader takes the write lock for a moment when it catches
     // the WAL header mid-update; any holder will do here.
@@ -6925,7 +6880,6 @@ fn a_group_waits_for_a_write_lock_another_connection_holds() {
     db.commit_group().unwrap();
     holder.join().unwrap();
     drop(db);
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
@@ -7856,7 +7810,7 @@ fn a_bot_page_written_once_is_the_bytes_its_value_encodes_to() {
     }
     db.close("bot-001", 7).unwrap();
     let written = |after: Option<&str>, limit, name: Option<&str>| match db
-        .list_json(after, limit, name, false, None, false, None)
+        .list_json(after, limit, name, false, None, false, None, None)
         .unwrap()
     {
         agent_runtime::output::Reply::Json(json) => json,
@@ -7885,6 +7839,59 @@ fn a_bot_page_written_once_is_the_bytes_its_value_encodes_to() {
         }
     }
     assert!(pages > 4);
+}
+
+#[test]
+fn a_bot_page_since_a_time_keeps_the_bots_with_a_turn_since_closed_or_not() {
+    let mut db = db();
+    for name in ["shop.done", "shop.idle", "shop.lead", "shop.running"] {
+        db.create(name, Some("/synthetic"), binding()).unwrap();
+    }
+    let start = |db: &mut Database, name: &str| {
+        db.begin(
+            name,
+            "r1",
+            "work",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn
+    };
+    let done = start(&mut db, "shop.done");
+    db.finish(done, None).unwrap();
+    db.close("shop.done", 7).unwrap();
+    start(&mut db, "shop.running");
+    let since = |db: &Database, ms: i64, name: Option<&str>| -> Vec<String> {
+        let page = match db
+            .list_json(None, 64, name, false, None, false, Some(ms), None)
+            .unwrap()
+        {
+            agent_runtime::output::Reply::Json(json) => {
+                serde_json::from_slice::<Value>(&json).unwrap()
+            }
+            agent_runtime::output::Reply::Value(value) => value,
+        };
+        page["bots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b["name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    // A turn that ended since counts though its bot closed; one never run
+    // does not; a running one counts whenever it started.
+    assert_eq!(since(&db, 0, None), ["shop.done", "shop.running"]);
+    assert_eq!(since(&db, 0, Some("*.done")), ["shop.done"]);
+    assert_eq!(since(&db, i64::MAX, None), ["shop.running"]);
+    assert_eq!(
+        db.list_json(None, 64, None, false, None, false, Some(-1), None)
+            .err()
+            .unwrap()
+            .code,
+        "invalid_bot_filter"
+    );
 }
 
 #[test]
@@ -8058,8 +8065,7 @@ fn bot_pages_filter_by_name_pattern_and_activity() {
         );
     }
     // The active filter reads its own index, not every bot.
-    let path = std::env::temp_dir().join(format!("agent-active-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     drop(Database::initialize(Connection::open(&path).unwrap()).unwrap());
     let plan: String = Connection::open(&path)
         .unwrap()
@@ -8069,7 +8075,6 @@ fn bot_pages_filter_by_name_pattern_and_activity() {
             |r| r.get(3),
         )
         .unwrap();
-    let _ = std::fs::remove_file(&path);
     assert!(plan.contains("bots_running"), "{plan}");
 }
 
@@ -8168,8 +8173,7 @@ fn bot_pages_filter_by_maker_from_its_own_index() {
         .is_empty()
     );
     // The maker filter reads its own index, with or without activity.
-    let path = std::env::temp_dir().join(format!("agent-maker-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     drop(Database::initialize(Connection::open(&path).unwrap()).unwrap());
     let connection = Connection::open(&path).unwrap();
     for running in ["", " AND running_turn IS NOT NULL"] {
@@ -8183,7 +8187,6 @@ fn bot_pages_filter_by_maker_from_its_own_index() {
         assert!(plan.contains("bots_maker"), "{plan}");
     }
     drop(connection);
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
@@ -8359,8 +8362,7 @@ fn budgets_count_work_and_turn_listings_carry_accounting() {
 
 #[test]
 fn work_charges_what_a_request_sends_new_once_and_survives_a_restart() {
-    let path = std::env::temp_dir().join(format!("agent-work-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
     db.create("Bob", Some("/synthetic"), binding()).unwrap();
     let turn = begun(&mut db, "Bob", "r1");
@@ -8451,7 +8453,6 @@ fn work_charges_what_a_request_sends_new_once_and_survives_a_restart() {
     )
     .unwrap();
     assert_eq!(db.inspect("Later").unwrap().work.read, read);
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
@@ -8496,9 +8497,7 @@ fn ids_a_switched_agent_held_are_not_given_again_after_it_is_deleted() {
 
 #[test]
 fn a_long_history_crosses_in_order_a_page_at_a_time() {
-    let path =
-        std::env::temp_dir().join(format!("agent-long-switch-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
     db.create("Bob", Some("/synthetic"), binding()).unwrap();
     let turn = begun(&mut db, "Bob", "r1");
@@ -8551,14 +8550,11 @@ fn a_long_history_crosses_in_order_a_page_at_a_time() {
     assert_eq!(crossed, texts);
     drop(read);
     drop(db);
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
 fn a_switch_written_a_page_at_a_time_holds_its_bot_until_taken_or_let_go() {
-    let path =
-        std::env::temp_dir().join(format!("agent-pieced-switch-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
     db.create("Bob", Some("/synthetic"), binding()).unwrap();
     let turn = begun(&mut db, "Bob", "r1");
@@ -8718,14 +8714,11 @@ fn a_switch_written_a_page_at_a_time_holds_its_bot_until_taken_or_let_go() {
     db.start(waiting, allow_provider).unwrap();
     drop(read);
     drop(db);
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
 fn a_search_result_written_as_words_reads_through_its_handle_after_a_switch_and_a_fork() {
-    let path =
-        std::env::temp_dir().join(format!("agent-words-result-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
     db.create("Bob", Some("/synthetic"), binding()).unwrap();
     let turn = begun(&mut db, "Bob", "r1");
@@ -8801,7 +8794,6 @@ fn a_search_result_written_as_words_reads_through_its_handle_after_a_switch_and_
     assert!(lines.contains("second line"), "{lines}");
     drop(read);
     drop(db);
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
@@ -8850,9 +8842,7 @@ fn a_small_bot_is_deleted_in_one_piece_and_a_large_one_in_several() {
 
 #[test]
 fn a_deletion_takes_its_switch_rows_a_page_at_a_time() {
-    let path =
-        std::env::temp_dir().join(format!("agent-switch-rows-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
     db.create("Bob", Some("/synthetic"), binding()).unwrap();
     let to = |family, provider, model| Switch {
@@ -8896,16 +8886,11 @@ fn a_deletion_takes_its_switch_rows_a_page_at_a_time() {
     assert_eq!(rows(), 0);
     drop(read);
     drop(db);
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
 fn the_way_back_starts_where_the_other_models_window_did_and_copies_keep_their_times() {
-    let path = std::env::temp_dir().join(format!(
-        "agent-switch-back-window-{}.sqlite",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
     db.create("Bob", Some("/synthetic"), binding()).unwrap();
     let mut small = db.inspect("Bob").unwrap().settings.clone();
@@ -8985,14 +8970,11 @@ fn the_way_back_starts_where_the_other_models_window_did_and_copies_keep_their_t
     assert!(head > left);
     drop(read);
     drop(db);
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
 fn a_reclaim_sweeps_again_once_a_later_branch_lets_go_of_an_earlier_one() {
-    let path =
-        std::env::temp_dir().join(format!("agent-switch-sweep-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
     for name in ["X", "Y"] {
         db.create(name, Some("/synthetic"), binding()).unwrap();
@@ -9029,7 +9011,6 @@ fn a_reclaim_sweeps_again_once_a_later_branch_lets_go_of_an_earlier_one() {
     assert_eq!(count("SELECT count(*) FROM nodes"), nodes - 4);
     drop(raw);
     drop(db);
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
@@ -9143,9 +9124,7 @@ fn a_turn_that_completes_on_a_limits_last_call_names_the_limit() {
 
 #[test]
 fn schema_79_counts_on_from_usage_and_reads_through_a_history() {
-    let path =
-        std::env::temp_dir().join(format!("agent-schema79-work-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     let turn = {
         let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
         let mut capped = binding();
@@ -9189,9 +9168,7 @@ fn schema_79_counts_on_from_usage_and_reads_through_a_history() {
 
 #[test]
 fn tool_selection_migration_rejects_unknown_policy_without_changing_data() {
-    let path =
-        std::env::temp_dir().join(format!("agent-tool-migrate-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     {
         let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
         db.create("Bob", Some("/synthetic"), binding()).unwrap();
@@ -9243,11 +9220,7 @@ fn tool_selection_migration_rejects_unknown_policy_without_changing_data() {
     std::fs::remove_file(path).unwrap();
 
     // No existing bot means there is no policy to invent.
-    let path = std::env::temp_dir().join(format!(
-        "agent-empty-tool-migrate-{}.sqlite",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     drop(Database::initialize(Connection::open(&path).unwrap()).unwrap());
     let conn = Connection::open(&path).unwrap();
     conn.older("ALTER TABLE bots DROP COLUMN tools; PRAGMA user_version=17;")
@@ -9289,22 +9262,17 @@ fn stores_carry_a_schema_version_and_migrate_older_ones_forward() {
         "store_schema_newer"
     );
     // A fresh store carries the version, read back from its file.
-    let fresh = std::env::temp_dir().join(format!("agent-fresh-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&fresh);
+    let (_fresh_root, fresh) = store_path();
     drop(Database::initialize(Connection::open(&fresh).unwrap()).unwrap());
     let version: i32 = Connection::open(&fresh)
         .unwrap()
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
     assert_eq!(version, Database::SCHEMA);
-    for suffix in ["", "-wal", "-shm"] {
-        let _ = std::fs::remove_file(format!("{}{suffix}", fresh.display()));
-    }
     // A version-6 store (no turn ordinals) is migrated forward at open:
     // ordinals are rebuilt from the accepted events, so windows and history
     // reads work on the old data.
-    let path = std::env::temp_dir().join(format!("agent-migrate-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     {
         let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
         db.create("Bob", Some("/synthetic"), binding()).unwrap();
@@ -9394,12 +9362,6 @@ fn stores_carry_a_schema_version_and_migrate_older_ones_forward() {
     let window = db.window("branch", i64::MAX, 3).unwrap().unwrap();
     assert_eq!((window.omitted_items, window.omitted_turns), (6, 3));
     drop(db);
-    for suffix in ["", "-wal", "-shm"] {
-        let _ = std::fs::remove_file(path.with_file_name(format!(
-            "{}{suffix}",
-            path.file_name().unwrap().to_string_lossy()
-        )));
-    }
 }
 
 #[test]
@@ -10265,8 +10227,7 @@ fn a_fork_waits_on_its_own_commands_and_reads_only_delivered_output() {
 
 #[test]
 fn schema_36_ends_a_turn_in_flight_and_keeps_its_history() {
-    let path = std::env::temp_dir().join(format!("agent-closed-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     let (turn, kept) = {
         let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
         db.create("Bob", Some("/synthetic"), binding()).unwrap();
@@ -10547,7 +10508,7 @@ fn converse(db: &mut Database, bot: &str, n: usize) {
 
 #[test]
 fn window_read_stays_read_only_in_steady_state_and_guards_context_start_updates() {
-    let (mut writer, path) = file_db("reader-window-read");
+    let (_root, path, mut writer) = file_db();
     let reader = Database::reader(Connection::open(&path).unwrap(), writer.shared()).unwrap();
     writer
         .create("Bob", Some("/synthetic"), binding_for(Family::Responses))
@@ -10568,7 +10529,17 @@ fn window_read_stays_read_only_in_steady_state_and_guards_context_start_updates(
         .unwrap()
         .unwrap();
     assert_eq!(next1, None);
-    assert_eq!(w1.efforts, vec![(0, Some(Box::from("high")))]);
+    // Each prompt with its turn's effort; when it was written is read
+    // only for persistent mode, which none of these run in.
+    let efforts = |window: &agent_runtime::store::Window| {
+        (window.efforts.iter())
+            .map(|(index, effort, at)| {
+                assert_eq!(*at, None);
+                (*index, effort.clone())
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(efforts(&w1), vec![(0, Some(Box::from("high")))]);
     writer
         .append(turn1, vec![assistant("first reply")], &[], None)
         .unwrap();
@@ -10590,7 +10561,7 @@ fn window_read_stays_read_only_in_steady_state_and_guards_context_start_updates(
         .unwrap();
     assert_eq!(next2, None);
     assert_eq!(
-        w2.efforts,
+        efforts(&w2),
         vec![(0, Some(Box::from("high"))), (2, Some(Box::from("low")))]
     );
     writer
@@ -10608,7 +10579,7 @@ fn window_read_stays_read_only_in_steady_state_and_guards_context_start_updates(
     let planned = planned.expect("sliding window plans a context_start update");
     assert_eq!(reader.context_start("Bob").unwrap(), before_start);
     assert_eq!(slid.ids[0], planned.start);
-    assert_eq!(slid.efforts, vec![(0, Some(Box::from("low")))]);
+    assert_eq!(efforts(&slid), vec![(0, Some(Box::from("low")))]);
 
     // A stale expected_head is ignored by the guard.
     let mut stale = planned;
@@ -10627,7 +10598,6 @@ fn window_read_stays_read_only_in_steady_state_and_guards_context_start_updates(
 
     drop(reader);
     drop(writer);
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
@@ -10774,9 +10744,76 @@ fn searched_turn(db: &mut Database, bot: &str, key: &str, prompt: &str, reply: &
     }
 }
 
+/// Where a test's history searches read: the walk through the store
+/// alone, or the history index too, as the daemon's readers read it, with
+/// the index `lag` nodes behind the newest.
+struct Searches {
+    _root: Scratch,
+    lag: Option<i64>,
+    path: std::path::PathBuf,
+}
+impl Searches {
+    /// Every way a search reads: the walk, and the index at each lag.
+    fn every() -> impl Iterator<Item = Searches> {
+        [
+            None,
+            Some(0),
+            Some(1),
+            Some(3),
+            Some(7),
+            Some(20),
+            Some(100),
+            Some(1000),
+        ]
+        .into_iter()
+        .map(|lag| {
+            let (_root, path) = store_path();
+            Searches { _root, lag, path }
+        })
+    }
+    fn db(&self) -> Database {
+        Database::initialize(Connection::open(&self.path).unwrap()).unwrap()
+    }
+    fn search(
+        &self,
+        db: &Database,
+        bot: &str,
+        query: &str,
+        before: Option<i64>,
+        own: bool,
+    ) -> Result<Value> {
+        let Some(lag) = self.lag else {
+            return db.history_search(bot, query, before, own);
+        };
+        let index = history_index::path(&self.path);
+        for suffix in ["", "-wal", "-shm"] {
+            let mut part = index.as_os_str().to_owned();
+            part.push(suffix);
+            let _ = std::fs::remove_file(part);
+        }
+        let indexer = history_index::Indexer::open(&self.path).unwrap();
+        while indexer.step().unwrap() {}
+        drop(indexer);
+        Connection::open(&index)
+            .unwrap()
+            .execute("UPDATE progress SET indexed_to=max(0,indexed_to-?)", [lag])
+            .unwrap();
+        let reader = Database::reader(Connection::open(&self.path).unwrap(), db.shared()).unwrap();
+        reader.history_search(bot, query, before, own)
+    }
+}
+
 #[test]
 fn history_search_finds_text_newest_first_and_continues_before_a_turn() {
-    let mut db = db();
+    for searches in Searches::every() {
+        finds_text_newest_first_and_continues_before_a_turn(&searches);
+    }
+}
+fn finds_text_newest_first_and_continues_before_a_turn(searches: &Searches) {
+    let mut db = searches.db();
+    let search = |db: &Database, bot: &str, query: &str, before: Option<i64>, own: bool| {
+        searches.search(db, bot, query, before, own)
+    };
     db.create("Bob", Some("/synthetic"), binding()).unwrap();
     for n in 1..=30 {
         let reply = if n % 2 == 0 {
@@ -10793,7 +10830,7 @@ fn history_search_finds_text_newest_first_and_continues_before_a_turn() {
             true,
         );
     }
-    let found = db.history_search("Bob", "needle", None, false).unwrap();
+    let found = search(&db, "Bob", "needle", None, false).unwrap();
     let turns: Vec<i64> = found["matches"]
         .as_array()
         .unwrap()
@@ -10808,7 +10845,7 @@ fn history_search_finds_text_newest_first_and_continues_before_a_turn() {
     assert!(first["text"].as_str().unwrap().contains("the NEEDLE is 30"));
     // A turn with more than one match lists each; past 20 the search ends
     // at a turn's start and names it to continue from.
-    let found = db.history_search("Bob", "task 2", None, false).unwrap();
+    let found = search(&db, "Bob", "task 2", None, false).unwrap();
     let turns: Vec<i64> = found["matches"]
         .as_array()
         .unwrap()
@@ -10816,21 +10853,19 @@ fn history_search_finds_text_newest_first_and_continues_before_a_turn() {
         .map(|m| m["turn"].as_i64().unwrap())
         .collect();
     assert_eq!(turns, vec![29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 2]);
-    let found = db.history_search("Bob", "is", None, false).unwrap();
+    let found = search(&db, "Bob", "is", None, false).unwrap();
     assert_eq!(found["matches"].as_array().unwrap().len(), 20);
     assert_eq!(found["done"], false);
     assert_eq!(found["next_before"], 11);
-    let older = db.history_search("Bob", "is", Some(11), false).unwrap();
+    let older = search(&db, "Bob", "is", Some(11), false).unwrap();
     assert_eq!(older["matches"][0]["turn"], 10);
     assert_eq!(older["done"], true);
     assert_eq!(
-        db.history_search("Bob", "is", Some(31), false)
-            .unwrap_err()
-            .code,
+        search(&db, "Bob", "is", Some(31), false).unwrap_err().code,
         "turn_not_in_history"
     );
     assert_eq!(
-        db.history_search("Bob", "", None, false).unwrap_err().code,
+        search(&db, "Bob", "", None, false).unwrap_err().code,
         "invalid_history_search"
     );
     // A search of the caller's own history leaves out the turn it runs in,
@@ -10843,16 +10878,24 @@ fn history_search_finds_text_newest_first_and_continues_before_a_turn() {
         "searching for needle",
         false,
     );
-    let own = db.history_search("Bob", "needle", None, true).unwrap();
+    let own = search(&db, "Bob", "needle", None, true).unwrap();
     assert_eq!(own["matches"][0]["turn"], 30);
-    let other = db.history_search("Bob", "needle", None, false).unwrap();
+    let other = search(&db, "Bob", "needle", None, false).unwrap();
     assert_eq!(other["matches"][0]["turn"], 31);
     assert_eq!(other["matches"][1]["turn"], 31);
 }
 
 #[test]
 fn history_search_follows_the_lineage_of_a_fork() {
-    let mut db = db();
+    for searches in Searches::every() {
+        follows_the_lineage_of_a_fork(&searches);
+    }
+}
+fn follows_the_lineage_of_a_fork(searches: &Searches) {
+    let mut db = searches.db();
+    let search = |db: &Database, bot: &str, query: &str, before: Option<i64>, own: bool| {
+        searches.search(db, bot, query, before, own)
+    };
     db.create("Bob", Some("/synthetic"), binding()).unwrap();
     searched_turn(&mut db, "Bob", "k1", "shared fact", "ok", true);
     db.fork(
@@ -10865,7 +10908,7 @@ fn history_search_follows_the_lineage_of_a_fork() {
     )
     .unwrap();
     searched_turn(&mut db, "branch", "k2", "branch fact", "ok", true);
-    let found = db.history_search("branch", "fact", None, false).unwrap();
+    let found = search(&db, "branch", "fact", None, false).unwrap();
     let turns: Vec<i64> = found["matches"]
         .as_array()
         .unwrap()
@@ -10888,9 +10931,14 @@ fn history_search_follows_the_lineage_of_a_fork() {
     let item = "{\n  \"type\": \"message\",\n  \"role\": \"assistant\",\n  \"content\": [{\"type\": \"output_text\", \"text\": \"spaced\"}]\n}";
     db.append(turn, vec![Bytes::from(item)], &[], None).unwrap();
     db.finish(turn, None).unwrap();
-    let found = db
-        .history_search("branch", r#""role":"assistant","content""#, None, false)
-        .unwrap();
+    let found = search(
+        &db,
+        "branch",
+        r#""role":"assistant","content""#,
+        None,
+        false,
+    )
+    .unwrap();
     assert_eq!(found["matches"][0]["turn"], 3);
     assert!(
         found["matches"][0]["text"]
@@ -10898,21 +10946,406 @@ fn history_search_follows_the_lineage_of_a_fork() {
             .unwrap()
             .contains("spaced")
     );
-    let source = db.history_search("Bob", "branch", None, false).unwrap();
+    let source = search(&db, "Bob", "branch", None, false).unwrap();
     assert!(source["matches"].as_array().unwrap().is_empty());
     assert_eq!(
-        db.history_search("nobody", "fact", None, false)
-            .unwrap_err()
-            .code,
+        search(&db, "nobody", "fact", None, false).unwrap_err().code,
         "bot_not_found"
     );
 }
 
+/// The index keeps up with a store as it changes: a deleted bot's newest
+/// nodes leave IDs the next nodes never take, so what was indexed of them
+/// never stands for a later node's text.
+#[test]
+fn the_history_index_keeps_up_with_freed_nodes() {
+    let searches = Searches::every().nth(1).unwrap();
+    let mut db = searches.db();
+    db.create("Bob", Some("/synthetic"), binding()).unwrap();
+    db.create("Cy", Some("/synthetic"), binding()).unwrap();
+    searched_turn(&mut db, "Bob", "k1", "first", "a needle", true);
+    for n in 1..=3 {
+        searched_turn(
+            &mut db,
+            "Cy",
+            &format!("k{n}"),
+            "Cy's turn",
+            "nothing",
+            true,
+        );
+    }
+    let indexer = history_index::Indexer::open(&searches.path).unwrap();
+    while indexer.step().unwrap() {}
+    db.delete_bot("Cy").unwrap();
+    searched_turn(&mut db, "Bob", "k2", "second", "another needle", true);
+    while indexer.step().unwrap() {}
+    let reader = Database::reader(Connection::open(&searches.path).unwrap(), db.shared()).unwrap();
+    let found = reader.history_search("Bob", "needle", None, false).unwrap();
+    let turns: Vec<i64> = (found["matches"].as_array().unwrap().iter())
+        .map(|m| m["turn"].as_i64().unwrap())
+        .collect();
+    assert_eq!(turns, vec![2, 1]);
+}
+
+/// A search while the index is built again from the start (an upgrade to
+/// another layout) finds what it found before: the index it reads and how
+/// far that index reaches are read in one snapshot, so a search that saw
+/// the old index reach a node never asks the new, emptier one for it.
+#[test]
+fn a_search_while_the_index_is_built_again_misses_nothing() {
+    let searches = Searches::every().nth(1).unwrap();
+    let mut db = searches.db();
+    db.create("Bob", Some("/synthetic"), binding()).unwrap();
+    for n in 1..=30 {
+        let reply = format!("the needle is {n}");
+        searched_turn(&mut db, "Bob", &format!("k{n}"), "task", &reply, true);
+    }
+    let index = history_index::path(&searches.path);
+    let indexer = history_index::Indexer::open(&searches.path).unwrap();
+    while indexer.step().unwrap() {}
+    drop(indexer);
+    let reached: i64 = Connection::open(&index)
+        .unwrap()
+        .query_row("SELECT indexed_to FROM progress", [], |r| r.get(0))
+        .unwrap();
+    // Newer turns the index has not reached, which the walk reads before
+    // it gives the older ones to the index.
+    for n in 31..=60 {
+        searched_turn(
+            &mut db,
+            "Bob",
+            &format!("k{n}"),
+            "task",
+            "nothing here",
+            true,
+        );
+    }
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let building = {
+        let (stop, store, index) = (stop.clone(), searches.path.clone(), index.clone());
+        std::thread::spawn(move || {
+            let mut rounds = 0;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                // Another layout: the next open builds it again from nothing.
+                Connection::open(&index)
+                    .unwrap()
+                    .execute_batch("PRAGMA user_version=99")
+                    .unwrap();
+                let indexer = history_index::Indexer::open(&store).unwrap();
+                while indexer.step().unwrap() {}
+                drop(indexer);
+                Connection::open(&index)
+                    .unwrap()
+                    .execute("UPDATE progress SET indexed_to=?", [reached])
+                    .unwrap();
+                rounds += 1;
+            }
+            rounds
+        })
+    };
+    let reader = Database::reader(Connection::open(&searches.path).unwrap(), db.shared()).unwrap();
+    let started = std::time::Instant::now();
+    let mut searched = 0;
+    while started.elapsed() < std::time::Duration::from_secs(3) {
+        let found = reader.history_search("Bob", "needle", None, false).unwrap();
+        let turns: Vec<i64> = (found["matches"].as_array().unwrap().iter())
+            .map(|m| m["turn"].as_i64().unwrap())
+            .collect();
+        assert_eq!(
+            turns,
+            (11..=30).rev().collect::<Vec<_>>(),
+            "search {searched}"
+        );
+        searched += 1;
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let rounds = building.join().unwrap();
+    assert!(
+        rounds > 0 && searched > 0,
+        "{rounds} builds, {searched} searches"
+    );
+}
+
+/// An index of another layout, or one that reaches past the store's newest
+/// node (a store put back to an older copy), is built again from the
+/// start, and searches read the store as before until it is.
+#[test]
+fn an_index_that_does_not_fit_its_store_is_built_again() {
+    let searches = Searches::every().nth(1).unwrap();
+    let mut db = searches.db();
+    db.create("Bob", Some("/synthetic"), binding()).unwrap();
+    searched_turn(&mut db, "Bob", "k1", "first", "a needle", true);
+    let index = history_index::path(&searches.path);
+    let indexed = || -> i64 {
+        Connection::open(&index)
+            .unwrap()
+            .query_row("SELECT indexed_to FROM progress", [], |r| r.get(0))
+            .unwrap()
+    };
+    for change in [
+        "UPDATE progress SET indexed_to=indexed_to+1",
+        // Layout 1, which a busy store could leave with too many parts to
+        // write another.
+        "PRAGMA user_version=1",
+        "PRAGMA user_version=99",
+    ] {
+        let indexer = history_index::Indexer::open(&searches.path).unwrap();
+        while indexer.step().unwrap() {}
+        drop(indexer);
+        assert!(indexed() > 0);
+        Connection::open(&index)
+            .unwrap()
+            .execute_batch(change)
+            .unwrap();
+        let indexer = history_index::Indexer::open(&searches.path).unwrap();
+        assert_eq!(indexed(), 0, "{change}");
+        let reader =
+            Database::reader(Connection::open(&searches.path).unwrap(), db.shared()).unwrap();
+        let found = reader.history_search("Bob", "needle", None, false).unwrap();
+        assert_eq!(found["matches"][0]["turn"], 1);
+        drop(indexer);
+    }
+}
+
+type Publications = tokio::sync::mpsc::Receiver<agent_runtime::store::Publication>;
+
+/// Wait for the writer to finish closing its connection and index thread
+/// before a reopen or teardown can touch their files.
+async fn close_store(store: Store, mut publications: Publications) {
+    drop(store);
+    let closed = async { while publications.recv().await.is_some() {} };
+    tokio::time::timeout(std::time::Duration::from_secs(10), closed)
+        .await
+        .expect("the store is still held elsewhere");
+}
+
+/// A broken derivative must not strand an intact store, and one SQLite
+/// can't read is kept aside with its WAL while a fresh one is built.
+/// Open the whole store, so this exercises the first reader as well as
+/// the indexer.
+#[tokio::test]
+async fn a_bad_index_header_is_kept_aside_and_built_again() {
+    let searches = Searches::every().next().unwrap();
+    let mut db = searches.db();
+    db.create("Bob", Some("/synthetic"), binding()).unwrap();
+    searched_turn(&mut db, "Bob", "k1", "first", "a needle", true);
+    searched_turn(&mut db, "Bob", "k2", "second", "another NEEDLE", true);
+    let expected = db.history_search("Bob", "needle", None, false).unwrap();
+    assert_eq!(expected["matches"].as_array().unwrap().len(), 2);
+    drop(db);
+    let index = history_index::path(&searches.path);
+    let bad = [0x55; 4096];
+    std::fs::write(&index, bad).unwrap();
+    assert!(history_index::Indexer::open(&searches.path).is_err());
+    let wal = searches.path.with_file_name("state.sqlite-index-wal");
+    std::fs::write(&wal, b"its wal").unwrap();
+    let (store, publications) = Store::open(&searches.path).await.unwrap();
+    let found = store
+        .read("history_search", |db| {
+            db.history_search("Bob", "needle", None, false)
+        })
+        .await
+        .unwrap();
+    assert_eq!(found, expected);
+    // Kept as it was, beside the store, with its WAL.
+    let dir = searches.path.parent().unwrap();
+    let mut kept: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|found| {
+            let name = found.file_name().unwrap().to_string_lossy();
+            name.starts_with("state.sqlite-index.damaged-") && !name.ends_with("-shm")
+        })
+        .collect();
+    kept.sort();
+    assert_eq!(kept.len(), 2, "{kept:?}");
+    assert_eq!(std::fs::read(&kept[0]).unwrap(), bad);
+    assert_eq!(std::fs::read(&kept[1]).unwrap(), b"its wal");
+    // And a fresh index built in the background.
+    let indexed = || {
+        Connection::open(&index)
+            .ok()?
+            .query_row("SELECT indexed_to FROM progress", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .ok()
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while indexed().unwrap_or(0) == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the index was not built again"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    close_store(store, publications).await;
+}
+
+#[tokio::test]
+async fn a_bad_primary_header_still_fails_without_resetting_the_store() {
+    let searches = Searches::every().next().unwrap();
+    let bad = [0x55; 4096];
+    std::fs::write(&searches.path, bad).unwrap();
+    let Err(error) = Store::open(&searches.path).await else {
+        panic!("a malformed primary store was accepted");
+    };
+    assert_eq!(error.code, "storage_error");
+    assert_eq!(std::fs::read(&searches.path).unwrap(), bad);
+}
+
+/// An index that is a link is never opened: what it points to stays as it
+/// was, and searches read the store as before.
+#[test]
+fn an_index_that_is_a_link_is_left_alone() {
+    let searches = Searches::every().nth(1).unwrap();
+    let mut db = searches.db();
+    db.create("Bob", Some("/synthetic"), binding()).unwrap();
+    searched_turn(&mut db, "Bob", "k1", "first", "a needle", true);
+    let elsewhere = searches.path.with_file_name("elsewhere.sqlite");
+    Connection::open(&elsewhere)
+        .unwrap()
+        .execute_batch("CREATE TABLE kept(x); PRAGMA user_version=7;")
+        .unwrap();
+    std::os::unix::fs::symlink(&elsewhere, history_index::path(&searches.path)).unwrap();
+    assert!(history_index::Indexer::open(&searches.path).is_err());
+    let kept = Connection::open(&elsewhere).unwrap();
+    let version: i32 = kept
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 7);
+    assert!(kept.prepare("SELECT x FROM kept").is_ok());
+    let reader = Database::reader(Connection::open(&searches.path).unwrap(), db.shared()).unwrap();
+    let found = reader.history_search("Bob", "needle", None, false).unwrap();
+    assert_eq!(found["matches"][0]["turn"], 1);
+}
+
+/// The daemon's store keeps its index by itself: made beside it, the
+/// store's user's alone, indexed to the newest node in the background,
+/// and read by every search.
+#[tokio::test]
+async fn a_store_keeps_its_history_index_in_the_background() {
+    use std::os::unix::fs::PermissionsExt;
+    let searches = Searches::every().nth(1).unwrap();
+    let mut db = searches.db();
+    db.create("Bob", Some("/synthetic"), binding()).unwrap();
+    for n in 1..=5 {
+        searched_turn(
+            &mut db,
+            "Bob",
+            &format!("k{n}"),
+            "a turn",
+            &format!("needle {n}"),
+            true,
+        );
+    }
+    drop(db);
+    let (store, publications) = Store::open(&searches.path).await.unwrap();
+    let index = history_index::path(&searches.path);
+    let mode = std::fs::metadata(&index).unwrap().permissions().mode();
+    assert_eq!(mode & 0o077, 0, "{mode:o}");
+    let newest: i64 = Connection::open(&searches.path)
+        .unwrap()
+        .query_row("SELECT max(id) FROM nodes", [], |r| r.get(0))
+        .unwrap();
+    let indexed = || -> Option<i64> {
+        Connection::open(&index)
+            .ok()?
+            .query_row("SELECT indexed_to FROM progress", [], |r| r.get(0))
+            .ok()
+    };
+    let started = std::time::Instant::now();
+    while indexed() != Some(newest) {
+        assert!(started.elapsed() < std::time::Duration::from_secs(30));
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let found = store
+        .read("history_search", |db| {
+            db.history_search("Bob", "needle", None, false)
+        })
+        .await
+        .unwrap();
+    assert_eq!(found["matches"].as_array().unwrap().len(), 5);
+    // `stats` tells how the index fares, apart from the store's own jobs.
+    let stats = store.stats();
+    let kept = &stats["history_index"];
+    assert!(kept["writes"].as_u64() > Some(0), "{kept}");
+    assert_eq!(
+        (&kept["failed_writes"], &kept["failed_opens"]),
+        (&0.into(), &0.into())
+    );
+    assert!(stats["operations"].get("history_index").is_none());
+    close_store(store, publications).await;
+}
+
+/// An index its thread cannot open (another holds its write lock as it
+/// is to be built again) is told in `stats`, and opened at a later round
+/// once it can be.
+#[tokio::test]
+async fn an_index_that_cannot_be_opened_is_told_and_opened_later() {
+    let searches = Searches::every().nth(1).unwrap();
+    let mut db = searches.db();
+    db.create("Bob", Some("/synthetic"), binding()).unwrap();
+    searched_turn(&mut db, "Bob", "k1", "a turn", "needle 1", true);
+    drop(db);
+    let index = history_index::path(&searches.path);
+    let indexer = history_index::Indexer::open(&searches.path).unwrap();
+    while indexer.step().unwrap() {}
+    drop(indexer);
+    let lock = Connection::open(&index).unwrap();
+    lock.execute_batch("PRAGMA user_version=99; BEGIN IMMEDIATE")
+        .unwrap();
+    let (store, publications) = Store::open(&searches.path).await.unwrap();
+    let kept = || store.stats()["history_index"].clone();
+    let started = std::time::Instant::now();
+    while kept()["failed_opens"] == 0 {
+        assert!(started.elapsed() < std::time::Duration::from_secs(30));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(kept()["last_error"]["code"], "storage_error", "{}", kept());
+    lock.execute_batch("ROLLBACK").unwrap();
+    // The next commit starts a round, which opens it.
+    store
+        .op("test", |db| {
+            searched_turn(db, "Bob", "k2", "a turn", "needle 2", true);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let newest: i64 = Connection::open(&searches.path)
+        .unwrap()
+        .query_row("SELECT max(id) FROM nodes", [], |r| r.get(0))
+        .unwrap();
+    let indexed = || -> Option<i64> {
+        Connection::open(&index)
+            .ok()?
+            .query_row("SELECT indexed_to FROM progress", [], |r| r.get(0))
+            .ok()
+    };
+    while indexed() != Some(newest) {
+        assert!(started.elapsed() < std::time::Duration::from_secs(60));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let found = store
+        .read("history_search", |db| {
+            db.history_search("Bob", "needle", None, false)
+        })
+        .await
+        .unwrap();
+    assert_eq!(found["matches"].as_array().unwrap().len(), 2);
+    assert!(kept()["writes"].as_u64() > Some(0), "{}", kept());
+    close_store(store, publications).await;
+}
+
 #[test]
 fn a_long_history_search_reads_in_pieces_and_misses_nothing() {
+    for searches in Searches::every() {
+        reads_in_pieces_and_misses_nothing(&searches);
+    }
+}
+fn reads_in_pieces_and_misses_nothing(searches: &Searches) {
     // More nodes than one piece of the walk (256), matches spread through
     // them: every one is found, newest first, for one bot and a pattern.
-    let mut db = db();
+    let mut db = searches.db();
     db.create("p.lead", Some("/synthetic"), binding()).unwrap();
     db.create("p.task", Some("/synthetic"), binding()).unwrap();
     for n in 1..=200 {
@@ -10945,7 +11378,9 @@ fn a_long_history_search_reads_in_pieces_and_misses_nothing() {
             true,
         );
     }
-    let found = db.history_search("p.lead", "needle", None, false).unwrap();
+    let found = searches
+        .search(&db, "p.lead", "needle", None, false)
+        .unwrap();
     let turns: Vec<i64> = found["matches"]
         .as_array()
         .unwrap()
@@ -11557,9 +11992,7 @@ fn pruning_keeps_the_transcript_and_marks_the_replay_gap() {
 
 #[test]
 fn turn_identity_migrates_above_fork_retained_history() {
-    let path =
-        std::env::temp_dir().join(format!("agent-turn-identity-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     let last;
     {
         let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
@@ -11610,16 +12043,11 @@ fn turn_identity_migrates_above_fork_retained_history() {
                 .contains("p1")
         );
     }
-    for suffix in ["", "-wal", "-shm"] {
-        let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
-    }
 }
 
 #[test]
 fn checkpoint_identity_survives_migration_deletion_and_restart() {
-    let path =
-        std::env::temp_dir().join(format!("agent-node-identity-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     let checkpoint;
     {
         let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
@@ -11684,9 +12112,6 @@ fn checkpoint_identity_survives_migration_deletion_and_restart() {
             "item_not_in_bot_history"
         );
     }
-    for suffix in ["", "-wal", "-shm"] {
-        let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
-    }
 }
 
 #[test]
@@ -11737,11 +12162,7 @@ fn retention_keeps_running_processes_until_their_results_commit() {
 
 #[test]
 fn retention_candidates_migrate_and_stay_scoped_to_their_bot() {
-    let path = std::env::temp_dir().join(format!(
-        "agent-retention-index-{}.sqlite",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     {
         let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
         for bot in ["Alice", "Bob"] {
@@ -11793,15 +12214,11 @@ fn retention_candidates_migrate_and_stay_scoped_to_their_bot() {
     assert_eq!(db.prune("Bob", 1).unwrap()["events"], 3);
     assert_eq!(db.events("Alice", 0, 256).unwrap(), alice);
     drop(db);
-    for suffix in ["", "-wal", "-shm"] {
-        let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
-    }
 }
 
 #[test]
 fn global_replay_gap_survives_deletion_restart_and_migration() {
-    let path = std::env::temp_dir().join(format!("agent-global-gap-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     let high;
     {
         let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
@@ -11839,9 +12256,7 @@ fn global_replay_gap_survives_deletion_restart_and_migration() {
 
 #[test]
 fn global_gap_migration_finds_interior_holes_but_not_contiguous_events() {
-    let path =
-        std::env::temp_dir().join(format!("agent-interior-gap-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     let deleted;
     {
         let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
@@ -12265,8 +12680,7 @@ fn ready_work_cannot_be_overtaken_when_capacity_opens() {
 
 #[test]
 fn restart_keeps_one_ready_head_per_bot() {
-    let path = std::env::temp_dir().join(format!("agent-ready-head-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     let queue = TurnOptions {
         delivery: Delivery::Queue,
         ..TurnOptions::default()
@@ -12291,9 +12705,6 @@ fn restart_keeps_one_ready_head_per_bot() {
         assert_eq!(db.next_ready().unwrap(), None);
         db.finish(first, None).unwrap();
         assert_eq!(db.next_ready().unwrap(), Some(("Bob".into(), next)));
-    }
-    for suffix in ["", "-wal", "-shm"] {
-        let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
     }
 }
 
@@ -13057,8 +13468,7 @@ fn a_bot_keeps_its_context_as_its_last_round_left_it() {
 /// and none for a bot that never ran one.
 #[test]
 fn schema_127_reads_each_bot_s_context_from_its_newest_round() {
-    let path = std::env::temp_dir().join(format!("agent-schema127-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     {
         let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
         db.create("Bob", Some("/synthetic"), binding()).unwrap();
@@ -13111,7 +13521,6 @@ fn schema_127_reads_each_bot_s_context_from_its_newest_round() {
     let carol = db.inspect("Carol").unwrap();
     assert_eq!((carol.context, carol.context_window), (None, None));
     drop(db);
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
@@ -13191,11 +13600,7 @@ fn cached_input_tokens_are_kept_per_turn_and_per_bot_with_their_ratio() {
 #[test]
 fn cache_migration_rebuilds_retained_usage_or_rolls_back_when_pruned() {
     for pruned in [false, true] {
-        let path = std::env::temp_dir().join(format!(
-            "agent-cache-migrate-{}-{pruned}.sqlite",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_file(&path);
+        let (_root, path) = store_path();
         {
             let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
             db.create("Bob", Some("/synthetic"), binding()).unwrap();
@@ -13356,8 +13761,7 @@ fn cache_migration_rebuilds_retained_usage_or_rolls_back_when_pruned() {
 
 #[test]
 fn schema_45_events_name_identities_bot_id() {
-    let path = std::env::temp_dir().join(format!("agent-schema45-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     {
         let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
         db.create("Bob", Some("/synthetic"), binding()).unwrap();
@@ -13402,8 +13806,7 @@ fn schema_45_events_name_identities_bot_id() {
 
 #[test]
 fn schema_46_settings_keep_turns_as_prune_names_it() {
-    let path = std::env::temp_dir().join(format!("agent-schema46-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     let settings = Settings {
         keep_turns: Some(1),
         ..Settings::default()
@@ -13449,8 +13852,7 @@ fn schema_46_settings_keep_turns_as_prune_names_it() {
 
 #[test]
 fn schema_98_hidden_senders_become_an_empty_trailer() {
-    let path = std::env::temp_dir().join(format!("agent-schema98-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     let quiet = Settings {
         trailer: Some(Vec::new()),
         ..Settings::default()
@@ -13493,13 +13895,10 @@ fn schema_98_hidden_senders_become_an_empty_trailer() {
 }
 
 /// A store in a file, which a second connection can read.
-fn file_db(tag: &str) -> (Database, std::path::PathBuf) {
-    let path = std::env::temp_dir().join(format!("agent-{tag}-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
-    (
-        Database::initialize(Connection::open(&path).unwrap()).unwrap(),
-        path,
-    )
+fn file_db() -> (Scratch, std::path::PathBuf, Database) {
+    let (root, path) = store_path();
+    let db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+    (root, path, db)
 }
 /// A number the store at `path` holds, read as SQL.
 fn count(path: &std::path::Path, sql: &str) -> i64 {
@@ -13517,7 +13916,7 @@ fn tool_named(name: &str) -> Declared {
 
 #[test]
 fn a_declared_list_is_stored_once_and_let_go_when_no_bot_holds_it() {
-    let (mut db, path) = file_db("lists-once");
+    let (_root, path, mut db) = file_db();
     let tools: Vec<Declared> = (0..8).map(|i| tool_named(&format!("t{i}"))).collect();
     let list = ToolList::new(tools.clone()).unwrap();
     let digest = list.digest().unwrap().to_owned();
@@ -13581,7 +13980,7 @@ fn a_declared_list_is_stored_once_and_let_go_when_no_bot_holds_it() {
 
 #[test]
 fn a_bot_made_by_another_takes_one_stored_list() {
-    let (mut db, path) = file_db("lists-made");
+    let (_root, path, mut db) = file_db();
     let mut once: Declared = tool_named("own");
     once.inherit = Inherit::Generations(1);
     let lead = ToolList::new(vec![tool_named("start"), once]).unwrap();
@@ -13615,8 +14014,7 @@ fn a_bot_made_by_another_takes_one_stored_list() {
 
 #[test]
 fn schema_100_declared_tools_move_to_lists_by_digest() {
-    let path = std::env::temp_dir().join(format!("agent-schema100-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     let tools = vec![tool_named("start"), tool_named("react")];
     let text = serde_json::to_string(&tools).unwrap();
     {
@@ -13677,8 +14075,7 @@ fn schema_100_declared_tools_move_to_lists_by_digest() {
 
 #[test]
 fn schema_47_turns_take_their_own_token_cap() {
-    let path = std::env::temp_dir().join(format!("agent-schema47-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     let usage = |input_tokens, output_tokens| Usage {
         input_tokens,
         output_tokens,
@@ -13783,8 +14180,7 @@ fn schema_47_turns_take_their_own_token_cap() {
 
 #[test]
 fn bot_identities_are_assigned_in_creation_order_and_never_reused() {
-    let path = std::env::temp_dir().join(format!("agent-identity-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     {
         let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
         let (bob, event) = db.create("Bob", Some("/synthetic"), binding()).unwrap();
@@ -13864,11 +14260,7 @@ fn bot_identities_are_assigned_in_creation_order_and_never_reused() {
 #[test]
 fn identity_migration_seeds_allocation_after_sparse_and_empty_stores() {
     for empty in [false, true] {
-        let path = std::env::temp_dir().join(format!(
-            "agent-identity-gaps-{}-{empty}.sqlite",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_file(&path);
+        let (_root, path) = store_path();
         {
             let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
             if !empty {
@@ -13917,9 +14309,7 @@ fn identity_migration_seeds_allocation_after_sparse_and_empty_stores() {
 
 #[test]
 fn deletion_runs_in_pieces_refuses_work_and_resumes_after_interruption() {
-    let path =
-        std::env::temp_dir().join(format!("agent-delete-pieces-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     {
         let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
         db.create("Bob", Some("/synthetic"), binding()).unwrap();
@@ -14315,8 +14705,7 @@ fn history_pages_stop_at_their_byte_budget_and_continue() {
 
 #[test]
 fn a_store_from_before_skip_pointers_places_every_node() {
-    let path = std::env::temp_dir().join(format!("agent-lineage-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
     db.create("source", Some("/synthetic"), binding()).unwrap();
     for n in 1..=40 {
@@ -14408,8 +14797,7 @@ fn a_halt_keeps_where_a_refusal_s_recovery_was() {
 
 #[test]
 fn a_turn_parked_by_a_stop_continues_and_one_a_pull_parked_before_74_keeps_its_pause() {
-    let path = std::env::temp_dir().join(format!("agent-halt-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
     db.create("Bob", Some("/synthetic"), binding()).unwrap();
     let turn = db
@@ -15011,8 +15399,7 @@ fn a_bots_own_restart_limit_stands_over_the_daemons() {
 
 #[test]
 fn schema_112_counts_cut_offs_and_ends_what_an_older_daemon_left_running() {
-    let path = std::env::temp_dir().join(format!("agent-restarts-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     let turn = {
         let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
         db.create("Bob", Some("/synthetic"), binding()).unwrap();
@@ -15047,15 +15434,11 @@ fn schema_112_counts_cut_offs_and_ends_what_an_older_daemon_left_running() {
         )
         .unwrap();
     assert_eq!(restarts, (0, None));
-    for suffix in ["", "-wal", "-shm"] {
-        let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
-    }
 }
 
 #[test]
 fn schema_113_keeps_each_prompts_effort_and_a_running_turns_own() {
-    let path = std::env::temp_dir().join(format!("agent-efforts-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     let boosted = TurnOptions {
         effort: Some("xhigh".into()),
         ..TurnOptions::default()
@@ -15089,9 +15472,6 @@ fn schema_113_keeps_each_prompts_effort_and_a_running_turns_own() {
         })
         .unwrap();
     assert_eq!(effort.as_deref(), Some("xhigh"));
-    for suffix in ["", "-wal", "-shm"] {
-        let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
-    }
 }
 
 #[test]
@@ -15361,8 +15741,7 @@ fn turn_usage_counts_only_the_active_branch_including_absorbed_steers() {
 
 #[test]
 fn pending_counters_follow_every_transition_and_bound_admission() {
-    let path = std::env::temp_dir().join(format!("agent-pending-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     let options = TurnOptions {
         delivery: Delivery::Queue,
         ..TurnOptions::default()
@@ -15485,11 +15864,7 @@ fn pending_counters_follow_every_transition_and_bound_admission() {
 
 #[test]
 fn quoted_words_wait_with_their_turn_and_count_against_the_pending_bytes() {
-    let path = std::env::temp_dir().join(format!(
-        "agent-pending-quotes-{}.sqlite",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     let quoting = |delivery| TurnOptions {
         delivery,
         quotes: vec![quote("Ann", 1, false)],
@@ -15803,8 +16178,7 @@ fn the_context_note_lists_omitted_turns_newest_first_from_the_window_start() {
 
 #[test]
 fn schema_96_drops_the_carry_forward_note() {
-    let path = std::env::temp_dir().join(format!("agent-note-96-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     {
         let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
         db.create("Bob", Some("/synthetic"), binding()).unwrap();
@@ -15864,17 +16238,12 @@ fn schema_96_drops_the_carry_forward_note() {
     db.delete_bot("Bob").unwrap();
     assert!(!left("SELECT EXISTS(SELECT 1 FROM nodes)"));
     drop(db);
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
 fn fork_prompt_views_survive_source_deletion_and_reopen() {
     for family in [Family::Responses, Family::Anthropic] {
-        let path = std::env::temp_dir().join(format!(
-            "agent-fork-prompts-{}-{}.sqlite",
-            std::process::id(),
-            family.name()
-        ));
+        let (_root, path) = store_path();
         let prompts = [
             "Keep \"quotes\" and \\ paths.\nSecond line.",
             "Unicode: λ🦀",
@@ -16802,6 +17171,157 @@ fn wide_turn(db: &mut Database, later: usize) {
     }
 }
 
+fn wide_walk(db: &Database) -> agent_runtime::store::CatchUp {
+    let Some(Planning::CatchUp(walk)) = db
+        .compaction_plan("Bob", 1, 1, 1 << 20, 24, false, false)
+        .unwrap()
+    else {
+        panic!("a wide backlog needs more than one step");
+    };
+    walk
+}
+
+#[test]
+fn a_complete_walk_overtaken_by_a_prompt_is_not_an_unfinished_walk() {
+    let mut db = db();
+    wide_turn(&mut db, 20);
+    let mut incomplete = wide_walk(&db);
+    db.catch_up_piece(&mut incomplete, 2).unwrap();
+    assert!(!incomplete.done());
+    let mut walk = wide_walk(&db);
+    while !walk.done() {
+        db.catch_up_piece(&mut walk, 8).unwrap();
+    }
+    // Same order as a summary the previous turn started: the prompt
+    // commits between the last piece and choosing the step.
+    let next = db
+        .begin(
+            "Bob",
+            "next",
+            "more",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    assert_eq!(
+        db.catch_up_plan("Bob", incomplete).unwrap_err().code,
+        "compaction_walk_incomplete"
+    );
+    assert_eq!(
+        db.catch_up_plan("Bob", walk).unwrap_err().code,
+        "compaction_history_advanced"
+    );
+    assert!(db.inspect("Bob").unwrap().compaction.is_none());
+    let refusal = json!({"error":"provider_refusal","detail":"newer"});
+    db.compaction_failed("Bob", next, refusal.clone()).unwrap();
+    let before = db.last_event_id().unwrap();
+    db.compaction_skipped("Bob", next - 1, json!({"reason":"history_advanced"}))
+        .unwrap();
+    assert_eq!(db.refused_summary("Bob").unwrap(), Some(refusal));
+    let events = db.events("Bob", before, 8).unwrap();
+    let skipped: Vec<_> = events["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["event"] == "compaction_skipped")
+        .collect();
+    assert_eq!(skipped.len(), 1);
+    assert_eq!(skipped[0]["turn"], next - 1);
+    assert_eq!(skipped[0]["data"]["reason"], "history_advanced");
+    // The next boundary can still make progress on the new view.
+    let next_plan = compaction_plan(&db, "Bob", 1, 1 << 20, 24)
+        .unwrap()
+        .unwrap();
+    assert!(next_plan.catch_up);
+    assert_eq!(next_plan.covered.0, 1);
+}
+
+#[test]
+fn a_walk_whose_base_was_replaced_is_not_only_overtaken_by_a_prompt() {
+    let mut db = db();
+    wide_turn(&mut db, 20);
+    let mut walk = wide_walk(&db);
+    while !walk.done() {
+        db.catch_up_piece(&mut walk, 8).unwrap();
+    }
+    let plan = compaction_plan(&db, "Bob", 1, 1 << 20, 24)
+        .unwrap()
+        .unwrap();
+    db.compact(
+        "Bob",
+        &plan,
+        "brief",
+        None,
+        0,
+        ContextUsage {
+            bytes: 1 << 20,
+            items: 256,
+        },
+        Value::Null,
+    )
+    .unwrap();
+    converse(&mut db, "Bob", 22);
+    assert_eq!(
+        db.catch_up_plan("Bob", walk).unwrap_err().code,
+        "compaction_stale"
+    );
+}
+
+#[test]
+fn a_replacement_is_not_a_history_advance_or_the_owner_of_a_late_summary() {
+    let mut db = db();
+    wide_turn(&mut db, 20);
+    let bot = db.inspect("Bob").unwrap();
+    let mut walk = wide_walk(&db);
+    while !walk.done() {
+        db.catch_up_piece(&mut walk, 8).unwrap();
+    }
+    let plan = compaction_plan(&db, "Bob", 1, 1 << 20, 24)
+        .unwrap()
+        .unwrap();
+    let after = agent_runtime::store::AfterTurn {
+        bot_id: bot.bot_id,
+        turn: 21,
+        base: bot.compaction,
+        setup: bot.summary_setup(),
+    };
+    db.delete_bot("Bob").unwrap();
+    db.create("Bob", Some("/synthetic"), binding()).unwrap();
+    converse(&mut db, "Bob", 22);
+    let replacement = db.inspect("Bob").unwrap();
+    assert_ne!(replacement.bot_id, bot.bot_id);
+    let refusal = json!({"error":"provider_refusal","detail":"replacement"});
+    db.compaction_failed("Bob", 22, refusal.clone()).unwrap();
+    let before = db.last_event_id().unwrap();
+    assert_eq!(
+        db.catch_up_plan("Bob", walk).unwrap_err().code,
+        "compaction_stale"
+    );
+    let installed = db.compact_after(
+        "Bob",
+        &plan,
+        "summary",
+        None,
+        0,
+        ContextUsage {
+            bytes: 1 << 20,
+            items: 24,
+        },
+        Value::Null,
+        after,
+    );
+    assert_eq!(installed.unwrap_err().code, "compaction_stale");
+    db.compaction_skipped("Bob", after.turn, json!({"reason":"history_advanced"}))
+        .unwrap();
+    db.compaction_failed("Bob", after.turn, json!({"error":"compaction_stale"}))
+        .unwrap();
+    assert_eq!(db.last_event_id().unwrap(), before);
+    assert_eq!(db.refused_summary("Bob").unwrap(), Some(refusal));
+    assert!(db.inspect("Bob").unwrap().compaction.is_none());
+}
+
 #[test]
 fn a_round_larger_than_a_catch_up_step_goes_to_the_summarizer_as_stubs() {
     let mut db = db();
@@ -16904,11 +17424,7 @@ fn a_round_too_large_even_as_stubs_goes_unread_up_to_the_next_turn() {
 
 #[test]
 fn compaction_cut_migrates_without_replacing_the_recorded_summary() {
-    let path = std::env::temp_dir().join(format!(
-        "agent-compaction-migrate-{}.sqlite",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     let (version, cut);
     {
         let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
@@ -16971,10 +17487,7 @@ fn compaction_cut_migrates_without_replacing_the_recorded_summary() {
 #[test]
 fn merged_schema_preserves_stores_from_both_published_branches() {
     for lineage in [true, false] {
-        let path = std::env::temp_dir().join(format!(
-            "agent-schema-join-{}-{lineage}.sqlite",
-            std::process::id()
-        ));
+        let (_root, path) = store_path();
         let (id, parent_id, head, item);
         {
             let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
@@ -17024,7 +17537,6 @@ fn merged_schema_preserves_stores_from_both_published_branches() {
                     .unwrap();
                 conn.older(
                     "DROP INDEX bots_maker;
-                    DROP INDEX bots_open_maker;
                     ALTER TABLE bots DROP COLUMN created_by;
                     ALTER TABLE bots DROP COLUMN created_by_id;
                     PRAGMA user_version=24;",
@@ -17213,9 +17725,7 @@ fn requests_leave_out_blank_text_at_the_length_the_store_counted() {
 
 #[test]
 fn schema_27_migrates_cache_lineage_and_thinking_sizes() {
-    let path =
-        std::env::temp_dir().join(format!("agent-cache-lineage-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     {
         let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
         db.create("Bob", Some("/synthetic"), binding()).unwrap();
@@ -17273,9 +17783,8 @@ fn schema_27_migrates_cache_lineage_and_thinking_sizes() {
 
 #[test]
 fn a_store_keeps_its_identity_and_forks_inherit_a_fallback() {
-    let dir = std::env::temp_dir().join(format!("agent-identity-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("state.sqlite");
+    let (root, path) = store_path();
+    let dir = root.path();
     let identity = {
         let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
         let identity = db.store_identity().unwrap();
@@ -17305,7 +17814,7 @@ fn a_store_keeps_its_identity_and_forks_inherit_a_fallback() {
     let other = Database::initialize(Connection::open(dir.join("other.sqlite")).unwrap()).unwrap();
     assert_ne!(other.store_identity().unwrap(), identity);
     drop((db, other));
-    std::fs::remove_dir_all(dir).unwrap();
+    cleaned(root);
 }
 
 /// One answered model round in a running turn: the model's call, then its
@@ -17517,8 +18026,7 @@ fn pictures_count_at_their_weight_and_go_whole() {
 
 #[test]
 fn answered_tool_results_go_as_stubs_below_a_versioned_elision_floor() {
-    let path = std::env::temp_dir().join(format!("agent-elision-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
     db.create("Bob", Some("/synthetic"), binding()).unwrap();
     let turn = db
@@ -17836,8 +18344,7 @@ fn a_piece_wider_than_the_room_reads_in_part_under_its_own_number() {
 fn a_bot_without_read_stores_no_stubs() {
     // A stub names a read the model could not make, so its results carry
     // no stub and no saving, and nothing is ever planned for elision.
-    let path = std::env::temp_dir().join(format!("agent-no-read-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
     let shell = vec!["shell".to_owned()];
     db.create(
@@ -17879,8 +18386,7 @@ fn a_bot_without_read_stores_no_stubs() {
 #[test]
 fn a_bot_whose_read_is_kept_for_steps_stores_no_stubs() {
     // Its model is not shown `read`, so it could not follow a stub either.
-    let path = std::env::temp_dir().join(format!("agent-steps-read-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
     let tools = vec!["shell".to_owned(), "read".to_owned()];
     db.create(
@@ -17925,8 +18431,7 @@ fn a_bot_whose_read_is_kept_for_steps_stores_no_stubs() {
 fn a_result_s_text_parts_elide_together() {
     // A short output then a long text part: the stub counts and quotes
     // the whole text, as a read of the result returns it.
-    let path = std::env::temp_dir().join(format!("agent-parts-stub-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
     db.create("Bob", Some("/synthetic"), binding()).unwrap();
     let turn = db
@@ -18027,8 +18532,7 @@ fn a_custom_tool_s_pictures_are_read_without_their_bytes() {
 
 #[test]
 fn schema_29_adds_elision_without_rewriting_stored_results() {
-    let path = std::env::temp_dir().join(format!("agent-stubs-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     let savings = |path: &std::path::Path| {
         let conn = Connection::open(path).unwrap();
         let nodes: Vec<(i64, i64, i64)> = conn
@@ -19091,8 +19595,7 @@ fn catch_up_cuts_a_finished_turn_larger_than_the_budget_at_its_rounds() {
 
 #[test]
 fn schema_30_adds_the_prompt_a_cut_inside_a_turn_keeps() {
-    let path = std::env::temp_dir().join(format!("agent-pinned-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     {
         let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
         db.create("Bob", Some("/synthetic"), binding()).unwrap();
@@ -19169,8 +19672,7 @@ fn a_stub_strips_thinking_from_itself_up_to_the_request_that_sent_it() {
 
 #[test]
 fn schema_31_keeps_each_bots_thinking_and_forks_carry_a_strip_from_before_them() {
-    let path = std::env::temp_dir().join(format!("agent-strip-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     {
         let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
         db.create("Bob", Some("/synthetic"), binding()).unwrap();
@@ -19228,8 +19730,7 @@ fn schema_31_keeps_each_bots_thinking_and_forks_carry_a_strip_from_before_them()
 
 #[test]
 fn schema_33_adds_approvals_with_no_gates_on_existing_bots() {
-    let path = std::env::temp_dir().join(format!("agent-gates-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     {
         let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
         db.create("Bob", Some("/synthetic"), binding()).unwrap();
@@ -19287,8 +19788,7 @@ fn schema_33_adds_approvals_with_no_gates_on_existing_bots() {
 
 #[test]
 fn schema_34_records_whether_a_call_or_a_summary_changed_the_view_last() {
-    let path = std::env::temp_dir().join(format!("agent-sent-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     {
         let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
         db.create("Bob", Some("/synthetic"), binding()).unwrap();
@@ -19357,8 +19857,7 @@ fn schema_34_records_whether_a_call_or_a_summary_changed_the_view_last() {
 
 #[test]
 fn schema_32_sums_thinking_from_the_nodes_stored_after_it() {
-    let path = std::env::temp_dir().join(format!("agent-thought-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     {
         let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
         thinking_turns(&mut db, 1);
@@ -19727,8 +20226,7 @@ fn a_fork_narrows_what_it_may_call_and_never_widens() {
 
 #[test]
 fn schema_37_keeps_every_bot_its_tools() {
-    let path = std::env::temp_dir().join(format!("agent-allowed-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     {
         let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
         db.create("Bob", Some("/synthetic"), binding()).unwrap();
@@ -19741,7 +20239,6 @@ fn schema_37_keeps_every_bot_its_tools() {
     let bob = db.inspect("Bob").unwrap();
     assert_eq!((bob.allowed.as_deref(), bob.callable()), (None, &READ[..]));
     drop(db);
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
@@ -20126,8 +20623,7 @@ fn a_deleted_identity_is_gone_and_a_later_namesake_is_not() {
 
 #[test]
 fn schema_43_bots_were_made_without_a_key() {
-    let path = std::env::temp_dir().join(format!("agent-creation-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     {
         let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
         db.create("Bob", Some("/synthetic"), binding()).unwrap();
@@ -20324,8 +20820,7 @@ fn a_keyed_creation_resends_after_its_instructions_change() {
 
 #[test]
 fn schema_48_creations_keep_the_instructions_they_were_sent_with() {
-    let path = std::env::temp_dir().join(format!("agent-schema48-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     let made = || Binding {
         request_id: Some("once"),
         starts_line: false,
@@ -20528,8 +21023,7 @@ fn an_expiry_leaves_a_copy_whose_turn_ended_after_it_was_found_due() {
 
 #[test]
 fn schema_50_bots_never_expire() {
-    let path = std::env::temp_dir().join(format!("agent-schema50-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
     db.create("Bob", Some("/synthetic"), binding()).unwrap();
     drop(db);
@@ -20867,9 +21361,73 @@ fn a_cut_s_kept_pictures_count_toward_the_picture_bound() {
 }
 
 #[test]
+fn usage_keeps_one_snapshot_through_the_model_and_timing_reads() {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+    let (_root, path, mut writer) = file_db();
+    writer.create("Bob", Some("/synthetic"), binding()).unwrap();
+    let turn = begun(&mut writer, "Bob", "r1");
+    let shared = writer.shared();
+    let mut conn = Connection::open(&path).unwrap();
+    // Commit on the other connection as SQLite prepares the model read,
+    // after usage read the turn's spend. Neither models nor clocks may
+    // reflect that commit until the next request.
+    let mut charged = false;
+    conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+        if !charged
+            && matches!(
+                ctx.action,
+                AuthAction::Read {
+                    table_name: "turn_models",
+                    ..
+                }
+            )
+        {
+            let spend = Usage {
+                input_tokens: 17,
+                output_tokens: 4,
+                model_ms: 10,
+                ..Usage::default()
+            };
+            writer.begin_group().unwrap();
+            writer
+                .append(turn, vec![assistant("done")], &[], Some(&spend))
+                .unwrap();
+            writer.finish(turn, None).unwrap();
+            writer.commit_group().unwrap();
+            charged = true;
+        }
+        Authorization::Allow
+    }))
+    .unwrap();
+    let reader = Database::reader(conn, shared).unwrap();
+    let read = || {
+        reader
+            .usage(&agent_runtime::store::UsageQuery {
+                name: None,
+                names: None,
+                since_ms: 0,
+                until_ms: None,
+                bucket_ms: None,
+                limit: 1,
+            })
+            .unwrap()
+    };
+    let first = read();
+    assert_eq!(first["turns"], 1);
+    assert_eq!(first["input_tokens"], 0);
+    assert_eq!(first["models"], json!([]));
+    assert_eq!(first["time"]["turns"], 0);
+    let next = read();
+    assert_eq!(next["input_tokens"], 17);
+    assert_eq!(next["models"][0]["input_tokens"], 17);
+    assert_eq!(next["time"]["turns"], 1);
+    drop(reader);
+}
+
+#[test]
 fn usage_sums_turns_by_bot_model_and_bucket_from_where_each_started() {
-    let path = std::env::temp_dir().join(format!("agent-usage-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
     let spend = |input, cached, output| Usage {
         input_tokens: input,
@@ -21094,7 +21652,6 @@ fn usage_sums_turns_by_bot_model_and_bucket_from_where_each_started() {
         "invalid_bot_filter"
     );
     drop(raw);
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
@@ -21364,8 +21921,7 @@ fn usage_files_a_call_past_its_model_s_long_context_threshold_under_the_long_tie
 
 #[test]
 fn schema_121_files_each_earlier_call_at_standard_and_keeps_its_times() {
-    let path = std::env::temp_dir().join(format!("agent-tier-121-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     {
         let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
         db.create("Bob", Some("/synthetic"), binding()).unwrap();
@@ -21430,13 +21986,11 @@ fn schema_121_files_each_earlier_call_at_standard_and_keeps_its_times() {
         "a call from before the tier was kept stays standard, its times with it"
     );
     drop(db);
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
 fn schema_85_files_each_earlier_turn_whole_under_its_own_model() {
-    let path = std::env::temp_dir().join(format!("agent-spend-85-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     {
         let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
         db.create("Bob", Some("/synthetic"), binding()).unwrap();
@@ -21489,7 +22043,6 @@ fn schema_85_files_each_earlier_turn_whole_under_its_own_model() {
         "a turn that spent nothing has no row"
     );
     drop(db);
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
@@ -21694,8 +22247,7 @@ fn clocked_turn(
 
 #[test]
 fn each_turn_counts_its_calls_and_their_time_once() {
-    let path = std::env::temp_dir().join(format!("agent-clock-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
     let tools = ["shell".to_owned(), "read".to_owned()];
     db.create(
@@ -21752,13 +22304,11 @@ fn each_turn_counts_its_calls_and_their_time_once() {
     assert_eq!(usage["bots"][0]["time"], *time);
     assert_eq!(usage["turns"], 2);
     drop(db);
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
 fn a_trimmed_row_a_fallback_and_summaries_leave_a_turns_time_as_it_ran() {
-    let path = std::env::temp_dir().join(format!("agent-clock-late-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
     let turn = tooled_turn(&mut db);
     let (item, shell) = shell_call("fc_1", "s1", "ls");
@@ -21849,13 +22399,11 @@ fn a_trimmed_row_a_fallback_and_summaries_leave_a_turns_time_as_it_ran() {
     );
     assert_eq!(usage["model_ms"], 16_000, "the spend counts the summaries");
     drop(db);
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
 fn schema_98_clocks_the_timed_turns_from_the_audit_trail() {
-    let path = std::env::temp_dir().join(format!("agent-clock-97-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     {
         let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
         let tools = ["shell".to_owned(), "read".to_owned()];
@@ -21947,13 +22495,11 @@ fn schema_98_clocks_the_timed_turns_from_the_audit_trail() {
         ]
     );
     drop(db);
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
 fn schema_95_starts_earlier_spend_untimed() {
-    let path = std::env::temp_dir().join(format!("agent-timed-95-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     {
         let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
         db.create("Bob", Some("/synthetic"), binding()).unwrap();
@@ -22047,14 +22593,12 @@ fn schema_95_starts_earlier_spend_untimed() {
         [&json!(1), &json!(900), &json!(3)]
     );
     drop(db);
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
 fn schema_90_files_earlier_spend_at_standard() {
     use agent_runtime::provider::Speed;
-    let path = std::env::temp_dir().join(format!("agent-spend-90-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     {
         let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
         db.create("Bob", Some("/synthetic"), binding()).unwrap();
@@ -22147,7 +22691,6 @@ fn schema_90_files_earlier_spend_at_standard() {
         .unwrap();
     assert_eq!(usage["models"][1]["speed"], "fast");
     drop(db);
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
@@ -22294,8 +22837,7 @@ fn each_item_says_when_it_joined_the_history() {
 
 #[test]
 fn schema_71_held_one_pause_and_forgot_it_when_lifted() {
-    let path = std::env::temp_dir().join(format!("agent-schema71-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     Database::initialize(Connection::open(&path).unwrap()).unwrap();
     Connection::open(&path)
         .unwrap()
@@ -22411,9 +22953,7 @@ fn a_planned_call_keeps_what_the_rules_made_of_it() {
 
 #[test]
 fn a_bots_commands_let_out_of_its_sandbox_leave_its_settings_for_the_rules() {
-    let path =
-        std::env::temp_dir().join(format!("agent-unsandboxed-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
     db.create("Bob", Some("/synthetic"), binding()).unwrap();
     db.create("Ann", Some("/synthetic"), binding()).unwrap();
@@ -22912,9 +23452,7 @@ fn retention_keeps_ended_commands_a_later_note_is_still_to_tell() {
 
 #[test]
 fn schema_76_tells_no_bot_of_commands_that_ended_before() {
-    let path =
-        std::env::temp_dir().join(format!("agent-schema76-told-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     let (ended, running) = {
         let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
         db.create("Bob", Some("/synthetic"), binding()).unwrap();
@@ -22972,7 +23510,6 @@ fn held_rows(db: &Database) -> Vec<Value> {
 /// A store at `path` with three finished turns of Bob's: a short prompt, one
 /// past the size a turn shares its prompt node at, and a short one again.
 fn three_prompts(path: &std::path::Path) -> String {
-    let _ = std::fs::remove_file(path);
     let long = format!("{}\nsecond line", "w".repeat(5000));
     let mut db = Database::initialize(Connection::open(path).unwrap()).unwrap();
     db.create("Bob", Some("/synthetic"), binding()).unwrap();
@@ -23022,7 +23559,7 @@ fn listed_prompts(db: &Database) -> Value {
 
 #[test]
 fn listings_read_each_prompts_opening_never_its_item() {
-    let path = std::env::temp_dir().join(format!("agent-openings-{}.sqlite", std::process::id()));
+    let (_root, path) = store_path();
     let long = three_prompts(&path);
     let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
     let before = listed_prompts(&db);
@@ -24142,9 +24679,7 @@ fn a_daemon_step_cut_short_still_names_the_files_it_changes() {
 #[test]
 fn the_trail_reads_past_many_stretches_without_a_cap() {
     use agent_runtime::store::audit::{Query, STRETCH};
-    let path =
-        std::env::temp_dir().join(format!("agent-audit-stretch-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     drop(Database::initialize(Connection::open(&path).unwrap()).unwrap());
     // Rows over several stretches of ids, one in every 1,000 a web call.
     let rows = 3 * STRETCH + 100;
@@ -24209,7 +24744,6 @@ fn the_trail_reads_past_many_stretches_without_a_cap() {
         ((STRETCH - 300)..STRETCH + 200).rev().collect::<Vec<_>>()
     );
     drop(db);
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
@@ -24331,8 +24865,7 @@ fn the_trail_outlives_its_bot_and_goes_only_by_a_trim() {
 
 #[test]
 fn schema_84_starts_the_trail_empty() {
-    let path = std::env::temp_dir().join(format!("agent-schema84-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     Database::initialize(Connection::open(&path).unwrap()).unwrap();
     Connection::open(&path)
         .unwrap()
@@ -24352,7 +24885,6 @@ fn schema_84_starts_the_trail_empty() {
     db.tool_finish(turn, "r1", &result("ok")).unwrap();
     assert_eq!(trail(&db)[0]["outcome"], "completed");
     drop(db);
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
@@ -24667,8 +25199,7 @@ fn a_message_failing_in_line_while_a_turn_runs_is_the_bots_last_once_it_ends() {
 
 #[test]
 fn a_store_before_bot_status_reads_each_bots_status_from_its_turns() {
-    let path = std::env::temp_dir().join(format!("bot-status-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     let (done, failed) = {
         let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
         db.create("Bob", Some("/synthetic"), binding()).unwrap();
@@ -24740,7 +25271,6 @@ fn a_store_before_bot_status_reads_each_bots_status_from_its_turns() {
         db.turn_view("Bob", running).unwrap()["started_ms"]
     );
     drop(db);
-    let _ = std::fs::remove_file(path);
 }
 
 #[test]
@@ -24797,8 +25327,7 @@ fn a_configure_kept_for_a_turns_end_is_kept_once_and_let_go_when_taken() {
 
 #[test]
 fn schema_90_turns_become_messages_each_with_its_number() {
-    let path = std::env::temp_dir().join(format!("agent-schema90-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     let steer = TurnOptions {
         delivery: Delivery::Steer,
         ..TurnOptions::default()
@@ -25004,11 +25533,7 @@ fn schema_90_turns_become_messages_each_with_its_number() {
 /// sent before a steer may be taken in after it.
 #[test]
 fn schema_90_names_a_pruned_message_s_node_only_where_its_words_are_clear() {
-    let path = std::env::temp_dir().join(format!(
-        "agent-schema90-order-{}.sqlite",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     let attach = TurnOptions {
         delivery: Delivery::Attach,
         ..TurnOptions::default()
@@ -25102,7 +25627,6 @@ fn schema_90_names_a_pruned_message_s_node_only_where_its_words_are_clear() {
         assert_eq!((status.as_str(), turn), ("taken", Some(run)));
         assert_eq!(node_of(&conn, *twin), None);
     }
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
@@ -25460,8 +25984,7 @@ fn a_lifted_calls_verdict_leaves_a_later_turns_denials_be() {
 /// interrupted.
 #[test]
 fn a_lifted_call_running_when_the_daemon_stops_is_interrupted_in_the_trail() {
-    let path = std::env::temp_dir().join(format!("agent-lifted-cut-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     let p1 = {
         let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
         let turn = gated_turn(&mut db, None);
@@ -25495,7 +26018,6 @@ fn a_lifted_call_running_when_the_daemon_stops_is_interrupted_in_the_trail() {
     );
     assert!(rows[0]["ms"].as_i64().is_some_and(|ms| ms >= 0));
     drop(db);
-    let _ = std::fs::remove_file(&path);
 }
 
 /// A call its client answers that a message lifted keeps waiting for that
@@ -25503,8 +26025,7 @@ fn a_lifted_call_running_when_the_daemon_stops_is_interrupted_in_the_trail() {
 /// or stopped by its agent; and across a restart it still waits.
 #[test]
 fn a_lifted_answered_call_takes_its_answer_or_is_stopped_and_outlives_a_restart() {
-    let path = std::env::temp_dir().join(format!("agent-lifted-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     let start = Declared {
         name: "start".into(),
         description: "Start.".into(),
@@ -25633,7 +26154,6 @@ fn a_lifted_answered_call_takes_its_answer_or_is_stopped_and_outlives_a_restart(
     assert!(db.lifted_stop("Lead", p1).unwrap().is_none());
     assert!(db.lifted_waiting().unwrap().is_empty());
     drop(db);
-    let _ = std::fs::remove_file(&path);
 }
 
 /// A lifted answered call stays its client's past its turn: a message lifts
@@ -25950,11 +26470,7 @@ fn retention_keeps_the_ending_of_the_message_it_ends() {
 
 #[test]
 fn running_commands_are_listed_and_a_detached_one_outlives_a_restart() {
-    let path = std::env::temp_dir().join(format!(
-        "agent-processes-listed-{}.sqlite",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     let detached = agent_runtime::tools::Detached {
         pid: 4242,
         since: Some(77),
@@ -26391,6 +26907,60 @@ fn close_all_closes_names_or_a_patterns_quiet_bots_the_asker_made() {
 }
 
 #[test]
+fn a_guarded_close_marks_only_the_idle_identity_after_its_latest_success() {
+    use agent_runtime::store::Closing;
+    let mut db = Database::initialize(Connection::open_in_memory().unwrap()).unwrap();
+    let name = "job";
+    let made = |db: &mut Database| {
+        db.create(name, Some("/synthetic"), binding())
+            .unwrap()
+            .0
+            .bot_id
+    };
+    let id = made(&mut db);
+    let close =
+        |db: &Database, id, turn| db.close_all(&Closing::Completed { name, id, turn }, None, 1_000);
+    let refused = |db: &Database, turn| {
+        assert_eq!(
+            close(db, id, turn).unwrap_err().code,
+            "close_condition_failed"
+        );
+        assert_eq!(db.inspect(name).unwrap().closed_ms, None);
+    };
+    let begin = |db: &mut Database, key, capacity| {
+        db.begin(name, key, "work", capacity, &queue(), allow_provider)
+            .unwrap()
+    };
+    // A newer turn, running or done, and a message in line each refuse.
+    let first = begin(&mut db, "first", true).turn;
+    db.finish(first, None).unwrap();
+    let next = begin(&mut db, "next", true).turn;
+    refused(&db, first);
+    db.finish(next, None).unwrap();
+    refused(&db, first);
+    let waiting = begin(&mut db, "waiting", false);
+    refused(&db, next);
+    db.start(waiting.turn, allow_provider).unwrap();
+    db.finish(waiting.turn, None).unwrap();
+    // Idle after its latest success: closed once, and asking again is fine.
+    for was_open in [true, false] {
+        let closed = close(&db, id, waiting.turn).unwrap();
+        assert_eq!(closed["closed"][0]["was_open"], was_open);
+    }
+    assert_eq!(db.inspect(name).unwrap().closed_ms, Some(1_000));
+    // Another agent made under the same name is not the one waited for.
+    db.delete_bot(name).unwrap();
+    let other = made(&mut db);
+    let turn = begin(&mut db, "other", true).turn;
+    db.finish(turn, None).unwrap();
+    assert_ne!(id, other);
+    assert_eq!(
+        close(&db, id, turn).unwrap()["refused"][0]["error"],
+        "bot_not_found"
+    );
+}
+
+#[test]
 fn a_closed_bot_is_listed_only_when_asked_until_a_turn_of_its_starts() {
     let mut db = Database::initialize(Connection::open_in_memory().unwrap()).unwrap();
     for name in ["shop.lead", "shop.fix", "shop.look"] {
@@ -26472,8 +27042,7 @@ fn a_closed_bot_is_listed_only_when_asked_until_a_turn_of_its_starts() {
 
 #[test]
 fn schema_105_bots_that_message_with_tools_make_and_close_agents_too() {
-    let path = std::env::temp_dir().join(format!("agent-schema105-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     {
         let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
         for name in ["Bob", "Carol"] {
@@ -26484,9 +27053,7 @@ fn schema_105_bots_that_message_with_tools_make_and_close_agents_too() {
     // the store was already at 104.
     let old = Connection::open(&path).unwrap();
     old.before_107(
-        "DROP INDEX bots_open;
-         DROP INDEX bots_open_maker;
-         ALTER TABLE bots DROP COLUMN closed_ms;
+        "ALTER TABLE bots DROP COLUMN closed_ms;
          UPDATE bots SET tools='shell,wait,history,send_message,list_agents,pause_agents' WHERE name='Bob';
          UPDATE bots SET tools='shell,read' WHERE name='Carol';
          PRAGMA user_version=104;",
@@ -26630,11 +27197,7 @@ fn a_yielded_call_waits_on_its_answer_with_no_deadline() {
 /// upgrades were never yielded.
 #[test]
 fn schema_106_adds_the_yield_mark() {
-    let path = std::env::temp_dir().join(format!(
-        "agent-schema106-yielded-{}.sqlite",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     drop(Database::initialize(Connection::open(&path).unwrap()).unwrap());
     Connection::open(&path)
         .unwrap()
@@ -26657,11 +27220,7 @@ fn schema_106_adds_the_yield_mark() {
 /// out of its row into `bot_instructions`, keeping every bot's own.
 #[test]
 fn schema_107_moves_instructions_out_of_the_row() {
-    let path = std::env::temp_dir().join(format!(
-        "agent-schema107-instructions-{}.sqlite",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     let long = "rule ".repeat(8_000);
     {
         let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
@@ -26757,11 +27316,7 @@ fn a_namespace_takes_a_bot_names_characters() {
 /// of its own, is left as it was.
 #[test]
 fn schema_108_keeps_each_bots_first_dot_group_as_its_namespace() {
-    let path = std::env::temp_dir().join(format!(
-        "agent-schema108-namespace-{}.sqlite",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     {
         let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
         for name in ["shop.lead", "shop.fix.look", "Bob", ".lookout"] {
@@ -26791,7 +27346,6 @@ fn schema_108_keeps_each_bots_first_dot_group_as_its_namespace() {
     assert_eq!(namespace("Bob"), None);
     assert_eq!(namespace(".lookout"), None);
     drop(db);
-    let _ = std::fs::remove_file(&path);
 }
 
 /// A declared tool that yields, as Sonny's exec, browser and desktop do.
@@ -26809,11 +27363,7 @@ fn yielding_tool(name: &str) -> Declared {
 /// it, a keyed creation's record and a kept `configure` follow.
 #[test]
 fn schema_109_names_a_lifted_tool_yields() {
-    let path = std::env::temp_dir().join(format!(
-        "agent-schema109-yields-{}.sqlite",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     let tools = vec![yielding_tool("exec"), tool_named("react")];
     let list = ToolList::new(tools.clone()).unwrap();
     let quiet = ToolList::new(vec![tool_named("margin")]).unwrap();
@@ -26907,8 +27457,6 @@ fn schema_109_names_a_lifted_tool_yields() {
         .unwrap();
     assert_eq!((again.name.as_str(), event), ("lead", None));
     drop(db);
-    let _ = std::fs::remove_file(&path);
-    let _ = std::fs::remove_file(path.with_extension("sqlite.schema-108.backup"));
 }
 
 /// A page of one bot's messages, as `messages` read them before it took a
@@ -27181,8 +27729,7 @@ fn waiting_messages_by_pattern_are_the_listed_ones_in_line() {
 
 #[test]
 fn a_message_kept_without_a_time_counts_as_sent_with_the_next_dated_one() {
-    let path = std::env::temp_dir().join(format!("agent-undated-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
     db.create("Bob", Some("/synthetic"), binding()).unwrap();
     let queue = TurnOptions {
@@ -27230,7 +27777,6 @@ fn a_message_kept_without_a_time_counts_as_sent_with_the_next_dated_one() {
     assert_eq!(range(None, Some(2000)), sent[..1]);
     assert_eq!(range(Some(3001), None), sent[3..]);
     drop(db);
-    let _ = std::fs::remove_file(path);
 }
 
 #[test]
@@ -27837,10 +28383,7 @@ fn a_bot_keeps_the_profile_it_was_made_in() {
 /// the bots made before it with none. release/store_down.py takes it back.
 #[test]
 fn a_store_from_109_takes_profiles_with_none_on_its_bots() {
-    let dir = std::env::temp_dir().join(format!("agent-schema110-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("state.sqlite");
+    let (_root, path) = store_path();
     {
         let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
         db.create("shop.fix", Some("/synthetic"), binding())
@@ -27866,7 +28409,6 @@ fn a_store_from_109_takes_profiles_with_none_on_its_bots() {
     assert_eq!(has_column(), 1);
     assert_eq!(db.inspect("shop.fix").unwrap().profile, None);
     drop(db);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Every pass packing makes at `now_ms`, until nothing is due; how many
@@ -27881,15 +28423,12 @@ fn pack_all(db: &mut Database, now_ms: i64) -> usize {
     batches
 }
 
-/// A store at `name` with Bob, idle a week, and Carol, at work: each
+/// A store with Bob, idle a week, and Carol, at work: each
 /// turn's answer is long and repeats, so packing frees whole pages and a
 /// `VACUUM` the room left inside them. Bob's turns, and what a client
 /// reads of his history.
-fn shrinkable_store(name: &str) -> (std::path::PathBuf, Vec<i64>, Vec<Value>) {
-    let dir = std::env::temp_dir().join(format!("agent-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("state.sqlite");
+fn shrinkable_store() -> (Scratch, std::path::PathBuf, Vec<i64>, Vec<Value>) {
+    let (root, path) = store_path();
     let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
     db.create("Bob", Some("/synthetic"), binding()).unwrap();
     db.create("Carol", Some("/synthetic"), binding()).unwrap();
@@ -27921,11 +28460,7 @@ fn shrinkable_store(name: &str) -> (std::path::PathBuf, Vec<i64>, Vec<Value>) {
         .unwrap();
     let reads = every_read(&mut db, "Bob", &turns);
     drop(db);
-    (path, turns, reads)
-}
-
-fn remove_store(path: &std::path::Path) {
-    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    (root, path, turns, reads)
 }
 
 /// A shrink by hand packs every bot due now and rewrites the file without
@@ -27934,8 +28469,8 @@ fn remove_store(path: &std::path::Path) {
 /// pages back. Carol's turns, written all the while, all land.
 #[tokio::test]
 async fn a_shrink_packs_due_bots_and_rewrites_the_file_losslessly() {
-    let (path, turns, before) = shrinkable_store("shrink");
-    let (store, _publications) = Store::open(&path).await.unwrap();
+    let (_root, path, turns, before) = shrinkable_store();
+    let (store, publications) = Store::open(&path).await.unwrap();
     let now = epoch_now() as i64;
     let plan = store.shrink_plan(now, |_| Some(u64::MAX)).await.unwrap();
     assert_eq!(plan.found.due_bots, 1);
@@ -27979,7 +28514,7 @@ async fn a_shrink_packs_due_bots_and_rewrites_the_file_losslessly() {
     // Nothing left to pack: a second shrink packs nothing.
     let again = store.shrink(now, |_| Some(u64::MAX)).await.unwrap();
     assert_eq!((again.packed_bots, again.packed_items), (0, 0));
-    drop(store);
+    close_store(store, publications).await;
     let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
     let reads = every_read(&mut db, "Bob", &turns);
     let carol = (written.iter())
@@ -28003,15 +28538,14 @@ async fn a_shrink_packs_due_bots_and_rewrites_the_file_losslessly() {
     );
     assert_eq!(mode, 2);
     assert_eq!(check, "ok");
-    remove_store(&path);
 }
 
 /// A file system with less free than the `VACUUM` may write there: the
 /// shrink is refused before it changes anything, and says what it needs.
 #[tokio::test]
 async fn a_shrink_without_room_is_refused_and_changes_nothing() {
-    let (path, _, _) = shrinkable_store("shrink-no-room");
-    let (store, _publications) = Store::open(&path).await.unwrap();
+    let (_root, path, _, _) = shrinkable_store();
+    let (store, publications) = Store::open(&path).await.unwrap();
     let now = epoch_now() as i64;
     let file = || std::fs::read(&path).unwrap();
     let before = file();
@@ -28034,8 +28568,7 @@ async fn a_shrink_without_room_is_refused_and_changes_nothing() {
         .unwrap();
     assert_eq!(packed, 0);
     assert_eq!(file(), before);
-    drop(store);
-    remove_store(&path);
+    close_store(store, publications).await;
 }
 
 /// What a client reads of a bot's history, every way it can.
@@ -28062,10 +28595,7 @@ fn every_read(db: &mut Database, name: &str, turns: &[i64]) -> Vec<Value> {
 
 #[test]
 fn a_new_store_gives_freed_pages_back_from_its_first_write() {
-    let path = std::env::temp_dir().join(format!("agent-new-store-{}.sqlite", std::process::id()));
-    for suffix in ["", "-wal", "-shm"] {
-        let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
-    }
+    let (_root, path) = store_path();
     // A new store is never rewritten as it opens: its mode holds from the
     // start, or not at all.
     let db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
@@ -28076,9 +28606,6 @@ fn a_new_store_gives_freed_pages_back_from_its_first_write() {
     assert_eq!(mode, 2);
     drop(db);
     drop(conn);
-    for suffix in ["", "-wal", "-shm"] {
-        let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
-    }
 }
 
 /// Codex packs a rollout nobody touched for a week, and unpacks one it
@@ -28088,8 +28615,7 @@ fn a_new_store_gives_freed_pages_back_from_its_first_write() {
 /// is unpacked, and packed again a week after.
 #[test]
 fn an_idle_bots_items_are_packed_and_read_back_as_written() {
-    let path = std::env::temp_dir().join(format!("agent-pack-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
     db.create("Bob", Some("/synthetic"), binding()).unwrap();
     db.create("Carol", Some("/synthetic"), binding()).unwrap();
@@ -28240,15 +28766,13 @@ fn an_idle_bots_items_are_packed_and_read_back_as_written() {
     );
     drop(conn);
     drop(db);
-    let _ = std::fs::remove_file(&path);
 }
 
 /// A history longer than a batch packs and unpacks a stretch at a time,
 /// each pass going on where the last ended, and reads back whole between.
 #[test]
 fn a_long_history_packs_and_unpacks_a_stretch_at_a_time() {
-    let path = std::env::temp_dir().join(format!("agent-pack-long-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
     db.create("Bob", Some("/synthetic"), binding()).unwrap();
     let mut turns = Vec::new();
@@ -28302,7 +28826,6 @@ fn a_long_history_packs_and_unpacks_a_stretch_at_a_time() {
     assert_eq!(every_read(&mut db, "Bob", &turns), before);
     drop(conn);
     drop(db);
-    let _ = std::fs::remove_file(&path);
 }
 
 /// A text many bots hold is kept once: instructions, and what the events
@@ -28499,8 +29022,7 @@ fn an_interrupted_turn_leaves_one_note_after_its_items_and_no_other_end_does() {
 /// opens with nothing marked and marks the next one.
 #[test]
 fn schema_115_marks_stop_notes() {
-    let path = std::env::temp_dir().join(format!("agent-schema115-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     {
         let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
         db.create("Bob", Some("/synthetic"), binding()).unwrap();
@@ -28529,15 +29051,13 @@ fn schema_115_marks_stop_notes() {
         true
     );
     drop(db);
-    let _ = std::fs::remove_file(&path);
 }
 
 /// Schema 114 keeps the texts bots hold once: a store from 113 reads the
 /// same after, and release/store_down.py takes it back.
 #[test]
 fn schema_114_keeps_texts_once() {
-    let path = std::env::temp_dir().join(format!("agent-schema114-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     let rules = "rule ".repeat(4_000);
     let kept = json!({"instructions": "new rules", "declare": [{"name":"exec"}]});
     let (before, events) = {
@@ -28583,7 +29103,6 @@ fn schema_114_keeps_texts_once() {
     assert_eq!(count("PRAGMA auto_vacuum"), 2);
     drop(db);
     drop(conn);
-    let _ = std::fs::remove_file(&path);
 }
 
 /// A message may name the speed its turn runs at, as it names its effort:
@@ -28709,8 +29228,7 @@ fn a_turn_runs_at_the_speed_its_message_names_and_a_steer_keeps_it() {
 /// store from 115 opens with both, its earlier turns at their bots' own.
 #[test]
 fn schema_116_keeps_each_messages_speed() {
-    let path = std::env::temp_dir().join(format!("agent-schema116-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
     let earlier = {
         let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
         db.create("Bob", Some("/synthetic"), binding()).unwrap();
@@ -28755,16 +29273,12 @@ fn schema_116_keeps_each_messages_speed() {
         Some(agent_runtime::provider::Speed::Fast)
     );
     drop(db);
-    for suffix in ["", "-wal", "-shm"] {
-        let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
-    }
 }
 
 #[test]
 fn schema_123_reads_its_forks_and_the_relations_store_down_left_beside_it() {
-    let path = std::env::temp_dir().join(format!("agent-relations-{}.sqlite", std::process::id()));
-    let kept = format!("{}.relations.jsonl", path.display());
-    let _ = std::fs::remove_file(&path);
+    let (_root, path) = store_path();
+    let kept = path.with_extension("sqlite.relations.jsonl");
     let node = {
         let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
         db.create("Bob", Some("/synthetic/bob"), binding()).unwrap();
@@ -28844,8 +29358,6 @@ fn schema_123_reads_its_forks_and_the_relations_store_down_left_beside_it() {
         )
         .unwrap();
     assert_eq!(next, 5);
-    let _ = std::fs::remove_file(&kept);
-    let _ = std::fs::remove_file(&path);
 }
 
 /// A lead's turn of notes and the replies it answered them with, no tool
@@ -29054,6 +29566,7 @@ fn a_summary_that_lands_as_its_bot_is_deleted_is_refused() {
         .unwrap();
     let bot = db.inspect("Bob").unwrap();
     let after = agent_runtime::store::AfterTurn {
+        bot_id: bot.bot_id,
         turn: 5,
         base: bot.compaction,
         setup: bot.summary_setup(),
@@ -29253,436 +29766,4 @@ fn page_without_records_resolves_shared_tool_lists_for_tool_choice_bots() {
         };
         assert_eq!(f["declared"], want, "bot {i}");
     }
-}
-
-#[test]
-fn open_bot_pages_use_partial_indexes_and_skip_closed_bots() {
-    let path = std::env::temp_dir().join(format!("agent-open-idx-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
-    let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
-    let lead = db
-        .create("lead", Some("/synthetic"), binding())
-        .unwrap()
-        .0
-        .bot_id;
-    for i in 0..20 {
-        let mut b = binding();
-        b.created_by = Some("lead");
-        b.created_by_id = Some(lead);
-        let name = format!("lead.t{i:02}");
-        db.create(&name, Some("/synthetic"), b).unwrap();
-        if i % 5 != 0 {
-            db.close(&name, 100).unwrap();
-        }
-    }
-    let open = db.list(None, 64, None, false, None, true, None).unwrap();
-    let open_names: Vec<&str> = open["bots"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|b| b["name"].as_str().unwrap())
-        .collect();
-    assert_eq!(
-        open_names,
-        vec!["lead", "lead.t00", "lead.t05", "lead.t10", "lead.t15"]
-    );
-    let open_by_lead = db
-        .list(None, 64, None, false, Some(lead), true, None)
-        .unwrap();
-    let by_lead_names: Vec<&str> = open_by_lead["bots"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|b| b["name"].as_str().unwrap())
-        .collect();
-    assert_eq!(
-        by_lead_names,
-        vec!["lead.t00", "lead.t05", "lead.t10", "lead.t15"]
-    );
-    let raw = Connection::open(&path).unwrap();
-    let plan = |sql: &str| -> String {
-        raw.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
-            .unwrap()
-            .query_map([], |r| r.get::<_, String>(3))
-            .unwrap()
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .unwrap()
-            .join(" | ")
-    };
-    let open_plan =
-        plan("SELECT name FROM bots WHERE name > '' AND closed_ms IS NULL ORDER BY name LIMIT 10");
-    assert!(open_plan.contains("bots_open"), "{open_plan}");
-    let maker_plan = plan(
-        "SELECT name FROM bots WHERE name > '' AND created_by_id = 1 AND closed_ms IS NULL ORDER BY name LIMIT 10",
-    );
-    assert!(maker_plan.contains("bots_open_maker"), "{maker_plan}");
-    drop(raw);
-    drop(db);
-    let _ = std::fs::remove_file(&path);
-}
-
-#[test]
-fn next_ready_and_start_next_ready_pick_earliest_unheld_or_due_held() {
-    let path = std::env::temp_dir().join(format!("agent-ready-idx-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
-    let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
-    // Create 40 held ready turns (not yet due) plus an unheld ready turn and
-    // verify next_ready/start_next_ready pick the unheld one, then a newly
-    // due held turn with an earlier id overtakes a later unheld turn.
-    let mut held_ids = Vec::new();
-    for i in 0..40 {
-        let name = format!("h{i:02}");
-        db.create(&name, Some("/synthetic"), binding()).unwrap();
-        let started = db
-            .begin(
-                &name,
-                &format!("r-{i}"),
-                "wait",
-                false,
-                &queue(),
-                allow_provider,
-            )
-            .unwrap();
-        db.hold(started.turn, &Error::new("provider_unavailable"))
-            .unwrap();
-        held_ids.push((name, started.turn));
-    }
-    assert_eq!(db.next_ready().unwrap(), None);
-
-    db.create("unheld", Some("/synthetic"), binding()).unwrap();
-    let unheld_id = db
-        .begin("unheld", "r-unheld", "go", false, &queue(), allow_provider)
-        .unwrap()
-        .turn;
-    assert_eq!(
-        db.next_ready().unwrap(),
-        Some(("unheld".to_owned(), unheld_id))
-    );
-
-    // Make an earlier held turn due: it must win by lower id over unheld.
-    let (first_bot, first_id) = held_ids[0].clone();
-    let raw = Connection::open(&path).unwrap();
-    raw.execute("UPDATE messages SET due_ms = 0 WHERE id = ?", [first_id])
-        .unwrap();
-    assert_eq!(
-        db.next_ready().unwrap(),
-        Some((first_bot.clone(), first_id))
-    );
-
-    match db.start_next_ready(allow_provider).unwrap() {
-        agent_runtime::store::NextReady::Started { bot, turn, .. } => {
-            assert_eq!(bot, first_bot);
-            assert_eq!(turn, first_id);
-        }
-        _ => panic!("expected first due held turn to start"),
-    }
-    // Next pick must now be the unheld turn (skipping the 39 non-due held ones).
-    assert_eq!(
-        db.next_ready().unwrap(),
-        Some(("unheld".to_owned(), unheld_id))
-    );
-    drop(raw);
-    drop(db);
-    let _ = std::fs::remove_file(&path);
-}
-
-#[test]
-fn next_ready_and_start_next_ready_order_all_due_non_due_and_mixed_held() {
-    // 1. Non-due-held + all-due (retry_held(None)) at scale (2,000 held turns).
-    let mut mem = db();
-    let mut held_ids = Vec::with_capacity(2_000);
-    for i in 0..2_000 {
-        let name = format!("h{i:04}");
-        mem.create(&name, Some("/synthetic"), binding()).unwrap();
-        let started = mem
-            .begin(
-                &name,
-                &format!("r-{i}"),
-                "wait",
-                false,
-                &queue(),
-                allow_provider,
-            )
-            .unwrap();
-        mem.hold(started.turn, &Error::new("provider_unavailable"))
-            .unwrap();
-        held_ids.push((name, started.turn));
-    }
-    // 2,000 future-due held turns ahead of 1 unheld turn: unheld wins immediately.
-    mem.create("unheld", Some("/synthetic"), binding()).unwrap();
-    let unheld_id = mem
-        .begin("unheld", "r-unheld", "go", false, &queue(), allow_provider)
-        .unwrap()
-        .turn;
-    assert_eq!(
-        mem.next_ready().unwrap(),
-        Some(("unheld".to_owned(), unheld_id))
-    );
-    match mem.start_next_ready(allow_provider).unwrap() {
-        agent_runtime::store::NextReady::Started { bot, turn, .. } => {
-            assert_eq!(bot, "unheld");
-            assert_eq!(turn, unheld_id);
-        }
-        _ => panic!("expected unheld to start ahead of non-due held"),
-    }
-    assert_eq!(mem.next_ready().unwrap(), None);
-
-    // Release all 2,000 held turns at once via retry_held(None) and verify exact
-    // ascending-id picking across both next_ready and start_next_ready.
-    let (_, lined) = mem.retry_held(None).unwrap();
-    assert_eq!(lined, 2_000);
-    for (want_bot, want_id) in held_ids.iter().take(10) {
-        assert_eq!(
-            mem.next_ready().unwrap(),
-            Some((want_bot.clone(), *want_id))
-        );
-        match mem.start_next_ready(allow_provider).unwrap() {
-            agent_runtime::store::NextReady::Started { bot, turn, .. } => {
-                assert_eq!(&bot, want_bot);
-                assert_eq!(turn, *want_id);
-            }
-            _ => panic!("expected {want_bot}/{want_id} to start"),
-        }
-    }
-
-    // 2. Mixed future-due + small due-held (<= 64) + >64 fallback with reversed due_ms
-    // + unheld earlier than >64 due-held rows.
-    let path =
-        std::env::temp_dir().join(format!("agent-ready-mixed-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
-    let mut disk = Database::initialize(Connection::open(&path).unwrap()).unwrap();
-    let mut ids = Vec::new();
-    for i in 0..180 {
-        let name = format!("m{i:03}");
-        disk.create(&name, Some("/synthetic"), binding()).unwrap();
-        let id = disk
-            .begin(
-                &name,
-                &format!("rm-{i}"),
-                "wait",
-                false,
-                &queue(),
-                allow_provider,
-            )
-            .unwrap()
-            .turn;
-        disk.hold(id, &Error::new("provider_unavailable")).unwrap();
-        ids.push((name, id));
-    }
-    disk.create("u-mid", Some("/synthetic"), binding()).unwrap();
-    let u_mid = disk
-        .begin("u-mid", "ru-mid", "go", false, &queue(), allow_provider)
-        .unwrap()
-        .turn;
-    // Add 70 held turns AFTER u-mid.
-    let mut late_ids = Vec::new();
-    for i in 0..70 {
-        let name = format!("l{i:03}");
-        disk.create(&name, Some("/synthetic"), binding()).unwrap();
-        let id = disk
-            .begin(
-                &name,
-                &format!("rl-{i}"),
-                "wait",
-                false,
-                &queue(),
-                allow_provider,
-            )
-            .unwrap()
-            .turn;
-        disk.hold(id, &Error::new("provider_unavailable")).unwrap();
-        late_ids.push((name, id));
-    }
-
-    let raw = Connection::open(&path).unwrap();
-    // Make all 70 late held turns due: even though >64 due held turns trigger
-    // the fallback, u_mid has a lower id and must win.
-    for (_, id) in &late_ids {
-        raw.execute("UPDATE messages SET due_ms = 10 WHERE id = ?", [id])
-            .unwrap();
-    }
-    assert_eq!(
-        disk.next_ready().unwrap(),
-        Some(("u-mid".to_owned(), u_mid))
-    );
-
-    // Reset late held turns to future, then make exactly 64 earlier turns due
-    // with descending due_ms so the lowest id (ids[80]) is last in due_ms order.
-    for (_, id) in &late_ids {
-        raw.execute(
-            "UPDATE messages SET due_ms = 9000000000000 WHERE id = ?",
-            [id],
-        )
-        .unwrap();
-    }
-    for (offset, (_, id)) in ids[80..144].iter().enumerate() {
-        raw.execute(
-            "UPDATE messages SET due_ms = ?1 WHERE id = ?2",
-            rusqlite::params![200 - offset as i64, id],
-        )
-        .unwrap();
-    }
-    assert_eq!(disk.next_ready().unwrap(), Some(ids[80].clone()));
-
-    // Now make one earlier turn (ids[25]) due with a larger due_ms (still <= now),
-    // bringing total due held turns to 65 so ids[25] sits past the first 64 entries
-    // of messages_held; the id-ordered fallback must still pick ids[25].
-    raw.execute("UPDATE messages SET due_ms = 500 WHERE id = ?", [ids[25].1])
-        .unwrap();
-    assert_eq!(disk.next_ready().unwrap(), Some(ids[25].clone()));
-    match disk.start_next_ready(allow_provider).unwrap() {
-        agent_runtime::store::NextReady::Started { bot, turn, .. } => {
-            assert_eq!(bot, ids[25].0);
-            assert_eq!(turn, ids[25].1);
-        }
-        _ => panic!("expected fallback to start ids[25]"),
-    }
-    // Next pick returns to ids[80] (now 64 due held rows remaining).
-    assert_eq!(disk.next_ready().unwrap(), Some(ids[80].clone()));
-
-    drop(raw);
-    drop(disk);
-    let _ = std::fs::remove_file(&path);
-}
-
-#[test]
-fn events_matching_by_kinds_uses_covering_index() {
-    let mut db = db();
-    for i in 0..10 {
-        let name = if i % 2 == 0 {
-            format!("p1.w{i}")
-        } else {
-            format!("p2.w{i}")
-        };
-        db.create(&name, Some("/synthetic"), binding()).unwrap();
-        converse(&mut db, &name, i + 1);
-    }
-    let page = db
-        .events_matching("p1.*", Some(&["accepted", "turn_finished"]), 0, 64)
-        .unwrap();
-    let events = page["events"].as_array().unwrap();
-    assert_eq!(events.len(), 10);
-    assert!(
-        events
-            .iter()
-            .all(|e| e["bot"].as_str().unwrap().starts_with("p1."))
-    );
-    assert!(
-        events
-            .iter()
-            .all(|e| matches!(e["event"].as_str(), Some("accepted" | "turn_finished")))
-    );
-}
-
-#[test]
-fn usage_fused_scan_matches_finished_timed_clocks_across_buckets_and_origins() {
-    let path = std::env::temp_dir().join(format!("agent-usage-fuse-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&path);
-    let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
-    db.create("a", Some("/synthetic"), binding()).unwrap();
-    db.create("b", Some("/synthetic"), binding()).unwrap();
-    // Finished timed turns on bot a across two origins/buckets, plus an
-    // unfinished turn on bot b (counts in total turns, NOT in clock time).
-    let t1 = db
-        .begin(
-            "a",
-            "ra-1",
-            "one",
-            true,
-            &TurnOptions::default(),
-            allow_provider,
-        )
-        .unwrap()
-        .turn;
-    db.append(t1, vec![assistant("ok")], &[], None).unwrap();
-    db.finish(t1, None).unwrap();
-    let t2 = db
-        .begin(
-            "a",
-            "ra-2",
-            "two",
-            true,
-            &TurnOptions::default(),
-            allow_provider,
-        )
-        .unwrap()
-        .turn;
-    db.append(t2, vec![assistant("ok")], &[], None).unwrap();
-    db.finish(t2, None).unwrap();
-    let t3 = db
-        .begin(
-            "b",
-            "rb-1",
-            "still running",
-            true,
-            &TurnOptions::default(),
-            allow_provider,
-        )
-        .unwrap()
-        .turn;
-    let raw = Connection::open(&path).unwrap();
-    raw.execute("UPDATE messages SET origin='cli' WHERE id=?1", [t1])
-        .unwrap();
-    raw.execute("UPDATE messages SET origin='hook' WHERE id=?1", [t2])
-        .unwrap();
-    raw.execute(
-        "UPDATE turns SET started_ms=1000, finished_ms=1500, tool_calls=2, tool_ms=80,
-            paced_ms=10, summary_ms=5, daemon_ms=15, timed_rounds=1, timed_output_tokens=40,
-            model_ms=300, first_token_ms=50 WHERE id=?1",
-        [t1],
-    )
-    .unwrap();
-    raw.execute(
-        "UPDATE turns SET started_ms=2000, finished_ms=2800, tool_calls=3, tool_ms=120,
-            paced_ms=20, summary_ms=15, daemon_ms=25, timed_rounds=2, timed_output_tokens=60,
-            model_ms=500, first_token_ms=70 WHERE id=?1",
-        [t2],
-    )
-    .unwrap();
-    raw.execute(
-        "UPDATE turns SET started_ms=2100, finished_ms=NULL, daemon_ms=9, timed_rounds=1,
-            model_ms=999 WHERE id=?1",
-        [t3],
-    )
-    .unwrap();
-
-    let report = db
-        .usage(&agent_runtime::store::UsageQuery {
-            name: None,
-            names: None,
-            since_ms: 500,
-            until_ms: Some(4000),
-            bucket_ms: Some(1000),
-            limit: 64,
-        })
-        .unwrap();
-    assert_eq!(report["turns"], 3);
-    assert_eq!(report["daemon_ms"], 15 + 25 + 9);
-    // Clock totals must reflect ONLY the 2 finished timed turns (t1 + t2),
-    // merged across both buckets and both origins, excluding unfinished t3.
-    assert_eq!(
-        report["time"],
-        json!({
-            "turns": 2,
-            "turn_ms": 500 + 800,
-            "tool_calls": 5,
-            "tool_ms": 200,
-            "paced_ms": 30,
-            "summary_ms": 20,
-            "daemon_ms": 40,
-            "timed_rounds": 3,
-            "timed_output_tokens": 100,
-            "model_ms": 800,
-            "first_token_ms": 120,
-        })
-    );
-    let bots = report["bots"].as_array().unwrap();
-    let bot_a = bots.iter().find(|b| b["bot"] == "a").unwrap();
-    let bot_b = bots.iter().find(|b| b["bot"] == "b").unwrap();
-    assert_eq!(bot_a["time"], report["time"]);
-    assert_eq!(bot_b["time"]["turns"], 0);
-    assert_eq!(bot_b["time"]["model_ms"], 0);
-    drop(raw);
-    drop(db);
-    let _ = std::fs::remove_file(&path);
 }

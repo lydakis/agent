@@ -15,7 +15,10 @@ here, check it against these, and discuss any daemon change with George first:
   stripping, Codex's `[shell_environment_policy]`, and
   `spawn_agent` composing a fresh bot's instructions (and a profile's) as
   the CLI's `run --agents` and `--profile` do, the tool that replaced
-  them; Codex's core composes AGENTS.md for its agents too.
+  them; Codex's core composes AGENTS.md for its agents too; and the
+  `persistent` effort's words (George, 2026-12-12: "it's a daemon
+  feature"), Codex's for the model verbatim, so every client that picks
+  the level gets the whole mode, as Codex's core sends them.
 
 ## Words
 

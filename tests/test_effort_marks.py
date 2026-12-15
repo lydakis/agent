@@ -148,6 +148,85 @@ class ResponsesEffortMarkTests(Turns, ModelFixture):
         self.assertFalse([i for i in boosted['input'] if i.get('type') == 'configuration_update'])
 
 
+def developer(item):
+    """A developer message's text, or None for any other item."""
+    if item.get('role') != 'developer':
+        return None
+    return item['content'][0]['text']
+
+
+@RUNTIME
+class PersistentModeTests(Turns, ModelFixture):
+    """GPT-6.3 Astra's persistent effort, as Codex runs it: `disabled` on
+    the wire, the mode's instructions where it starts and a notice where it
+    stops, each turn's budget, and the time after the window on each call."""
+    handler = Model
+
+    def responses(self, model, effort):
+        self.model.models = (model,)
+        client = Client(self.binary, self.path / 'state.sqlite', self.url, model=model)
+        self.addCleanup(client.close)
+        return client, client.request('create', bot='Bob', workspace=str(self.path), effort=effort)
+
+    def test_a_persistent_turn_says_the_mode_its_budget_and_the_time(self):
+        client, created = self.responses('gpt-6.3-astra', 'high')
+        self.assertIn('result', created)
+        plain = self.turn(client, 'one')
+        self.assertEqual(plain['reasoning']['effort'], 'high')
+        self.assertEqual([developer(i) for i in plain['input'][1:] if developer(i)], [])
+        persistent = self.turn(client, 'two', effort='persistent')
+        # The bot's own effort stays on the request, and its cache with it.
+        self.assertEqual(persistent['reasoning']['effort'], 'high')
+        added = persistent['input'][len(plain['input']):]
+        self.assertEqual(added[1], {'type': 'configuration_update', 'reasoning': {'effort': 'disabled'}})
+        self.assertTrue(developer(added[2]).startswith('<persistent_mode>\n## Overview\n\nYou are now in persistent mode'))
+        self.assertRegex(developer(added[3]), r'(?s)^<developer_instructions># Instructions\n\nBe extremely persistent\..*'
+                         r'</developer_instructions>\n\nThe task deadline is \d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC\.$')
+        self.assertEqual(added[4]['role'], 'user')
+        self.assertRegex(developer(added[5]),
+                         r'^<current_time_reminder>It is \d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC\.</current_time_reminder>$')
+        self.assertEqual(len(added), 6)
+        self.assertEqual(persistent['input'][:len(plain['input'])], plain['input'])
+        back = self.turn(client, 'three')
+        self.assertEqual(back['reasoning']['effort'], 'high')
+        # All the persistent turn said stays where it was said, but the time.
+        self.assertEqual(back['input'][:len(persistent['input']) - 1], persistent['input'][:-1])
+        stopped = back['input'][len(persistent['input']) - 1:]
+        self.assertEqual(stopped[1], {'type': 'configuration_update', 'reasoning': {'effort': 'high'}})
+        self.assertEqual(developer(stopped[2]),
+                         '<persistent_mode>\nThe previously provided persistent-mode instructions no longer apply.\n</persistent_mode>')
+        self.assertEqual(developer(stopped[3]), 'The previous reasoning budget and deadline no longer apply.')
+        self.assertEqual(stopped[4]['role'], 'user')
+        self.assertEqual(len(stopped), 5)
+
+    def test_a_persistent_bot_sends_disabled_and_the_mode_from_its_first_turn(self):
+        client, created = self.responses('gpt-6.3-astra', 'persistent')
+        self.assertIn('result', created)
+        first = self.turn(client, 'one')
+        self.assertEqual(first['reasoning']['effort'], 'disabled')
+        texts = [developer(i) for i in first['input']]
+        self.assertTrue(texts[0].startswith('<persistent_mode>'))
+        self.assertTrue(texts[1].startswith('<developer_instructions># Instructions'))
+        self.assertEqual(first['input'][2]['role'], 'user')
+        self.assertTrue(texts[3].startswith('<current_time_reminder>'))
+        second = self.turn(client, 'two')
+        # The next turn has its own budget, and the mode is not said again.
+        texts = [developer(i) or '' for i in second['input']]
+        self.assertEqual(sum(t.startswith('<persistent_mode>') for t in texts), 1)
+        self.assertEqual(sum(t.startswith('<developer_instructions># Instructions') for t in texts), 2)
+        self.assertEqual(sum(t.startswith('<current_time_reminder>') for t in texts), 1)
+
+    def test_a_model_that_does_not_serve_it_is_refused_before_any_call(self):
+        client, created = self.responses('gpt-6-sol', 'persistent')
+        self.assertEqual(created['error'], 'invalid_effort')
+        created = client.request('create', bot='Bob', workspace=str(self.path), effort='high')
+        self.assertIn('result', created)
+        turn = client.request('submit', bot='Bob', request_id='p', prompt='p', effort='persistent')['result']['message']
+        end = client.finished(turn)['data']
+        self.assertEqual((end['status'], end['error']), ('failed', 'invalid_effort'))
+        self.assertTrue(self.model.requests.empty())
+
+
 @RUNTIME
 class SwitchedEffortMarkTests(unittest.TestCase):
     start = test_runtime.SwitchFamilyTests.start

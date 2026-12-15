@@ -8,9 +8,9 @@ The daemon brings a store forward by itself when it starts, one schema at a
 time. Each of those steps has its way back here, newest first, so a release
 that knows only SCHEMA opens the store with nothing lost that it can hold:
 
-    128 -> 127  the partial indexes for open agents and unheld ready
-                messages go, and `events_kind_bot_cursor` goes back to
-                `events_kind_cursor`
+    128 -> 127  the history index beside the store (STORE-index) goes:
+                an older release keeps none, and the daemon builds it
+                again, in the background, when it brings the store forward
     127 -> 126  agents no longer keep how full their context is: a
                 client reads it from their newest rounds again
     126 -> 125  relations no longer raise or lower flags: which flag each
@@ -77,7 +77,8 @@ zstd; an older release's is STORE.schema-N.backup, not packed). The
 copy is unpacked beside the store and checked (it opens, passes SQLite's
 integrity check, and is a versioned store with its agents), the store as
 it is now is copied to STORE.schema-AT.TIME.backup as above, and only then
-does the copy take the store's place, with the store's permissions. A packed copy needs Python
+does the copy take the store's place, with the store's permissions; the
+history index beside the store goes, built again by the daemon. A packed copy needs Python
 3.14+, or the zstandard module. A release that knows schema N opens it.
 
 Every release installs this script with its helper, store_lift_yields.py:
@@ -160,16 +161,18 @@ def unpacked_file():
 
 
 def back_128(conn):
-    """Drop the partial indexes added in 128 and restore `events_kind_cursor`
-    in place of `events_kind_bot_cursor`."""
-    run(
-        conn,
-        "DROP INDEX IF EXISTS bots_open;"
-        "DROP INDEX IF EXISTS bots_open_maker;"
-        "DROP INDEX IF EXISTS messages_unheld_ready;"
-        "DROP INDEX IF EXISTS events_kind_bot_cursor;"
-        "CREATE INDEX IF NOT EXISTS events_kind_cursor ON events(kind,id)",
-    )
+    """Nothing in the store: the history index beside it goes
+    (`drop_index`), since an older release does not keep it up to date."""
+
+
+def drop_index(store):
+    """The history index beside `store` and its log go. It is derived from
+    the store alone, so nothing is lost: the daemon builds it again."""
+    for suffix in ("", "-wal", "-shm"):
+        try:
+            os.unlink(f"{store}-index{suffix}")
+        except FileNotFoundError:
+            pass
 
 
 def back_127(conn):
@@ -671,6 +674,10 @@ def down(store, to, dry=False):
                     raise SystemExit(f"foreign keys broken in {sorted({row[0] for row in broken})}")
                 conn.execute(f"PRAGMA user_version={int(to)}")
                 markers = []
+                if not dry and to < 128 <= at:
+                    # Before the commit: a store at 127 never has an index
+                    # beside it that an older release let fall behind.
+                    drop_index(store)
                 if not dry and to < 126 <= at:
                     publish_relations(store, "flags")
                     # Sonny's record of raising its flags from what its
@@ -795,6 +802,8 @@ def restore(store, copy, dry=False):
         for sidecar in (log, store + "-shm"):
             if os.path.exists(sidecar):
                 os.unlink(sidecar)
+        # The history index was built for the store being replaced.
+        drop_index(store)
         os.replace(partial, store)
         return at, aside
 

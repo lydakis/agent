@@ -5,6 +5,7 @@ pub mod approver;
 pub mod aws;
 pub mod clock;
 pub mod config;
+pub mod disk;
 pub mod env_file;
 pub mod files;
 pub mod hidden;
@@ -145,7 +146,7 @@ pub fn default_tools(
 
 /// The socket protocol's version in `ready`. The daemon and its clients ship
 /// together, so a client refuses a daemon of any other version.
-pub const PROTOCOL: u64 = 128;
+pub const PROTOCOL: u64 = 137;
 /// The most bytes a prompt's words may have in one `submit`: 1 MiB, as
 /// Codex bounds a person's input (`MAX_USER_INPUT_TEXT_CHARS`), so a
 /// reviewer's prompt can hold a large change whole (protocol 99).
@@ -313,6 +314,20 @@ impl Drop for FrameWrite<'_> {
     }
 }
 
+/// The reader's way out, run however it ends: every request waiting
+/// fails, and every later one.
+struct Gone {
+    pending: Pending,
+    closed: Arc<std::sync::atomic::AtomicBool>,
+}
+impl Drop for Gone {
+    fn drop(&mut self) {
+        let mut waiting = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        waiting.clear();
+    }
+}
+
 /// Notifications queued ahead of the UI before the session is let go.
 /// Larger than any replay page, so a normal attach never trips it.
 const QUEUE: usize = 4096;
@@ -474,7 +489,11 @@ impl<'de> serde::de::Visitor<'de> for Routing {
 }
 
 pub struct Client {
-    writer: Mutex<OwnedWriteHalf>,
+    /// None once the client hung up ([`Client::hang_up`]).
+    writer: Mutex<Option<OwnedWriteHalf>>,
+    /// The reader, which holds the read half: stopped as the client hangs
+    /// up, wherever it waits.
+    reader: tokio::task::AbortHandle,
     pending: Pending,
     next: std::sync::atomic::AtomicU64,
     /// Set by the reader on its way out. A request made after it can still
@@ -646,7 +665,16 @@ impl Client {
         let budget = Arc::new(Semaphore::new(QUEUE_BYTES));
         let routed = pending.clone();
         let gone = closed.clone();
-        tokio::spawn(async move {
+        // However the reader ends, stopped too, even before it first ran:
+        // every request still waiting fails with `daemon_disconnected`
+        // now, and every later one fails as it is made. The flag is set
+        // under the lock a request registers under, so none slips between.
+        let gone = Gone {
+            pending: routed.clone(),
+            closed: gone,
+        };
+        let reader = tokio::spawn(async move {
+            let _gone = gone;
             let mut lagged = false;
             while let Ok(Some(line)) = lines.next_line().await {
                 let Ok(Envelope(id)) = serde_json::from_str::<Envelope>(&line) else {
@@ -698,16 +726,9 @@ impl Client {
                     }
                 }
             }
-            // The socket is gone, or we let go of it: every request still
-            // waiting fails with `daemon_disconnected` now, and every later
-            // one fails as it is made. The flag is set under the lock a
-            // request registers under, so none slips between. A lag is
-            // announced after the queue drains, then the receiver closes.
-            {
-                let mut waiting = routed.lock().unwrap();
-                gone.store(true, std::sync::atomic::Ordering::SeqCst);
-                waiting.clear();
-            }
+            // The socket is gone, or we let go of it. A lag is announced
+            // after the queue drains, then the receiver closes.
+            drop(_gone);
             drop(lines);
             if lagged {
                 let _ = events
@@ -717,7 +738,8 @@ impl Client {
         });
         Ok((
             Arc::new(Self {
-                writer: Mutex::new(write),
+                writer: Mutex::new(Some(write)),
+                reader: reader.abort_handle(),
                 pending,
                 next: std::sync::atomic::AtomicU64::new(0),
                 closed,
@@ -737,9 +759,29 @@ impl Client {
     /// of the stream and closes its side, the reader ends, and whoever is
     /// waiting on the notifications sees them close.
     pub async fn close(&self) {
-        let _ = self.writer.lock().await.shutdown().await;
+        if let Some(writer) = self.writer.lock().await.as_mut() {
+            let _ = writer.shutdown().await;
+        }
     }
 
+    /// Hang up: the socket closes both ways at once, so the daemon drops
+    /// what this client asked that it has not started reading, which no
+    /// one would take, where [`Client::close`] leaves it owed an answer.
+    /// Every request waiting fails, and every later one. It waits on
+    /// nothing, so a window can hang up as it is dropped.
+    pub fn hang_up(&self) {
+        self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        // Let go of the write half without shutting it, so the socket
+        // closes as the reader lets go of the read half: the daemon sees it
+        // close, not first an end of requests. A write in flight holds it
+        // until it is written.
+        if let Ok(mut writer) = self.writer.try_lock()
+            && let Some(writer) = writer.take()
+        {
+            writer.forget();
+        }
+        self.reader.abort();
+    }
     /// Whether the connection is gone: the daemon closed it, or this
     /// client let go of it for falling behind. Every request fails from
     /// then on, and what the events held is from before it.
@@ -756,9 +798,12 @@ impl Client {
         let _ = LABEL.set(label.to_owned());
         let Some(line) = hello() else { return Ok(()) };
         let mut writer = self.writer.lock().await;
-        if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
+        let Some(writer) = writer
+            .as_mut()
+            .filter(|_| !self.closed.load(std::sync::atomic::Ordering::SeqCst))
+        else {
             return Err(Error::new("daemon_disconnected"));
-        }
+        };
         let mut frame = FrameWrite {
             fd: writer.as_ref().as_raw_fd(),
             closed: &self.closed,
@@ -893,9 +938,12 @@ impl Client {
         line.push(b'\n');
         {
             let mut writer = self.writer.lock().await;
-            if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
+            let Some(writer) = writer
+                .as_mut()
+                .filter(|_| !self.closed.load(std::sync::atomic::Ordering::SeqCst))
+            else {
                 return Err(Error::new("daemon_disconnected"));
-            }
+            };
             let mut frame = FrameWrite {
                 fd: writer.as_ref().as_raw_fd(),
                 closed: &self.closed,
@@ -966,8 +1014,13 @@ mod tests {
     /// A daemon that greets, and answers a client's `stats` only after
     /// `count` notifications, numbered, as a replay ahead of a reply.
     async fn flooding(count: usize) -> std::path::PathBuf {
-        let path =
-            std::env::temp_dir().join(format!("agent-flood-{}-{count}.sock", std::process::id()));
+        // Tests flood at once: each its own socket.
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "agent-flood-{}-{count}-{next}.sock",
+            std::process::id()
+        ));
         let _ = std::fs::remove_file(&path);
         let listener = tokio::net::UnixListener::bind(&path).unwrap();
         tokio::spawn(async move {
@@ -1024,6 +1077,50 @@ mod tests {
         // The reply behind them comes once they are taken.
         assert_eq!(asked.await.unwrap().unwrap()["sent"], count);
         assert!(!client.is_closed());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn a_paced_client_that_hangs_up_while_its_queue_is_full_lets_go() {
+        let count = 2 * QUEUE + 7;
+        let path = flooding(count).await;
+        let (client, mut events) = Client::connect_paced(&path).await.unwrap();
+        let asked = tokio::spawn({
+            let client = client.clone();
+            async move { client.request("stats", json!({})).await }
+        });
+        // The reader waits on the full queue, holding the session open.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        client.hang_up();
+        let failed = tokio::time::timeout(Duration::from_secs(1), asked).await;
+        let failed = failed.expect("a hang-up must not wait on the queue");
+        assert_eq!(failed.unwrap().unwrap_err().code, "daemon_disconnected");
+        assert!(client.is_closed());
+        let mut taken = 0;
+        while let Some(event) = events.recv().await {
+            if event["event"] == "tool_started" {
+                taken += 1;
+            }
+        }
+        assert!(taken <= QUEUE + 1, "{taken}");
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn a_hang_up_before_the_reader_first_ran_fails_what_was_asked() {
+        let path = flooding(1).await;
+        let (client, _events) = Client::connect(&path).await.unwrap();
+        // Asked without yielding: the reader has not run yet.
+        let mut asked = std::pin::pin!(client.request("stats", json!({})));
+        std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(asked.as_mut(), cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        client.hang_up();
+        let failed = tokio::time::timeout(Duration::from_secs(1), asked).await;
+        let failed = failed.expect("a hang-up must fail what was asked");
+        assert_eq!(failed.unwrap_err().code, "daemon_disconnected");
         let _ = std::fs::remove_file(path);
     }
 
@@ -1150,7 +1247,8 @@ mod tests {
         let (stream, _peer) = UnixStream::pair().unwrap();
         let (_, write) = stream.into_split();
         let client = Client {
-            writer: Mutex::new(write),
+            writer: Mutex::new(Some(write)),
+            reader: tokio::spawn(async {}).abort_handle(),
             pending: Arc::default(),
             next: std::sync::atomic::AtomicU64::new(0),
             closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -1195,7 +1293,8 @@ mod tests {
         let (stream, peer) = UnixStream::pair().unwrap();
         let (_, write) = stream.into_split();
         let client = Arc::new(Client {
-            writer: Mutex::new(write),
+            writer: Mutex::new(Some(write)),
+            reader: tokio::spawn(async {}).abort_handle(),
             pending: Arc::default(),
             next: std::sync::atomic::AtomicU64::new(0),
             closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -1230,7 +1329,8 @@ mod tests {
         let (stream, peer) = UnixStream::pair().unwrap();
         let (_, write) = stream.into_split();
         let client = Arc::new(Client {
-            writer: Mutex::new(write),
+            writer: Mutex::new(Some(write)),
+            reader: tokio::spawn(async {}).abort_handle(),
             pending: Arc::default(),
             next: std::sync::atomic::AtomicU64::new(0),
             closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -1275,7 +1375,8 @@ mod tests {
         let (stream, peer) = UnixStream::pair().unwrap();
         let (_, write) = stream.into_split();
         let client = Arc::new(Client {
-            writer: Mutex::new(write),
+            writer: Mutex::new(Some(write)),
+            reader: tokio::spawn(async {}).abort_handle(),
             pending: Arc::default(),
             next: std::sync::atomic::AtomicU64::new(0),
             closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -1355,7 +1456,8 @@ mod tests {
         let (stream, mut peer) = UnixStream::pair().unwrap();
         let (_, write) = stream.into_split();
         let client = Arc::new(Client {
-            writer: Mutex::new(write),
+            writer: Mutex::new(Some(write)),
+            reader: tokio::spawn(async {}).abort_handle(),
             pending: Arc::default(),
             next: std::sync::atomic::AtomicU64::new(0),
             closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),

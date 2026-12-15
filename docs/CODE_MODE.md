@@ -214,7 +214,9 @@ What Sonny's lacks:
 - **A restart no longer loses the script** (11-22). A call taken before
   the host restarted was answered `tool_outcome_unknown`; now the next host
   runs the script again from its journal, as Pi Durable does, and only a
-  call running when the host stopped is told it was cut off. As in Pi, a script reads
+  call running when the host stopped is told it was cut off; since 12-12 a
+  daemon step running then is rejoined instead, and a host that loses the
+  daemon runs its scripts again the same way. As in Pi, a script reads
   its own clock, which moves only when a result reaches it, and its own
   seeded `Math.random()`, so a second run sees what the first saw.
 - **It is about 3,400 lines** (engine, description, limits, step handling)
@@ -495,6 +497,7 @@ runs.
 
 | State | What holds it | Leaves when |
 | --- | --- | --- |
+| Waiting its turn | The request, past its bot's width in flight | One of the bot's steps ends |
 | Asked | The request | Refused at once, or decided |
 | Waiting on a gate | An approval row; the call's clock stopped; no place in line | A verdict, the gate's lapse, or the call's end |
 | In line | An entry in the coordinator's queue, in memory | A place frees and the load gate admits it |
@@ -502,8 +505,16 @@ runs.
 | Ended | Its events and audit row | Kept as a direct call's are |
 
 - **Refused at once:** the daemon is held; the call is not waiting for its
-  answer; the tool is not one the bot may run as a step; the call already
-  has a step in flight; the line is full.
+  answer; the tool is not one the bot may run as a step; a step of that
+  name is in flight already; the line is full.
+- **Several at once (protocol 137):** a call may have several steps in
+  flight, so `await Promise.all([tools.shell(a), tools.shell(b)])` runs
+  both commands at the same time. A bot has at most one round's width in
+  flight across its calls, as a round of direct calls does; the rest wait
+  their turn. Sonny's host runs a script's commands and reads beside one
+  another and every other tool alone, in the order asked, as Codex runs
+  its commands together and a patch alone; what depends on an earlier
+  step awaits it.
 - **Decided in one store job,** before any place is taken: the call is
   checked, the decision is made, the audit row and an event are written,
   and the step is marked started. Every daemon step writes that event,
@@ -525,8 +536,8 @@ What ends a step from outside:
 | The turn is interrupted | Stopped with its call |
 | The call was lifted and its handle is stopped | Stopped with it. A later turn of the bot, or that turn's end, does not touch it |
 | The daemon is paused or shutting down | Stopped as running commands are; new steps are refused |
-| The session that asked closes, or its host cancels the step | Dropped from the line, or stopped. Replay changes this later |
-| The daemon restarts | Closed at open as `tool_outcome_unknown`, as a direct call cut off is |
+| The session that asked closes | Runs on for as long as its call waits, told to no one until a client rejoins it (`rejoin_step`, protocol 132) |
+| The daemon restarts | A command ends with what it wrote as the daemon stops, as a direct call's does; one a crash cut off is closed at open as `tool_outcome_unknown` |
 
 A command's stop is known: its process group is sent SIGTERM, then
 SIGKILL once its leader exits or 50 ms pass. A file tool's is
@@ -705,6 +716,17 @@ slices. What it needs, from the review:
   while its host was gone until a host takes it, and hand a call to a new
   owner exactly once.
 
+Built since: Sonny's journal and rerun (#1292), and the daemon's part
+(protocol 132). A step outlives the session that asked for it, bound to its
+call as Temporal binds an activity to its workflow: the journal records
+each step's id with the call that made it, and a script run again after
+its host restarted rejoins the step it was running (`rejoin_step`),
+reading its real result, or how it ended, kept with its call; one the
+daemon never started runs then. A host that loses the daemon runs its
+scripts again the same way once it connects again, so a command a daemon
+restart ended answers with its output so far, as Pi Durable tells a call
+cut off.
+
 Replay is also how scripts scale past memory: a script that waits on one
 long step can drop its engine and be run again when the step ends, as a
 turn parks. That is the reason to build it, more than restarts.
@@ -795,7 +817,7 @@ client when it lands:
    and whether it can be a step.
 5. **A fleet's tools moved in one step,** if slice 1's numbers still show
    refresh as a cost. **Width,** more than one daemon step a call, if the
-   screens ask for it.
+   screens ask for it: built in protocol 137.
 6. **Replay's daemon part:** a step's started and ended marks, a result
    kept until a host takes it, and a call handed to a new owner once.
 7. **The yield (slice Y), built in protocol 85.** `yield_call` lifts a

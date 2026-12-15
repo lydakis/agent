@@ -19,10 +19,12 @@ takes the same steps:
 Each step is counted, not timed: the SQLite virtual machine steps of every
 statement the daemon ran in it (most in one run), and through a counting
 socket (bench.sonny_screen.Tap) the window's requests by op and the bytes
-it was sent. Counts do not move with the machine.
+it was sent. Count through startup readiness, not a CPU lull alone.
+For that step, also report the original boundary and the kinds of bot
+listing requests. Never subtract a probe or a slow listing from the gate.
 
-A window has run on each store first, so Sonny's one-time work for a
-store is not counted.
+Report the first window and any transition to a migrated store separately.
+The measured startup is the next window, not a cold start.
 
 It fails when, from N to K times N, a step's requests of an op, its bytes
 or SQLite steps per request, or a statement's most steps in one run grow
@@ -36,6 +38,7 @@ a Markdown table; with GITHUB_STEP_SUMMARY set, also writes it there.
         [--k 4] [--axes lead,agents,store] [--out .local/growth]
 """
 import argparse
+from collections import Counter
 import hashlib
 import json
 import os
@@ -44,6 +47,8 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -51,8 +56,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from bench import store_gen  # noqa: E402
 from bench.ends import connect, need  # noqa: E402
 from bench.sonny_screen import Tap  # noqa: E402
+from bench.startup_trace import Trace  # noqa: E402
 from bench.synthetic_model import start  # noqa: E402
-from bench.ui_loads import ENTER, ESC, LEFT, DOWN, Term, composer_reads, has, lacks, quiet  # noqa: E402
+from bench.ui_loads import ENTER, ESC, LEFT, DOWN, Term, bar, composer_reads, has, lacks, quiet  # noqa: E402
 
 PAGE_UP = b'\x1b[5~'
 IDLE = 20
@@ -65,6 +71,11 @@ N = {'projects': 4, 'agents': 128, 'lead_turns': 96}
 GROWS = (1.5, 200)
 REQUESTS_GROW = (1.5, 4)
 BYTES_GROW = (1.5, 16 * 1024)
+# A step's SQLite steps per request mix every read it made, and which reads
+# land in a step moves with timing (at start, 1.07x to 1.52x across runs
+# with no change), so only twice as many fails; one statement that grows
+# is caught by its most steps in one run, at GROWS.
+STEPS_GROW = (2.0, 200)
 # A known growth under this has been fixed.
 BOUNDED = 1.2
 
@@ -104,6 +115,12 @@ FIRST_OPEN = ("a lead opened the first time since this build reads each of its p
               'items (sonny/src/main.rs read_agent), closed ones too')
 WINDOW = ("the window read walks the lead's whole context, which grows with its history until "
           'compaction (bench/store_gen.py keeps the daemon\'s window start, as grown)')
+OPEN = ('Projects reads the open agents and every lead by filter, which walks every agent\'s row '
+        '(no index on open agents or on the `.lead` name end)')
+PROJECTS = 'Projects lists every project, and this axis has 4 times as many'
+RAN = ('Projects reads the agents with a turn in the last week (bots `turn_since_ms`), closed ones '
+       'too, and bench/store_gen.py dates every copied agent\'s turns now, so this whole axis ran '
+       'this week: on a real store the read is bounded by a week\'s turns, not by history')
 KIN = ('a lead attached with a changed `env` rewrites it on every agent it made, and theirs '
        '(daemon configure, INHERITED keys)')
 KNOWN = {
@@ -111,18 +128,21 @@ KNOWN = {
     'agents lead one run 4dd443db': (4.02, KIN),
     'agents start requests bots': (2.14, FLEET),
     'agents start bytes per request': (2.75, FLEET),
-    'agents start steps per request': (1.5, FLEET),
-    'agents projects requests bots': (4.0, FLEET),
-    'agents projects bytes per request': (1.6, FLEET),
-    'agents projects steps per request': (1.55, FLEET),
+    'agents projects steps per request': (3.29, OPEN),
+    'agents projects one run 66206750': (3.46, OPEN),
+    'agents projects one run 6be63958': (3.84, OPEN),
+    'agents projects requests bots': (2.5, RAN),
+    'agents projects bytes per request': (1.93, RAN),
     'agents lead requests bots': (2.33, PROJECT),
     'agents lead requests history_nodes': (3.98, FIRST_OPEN),
     'agents lead requests history_items': (3.95, FIRST_OPEN),
     'store start requests bots': (1.86, FLEET),
     'store start bytes per request': (2.27, FLEET),
-    'store projects requests bots': (4.0, FLEET),
-    'store projects bytes per request': (1.6, FLEET),
-    'store projects steps per request': (1.55, FLEET),
+    'store projects bytes per request': (3.75, PROJECTS),
+    'store projects steps per request': (3.62, OPEN),
+    'store projects one run 66206750': (3.99, OPEN),
+    'store projects one run 6be63958': (3.98, OPEN),
+    'store projects requests bots': (2.5, RAN),
     'store lead requests bots': (2.0, FLEET),
     'store lead bytes per request': (2.2, FLEET),
 }
@@ -145,12 +165,227 @@ def statements(path):
     return {re.sub(r'\s+', ' ', sql).strip(): runs for sql, runs in json.loads(data).items()}
 
 
+# A counted start includes the status bar and the store-wide seed of
+# Elsewhere. Count the calls the window itself makes; never add a probe.
+def idle_footer(lines):
+    # The fixture leaves open, idle tasks in p0. Require a count, not
+    # just a hollow circle in the conversation. No running lead at rest.
+    return any(bar(0, idle=n, exact=True)(lines) for line in lines
+               for n in re.findall(r'○ ([1-9][0-9]*)\b', line))
+
+
+def shape(request):
+    """Fixed labels only. No project names, cursors or payloads in the report."""
+    if (request.get('op') == 'flagged' and request.get('bot') == '*.*'
+            and request.get('flag') == 'sonny.ask'):
+        return 'questions'
+    if request.get('op') != 'bots':
+        return None
+    name = request.get('name')
+    if 'names' in request:
+        return 'names'
+    if name == '*.*':
+        if request.get('open') or 'turn_since_ms' in request:
+            return 'filtered'
+        return 'active' if request.get('active') else 'fleet'
+    if name and name.endswith('.*'):
+        return 'project'
+    return 'single' if name else 'all'
+
+
+class Startup:
+    """One measured window, never the warm-up's connections."""
+    def __init__(self):
+        self.bots = Counter()
+        self.trace = Trace()
+        self.ready = threading.Event()
+        self.finished = threading.Event()
+        self.invalid = None
+        self.walks = []
+
+    def fail(self, why):
+        self.invalid = why
+        self.finished.set()
+
+    def connection(self):
+        walk = Walks(self)
+        self.walks.append(walk)
+        return walk
+
+    def report(self, count):
+        report = {'bots': dict(self.bots), 'walks': [sorted(w.done) for w in self.walks if w.started]}
+        if self.invalid:
+            raise RuntimeError(f'invalid startup evidence: {self.invalid}; {report}')
+        if count != sum(self.bots.values()):
+            raise RuntimeError(f'startup count mismatch: {count}; {report}')
+        if not self.ready.is_set() or any(w.started != w.done for w in self.walks):
+            raise RuntimeError(f'incomplete startup evidence: {report}')
+        return report
+
+
+class Walks:
+    """Match terminal results on one connection. The independent walks
+    may interleave in any order, and a page can end at any number of rows.
+    The deterministic seed has open bots with heads, so all three run.
+    """
+    required = {'fleet', 'active', 'questions'}
+
+    def __init__(self, start):
+        self.start = start
+        self.started, self.done = set(), set()
+        self.pending, self.next = {}, {}
+        self.previous = {}
+
+    def request(self, request):
+        kind = shape(request)
+        trace = self.start.trace
+        trace.timed(trace.request, self, request, kind)
+        after = request.get('after')
+        if request.get('op') == 'bots':
+            self.start.bots[kind + ('_more' if after is not None else '')] += 1
+        ident = request.get('id')
+        if ident in self.pending:
+            self.start.fail('duplicate in-flight id')
+        if kind not in self.required:
+            return
+        if (not isinstance(ident, int) or kind in self.pending.values()
+                or after != self.next.pop(kind, None)):
+            self.start.fail('missing id or broken page chain')
+            return
+        self.previous[kind] = after
+        self.pending[ident] = kind
+        self.started.add(kind)
+        self.done.discard(kind)
+
+    def reply(self, line):
+        trace = self.start.trace
+        trace.timed(trace.reply, self, line)
+        if not self.pending:
+            return
+        try:
+            message = json.loads(line)
+        except ValueError:
+            self.start.fail('malformed response')
+            return
+        kind = self.pending.pop(message.get('id'), None)
+        if kind is None:
+            return  # An event or an unrelated response.
+        page = message.get('result')
+        rows = 'flagged' if kind == 'questions' else 'bots'
+        if (message.get('error') or not isinstance(page, dict)
+                or not isinstance(page.get(rows), list) or 'next_after' not in page):
+            self.start.fail('unsuccessful page')
+        elif page['next_after'] is not None:
+            if page['next_after'] == self.previous[kind]:
+                self.start.fail('repeated cursor')
+            self.next[kind] = page['next_after']
+        else:
+            self.done.add(kind)
+            if self.done == self.required:
+                self.start.ready.set()
+                self.start.finished.set()
+
+
+def warm_sample(sql, elapsed):
+    """Daemon-wide counters. A statement shape is not a caller identity."""
+    def counts(prefix):
+        rows = [row for statement, row in sql.items() if statement.startswith(prefix)]
+        return [sum(r[0] for r in rows), sum(r[1] for r in rows), max((r[2] for r in rows), default=0)]
+
+    return dict(seconds=round(elapsed, 3), steps=sum(row[1] for row in sql.values()),
+                items=counts('SELECT CASE WHEN length(n.item)<=?2 THEN n.item END'),
+                lineage=counts('SELECT parent,depth,skip,start FROM lineage WHERE node=?'))
+
+
+class Warmup:
+    """One fresh store and one host generation. Its initial config pass
+    and its migrations run concurrently, so require both independently."""
+    def __init__(self, store, bots, home):
+        self.bots = bots
+        self.record = Path(str(store) + '.sonny-migrated')
+        self.log = Path(str(store) + '.companions') / 'sonny-tool-host.log'
+        if self.record.exists() or self.log.exists():
+            raise RuntimeError('warmup needs a fresh store and companion log')
+        self.required = {'ask-relations', 'ask-flags-2', 'margin-relations', 'tool-sets', 'question-reads-gone'}
+        if home:  # tool_host::follow_config imports reactions only with HOME.
+            self.required.add('reaction-relations')
+        self.missing = self.required
+        self.passes = []
+        self.owner = None
+
+    def ready(self):
+        try:
+            self.missing = self.required.difference(self.record.read_text().splitlines())
+        except FileNotFoundError:
+            self.missing = self.required
+        # The fresh fixture's host logs only startup and configuration.
+        # Re-read bounded diagnostics, ignoring an unfinished last line.
+        try:
+            with self.log.open('rb') as stream:
+                raw = stream.read(1 << 20)
+                inode = os.fstat(stream.fileno()).st_ino
+        except FileNotFoundError:
+            return False
+        if len(raw) == 1 << 20:
+            raise RuntimeError('warmup host evidence reached 1 MiB')
+        serving = None
+        self.passes = []
+        for line in raw.split(b'\n')[:-1]:
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                raise RuntimeError('invalid warmup host log') from None
+            if not isinstance(entry, dict):
+                raise RuntimeError('invalid warmup host log')
+            event = entry.get('event')
+            if event == 'serving':
+                if serving or type(entry.get('pid')) is not int or entry['pid'] <= 0:
+                    raise RuntimeError('warmup host restart or missing identity')
+                serving = (inode, entry['pid'])
+                if self.owner and self.owner != serving:
+                    raise RuntimeError('warmup host restart')
+                self.owner = serving
+            elif event in ('disconnected', 'follow_refused', 'daemon_gone', 'already_serving'):
+                raise RuntimeError('warmup host disconnected')
+            elif event in ('config_unread', 'pass_incomplete'):
+                raise RuntimeError('incomplete warmup config pass')
+            elif event == 'pass' and entry.get('config') is True:
+                # The fixture's turns have all finished. A busy agent would
+                # leave work on the next config tick; a no-op is fine.
+                counts = {key: entry.get(key) for key in ('read', 'bots', 'busy', 'failed', 'configured')}
+                if (not serving or any(type(n) is not int for n in counts.values())
+                        or counts['read'] != self.bots or counts['bots'] != self.bots
+                        or counts['busy'] or counts['failed'] or not 0 <= counts['configured'] <= self.bots):
+                    raise RuntimeError('incomplete warmup config pass')
+                self.passes.append(counts)
+        return raw.endswith(b'\n') and bool(self.passes) and not self.missing
+
+    def finish(self, name, counted, began, original, limit=120):
+        # The count socket drains at each read. Retain both disjoint
+        # intervals, including any late work after the old boundary.
+        edge = time.monotonic()
+        cold = warm_sample(counted(), edge - began)
+        cold.update(requests=original[0], bytes=original[2])
+        print(f'{name} first window: {json.dumps(cold, sort_keys=True)}', flush=True)
+        complete = False
+        try:
+            while not self.ready():
+                if time.monotonic() >= edge + limit:
+                    raise RuntimeError('incomplete warmup: no measured start')
+                time.sleep(.1)
+            complete = True
+        finally:
+            transition = warm_sample(counted(), time.monotonic() - edge)
+            transition.update(complete=complete, passes=self.passes, missing=sorted(self.missing))
+            print(f'{name} warmup transition: {json.dumps(transition, sort_keys=True)}', flush=True)
+        return dict(first=cold, transition=transition)
+
+
 def run(args, store, root, name):
     """The steps on one store; each step's counts."""
     # Absolute: the window runs in a project's folder.
-    work = Path(args.out).resolve() / name
-    shutil.rmtree(work, ignore_errors=True)
-    work.mkdir(parents=True)
+    work = Path(args.scratch) / name
+    work.mkdir()
     home = work / 'home'
     (home / '.agent').mkdir(parents=True)
     (home / '.agent/config.toml').write_text('[sonny]\nchime = false\nsuggest = false\n')
@@ -173,17 +408,46 @@ def run(args, store, root, name):
         counted()
 
         def measure(step, act, limit=120, **tests):
-            ops, _, read = tap.counts()
+            startup = Startup() if step == 'start' and args.counted else None
+            ops, _, read = tap.observe(startup) if startup else tap.counts()
             began = time.monotonic()
             watch = window.press(act, **tests) if isinstance(act, bytes) else act()
+            footer = window.expect(idle=idle_footer) if startup else None
             if watch is not None:
                 watch.wait(limit)
             # Until it showed (bench.large_store times it), then settled.
             shown = round(time.monotonic() - began, 3)
             quiet([window.pid, daemon.pid])
-            ops2, _, read2 = tap.counts()
-            steps[step] = {'requests': {op: ops2[op] - ops.get(op, 0) for op in ops2 if ops2[op] > ops.get(op, 0)},
-                           'bytes': read2 - read, 'statements': counted(), 'seconds': shown}
+
+            def delta(counts):
+                now, _, sent = counts
+                return {'requests': {op: n - ops.get(op, 0) for op, n in now.items() if n > ops.get(op, 0)},
+                        'bytes': sent - read}
+
+            if startup:
+                original = delta(tap.observe(startup, startup.trace.original))
+                # The terminal and tap have different reader threads. These
+                # flags are observations *after* the counter snapshot.
+                after_original = dict(idle_bar='idle' in footer.seen, seed=startup.ready.is_set())
+                deadline = began + limit
+                try:
+                    footer.wait(max(0, deadline - time.monotonic()))
+                    if not all(after_original.values()):
+                        if startup.finished.wait(max(0, deadline - time.monotonic())) and not startup.invalid:
+                            quiet([window.pid, daemon.pid])
+                finally:
+                    row = delta(tap.observe(None))
+                    sql = counted()
+                    print(f'{name} original start: {json.dumps(original, sort_keys=True)}', flush=True)
+                report = startup.report(row['requests'].get('bots', 0))
+                report['trace'] = startup.trace.report(footer.seen['idle'])
+                row['startup'] = dict(original=original, observed_after_original=after_original,
+                                      idle_bar=True, **report)
+                print(f'{name} startup: {json.dumps(row, sort_keys=True)}', flush=True)
+            else:
+                row = delta(tap.counts())
+                sql = counted()
+            steps[step] = dict(row, statements=sql, seconds=shown)
 
         def open_window():
             nonlocal window
@@ -191,14 +455,20 @@ def run(args, store, root, name):
                            '--no-sound', '--no-layout'], env, str(root / 'w' / 'p0'))
             return window.expect(composer=has('Message'), conversation=has('hello from p0.lead'))
 
-        # A window has run on this store before, as on any box: Sonny's
-        # one-time steps for a store (such as writing the relations old
-        # histories said of their asks) are done, and not counted.
+        warmup = None
+        if args.counted:
+            bots = N['projects'] * N['agents'] * (args.k if name in ('agents', 'store') else 1)
+            warmup = Warmup(store, bots, home='HOME' in os.environ)
+        began = time.monotonic()
         open_window().wait(300)
         quiet([window.pid, daemon.pid], limit=600)
         window.close()
-        counted()
+        window = None
+        if warmup:
+            first = warmup.finish(name, counted, began, tap.observe(None))
         measure('start', open_window, limit=300)
+        if warmup:
+            steps['start']['warmup'] = first
         measure('projects', LEFT, page=has('every project'))
         os.write(window.fd, DOWN)
         time.sleep(.5)
@@ -214,6 +484,13 @@ def run(args, store, root, name):
         measure('scroll', scroll)
         measure('type', b'growth check', typed=composer_reads('growth check'))
         measure('idle', lambda: time.sleep(args.idle))
+        if warmup:
+            if not warmup.ready():
+                raise RuntimeError('warmup evidence lost during measurement')
+            lead = steps['lead']
+            report = warm_sample(lead['statements'], lead['seconds'])
+            report.update(requests=lead['requests'], bytes=lead['bytes'], shown_seconds=report.pop('seconds'))
+            print(f'{name} lead: {json.dumps(report, sort_keys=True)}', flush=True)
     finally:
         if window:
             window.close()
@@ -256,7 +533,7 @@ def growth(axis, small, big):
                 'bytes per request')
         steps = [sum(s[1] for s in side['statements'].values()) for side in (a, b)]
         top = sorted(b['statements'], key=lambda sql: a['statements'].get(sql, (0, 0, 0))[1] - b['statements'][sql][1])
-        measure(f'{step} steps per request', steps[0] / ra, steps[1] / rb, GROWS,
+        measure(f'{step} steps per request', steps[0] / ra, steps[1] / rb, STEPS_GROW,
                 'SQLite steps per request, most from '
                 + '; '.join(f'{sql[:120]} ({a["statements"].get(sql, (0, 0))[1]} -> {b["statements"][sql][1]})'
                             for sql in top[:2]) + ':')
@@ -310,13 +587,17 @@ def main():
     p.add_argument('--axes', default='lead,agents,store')
     p.add_argument('--idle', type=int, default=IDLE)
     p.add_argument('--out', default='.local/growth')
-    p.add_argument('--root', default='/tmp/store-growth', help='the projects\' folders, which stores name')
+    p.add_argument('--root', help='the projects\' folders, which stores name: made for this run and refused '
+                   'if already there (a new temporary folder by default)')
     args = p.parse_args()
     args.sonny, args.counted = Path(args.sonny).resolve(), Path(args.counted).resolve()
-    out, root = Path(args.out).resolve(), Path(args.root)
+    out = Path(args.out).resolve()
     out.mkdir(parents=True, exist_ok=True)
-    shutil.rmtree(root, ignore_errors=True)
-    seeds = out / 'seeds'
+    # The stores, their seeds and each step's folder go in a folder of
+    # this run's own, removed with its root once it ends.
+    args.scratch = Path(tempfile.mkdtemp(prefix='run-', dir=out))
+    root = store_gen.folder(args.root, 'store-growth-')
+    stores = seeds = args.scratch
     sizes = {'N': {}, 'lead': {'lead': N['lead_turns'] * args.k}, 'agents': {'per': N['agents'] * args.k},
              'store': {'k': args.k}}
     results = {}
@@ -324,16 +605,18 @@ def main():
     for name in ['N', 'grown'] + axes:
         if name == 'grown':
             # N grown by the daemon alone, which the generated N must match.
-            store = store_gen.make(args.agent, out / 'grown.sqlite', root, projects=N['projects'],
+            store = store_gen.make(args.agent, stores / 'grown.sqlite', root, projects=N['projects'],
                                    tasks=N['agents'] - 1, seed_turns=N['lead_turns'])
         else:
             given = {'lead': N['lead_turns'], 'per': N['agents'], 'k': 1, **sizes[name]}
-            store = store_gen.make(args.agent, out / f'{name}.sqlite', root, projects=N['projects'], seeds=seeds,
+            store = store_gen.make(args.agent, stores / f'{name}.sqlite', root, projects=N['projects'], seeds=seeds,
                                    **given)
         results[name] = run(args, store, root, name)
         print(f'{name}: ' + ', '.join(f'{s} {sum(v["requests"].values())} requests' for s, v in results[name].items()),
               file=sys.stderr)
     (out / 'counts.json').write_text(json.dumps(results, indent=1))
+    shutil.rmtree(args.scratch)
+    shutil.rmtree(root)
     found = {}
     for axis in axes:
         found.update(growth(axis, results['N'], results[axis]))

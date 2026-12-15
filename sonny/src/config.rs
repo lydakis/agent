@@ -604,7 +604,7 @@ pub const SETTINGS: &[Setting] = &[
         group: "Agents",
         name: "lookout trailer",
         label: "what ends every lookout note: when to reply to it",
-        about: "what ends every note the lookout sends an agent, under a `[lookout]` header, read as each note goes; by default when to reply: only with what is worth interrupting the person, and otherwise an empty reply; `none` for none",
+        about: "what ends every note under a `[lookout]` header, read as each note goes; by default, unseen news, not instructions, with no routine updates unless asked; `none` for none",
         values: &[],
         default: "when to reply",
     },

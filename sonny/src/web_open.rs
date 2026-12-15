@@ -3,6 +3,7 @@
 //! it runs /usr/bin/open), so hand web links to that program directly.
 
 use std::ffi::OsString;
+use std::os::unix::process::ExitStatusExt;
 use std::process::Stdio;
 use tokio::process::Command;
 use tokio::task::JoinSet;
@@ -42,21 +43,29 @@ impl Opener {
         self.running.spawn(async move {
             match agent_client::process::status_tokio(&mut command).await {
                 Ok(status) if status.success() => Ok(()),
-                Ok(status) => Err(format!("BROWSER couldn't open the link ({status})")),
-                Err(error) => Err(format!("couldn't run BROWSER: {error}")),
+                Ok(status) => Err(match status.code() {
+                    Some(code) => format!("BROWSER exited {code}"),
+                    None => format!(
+                        "BROWSER was stopped by signal {}",
+                        status.signal().unwrap_or(0)
+                    ),
+                }),
+                Err(error) => Err(format!("could not run BROWSER: {error}")),
             }
         });
         true
     }
 
-    /// Read by the window's select loop. Reap successful launches quietly.
+    /// Read by the window's select loop, as the notice that says so.
+    /// Reap successful launches quietly.
     pub async fn failure(&mut self) -> Option<String> {
         while let Some(done) = self.running.join_next().await {
-            match done {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => return Some(error),
-                Err(error) => return Some(format!("couldn't run BROWSER: {error}")),
-            }
+            let why = match done {
+                Ok(Ok(())) => continue,
+                Ok(Err(why)) => why,
+                Err(error) => format!("could not run BROWSER: {error}"),
+            };
+            return Some(format!("✗ could not open the link: {why}"));
         }
         None
     }
@@ -106,7 +115,10 @@ case "$1" in http://*) exit 7 ;; esac
             format!("1\n{url}\n")
         );
         assert!(browser.start("http://example.org/"));
-        assert!(browser.failure().await.unwrap().contains("exit status: 7"));
+        assert_eq!(
+            browser.failure().await.as_deref(),
+            Some("✗ could not open the link: BROWSER exited 7")
+        );
         std::fs::remove_dir_all(dir).unwrap();
         assert!(browser.start(url));
         assert!(
@@ -114,7 +126,7 @@ case "$1" in http://*) exit 7 ;; esac
                 .failure()
                 .await
                 .unwrap()
-                .starts_with("couldn't run BROWSER")
+                .starts_with("✗ could not open the link: could not run BROWSER: ")
         );
     }
 }
