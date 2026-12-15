@@ -18227,6 +18227,57 @@ sizes. With four times as many projects, that query still grew from 1,061
 to 4,157. The lead suffix query (`6be63958`) still grew on both axes.
 Only the first exception was removed: growth there is now a failure.
 
+### At George's shape, 2026-12-15
+
+Linux container (4 cores), release builds of main `4b603c4a`, this branch
+`50099cb1`, and this branch without `bots_open_maker`, all from one cargo
+command. Objective: the open listing Sonny pages through (Projects, switch,
+the tool host) gets faster. Guardrails: creating, closing and reopening
+agents and opening an upgraded store cost no more. One seed made by main
+(schema 128): 300 projects, each a lead and the tasks it made, 22,000 agents,
+every lead and every 72nd task open (602 open), 61 MiB. Each side opens a
+copy, so its open time includes its upgrade. Three alternating rounds;
+listings are the median of 20 walks of 256-row pages, store time is the
+daemon's own `list` time per walk.
+
+| Measure | Main | Name index | Both indexes |
+| --- | ---: | ---: | ---: |
+| Every open agent (602), ms | 10.4-11.0 | 4.6-5.0 | 5.0-5.2 |
+| ... store time, ms | 7.5-8.2 | 2.0-2.3 | 2.1-2.2 |
+| Sparse open prefix (22 rows), ms | 0.49-0.79 | 0.28-0.33 | 0.29-0.35 |
+| Empty open prefix, ms | 0.13-0.14 | 0.12-0.15 | 0.13 |
+| Open `*.lead` suffix (Projects, 300), ms | 3.5-3.9 | 3.6-3.8 | 3.8-4.0 |
+| Open by an empty maker, ms | 0.13-0.20 | 0.14-0.15 | 0.13-0.15 |
+| Create 64, store ms | 20-24 | 17-24 | 23-25 |
+| Close 64, store ms | 11-14 | 11-15 | 14-61 |
+| Reopen turns, store ms per turn | 0.75-0.80 | 0.73-1.53 | 0.66-1.20 |
+| Open with upgrade, ms (rounds 1, 2, 3) | 24.5, 27.1, 28.0 | 38.1, 24.6, 24.6 | 41.2, 24.7, 26.7 |
+
+Then a heavy maker on the same shape: `p000.lead` made 5,000 more agents
+(18 of its 5,073 open). Five rounds each, medians:
+
+| Measure | Main | Name index | Both indexes |
+| --- | ---: | ---: | ---: |
+| Open agents by the heavy maker, ms | 0.80 | 0.88 | 0.29 |
+| ... store time, ms | 0.60 | 0.65 | 0.05 |
+| Create 64, store ms | 21 | 20 | 19 |
+| Close 64, store ms | 14 | 12 | 12 |
+
+Close 64 had outliers on every side (worst 121, 59 and 52 ms); the 52 and
+61 ms closes with both indexes in the first run did not repeat. The name
+index alone takes the open listing from about 11 ms to about 5 ms; the
+maker index costs nothing measurable on writes and cuts a heavy maker's
+open listing about three times, so both stay. Adding them is part of the
+upgrade (`ADDS_ONLY`, no store copy): they cover the `bots` rows only, so
+the time does not grow with a store's events. The first round's upgrade was
+about 15 ms slower on both branch builds (also in an earlier two-way run:
+20.2 against 44.6 ms), later rounds even; at most a few tens of
+milliseconds, once.
+
+[Hosted Linux release screen](https://github.com/lydakis/agent/actions/runs/49456260720/job/152241924750) on `50099cb1`
+passed: footprint written per turn 41.184 KiB base, 41.636 head (+1.1%);
+idle RSS, CPU per turn and lifecycle even.
+
 ## A daemon step outlives the session that asked for it (protocol 132), 2026-12-12
 
 Linux container (4 cores), release builds of main dd542b2 and this branch
