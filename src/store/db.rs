@@ -5170,9 +5170,11 @@ impl Database {
     ///
     /// Every checkpoint is noted in `log`. One that copied nothing new
     /// while frames were left found the log pinned by a reader, and no
-    /// checkpoint gets further until that reader moves on: the asks and
-    /// the writer's own tries then wait for twice the growth each time,
-    /// and go back to every [`CHECKPOINT_PAGES`] once one moves.
+    /// checkpoint gets further until that reader moves on. Until one
+    /// moves, the writer makes no tries of its own, which could only wait
+    /// on the readers' checkpoints and copy nothing, and the asks wait for
+    /// twice the growth each time, up to [`CHECKPOINT_HELD`]; they go back
+    /// to every [`CHECKPOINT_PAGES`] once one moves.
     pub fn checkpoint_aside(
         &mut self,
         running: Arc<std::sync::Mutex<()>>,
@@ -5194,7 +5196,7 @@ impl Database {
                     log.started_over();
                 }
                 last = pages;
-                if pages >= own_at {
+                if !log.pinned() && pages >= own_at {
                     let _running = (pages >= CHECKPOINT_PRESSED)
                         .then(|| running.lock().unwrap_or_else(|e| e.into_inner()));
                     let started = std::time::Instant::now();
@@ -5228,7 +5230,7 @@ impl Database {
                     }
                 } else if pages >= asked.saturating_add(ask_step) {
                     ask_step = if log.pinned() {
-                        ask_step.saturating_mul(2)
+                        ask_step.saturating_mul(2).min(CHECKPOINT_HELD)
                     } else {
                         CHECKPOINT_PAGES
                     };

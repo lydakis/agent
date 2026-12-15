@@ -2541,14 +2541,14 @@ mod tests {
             }
         };
         // About 8,800 pages, in commits of 12 or 13 (11 of rows, and the
-        // pointer-map pages a store that gives pages back keeps). Asks at about 1,000, 2,000
-        // and 3,000 pages; the second copies nothing new, so the next waits
-        // for 2,000 more, then 4,000. The writer tries itself at 4,000,
-        // finds the log pinned, and tries again at 6,000, then 10,000, not
-        // every 1,000.
+        // pointer-map pages a store that gives pages back keeps). Asks at
+        // about 1,000, 2,000 and 3,000 pages; the second copies nothing
+        // new, so the next waits for 2,000 more, then 4,000, and never more
+        // than 4,000. The writer never tries itself while the log is
+        // pinned, so it never waits on a checkpoint that cannot copy.
         pages(700).await;
         settle().await;
-        assert_eq!(count("writer_checkpoint"), 2);
+        assert_eq!(count("writer_checkpoint"), 0);
         assert!(
             count("checkpoint") <= 5,
             "{} checkpoints",
@@ -2560,19 +2560,19 @@ mod tests {
             found["copied_frames"].as_i64().unwrap(),
         );
         assert!(log > 8000 && copied < 200, "{found}");
-        assert!(found["pinned"].as_u64().unwrap() >= 3, "{found}");
-        // Once the reader lets go, the writer's next try copies it all
-        // back, and the log starts over.
+        assert!(found["pinned"].as_u64().unwrap() >= 2, "{found}");
+        // Once the reader lets go, the next ask, at most 4,000 pages on,
+        // copies it all back, and the log starts over.
         reader.execute_batch("COMMIT").unwrap();
-        pages(150).await;
+        pages(350).await;
         settle().await;
         let frames: i64 = Connection::open(scratch_path("pinned-log"))
             .unwrap()
             .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| r.get(1))
             .unwrap();
-        // Some 1,900 pages came after the reader let go, on top of the
+        // Some 4,400 pages came after the reader let go, on top of the
         // 8,800 it held.
-        assert!(frames < 2000, "the WAL went on from {frames} frames");
+        assert!(frames < 4500, "the WAL went on from {frames} frames");
     }
 
     #[tokio::test]
