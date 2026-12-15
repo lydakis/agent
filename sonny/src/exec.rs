@@ -3483,7 +3483,8 @@ impl JsPool {
             .expect("spawn exec QuickJS worker");
     }
 
-    /// Run `f`, which may block for long outside JavaScript: on a worker,
+    /// Run `f`, which may block for long outside JavaScript (a file, or a
+    /// command that reads slowly): on a worker,
     /// a new worker takes the queue first and this one leaves once its job
     /// is done, as Go's scheduler hands a thread's work on when it blocks
     /// in a system call.
@@ -3753,16 +3754,19 @@ fn install_globals<'js>(init: &CellInit, ctx: &rquickjs::Ctx<'js>) -> rquickjs::
             {
                 return said;
             }
-            let said = said_of(
-                (halt.refuse("store()"))
-                    .and_then(|()| store.as_deref().ok_or("no HOME".into()))
-                    .and_then(|file| keep(file, &key, &value))
-                    .map(|()| "stored".to_owned()),
-            );
-            if let Some(journal) = &journal {
-                journal.stored(&said);
-            }
-            said
+            // Files, which may stall: on a worker handed on meanwhile.
+            JS_POOL.blocking(|| {
+                let said = said_of(
+                    (halt.refuse("store()"))
+                        .and_then(|()| store.as_deref().ok_or("no HOME".into()))
+                        .and_then(|file| keep(file, &key, &value))
+                        .map(|()| "stored".to_owned()),
+                );
+                if let Some(journal) = &journal {
+                    journal.stored(&said);
+                }
+                said
+            })
         })?,
     )?;
     let yielding = Arc::clone(&init.yielding);
@@ -3781,13 +3785,15 @@ fn install_globals<'js>(init: &CellInit, ctx: &rquickjs::Ctx<'js>) -> rquickjs::
             {
                 return read;
             }
-            let read = store
-                .as_deref()
-                .and_then(|store| kept(store).get(&key).map(Value::to_string));
-            if let Some(journal) = &journal {
-                journal.load(&read);
-            }
-            read
+            JS_POOL.blocking(|| {
+                let read = store
+                    .as_deref()
+                    .and_then(|store| kept(store).get(&key).map(Value::to_string));
+                if let Some(journal) = &journal {
+                    journal.load(&read);
+                }
+                read
+            })
         })?,
     )?;
     Ok(())
