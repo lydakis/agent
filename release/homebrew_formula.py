@@ -51,8 +51,9 @@ FORMULAS = {
     # signed copy inside the app so a subsequent CLI upgrade cannot swap it.
     "sonny-mac": (
         "Native macOS workspace for Sonny leads and tasks",
-        '  depends_on xcode: ["26.0", :build]\n  depends_on "lydakis/agent/sonny"\n  depends_on macos: :sequoia\n',
-        '''    system "sonny/mac/package.sh", "--release", version.to_s, formula_opt_bin("sonny")/"sonny", *std_swift_args
+        '  depends_on xcode: ["26.0", :build]\n  depends_on "lydakis/agent/agent"\n  depends_on "lydakis/agent/sonny"\n  depends_on macos: :sequoia\n',
+        '''    system "sonny/mac/package.sh", "--release", version.to_s, formula_opt_bin("sonny")/"sonny",
+           formula_opt_bin("agent")/"agent", *std_swift_args
     libexec.install ".local/Sonny.app"
     (bin/"sonny-mac").write <<~SH
       #!/bin/bash
@@ -62,6 +63,7 @@ FORMULAS = {
 ''',
         '''    app = libexec/"Sonny.app"
     assert_path_exists app/"Contents/MacOS/Sonny"
+    assert_path_exists Pathname((app/"Contents/Resources/AgentPath").read)
     assert_equal "sonny #{version}", shell_output("#{app}/Contents/Helpers/sonny --version").strip
     system "/usr/bin/codesign", "--verify", "--deep", "--strict", app
 ''',

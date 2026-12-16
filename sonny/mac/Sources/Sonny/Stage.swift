@@ -238,8 +238,12 @@ struct Stage: View {
         case .projects: Projects(id: p.id, focus: $focus)
         case .chat(let s): Chat(c: desk.conversation(s), id: p.id, focus: $focus)
         case .tasks(let s): Tasks(lead: s)
-        case .sky: Sky()
-        case .commons: Commons()
+        case .sky, .commons:
+          if let host = desk.hosts.last {
+            if p.page == .sky { Sky(host: host) } else { Commons(host: host) }
+          } else {
+            Button("Connect to Sonny…") { desk.dialogs = .hosts }
+          }
         }
       }.frame(maxWidth: .infinity, maxHeight: .infinity)
     }.background(

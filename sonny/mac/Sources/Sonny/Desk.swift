@@ -3,8 +3,18 @@ import SwiftUI
 @MainActor @Observable
 final class Desk {
   var layout: Layout
-  var hosts: [Host] = [.sample]
-  var leads: [Host: [Session]] = [.sample: Demo.leads]
+  var hosts: [Host] = []
+  var destinations: [Address] = []
+  var settingsError: String?
+  var commonsRevision: [Host: Int] = [:]
+  var retry: [Host: Task<Void, Never>] = [:]
+  var delays: [Host: Int] = [:]
+  var pendingHosts: Set<Host> = []
+  var pendingTasks: Set<Session> = []
+  var watching: [Session: Int] = [:]
+  var prepared = false
+  let demo: Bool
+  var leads: [Host: [Session]] = [:]
   var loading: Set<Host> = []
   var errors: [Host: String] = [:]
   var tasks: [Session: [Session]] = [:]
@@ -31,21 +41,40 @@ final class Desk {
     case hosts, find, rename
     var id: String { rawValue }
   }
-  private let defaults = UserDefaults.standard
-  init() {
-    if let data = defaults.data(forKey: "layout"),
+  let defaults: UserDefaults
+  init(defaults: UserDefaults = .standard, demo: Bool = CommandLine.arguments.contains("--demo")) {
+    self.defaults = defaults
+    self.demo = demo
+    let first = Workspace([.picker])
+    layout = Layout(tabs: [first], selection: first.id)
+    if demo {
+      layout = Demo.layout
+      hosts = [.sample]
+      leads = [.sample: Demo.leads]
+    } else if let data = defaults.data(forKey: "liveLayout"),
       let saved = try? JSONDecoder().decode(Layout.self, from: data), saved.valid
     {
       layout = saved
       layout.mergeLaunchers()
-      if layout.tabs.count != saved.tabs.count { save() }
-    } else {
-      layout = Demo.layout
     }
   }
-
+  func prepare() async {
+    guard !prepared, !demo else { return }
+    prepared = true
+    Bridge.changed = { [weak self] host, frame in self?.receive(host, frame) }
+    Bridge.disconnected = { [weak self] host, error in self?.lost(host, error) }
+    do {
+      destinations = try await Bridge.destinations()
+      Bridge.addresses = destinations
+    } catch { settingsError = error.localizedDescription }
+    if let data = defaults.data(forKey: "liveHosts"),
+      let saved = try? JSONDecoder().decode([Host].self, from: data)
+    {
+      for host in saved where host != .sample { connect(host) }
+    }
+  }
   var motion: Animation? { reduce ? nil : .spring(duration: 0.32, bounce: 0.035) }
-  func save() { defaults.set(try? JSONEncoder().encode(layout), forKey: "layout") }
+  func save() { if !demo { defaults.set(try? JSONEncoder().encode(layout), forKey: "liveLayout") } }
   func edit(_ action: (inout Layout) -> Void) {
     withAnimation(motion) {
       action(&layout)
