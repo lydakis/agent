@@ -33,16 +33,6 @@ extension Desk {
   func changePin(_ pin: Pin, remove: Bool) {
     let host = pin.host
     guard hosts.contains(host), !editingPins.contains(host) else { return }
-    if host == .sample {
-      if remove {
-        pins[host]?.removeAll { $0.name == pin.name }
-      } else if (pins[host]?.count ?? 0) >= 9 {
-        pinError = "Unpin an agent first. You can pin up to nine."
-      } else {
-        pins[host, default: []].append(pin)
-      }
-      return
-    }
     let request: Request
     if remove {
       request = Request(op: "unpin", store: pin.store, name: pin.name)

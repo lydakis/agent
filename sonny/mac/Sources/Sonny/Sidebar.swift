@@ -43,7 +43,7 @@ struct Sidebar: View {
           desk.dialogs = .hosts
         } label: {
           Label(
-            desk.demo ? "Demo" : desk.hosts.isEmpty ? "Connect" : "Hosts",
+            desk.hosts.isEmpty ? "Connect" : "Hosts",
             systemImage: "desktopcomputer"
           ).padding(7)
         }.help("Manage hosts")

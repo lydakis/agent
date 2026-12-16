@@ -50,29 +50,11 @@ struct Details: Decodable {
     guard let used, let window, window > 0 else { return nil }
     return "\(max(0,100 - Int(Double(used) * 100 / Double(window))))% left"
   }
-  static let sample = Details(
-    questions: [
-      Question(
-        id: "route", title: "Include the lake detour?",
-        body: "Adding the trail to the overlook costs another 4 MB.",
-        options: [
-          .init(
-            label: "Include it", explanation: "Keep the whole loop available.", recommended: true),
-          .init(label: "Skip it", explanation: "Keep the download at 32 MB.", recommended: false),
-        ])
-    ], approvals: [],
-    notes: [
-      Widget(
-        title: "Field test",
-        body: "Saturday · North trailhead\n\n✓  Map tiles\n✓  Route preview\n○  Offline cache",
-        kind: "pinned"),
-      Widget(title: "Storage budget", body: "32 MB of 50 MB", kind: "pinned"),
-    ], ready: true, paused: false, used: 19000, window: 100000)
 }
 
 extension Desk {
   var liveMargin: Session? {
-    guard let s = marginSession, hosts.contains(s.host), s.host != .sample,
+    guard let s = marginSession, hosts.contains(s.host),
       conversations[s]?.details?.notes.contains(where: { $0.live == true }) == true
     else { return nil }
     return s
@@ -86,10 +68,9 @@ extension Desk {
     }
   }
   func saveHosts() {
-    if !demo { defaults.set(try? JSONEncoder().encode(hosts), forKey: "liveHosts") }
+    defaults.set(try? JSONEncoder().encode(hosts), forKey: "liveHosts")
   }
   func connect(_ host: Host) {
-    guard !demo, host != .sample else { return }
     if !hosts.contains(host) {
       hosts.append(host)
       saveHosts()
@@ -137,7 +118,7 @@ extension Desk {
     { loadTasks(s) }
   }
   func reload(_ host: Host) {
-    guard hosts.contains(host), host != .sample else { return }
+    guard hosts.contains(host) else { return }
     guard loading.insert(host).inserted else {
       pendingHosts.insert(host)
       return
@@ -175,10 +156,6 @@ extension Desk {
   }
   func loadTasks(_ session: Session, more: Bool = false) {
     guard hosts.contains(session.host), session.agent.lead else { return }
-    if session.host == .sample {
-      tasks[session] = Demo.children(session)
-      return
-    }
     guard fetching.insert(session).inserted else {
       pendingTasks.insert(session)
       return

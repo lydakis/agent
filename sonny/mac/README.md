@@ -60,10 +60,6 @@ A normal launch opens an empty launcher until you select a host. Only
 choices and reconnects at launch. Select **Disconnect** to forget a host.
 There is no automatic connection to every configured destination.
 
-For an offline tour with synthetic data only, use
-`open -n .local/Sonny.app --args --demo`. Demo mode skips host discovery,
-never connects and keeps its layout separate from real conversations.
-
 - **New** or ⌘T reuses one launcher. Type a lead name or pick a project.
   **Projects** and **View all** open the full page with task disclosures.
   When Projects is already beside the launcher, that pane supplies the list.
@@ -73,13 +69,12 @@ never connects and keeps its layout separate from real conversations.
   thumbnail to restore. ⌘W closes a view. No pane operation stops an agent.
 - ⌘D pins a workspace with its layout. ⌘K searches tabs. ⇧⌘S toggles the
   sidebar. ⇧⌘M minimizes a pane. ⇧⌘P goes to the full Projects page.
-- In Atlas, click the checklist to open Tasks. Select a task to open it
+- On a lead, click the checklist to open Tasks. Select a task to open it
   alongside. Its return arrow opens its lead. The right sidebar icon shows
   the focused conversation's margin. Other pages hide it until you focus a
   conversation again. Try the question count and the context footer.
-- Demo messages and demo agent pins are local to this run. There is no
-  model behind the sample conversations. In normal use, the app saves tab and pane
-  metadata including agent identifiers, host aliases, titles and folders.
+- The app saves tab and pane metadata, including agent identifiers, host
+  aliases, titles and folders.
   Drafts, transcripts and margin bodies are kept in memory only.
 
 ## Attach to a host
