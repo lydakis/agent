@@ -6095,10 +6095,18 @@ async fn shell(
     // more; one that still can't start fails the call, in bubblewrap's words.
     let (slot, fresh) = match run(sandbox, held, slot).await? {
         Ok(done) => return Ok(done),
-        Err((slot, said)) => match sandbox.and_then(Policy::rebuilt) {
-            Some(fresh) => (slot, fresh?),
-            None => return Err(Error::with("sandbox_unavailable", said)),
-        },
+        Err((slot, said)) => {
+            // Building it reads the folders: off the runtime thread.
+            let built = sandbox.cloned();
+            let fresh =
+                tokio::task::spawn_blocking(move || built.and_then(|built| built.rebuilt()))
+                    .await
+                    .map_err(|_| Error::new("sandbox_unavailable"))?;
+            match fresh {
+                Some(fresh) => (slot, fresh?),
+                None => return Err(Error::with("sandbox_unavailable", said)),
+            }
+        }
     };
     let mut held = crate::sandbox::hold(&fresh).await;
     run(Some(&fresh), Some(&mut held), slot)
@@ -6253,7 +6261,9 @@ async fn run(
         }
         status
     };
-    if matches!(status, Ended::Exited(_))
+    // Bubblewrap exits 1 when it can't make the sandbox; any other end,
+    // a signal's above all, may have come after the command ran.
+    if matches!(status, Ended::Exited(status) if status.code() == Some(1))
         && begun.never()
         && let Some(slot) = owned.slot.take()
     {
