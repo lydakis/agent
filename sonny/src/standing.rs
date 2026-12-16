@@ -74,6 +74,9 @@ pub struct Agent {
     pub workspace: Option<String>,
     /// The profile it was made in, which the daemon keeps on it.
     pub profile: Option<String>,
+    /// What Sonny keeps on it in the daemon's metadata.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<Metadata>,
     /// Whether it is closed (its `closed_ms` set): done, which a window
     /// lists under Done. When one window tells another, leave it out
     /// for open agents: even a false value would be a set field.
@@ -83,6 +86,16 @@ pub struct Agent {
         skip_serializing_if = "std::ops::Not::not"
     )]
     pub closed: bool,
+}
+
+/// The keys of an agent's metadata Sonny keeps: the rest are another
+/// client's, passed over.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Metadata {
+    /// Its task's title, which `start_task` sets.
+    #[serde(rename = "sonny.title", skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
 }
 
 /// Whether a row's field is set, whatever it holds.
@@ -116,6 +129,11 @@ impl Agent {
     /// The agent that made it, or empty.
     pub fn maker(&self) -> &str {
         self.created_by.as_deref().unwrap_or("")
+    }
+
+    /// Its task's title, as Sonny keeps it in its metadata.
+    pub fn title(&self) -> Option<&str> {
+        self.metadata.as_ref()?.title.as_deref()
     }
 }
 

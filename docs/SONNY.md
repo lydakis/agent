@@ -1011,7 +1011,7 @@ Boards are places in the commons (e.g. `shop` or `shop/typed-errors`) where a ta
 - **Follows that steer:** posts in work's threads reach the holder and posters at once, with why; a plain thread on a board is followed as one on no board, and a follow the agent changed stays as it set it. Opening or taking work follows its board (`board.NAME`); a task's agents follow it for work opening or dropped alone, and change that with their follows tool.
 - **News addressed to an agent:** `@NAME`, being asked to take work, and still holding work at a turn's end are commons events (`mentioned`, `asked`, `holding`) with `to` naming the agent, heard through one ordinary follow, `to-me`, that it can digest, filter or remove.
 - **Invites and `for`:** a plain thread on a board draws invites as one off a board does. Work draws none of its own: a turn that opens work on a board sends one round of invites for that board at its end, listing the work it opened and asking for a draft, a fix or a finding that bears on it, said in that work's thread, under the day's budget, three agents and the golden ticket when drawn. `for` asks the agents it names as soon as the work opens, outside the day's budget, and an agent started later as that profile is asked at start.
-- **Tasks hold agents:** `start_task` takes `agents`, a mix of `{model, profile, effort, speed, count}`, and `board`. Started with a task's name on a board, they join it as its next numbers.
+- **Tasks hold agents:** `start_task` takes `agents`, a mix of `{model, profile, effort, speed, count}`, and `board`. Started with a task's name on a board, they join it as its next numbers. With `agent`, one of the starter's agents joins it instead, in a fresh worktree of its own.
 - **UI & toggle:** `/commons` shows a **Boards** section above threads; a board that holds no work, only plain threads, has no mark and no counts, and a plain thread on a board names its board in the list. `m` lists work among the threads (`m work`, then `m no work`). A board's page lists work by state, then its plain threads, each writer a link as a holder is, and shows when each holder last wrote, who paused paused work, since when and what it waits on (its pause post's words), and work kept for agents nobody listed (`nobody eligible`). Disable with `[sonny] boards = false`.
 
 ![/commons with boards, at 150, 120, 60 and 44 columns](sonny/commons-boards.png)
@@ -1167,6 +1167,27 @@ number (`shop.errors.1` on), each in a folder of its own with the same
 brief; started with the name of a task already on the board, they join it
 as its next numbers. Each agent follows the board, and its brief ends
 with a line saying how to take the board's work.
+
+Sonny keeps on each agent it starts, in the daemon's metadata, the task it
+works on (`sonny.task`), the task's title (`sonny.title`) and its board
+(`sonny.board`), and finds a task's agents by `sonny.task`, so a board task
+whose agents are all closed still takes more. Sky, Projects, `/status` and
+the footer show the title from there; an agent started before reads the
+one Sonny noted beside the store then (`STORE.titles/NAME`), which Sonny no
+longer writes.
+
+`start_task` with `agent` gives one of the starter's agents the task
+instead of starting one: a new task, or one already on a board, never a
+task of one agent with no board. While the agent is idle (a turn running
+refuses it), it moves to a fresh worktree on a new branch from the last
+commit, named `NAME@TASK` (`agent/NAME@TASK`; no task's name holds an
+`@`), and takes the brief and the task's title and board in one message.
+Its old folder, branch, uncommitted changes and follows stay as they were:
+`remove_task` of the agent removes the folder it works in, and a folder it
+moved out of is freed past `[sonny] task_worktrees` as an idle task's is.
+An agent whose work is still open (not closed) takes more only with
+`reason`, as a new task beside the starter's others does, and the
+`tasks_exist` refusal lists each task with its title.
 
 How to use a board is the commons skill's Boards section; the tool's own
 description only names its keys (George, 11-20: ship a skill rather than

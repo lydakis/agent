@@ -25,7 +25,8 @@ struct Lab {
 /// A stand-in for the daemon at a socket of its own: it lists the agents
 /// `run.log.ls` holds as its `bots` answers, with the calling agent
 /// (`run.log.bot`) when that names none, as the stand-in `agent ls` lists
-/// them, and refuses whatever else it is asked.
+/// them, those whose metadata holds the key and value asked for when a
+/// listing asks, and refuses whatever else it is asked.
 fn daemon(scratch: &Path) -> PathBuf {
     use std::io::{BufRead, Write};
     static STARTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -61,6 +62,12 @@ fn daemon(scratch: &Path) -> PathBuf {
                                 && !bots.iter().any(|bot| bot["name"] == name)
                             {
                                 bots = vec![serde_json::json!({"name": name, "bot_id": 1})];
+                            }
+                            // Those holding the one key and value asked for.
+                            if let Some((key, value)) = (asked["metadata"].as_object())
+                                .and_then(|wanted| wanted.iter().next())
+                            {
+                                bots.retain(|bot| &bot["metadata"][key] == value);
                             }
                             serde_json::json!({"result": {"bots": bots, "next_after": null}})
                         }
@@ -1311,4 +1318,122 @@ fn a_helper_of_a_task_in_a_repository_inside_the_lead_s_folder_starts_on_its_bra
     let (ok, said) = lab.tool(&fix, "remove_task", call, false);
     assert!(ok, "{said}");
     assert!(!review.exists());
+}
+
+/// The JSON `agent run` was given after `flag`.
+fn after(ran: &[String], flag: &str) -> serde_json::Value {
+    let at = ran.iter().position(|arg| arg == flag).unwrap();
+    serde_json::from_str(&ran[at + 1]).unwrap()
+}
+
+#[test]
+fn a_task_s_title_and_task_are_kept_in_its_agent_s_metadata() {
+    let lab = Lab::new("metadata");
+    let (ok, said) = lab.task(false, false);
+    assert!(ok, "{said}");
+    assert_eq!(
+        after(&lab.ran(), "--metadata"),
+        serde_json::json!({"sonny.title": "Synthetic work", "sonny.task": "demo.fix"})
+    );
+    // Sonny writes no title beside the store.
+    assert!(!lab.scratch.join("state.sqlite.titles").exists());
+}
+
+#[test]
+fn an_agent_given_other_work_moves_to_a_fresh_worktree_and_leaves_its_folder() {
+    let lab = Lab::new("give");
+    let (ok, said) = lab.task(false, false);
+    assert!(ok, "{said}");
+    let old = lab.home.join(".agent/worktrees/demo.fix");
+    // Work it left uncommitted stays where it was.
+    std::fs::write(old.join("left.txt"), "x\n").unwrap();
+    let record = |extra: serde_json::Value| {
+        let mut bot = serde_json::json!({"name": "demo.fix", "bot_id": 4,
+            "created_by": "demo.lead", "workspace": old.join("src")});
+        for (key, value) in extra.as_object().unwrap() {
+            bot[key] = value.clone();
+        }
+        std::fs::write(lab.scratch.join("run.log.inspect"), bot.to_string()).unwrap();
+        std::fs::write(
+            lab.scratch.join("run.log.ls"),
+            serde_json::json!([bot]).to_string(),
+        )
+        .unwrap();
+    };
+    let give = |extra: serde_json::Value| {
+        let mut call = serde_json::json!({"name": "docs", "agent": "demo.fix",
+            "title": "Write the docs", "brief": "write the docs"});
+        for (key, value) in extra.as_object().unwrap() {
+            call[key] = value.clone();
+        }
+        lab.tool(&lab.repo.join("src"), "start_task", call, false)
+    };
+    // Its work still open, it takes more only for a reason.
+    record(serde_json::json!({}));
+    let (ok, err) = give(serde_json::json!({}));
+    assert!(
+        !ok && err.contains("demo.fix still holds its work"),
+        "{err}"
+    );
+    // Never mid-turn.
+    record(serde_json::json!({"running_turn": 3}));
+    let (ok, err) = give(serde_json::json!({"reason": "it knows the code"}));
+    assert!(!ok && err.contains("demo.fix is in turn 3"), "{err}");
+    // It keeps its own profile.
+    record(serde_json::json!({"closed_ms": 5}));
+    let (ok, err) = give(serde_json::json!({"profile": "task"}));
+    assert!(!ok && err.contains("give agent without profile"), "{err}");
+    let (ok, said) = give(serde_json::json!({}));
+    assert!(ok, "{said}");
+    let moved = lab.home.join(".agent/worktrees/demo.fix@docs");
+    let ran = lab.ran();
+    let workspace = moved.join("src").to_string_lossy().into_owned();
+    assert_eq!(
+        ran[..8],
+        [
+            "run",
+            "--detach",
+            "--delivery",
+            "reject",
+            "--bot",
+            "demo.fix",
+            "--workspace",
+            &workspace
+        ]
+    );
+    assert_eq!(
+        after(&ran, "--metadata"),
+        serde_json::json!({"sonny.title": "Write the docs", "sonny.task": "demo.docs"})
+    );
+    assert_eq!(ran[ran.len() - 2..], ["--", "write the docs"]);
+    // A fresh worktree from the last commit, on a branch of its own.
+    assert_eq!(
+        std::fs::read_to_string(moved.join("src/lib.rs")).unwrap(),
+        "one\n"
+    );
+    assert_eq!(
+        lab.git(&moved, &["branch", "--show-current"]),
+        "agent/demo.fix@docs"
+    );
+    assert!(old.join("left.txt").exists());
+    assert_eq!(
+        lab.git(&old, &["branch", "--show-current"]),
+        "agent/demo.fix"
+    );
+    // Removed, it is closed and the folder it works in goes; the one it
+    // left keeps its uncommitted work.
+    record(serde_json::json!({"workspace": moved.join("src")}));
+    let (ok, said) = lab.remove(&lab.repo, false);
+    assert!(ok, "{said}");
+    assert!(!moved.exists() && old.join("left.txt").exists());
+    assert!(lab.done("demo.fix").is_some());
+}
+
+#[test]
+fn a_task_s_name_has_no_at() {
+    let lab = Lab::new("at");
+    let start =
+        serde_json::json!({"title": "Synthetic work", "name": "fix@docs", "brief": "fix it"});
+    let (ok, err) = lab.tool(&lab.repo.join("src"), "start_task", start, false);
+    assert!(!ok && err.contains("has an @"), "{err}");
 }
