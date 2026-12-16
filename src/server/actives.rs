@@ -128,6 +128,7 @@ mod tests {
             lift: Arc::default(),
             slot,
             given_rules: Default::default(),
+            progress: Default::default(),
         }
     }
 

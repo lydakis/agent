@@ -7846,7 +7846,17 @@ impl Database {
         names: Option<&[String]>,
     ) -> Result<Value> {
         match self.page(
-            after, limit, name, active, created_by, open, None, names, false, false,
+            after,
+            limit,
+            name,
+            active,
+            created_by,
+            open,
+            None,
+            names,
+            false,
+            false,
+            &HashMap::new(),
         )? {
             Reply::Value(page) => Ok(page),
             Reply::Json(json) => Ok(serde_json::from_slice(&json)?),
@@ -7854,7 +7864,9 @@ impl Database {
     }
     /// The page [`Database::list`] reads, as the JSON a client is sent:
     /// each bot written once, as it is measured against the page's room,
-    /// and not encoded again to go out.
+    /// and not encoded again to go out. `silent` is how long each running
+    /// turn's model call has gone without the model's output, by bot,
+    /// which the daemon knows and the store does not.
     #[allow(clippy::too_many_arguments)]
     pub fn list_json(
         &self,
@@ -7866,9 +7878,10 @@ impl Database {
         open: bool,
         turn_since: Option<i64>,
         names: Option<&[String]>,
+        silent: &HashMap<String, u64>,
     ) -> Result<Reply> {
         self.page(
-            after, limit, name, active, created_by, open, turn_since, names, false, true,
+            after, limit, name, active, created_by, open, turn_since, names, false, true, silent,
         )
     }
     /// A page as [`Database::list`] reads it, each bot with its record:
@@ -7886,7 +7899,17 @@ impl Database {
     ) -> Result<Value> {
         self.snapshot(|| {
             match self.page(
-                after, limit, name, active, None, open, None, None, true, false,
+                after,
+                limit,
+                name,
+                active,
+                None,
+                open,
+                None,
+                None,
+                true,
+                false,
+                &HashMap::new(),
             )? {
                 Reply::Value(page) => Ok(page),
                 Reply::Json(json) => Ok(serde_json::from_slice(&json)?),
@@ -7906,6 +7929,7 @@ impl Database {
         names: Option<&[String]>,
         records: bool,
         written: bool,
+        silent: &HashMap<String, u64>,
     ) -> Result<Reply> {
         if names.is_some_and(|names| {
             !(1..=256).contains(&names.len()) || names.iter().any(|n| n.is_empty() || n.len() > 128)
@@ -8103,6 +8127,9 @@ impl Database {
             }
             if let Some(profile) = r.get::<_, Option<String>>(33)? {
                 bot["profile"] = json!(profile);
+            }
+            if let Some(ms) = bot["name"].as_str().and_then(|name| silent.get(name)) {
+                bot["silent_ms"] = json!(ms);
             }
             if records {
                 let settings: Settings = match r.get::<_, Option<String>>(35)? {

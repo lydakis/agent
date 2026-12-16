@@ -126,6 +126,10 @@ class ProviderErrorTests(unittest.TestCase):
                             stored = json.loads(db.execute("SELECT data FROM events WHERE kind=?", (kind,)).fetchone()[0])
                             self.assertEqual((stored['blocked'] if held else stored).get('detail'), detail)
                         if held:
+                            # The hold is told as a retry, with the same cause.
+                            retry = next(e for e in page if e['event'] == 'retry')
+                            self.assertEqual((retry['data']['error'], retry['data'].get('detail'),
+                                              retry['data']['held']), (code, detail, True))
                             client.request('interrupt', bot='Bob', turn=turn)
                             self.assertEqual(client.finished(turn)['data']['status'], 'interrupted')
                     finally:

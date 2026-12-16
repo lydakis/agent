@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, value::RawValue};
 use std::borrow::Cow;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::{future::Future, sync::Arc, time::Duration};
 use tokio::sync::Semaphore;
 
@@ -1069,27 +1069,52 @@ pub struct Request<'a> {
 /// sent again in full, and that send is the one that reads the cache and
 /// is billed. And when the model began its output in answer to that send.
 #[derive(Debug, Default)]
-pub struct Sent(std::sync::Mutex<(Option<tokio::time::Instant>, Option<tokio::time::Instant>)>);
+pub struct Sent {
+    times: std::sync::Mutex<(Option<tokio::time::Instant>, Option<tokio::time::Instant>)>,
+    /// Set, for whoever watches the call, to when the model last showed
+    /// progress on it, in epoch milliseconds: its send, then each piece of
+    /// its output.
+    progress: Option<Arc<AtomicU64>>,
+}
 impl Sent {
+    /// One whose send and output set `progress`.
+    pub fn watched(progress: Arc<AtomicU64>) -> Self {
+        Self {
+            progress: Some(progress),
+            ..Self::default()
+        }
+    }
     fn mark(&self) {
-        *self.0.lock().unwrap() = (Some(tokio::time::Instant::now()), None);
+        *self.times.lock().unwrap() = (Some(tokio::time::Instant::now()), None);
+        self.progressed();
     }
     fn began(&self, at: Option<tokio::time::Instant>) {
-        self.0.lock().unwrap().1 = at;
+        self.times.lock().unwrap().1 = at;
+    }
+    fn progressed(&self) {
+        if let Some(progress) = &self.progress {
+            progress.store(epoch_ms(), Ordering::Relaxed);
+        }
     }
     pub fn get(&self) -> Option<tokio::time::Instant> {
-        self.0.lock().unwrap().0
+        self.times.lock().unwrap().0
     }
     /// What the model's answer to the last send took: in all, and until
     /// its output began, if it did.
     pub fn timing(&self) -> Option<(Duration, Option<Duration>)> {
-        let (sent, began) = *self.0.lock().unwrap();
+        let (sent, began) = *self.times.lock().unwrap();
         let sent = sent?;
         Some((
             sent.elapsed(),
             began.map(|at| at.saturating_duration_since(sent)),
         ))
     }
+}
+
+fn epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as u64)
 }
 
 /// A request's place in its bot's history. `items` is the whole input; when
@@ -1107,15 +1132,18 @@ pub struct Chain<'a> {
 
 /// Read a streamed body into `parser`, publishing each delta, until it ends.
 /// `frames` counts the frames it held; while it named no content type
-/// (`unnamed`) and held none, `preview` keeps its first bytes.
-async fn read_body<E, F, Fut>(
-    stream: impl Stream<Item = std::result::Result<Bytes, E>>,
+/// (`unnamed`) and held none, `preview` keeps its first bytes. `sent`
+/// hears of each piece of the model's output.
+#[allow(clippy::too_many_arguments)]
+async fn read_body<F, Fut>(
+    stream: impl Stream<Item = Result<Bytes>>,
     stall_timeout: Duration,
     parser: &mut Parser,
     delta: &mut F,
     unnamed: bool,
     frames: &mut usize,
     preview: &mut Vec<u8>,
+    sent: Option<&Sent>,
 ) -> Result<()>
 where
     F: FnMut(Delta) -> Fut,
@@ -1127,13 +1155,15 @@ where
     // timeout restarts on any byte, so pings alone never trip it.
     let stall = tokio::time::sleep(stall_timeout);
     tokio::pin!(stall);
+    // Events since the model's last output, which a stall names.
+    let mut quiet = 0usize;
     loop {
         let chunk = tokio::select! {
             chunk = stream.next() => chunk,
-            () = &mut stall => return fail("provider_stream_stalled"),
+            () = &mut stall => return Err(stalled(stall_timeout, quiet)),
         };
         let Some(chunk) = chunk else { break };
-        let chunk = chunk.map_err(|_| Error::new("provider_stream_failed"))?;
+        let chunk = chunk?;
         if unnamed && *frames == 0 && preview.len() < 4096 {
             let room = 4096 - preview.len();
             preview.extend_from_slice(&chunk[..chunk.len().min(room)]);
@@ -1155,12 +1185,19 @@ where
             match parser.frame(&frame)? {
                 Frame::Delta(part) => delta(part).await?,
                 Frame::Output => {}
-                Frame::Quiet => continue,
+                Frame::Quiet => {
+                    quiet += 1;
+                    continue;
+                }
             }
             progressed = true;
         }
         // Renewed after publishing, so a slow consumer is not a stall.
         if progressed {
+            quiet = 0;
+            if let Some(sent) = sent {
+                sent.progressed();
+            }
             stall
                 .as_mut()
                 .reset(tokio::time::Instant::now() + stall_timeout);
@@ -1170,6 +1207,19 @@ where
         return fail("truncated_sse_frame");
     }
     Ok(())
+}
+
+/// A stream that sent none of the model's output for `bound`, and how many
+/// other events it sent meanwhile, such as status or keepalives.
+fn stalled(bound: Duration, events: usize) -> Error {
+    let secs = bound.as_secs();
+    Error::with(
+        "provider_stream_stalled",
+        match events {
+            0 => format!("nothing came for {secs} s"),
+            _ => format!("no model output for {secs} s (other events: {events})"),
+        },
+    )
 }
 
 enum Parser {
@@ -2411,14 +2461,22 @@ impl Provider {
         let unnamed = content_type.is_none();
         let mut frames = 0usize;
         let mut preview = Vec::new();
+        // A read that waited out its bound is a stall like any other.
+        let body = response.bytes_stream().map(|chunk| {
+            chunk.map_err(|error| match error.is_timeout() {
+                true => stalled(IDLE_READ, 0),
+                false => Error::new("provider_stream_failed"),
+            })
+        });
         let result = read_body(
-            response.bytes_stream(),
+            body,
             self.stall_timeout,
             &mut parser,
             &mut delta,
             unnamed,
             &mut frames,
             &mut preview,
+            sent,
         )
         .await;
         // A success that named no content type and carried no SSE frame was
@@ -2613,6 +2671,7 @@ impl Provider {
                     &mut delta,
                     self.stall_timeout,
                     &mut admission,
+                    sent,
                 )
                 .await
             {
@@ -4691,7 +4750,7 @@ mod tests {
     async fn a_stream_that_only_pings_stalls_after_its_last_content() {
         let gap = Duration::from_millis(100);
         let bound = Duration::from_millis(300);
-        let body = pings(6, gap).map(Ok::<_, std::convert::Infallible>);
+        let body = pings(6, gap).map(Ok::<_, Error>);
         let mut parser = Parser::Anthropic(Box::new(anthropic::State::new(false)));
         let mut text = String::new();
         let mut delta = |delta| {
@@ -4701,6 +4760,8 @@ mod tests {
             async { Ok(()) }
         };
         let (mut frames, mut preview) = (0, Vec::new());
+        let progress = Arc::new(AtomicU64::new(0));
+        let sent = Sent::watched(progress.clone());
         let started = tokio::time::Instant::now();
         let error = read_body(
             body,
@@ -4710,10 +4771,19 @@ mod tests {
             false,
             &mut frames,
             &mut preview,
+            Some(&sent),
         )
         .await
         .unwrap_err();
         assert_eq!(error.code, "provider_stream_stalled");
+        // The stall says the stream still sent pings, and the watcher heard
+        // of the model's output.
+        let detail = error.detail.unwrap();
+        assert!(
+            detail.starts_with("no model output for 0 s (other events:"),
+            "{detail}"
+        );
+        assert_ne!(progress.load(Ordering::Relaxed), 0);
         // Content kept the stream alive past the bound; pings did not.
         assert_eq!(text, "012345");
         let stalled = started.elapsed();
@@ -4784,9 +4854,8 @@ mod tests {
             .map(|family| (family, tool_call(family)[2], Some(10)));
         for (family, beat, beats) in quiet.into_iter().chain(arguments) {
             let call = tool_call(family);
-            let body = beating(call, beat, beats, gap).map(|event| {
-                Ok::<_, std::convert::Infallible>(Bytes::from(format!("data: {event}\n\n")))
-            });
+            let body = beating(call, beat, beats, gap)
+                .map(|event| Ok::<_, Error>(Bytes::from(format!("data: {event}\n\n"))));
             let mut parser = match family {
                 Family::Responses => Parser::Responses(Box::default()),
                 Family::Anthropic => Parser::Anthropic(Box::new(anthropic::State::new(false))),
@@ -4802,6 +4871,7 @@ mod tests {
                 false,
                 &mut frames,
                 &mut preview,
+                None,
             );
             let read = tokio::time::timeout(bound * 10, read)
                 .await
@@ -4898,7 +4968,7 @@ mod tests {
         let body = stream::iter(
             std::iter::once(Bytes::from_static(opening.as_bytes()))
                 .chain(std::iter::repeat_n(Bytes::from(delta), pieces))
-                .map(Ok::<_, std::convert::Infallible>),
+                .map(Ok::<_, Error>),
         );
         let mut parser = Parser::Anthropic(Box::new(anthropic::State::new(false)));
         let mut read = 0usize;
@@ -4917,6 +4987,7 @@ mod tests {
             false,
             &mut frames,
             &mut preview,
+            None,
         )
         .await
         .unwrap();
