@@ -98,6 +98,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
         .block_on(stream::serve(&socket))
 }
 
+/// Whether the daemon is paused: as the connection opened, then as its
+/// `paused` and `resumed` events say.
+static PAUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn summary(row: &Value) -> Option<Value> {
     let name = row["name"].as_str()?;
     let lead = project::is_lead_record(row);
@@ -498,7 +502,7 @@ async fn details(client: &Client, target: &Target) -> Result<Value, String> {
     let questions: Vec<_> = open.iter().map(question).collect();
     Ok(
         json!({"store":target.store,"details":{"questions":questions,"approvals":approvals,
-        "notes":widgets,"ready":ready,"paused":client.paused().is_object(),"used":record["context_tokens"],
+        "notes":widgets,"ready":ready,"paused":PAUSED.load(std::sync::atomic::Ordering::Relaxed),"used":record["context_tokens"],
         "window":record["context_window"],"instructions":context.instructions,"tools":context.declared.0+context.built_in}}),
     )
 }

@@ -2,6 +2,7 @@
 //! Never replay a request after losing a connection.
 use super::*;
 use std::io::{BufRead, Write};
+use std::sync::atomic::Ordering;
 use tokio::sync::mpsc;
 
 #[derive(Deserialize)]
@@ -59,6 +60,7 @@ pub(super) async fn serve(socket: &std::path::Path) -> Result<(), String> {
     let (client, mut events) = Client::connect(socket)
         .await
         .map_err(|e| format!("Open Sonny on this host first. {e}"))?;
+    PAUSED.store(client.paused().is_object(), Ordering::Relaxed);
     let mut kinds = crate::standing::KINDS.to_vec();
     kinds.extend([
         "tool_started",
@@ -98,6 +100,11 @@ pub(super) async fn serve(socket: &std::path::Path) -> Result<(), String> {
         tokio::select! {
             event=events.recv()=>{
                 let Some(event)=event else {return Err("Daemon disconnected".into())};
+                match event["event"].as_str() {
+                    Some("paused") => PAUSED.store(true, Ordering::Relaxed),
+                    Some("resumed") => PAUSED.store(false, Ordering::Relaxed),
+                    _ => {}
+                }
                 match event["event"].as_str() {
                     Some("follow_live") if !live => {
                         live=true;
