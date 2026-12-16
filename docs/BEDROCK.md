@@ -109,15 +109,29 @@ region's geography ids. What the move costs, against Claude on Mantle:
   for the signature and again to send it, plus a SHA-256 pass; no more
   memory, and under the same admission bound.
 - Runtime's quota deducts `input + max_tokens` at the start of a call and
-  burns output down at 10x, so a fleet with a tight quota sets
-  `--max-output-tokens` near real output.
+  burns output down at 10x, so every Bedrock call sends at most 32,000 as
+  its bound when the bot sets none, and a fleet with a tight quota sets
+  `--max-output-tokens` nearer real output.
 - In exchange, `global.` routing carries no regional premium.
 
 Mantle holds a call's `max_tokens` against its input quota until the
-response completes, too. A `--provider bedrock-openai` call names no output
-cap unless the bot sets `--max-output-tokens`, so Mantle holds the model's
-full maximum for it and fewer calls fit under the quota at once: a fleet
-with a tight quota sets the cap near real output on either endpoint.
+response completes, too, and holds the model's full maximum for a call that
+names none. AWS asks for a bound no higher than the application needs: one
+far above real output throttles while measured use still looks low
+(Bedrock user guide, "Scaling throughput", read 2026-12-16). So a Bedrock
+call on either API, Messages or Responses, sends 32,000 (Claude Code's
+default) when the bot sets no `--max-output-tokens`, or the model's own
+limit when that is lower.
+
+In a lab restart of 150 bots with 42.2M tokens of cold context over two
+accounts of 10M tokens a minute each, with Runtime's rule (input plus
+`max_tokens` held from the start, the unused part refunded at the end),
+128,000 held 3.1M of the 20M on average (39% of one account at its peak),
+while a warm call used 3.7k of the 128.6k it held. Cold writes finished in
+164 seconds at 128,000, 130 at 32,000 and 117 at 8,000, against about 92
+for the quota alone. 32,000 still cuts off a reply that runs longer, as a
+32,768 cap once cut off a Sonnet 5 benchmark task mid-answer; a bot that
+writes that much in one call sets a higher bound.
 
 **Unverified**: a Bedrock API key reaches runtime's Anthropic route as a
 bearer token, as AWS documents for runtime calls, and Mantle's as
@@ -208,7 +222,7 @@ A provider can still refuse a model, an effort or a tool it does not serve.
 | Responses over WebSocket | yes | **documented** unsupported on either endpoint | refused for Bedrock URLs |
 | Rate-limit headers for pacing | yes | **documented** absent | escalating refusal backoff instead |
 | Legacy thinking budgets by model name | yes | ids are vendor- and profile-prefixed | carried: `us.anthropic.claude-haiku-4-5…` reads as `claude-haiku-4-5` |
-| Output cap | the model's full limit for Anthropic | quota deducted up front on runtime | per-model limit read inside Bedrock ids; a bot's `max_output_tokens` (`--max-output-tokens`) overrides it |
+| Output cap | the model's full limit for Anthropic | quota deducted up front on both endpoints | 32,000, or the model's limit read inside Bedrock ids when lower, on both APIs; a bot's `max_output_tokens` (`--max-output-tokens`) overrides it |
 
 ## The gaps from the first survey, on current main
 
@@ -229,9 +243,9 @@ A provider can still refuse a model, an effort or a tool it does not serve.
    rather than the 128,000 default. A bot's `--max-output-tokens` overrides it, with a
    legacy thinking budget clamped to leave 1,024 tokens for the answer. On
    Bedrock runtime `input + max_tokens` is deducted from quota when a call
-   starts (**documented**), so the full limit reserves up to 128,000 tokens
-   per call until usage settles; a fleet with a tight quota should set the cap
-   near real output. Anthropic's own API counts only generated tokens.
+   starts (**documented**), so the full limit reserved up to 128,000 tokens
+   per call until usage settled. Bedrock calls now send 32,000 at most (see
+   above). Anthropic's own API counts only generated tokens.
 4. **Twelve-hour tokens read once.** SigV4 through the chain replaces them:
    keys refresh themselves. A Bedrock API key in a key field still works and
    is still read once.

@@ -764,7 +764,7 @@ when it sets either.
 | `keep_turns` (`--keep-turns`) | After each of its turns finishes, prune the bot to this many turns' records (see [Retention](#retention)). | none |
 | `approval_policy` (`--approval never`) | `never`: a call a gate would hold is refused with `approval_refused` and no one is asked, as Codex's `approval_policy = "never"` refuses what would need approval; the bot keeps its gates, so what they name is what it refuses, and a call its sandbox confines still runs inside it. A bot another made takes its creator's `never`, and it can't be configured away from a bot whose creator never asks (see [tool approval](#tool-approval)). | none (ask) |
 | `approval_hold_ms` (`--approval-hold`) | Milliseconds a gated call waits live for its verdict before its turn parks (see [tool approval](#tool-approval)), and a terminal read waits live for its output before its turn parks. 0 parks at once; at most 3,600,000. | 2,000 |
-| `max_output_tokens` (`--max-output-tokens`) | Generated tokens per model call, including reasoning, summaries included. Anthropic calls use the model's full output limit (read inside Bedrock ids) unless this is set; set, it is sent as `max_tokens`, at least 2,048 so a legacy thinking budget of 1,024 or more fits beside the answer. Bedrock holds input plus this bound against quota from a call's start, on both endpoints (the model's maximum when it is unset), so a bound near real output buys throughput there. | none |
+| `max_output_tokens` (`--max-output-tokens`) | Generated tokens per model call, including reasoning, summaries included. Anthropic calls use the model's full output limit (read inside Bedrock ids) unless this is set; set, it is sent as `max_tokens`, at least 2,048 so a legacy thinking budget of 1,024 or more fits beside the answer. Bedrock holds input plus this bound against quota from a call's start, on both endpoints, so unset it sends 32,000 at most there, for either API; a bound nearer real output buys more throughput. | none |
 | `cache_ttl` (`--cache-ttl`) | Prompt-cache lifetime, `5m`, `1h` or `12h`. On Claude, `1h` goes on every cache marker of a request: the instructions', the request's own, and the pinned compaction summary's and note's, since the API refuses a longer lifetime after a shorter one; it bills each write at twice the input rate instead of 1.25 times. On OpenAI's API with a key, `12h` asks GPT-5.6 and later for `prompt_cache_options.ttl` `12h` (writes at 2.5 times the input rate instead of 1.25 times, OpenAI's default being thirty minutes); Bedrock caches OpenAI models for thirty minutes only and the ChatGPT plan is not documented to take it, so neither is sent it. Each value applies only where it is offered: `1h` leaves OpenAI at its default and `12h` leaves Claude at five minutes. Bedrock takes `1h` for Claude 4.5 and later and may refuse it for older Claude (its prompt-caching guide, read 2026-10-28), so calls to older Claude there keep five minutes whatever this says, also after `configure` switches a bot to one. A bot whose summarizer or fallback is such a model keeps five minutes on every call, since those calls carry the same pinned blocks. `inspect` reports a lifetime never set as `null`, so a client's own default can tell it from `5m` someone chose. | unset (`5m`) |
 | `speed` (`--speed`) | The tier the bot's own model's calls are served at: `standard`, `fast` or `ultrafast`, each faster one at a higher price per token. A call sends it only to a model that serves it, and runs at standard on any other, as Codex sends a service tier only where its model catalog lists it; the setting is kept as asked, so a bot moved to a model that serves it gets it back. Which model serves which tier is the bot's `speeds` (see [providers](#providers-and-models)), else what the provider's model listing says of the model where its entry names `service_tiers` (as Codex reads them from its catalog; the last listing that answered, kept apart from it, so a turn asks the provider for nothing, and a failed listing keeps the last answer), else the daemon's list of exact model ids (never read from a name); `ready` announces the list as the daemon bound it, before any listing answered; `provider_models` gives each provider whose listing answered its `speeds` with the listing's tiers over the list. The ChatGPT plan's listing at `api.openai.com/v1/models` has Codex's catalog shape; an API key's has no tier field, and the daemon never asks ChatGPT's `backend-api`, which OpenAI tells other tools not to use, so a key keeps the list. The Claude API serves `fast`, its fast mode (sent as `speed` with the `fast-mode-2026-02-01` beta) on Fable 5.2, Mythos 5.2 and Opus 5.5, and on Opus 5 in research preview (not on Opus 4.8, whose fast mode Anthropic retires on 2026-11-30): twice the price or more, its own rate limit, so its own pool, which learns `anthropic-fast-input-tokens-*` and `anthropic-fast-output-tokens-*`; Bedrock serves Claude at standard only (Claude's fast-mode guide, read 2026-11-10). Each list claims only what its endpoint, region and sign-in are documented to serve. OpenAI's API on a key serves `fast` (sent as `service_tier: priority`) on the models Codex's bundled catalog gives priority, and `ultrafast` on GPT-6.1 Sol and GPT-6 Astra; the ChatGPT sign-in serves what Codex's bundled catalog lists for it, `fast` on those models and no `ultrafast`. Bedrock serves `ultrafast` on those two and GPT-6.2 Astra alone, and no `fast`, through their `us.` and `global.` profiles on runtime in any region, and under their bare `openai.` ids on Mantle in us-east-1 only (Bedrock's model cards, read 2026-11-30). Each call's `usage` event says the tier that served it. A call the provider refuses for its tier (a 400 that names the field or the value sent) fails as `provider_speed_refused`, its detail and facts naming the provider, model, region (Bedrock's, else null) and speed; it is never retried at standard nor run there in its place. A call at a faster tier that fails for capacity (a refusal for pace or overload, or `provider_response_failed`) goes again at standard at once, as Claude Code's fast mode falls back (see [pacing and retries](#pacing-and-retries)); the setting is kept. Switching it misses the prompt cache once. Calls on another model (a `compaction_model`, a fallback) go at standard. `inspect` reports the setting, `standard` when unset. | `standard` |
 | `speeds` | The tiers faster than standard each model serves, `{"PROVIDER/MODEL": ["fast", "ultrafast"]}` with `*` and `?` wildcards in the pattern, `[]` for standard only, over the daemon's list: for a model the list does not name, or to take a tier from one it does. The most specific pattern wins (an exact path over any wildcard, then the most characters that are not wildcards, then the first by name). Clients send the person's `[speeds]` from `~/.agent/config.toml` with each bot and again as they change; each turn reads them as it starts, so a change needs no restart. A bot made by another takes its creator's unless its client sends its own. At most 16 KiB as JSON. | none |
@@ -1004,16 +1004,21 @@ OpenAI's [Sign in with ChatGPT terms](https://openai.com/policies/sign-in-with-c
 to get past usage limits.
 
 A bot calls the instance its cache key ranks first (rendezvous hashing, so
-an instance added or removed moves only the bots that rank it first) among
-those no refusal closes for its model, and stays there so its prompt cache
-stays warm. A refusal that closes a pool (a rate limit, an overload, a
-quota) sends its call again at once to the next open instance in the bot's
-order, and its later calls go there until home opens, then back. Each move
+an instance added or removed moves only the bots that rank it first), its
+home, and stays there so its prompt cache stays warm. While a refusal that
+closes a pool (a rate limit, an overload, a quota) closes home for its
+model, its calls go to the next instance in the bot's order that would take
+them at once: open, with a place free in its ramp and no turn parked for
+one. The refused call goes there again at once, and later calls follow
+until home opens, then come back. When no other instance would take the
+call at once, it waits at home. An instance that would only park it costs
+the wait there and a prompt cache written on both (measured in a restart of
+150 bots over two accounts: bots that moved to a full account parked 30
+seconds there and then queued again at home, about 30 seconds of the burst). Each move
 is one live `instance_changed` event (`bot`, `turn`, `from`, `to`, and
 `error`, the refusal's code while it still closes the instance left, else
 null). On a socket, the bot's connection on the instance it left closes and
-the next call opens one on the new one. With every instance closed, the turn
-parks until the first opens. A refusal no other instance would answer
+the next call opens one on the new one. A refusal no other instance would answer
 differently (a rejected key, a failed sign-in, a model the account does not
 serve) is not a move: it fails or holds the turn, its detail starting with
 the instance's name and its facts naming it as `instance`. Weights, other
@@ -1367,7 +1372,7 @@ before schema 113 holds no effort and gets no mark, as its request had
 none; the migration gives a turn still running or parked its own. Other models, a
 fallback to one, and a bot without an effort of its own run the turn at its
 effort on the request, as before.
-Every Anthropic call sets `max_tokens` to the model's full output limit:
+Every Anthropic call off Bedrock sets `max_tokens` to the model's full output limit:
 128,000 for Claude 4.6 and later, 64,000 for Haiku 4.5, Sonnet 4.5, Opus 4.5,
 Sonnet 4 and Sonnet 3.7, 32,000 for Opus 4 and 4.1, and 8,192 for the Claude
 3.5 models, and 4,096 for the other Claude 3 and Claude 2 models. A lower cap fails any answer that runs past it (a
@@ -1378,7 +1383,10 @@ read 2026-09-25). The 128,000 and 64,000 values for current models come from the
 [models overview](https://platform.claude.com/docs/en/about-claude/models/overview),
 read 2026-09-25; the older values are Anthropic's published figures for those
 models, not re-read on that date. Bedrock ids are read for the Claude model
-they name, and a bot's `max_output_tokens` replaces the limit when set. Known legacy Claude ids (Haiku 4.5, 4.5 and
+they name. On Bedrock, which deducts input plus `max_tokens` from quota when a
+call starts, every call sends at most 32,000, Claude Code's default, as
+`max_tokens` or Responses' `max_output_tokens` (see [BEDROCK.md](BEDROCK.md)). A bot's
+`max_output_tokens` replaces either bound when set. Known legacy Claude ids (Haiku 4.5, 4.5 and
 older) instead get the budget form with 2,048, 8,192, or 16,384 tokens, kept
 below `max_tokens`, since current models reject budgets and older ones require
 them. Reasoning summaries and thinking stream as

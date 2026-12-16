@@ -6,12 +6,12 @@
 //!
 //! Each instance is a [`Provider`] of its own, with its own credential,
 //! pools, cooldowns, sockets and sign-in. A bot's calls go to the first
-//! instance, in the order its cache key ranks them by rendezvous hashing,
-//! that no refusal has closed for the model: a bot stays where its prompt
-//! cache was written, moves to its next instance while that one is closed,
-//! and comes back once it opens. Adding or removing an instance moves only
-//! the bots that ranked it first. With every instance closed, a call goes
-//! to the one that opens first, and parks there as it would on one.
+//! instance in the order its cache key ranks them by rendezvous hashing:
+//! a bot stays where its prompt cache was written. While a refusal closes
+//! that one for the model, its calls go to the next in its order that
+//! would take them at once, and come back once it opens. When none would,
+//! a call waits at the first, as it would on one. Adding or removing an
+//! instance moves only the bots that ranked it first.
 use super::Provider;
 use crate::{Error, Result};
 use serde_json::{Value, json};
@@ -120,8 +120,8 @@ impl Provider {
     }
 
     /// This provider on the instance a bot whose cache key is `key` calls
-    /// `model` on now: the first in the key's order that no refusal closes,
-    /// else the one that opens first. Borrowed when that is this one.
+    /// `model` on now, as [`Self::choose`] picks it. Borrowed when that is
+    /// this one.
     pub fn instance_for(&self, key: &str, model: &str) -> Cow<'_, Self> {
         match &self.instances {
             None => Cow::Borrowed(self),
@@ -161,16 +161,16 @@ impl Provider {
         (self.on(to), moved)
     }
 
-    /// Where a call refused here would go at once: the instance `key`
-    /// ranks first among those open for `model`, by name, when that is
-    /// another than this one.
+    /// Where a call refused here would go at once, by name, when that is
+    /// another instance than this one.
     pub fn elsewhere(&self, key: &str, model: &str) -> Option<&str> {
         let instances = self.instances.as_ref()?;
-        let open = rank(instances, key).into_iter().find(|&at| {
-            self.blocked_on(&instances.each[at].provider, model)
-                .is_none()
-        })?;
-        (open != self.at).then(|| &*instances.each[open].name)
+        let (to, _) = self.choose(key, model);
+        (to != self.at
+            && self
+                .blocked_on(&instances.each[to].provider, model)
+                .is_none())
+        .then(|| &*instances.each[to].name)
     }
 
     /// How much longer a rate limit closes `model` on every instance, if it
@@ -219,34 +219,42 @@ impl Provider {
         }
     }
 
-    /// The instance `key` takes for `model`, and its first.
+    /// The instance `key` takes for `model`, and its first: the first while
+    /// no refusal closes it, else the next in the key's order that would
+    /// take the call at once, else the first, to wait there. A move to an
+    /// instance that would only park the call costs the wait there and a
+    /// prompt cache written twice.
     fn choose(&self, key: &str, model: &str) -> (usize, usize) {
         let instances = self.instances.as_ref().expect("several instances");
         let ranked = rank(instances, key);
-        let mut soonest: Option<(usize, Duration)> = None;
-        for &at in &ranked {
-            match self.blocked_on(&instances.each[at].provider, model) {
-                None => return (at, ranked[0]),
-                Some(left) if soonest.is_none_or(|(_, first)| left < first) => {
-                    soonest = Some((at, left));
-                }
-                Some(_) => {}
-            }
-        }
-        (soonest.map_or(ranked[0], |(at, _)| at), ranked[0])
+        let home = ranked[0];
+        let pool = |at: usize| self.pool_on(&instances.each[at].provider, model);
+        let to = match pool(home).blocked_for() {
+            None => home,
+            Some(_) => (ranked[1..].iter().copied())
+                .find(|&at| pool(at).takes_now())
+                .unwrap_or(home),
+        };
+        (to, home)
     }
 
     /// How much longer the pool a call to `model` would go to on instance
-    /// `one` stays closed: its faster tier's, or standard's while that
-    /// instance's faster tier cools down, as the call would then go.
+    /// `one` stays closed.
     fn blocked_on(&self, one: &Provider, model: &str) -> Option<Duration> {
+        self.pool_on(one, model).blocked_for()
+    }
+
+    /// The pool a call to `model` would go to on instance `one`: its faster
+    /// tier's, or standard's while that instance's faster tier cools down,
+    /// as the call would then go.
+    fn pool_on(&self, one: &Provider, model: &str) -> std::sync::Arc<super::pace::Pace> {
         let cooled =
             (self.speed_for(model)).is_some_and(|speed| one.cooling.left(model, speed).is_some());
         let pool = match cooled {
             true => self.family.pool_key(model),
             false => self.pool_key(model),
         };
-        one.pools.get(&pool).blocked_for()
+        one.pools.get(&pool)
     }
 
     /// This provider, as a bot shaped it, on instance `at`.
@@ -435,6 +443,47 @@ mod tests {
                 .lock()
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    /// A bot whose home is closed moves only to an instance that would take
+    /// its call at once: one whose ramp has no place free would park it
+    /// there, so it waits at home instead, and moves once a place frees.
+    #[tokio::test(start_paused = true)]
+    async fn a_bot_moves_only_to_an_instance_that_takes_its_call_at_once() {
+        let provider = instances(&["openai@A", "openai@B"]);
+        let key = "store-1";
+        let home = provider
+            .instance_for(key, "m")
+            .instance_name()
+            .unwrap()
+            .to_owned();
+        let other = ["openai@A", "openai@B"]
+            .into_iter()
+            .find(|name| *name != home)
+            .unwrap();
+        // The other was refused a while ago and ramps back a call at a
+        // time: its one place is taken.
+        let (_, one) = (provider.bound_instances().into_iter())
+            .find(|(bound, _)| *bound == other)
+            .unwrap();
+        let pool = one.pools.get(&provider.pool_key("m"));
+        pool.limited(None);
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let flying = pool.acquire(10, &mut None).await.unwrap();
+        assert!(!pool.takes_now());
+        // Home refused: the bot stays, and the call goes nowhere else.
+        close(&provider, &home, "m", Duration::from_secs(30));
+        let (on, moved) = provider.instance("Bob", key, "m");
+        assert_eq!((on.instance_name(), moved), (Some(home.as_str()), None));
+        assert_eq!(on.elsewhere(key, "m"), None);
+        // A place frees: it would go at once, so the bot moves.
+        drop(flying);
+        assert!(pool.takes_now());
+        assert_eq!(on.elsewhere(key, "m"), Some(other));
+        assert_eq!(
+            provider.instance("Bob", key, "m").0.instance_name(),
+            Some(other)
         );
     }
 

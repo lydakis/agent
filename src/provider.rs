@@ -1342,16 +1342,26 @@ impl Provider {
     /// Planning estimate only: tokens do not bound encoded JSON bytes.
     /// An unset Responses cap is unknown, not an invented output limit.
     pub fn output_byte_estimate(&self, model: &str) -> Option<usize> {
-        match self.family {
-            Family::Responses => self.max_output_tokens,
-            Family::Anthropic => Some(self.anthropic_max_tokens(model)),
-        }
-        .map(|tokens| (tokens as usize).saturating_mul(4))
+        (self.output_limit(model)).map(|tokens| (tokens as usize).saturating_mul(4))
     }
-    /// Anthropic's `max_tokens`: `--max-output-tokens` when set, else the
-    /// model's full output limit.
-    fn anthropic_max_tokens(&self, model: &str) -> u32 {
+    /// The output bound a call sends: `--max-output-tokens` when set, else
+    /// Anthropic's model's full output limit, which its calls require, and
+    /// on Bedrock, which holds the bound from quota until the call ends,
+    /// [`BEDROCK_OUTPUT_TOKENS`] at most.
+    fn output_limit(&self, model: &str) -> Option<u32> {
         self.max_output_tokens
+            .or_else(|| match (self.family, self.bedrock) {
+                (Family::Anthropic, false) => Some(anthropic_max_tokens(model)),
+                (Family::Anthropic, true) => {
+                    Some(anthropic_max_tokens(model).min(BEDROCK_OUTPUT_TOKENS))
+                }
+                (Family::Responses, true) => Some(BEDROCK_OUTPUT_TOKENS),
+                (Family::Responses, false) => None,
+            })
+    }
+    /// Anthropic's `max_tokens`, which every call sends.
+    fn anthropic_max_tokens(&self, model: &str) -> u32 {
+        self.output_limit(model)
             .unwrap_or_else(|| anthropic_max_tokens(model))
     }
     /// How much longer this model's pool is closed by a rate limit, if it is.
@@ -1544,11 +1554,12 @@ impl Provider {
         self
     }
 
-    /// Bound generated tokens, reasoning included. Anthropic calls send it
-    /// as `max_tokens` in place of the model's full output limit, and need room for a thinking
-    /// budget of at least 1,024 tokens beside the answer. Bedrock deducts
-    /// input plus this bound from quota when a call starts, so a bound near
-    /// real output is throughput there.
+    /// Bound generated tokens, reasoning included, in place of the bound
+    /// [`Self::output_limit`] sends by default. Anthropic calls send it as
+    /// `max_tokens`, and need room for a thinking budget of at least 1,024
+    /// tokens beside the answer. Bedrock deducts input plus this bound from
+    /// quota when a call starts, so a bound near real output is throughput
+    /// there.
     pub fn with_max_output_tokens(mut self, limit: u32) -> Result<Self> {
         let least = if self.family == Family::Anthropic {
             2048
@@ -1860,7 +1871,8 @@ impl Provider {
                     include: ["reasoning.encrypted_content"],
                     // The ChatGPT plan refuses an output cap (OpenAI's
                     // preview limitations, read 2026-10-20).
-                    max_output_tokens: self.max_output_tokens.filter(|_| self.login.is_none()),
+                    max_output_tokens: (self.output_limit(request.model))
+                        .filter(|_| self.login.is_none()),
                     tools,
                     tool_choice: disable_tools.then_some("none"),
                     reasoning: request
@@ -2163,7 +2175,7 @@ impl Provider {
                 u64::from(self.max_output_tokens.unwrap_or(512)),
                 u64::from(self.anthropic_max_tokens(request.model)),
             ),
-            Family::Responses => u64::from(self.max_output_tokens.unwrap_or(512)),
+            Family::Responses => u64::from(self.output_limit(request.model).unwrap_or(512)),
         };
         let estimate = pace::Cost {
             input: self.input_estimate(
@@ -3198,9 +3210,19 @@ pub fn context_window(provider: &Provider, windows: &Windows, model: &str) -> u6
     agent_client::models::unlisted_window(model)
 }
 
+/// Bedrock's output bound when no setting names one. Bedrock deducts input
+/// plus the bound from quota when a call starts and refunds the unused part
+/// when it ends, on Runtime and on Mantle alike, and asks for a bound no
+/// higher than the application needs (Bedrock user guide, "Scaling
+/// throughput" and "Token burndown", read 2026-12-16). Claude Code's
+/// default output bound.
+const BEDROCK_OUTPUT_TOKENS: u32 = 32_000;
+
 /// The model's full output limit. A lower cap fails any answer that runs
-/// past it, and Anthropic counts only generated tokens against output rate
-/// limits, so the full limit costs nothing until it is used.
+/// past it. Anthropic counts only generated tokens against output rate
+/// limits, so on its API the full limit costs nothing until it is used;
+/// Bedrock holds it from quota, so there the bound is
+/// [`BEDROCK_OUTPUT_TOKENS`].
 /// https://platform.claude.com/docs/en/about-claude/models/overview
 /// Bedrock ids are read for the Claude model they name.
 fn anthropic_max_tokens(model: &str) -> u32 {
@@ -4183,6 +4205,82 @@ mod tests {
         let current = body("anthropic.claude-opus-5");
         assert_eq!(current["max_tokens"], 4096);
         assert_eq!(current["thinking"]["type"], "adaptive");
+    }
+
+    /// Bedrock holds input plus the output bound from quota until a call
+    /// ends, so with no setting every Bedrock call, on either endpoint and
+    /// either API, bounds its output at 32,000, or below where the model
+    /// writes less. Off Bedrock, Anthropic gets the model's full limit and
+    /// Responses none; a setting wins everywhere.
+    #[test]
+    fn bedrock_bounds_output_at_32k_unless_a_setting_names_a_bound() {
+        let transport = Transport::new(64, 1).unwrap();
+        let sent = |family, url: &str, model: &str, limit: Option<u32>| {
+            let mut provider = Provider::new(transport.clone(), family, url, None).unwrap();
+            if let Some(limit) = limit {
+                provider = provider.with_max_output_tokens(limit).unwrap();
+            }
+            let mut prefix = provider
+                .prefix(&Request {
+                    model,
+                    instructions: "i",
+                    reasoning: None,
+                    tools: &none(),
+                    allow_tool_calls: true,
+                    output_schema: None,
+                    web_search: false,
+                    fallback_credit: None,
+                    effort_marks: false,
+                    asker: Asker::Waits,
+                    cache_key: None,
+                    items: Items::empty(),
+                    chain: None,
+                    route: None,
+                    sent: None,
+                })
+                .unwrap();
+            prefix.extend_from_slice(b"]}");
+            let body = serde_json::from_slice::<Value>(&prefix).unwrap();
+            let field = match family {
+                Family::Anthropic => "max_tokens",
+                Family::Responses => "max_output_tokens",
+            };
+            (body[field].as_u64(), provider.output_byte_estimate(model))
+        };
+        let runtime = "https://bedrock-runtime.us-east-1.amazonaws.com/anthropic/v1";
+        let messages = "https://bedrock-mantle.us-east-1.api.aws/anthropic/v1";
+        let responses = "https://bedrock-mantle.us-east-1.api.aws/openai/v1";
+        let runtime_responses = "https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1";
+        let (anthropic, openai) = (Family::Anthropic, Family::Responses);
+        let claude = "global.anthropic.claude-sonnet-5";
+        for (family, url, model) in [
+            (anthropic, runtime, claude),
+            (anthropic, messages, claude),
+            (openai, responses, "openai.gpt-6-sol"),
+            (openai, runtime_responses, "us.openai.gpt-6-sol"),
+        ] {
+            assert_eq!(
+                sent(family, url, model, None),
+                (Some(32_000), Some(128_000)),
+                "{url}"
+            );
+            assert_eq!(
+                sent(family, url, model, Some(8192)),
+                (Some(8192), Some(32_768)),
+                "{url}"
+            );
+        }
+        // A model that writes less than the bound keeps its own limit.
+        let old = "anthropic.claude-3-5-sonnet-20241022-v2:0";
+        assert_eq!(sent(anthropic, runtime, old, None).0, Some(8192));
+        // Off Bedrock, nothing changes.
+        let direct = "https://api.anthropic.com/v1";
+        assert_eq!(
+            sent(anthropic, direct, "claude-sonnet-5", None).0,
+            Some(128_000)
+        );
+        let openai_direct = "https://api.openai.com/v1";
+        assert_eq!(sent(openai, openai_direct, "gpt-6-sol", None), (None, None));
     }
 
     #[test]
