@@ -4,7 +4,7 @@ import Testing
 @testable import Sonny
 
 @Test func trayKeepsSlotAndSizes() throws {
-  var w = Workspace([.chat(Demo.session(0)), .picker, .projects])
+  var w = Workspace([.chat(Fixture.session(0)), .picker, .projects])
   let ids = w.panes.map(\.id)
   w.resize(ids[0], by: 60, width: 1210)
   #expect(w.widths(1210) == [460, 340, 400])
@@ -19,7 +19,7 @@ import Testing
 }
 
 @Test func lastVisibleAlwaysHasFocus() {
-  var w = Workspace([.chat(Demo.session(0)), .picker, .projects])
+  var w = Workspace([.chat(Fixture.session(0)), .picker, .projects])
   let ids = w.panes.map(\.id)
   w.move(ids[0], to: 2)
   #expect(w.visible.map(\.id) == [ids[1], ids[2], ids[0]])
@@ -34,8 +34,8 @@ import Testing
 
 @MainActor @Test func marginFollowsConversationAcrossDuplicatesAndTray() {
   let desk = Desk()
-  let a = Demo.session(0)
-  let b = Demo.session(1)
+  let a = Fixture.session(0)
+  let b = Fixture.session(1)
   var w = Workspace([.chat(a), .chat(b), .chat(a), .projects])
   desk.layout = Layout(tabs: [w], selection: w.id)
   desk.margin = true
@@ -71,7 +71,7 @@ import Testing
 }
 
 @Test func selectingPinnedTabReusesSavedWorkspace() throws {
-  var layout = Demo.layout
+  var layout = Fixture.layout
   let original = layout.current
   let order = original.panes.map(\.id)
   layout = try JSONDecoder().decode(Layout.self, from: JSONEncoder().encode(layout))
@@ -79,24 +79,24 @@ import Testing
   #expect(layout.current.focus == original.focus)
   #expect(layout.current.panes.map(\.id) == order)
   layout.current.minimize(order[1])
-  layout.visit(.chat(Demo.session(1)))
+  layout.visit(.chat(Fixture.session(1)))
   #expect(layout.current.panes.count == 1)
-  layout.visit(.chat(Demo.session(0)))
-  #expect(layout.tabs.count == Demo.layout.tabs.count)
+  layout.visit(.chat(Fixture.session(0)))
+  #expect(layout.tabs.count == Fixture.layout.tabs.count)
   #expect(layout.current.tray.first?.id == order[1])
   #expect(layout.current.focus == order[0])
   #expect(layout.current.panes.map(\.id) == order)
 }
 
 @Test func projectHierarchyMatchesFolderBoundaries() {
-  let atlas = Demo.session(0)
-  let beacon = Demo.session(1)
+  let atlas = Fixture.session(0)
+  let beacon = Fixture.session(1)
   let other = Session(
-    host: .sample, store: "sample",
+    host: .local, store: "fixture",
     agent: Agent(
       name: "atlas.lead.ops", id: 120, project: "atlas", lead: true, model: nil, folder: "/Atlas"))
   let sibling = Session(
-    host: .sample, store: "sample",
+    host: .local, store: "fixture",
     agent: Agent(
       name: "atlas2.lead", id: 121, project: "atlas2", lead: true, model: nil, folder: "/Atlas2"))
   let leads = [sibling, atlas, beacon, other]
@@ -107,13 +107,13 @@ import Testing
 }
 
 @Test func inlineTaskPagesBoundDrawingAndReachLastMatch() {
-  var list = Demo.children(Demo.session(0))
+  var list = Fixture.tasks[0].indices.map { Fixture.session(0, $0 + 1) }
   #expect(list.count == 3)
   for n in 4...500 {
     let agent = Agent(
       name: "atlas.trail-survey-\(n)", id: Int64(n + 1000), project: "Atlas", lead: false,
-      model: "Offline", closed: true, owner: "atlas.lead", parent: 0)
-    list.append(Session(host: .sample, store: "sample", agent: agent))
+      model: "fixture", closed: true, owner: "atlas.lead", parent: 0)
+    list.append(Session(host: .local, store: "fixture", agent: agent))
   }
   let pages = stride(from: 0, to: list.count, by: 5).map {
     TaskPage(list, query: "", offset: $0, limit: 5)
@@ -126,7 +126,7 @@ import Testing
 }
 
 @Test func newOpensLauncherAndProjectsIsSeparate() {
-  var layout = Demo.layout
+  var layout = Fixture.layout
   let original = layout.selection
   layout.newTab()
   let newID = layout.selection
@@ -145,7 +145,7 @@ import Testing
   let empty = Workspace([.picker])
   let pinned = Workspace([.picker], pinned: true)
   let custom = Workspace([.picker], name: "Saved")
-  let split = Workspace([.picker, .chat(Demo.session(0))])
+  let split = Workspace([.picker, .chat(Fixture.session(0))])
   let tabs = [Workspace([.picker]), empty, Workspace([.picker]), pinned, custom, split]
   var layout = Layout(tabs: tabs, selection: empty.id)
   layout = try JSONDecoder().decode(Layout.self, from: JSONEncoder().encode(layout))
@@ -156,7 +156,7 @@ import Testing
   for _ in 0..<5 { layout.newTab() }
   #expect(layout.selection == empty.id)
   #expect(layout.tabs.count == 4)
-  layout.current.panes[0].page = .chat(Demo.session(1))
+  layout.current.panes[0].page = .chat(Fixture.session(1))
   #expect(layout.recents.first?.title == "Beacon")
   layout.newTab()
   layout.newTab()
@@ -183,7 +183,7 @@ import Testing
 }
 
 @Test func trayOfTwoKeepsTheOtherTwoEqual() {
-  var w = Workspace([.chat(Demo.session(0)), .picker, .projects, .sky])
+  var w = Workspace([.chat(Fixture.session(0)), .picker, .projects, .sky])
   let original = w.panes.map(\.id)
   w.minimize(original[1])
   w.minimize(original[2])
@@ -193,4 +193,18 @@ import Testing
   w.restore(original[2])
   w.restore(original[1])
   #expect(w.visible.map(\.id) == original)
+}
+
+@MainActor @Test func launchStartsWithNoHostAndNoMadeUpData() throws {
+  let defaults = try #require(UserDefaults(suiteName: UUID().uuidString))
+  let desk = Desk(defaults: defaults)
+  #expect(desk.hosts.isEmpty && desk.leads.isEmpty)
+  #expect(desk.layout.current.isLauncher)
+}
+
+@MainActor @Test func hostCommandIncludesHomebrewAndKeepalives() throws {
+  let host = Host.ssh("dev-box")
+  let process = try Bridge.process(host, config: nil)
+  #expect(process.arguments?.last?.contains("/home/linuxbrew/.linuxbrew/bin") == true)
+  #expect(process.arguments?.contains("-oServerAliveInterval=15") == true)
 }

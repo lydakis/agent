@@ -1,11 +1,10 @@
 import Foundation
 
 enum Host: Codable, Hashable {
-  case sample, local
+  case local
   case ssh(String)
   var label: String {
     switch self {
-    case .sample: "Demo"
     case .local: "This Mac"
     case .ssh(let name): name
     }

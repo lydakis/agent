@@ -5,14 +5,17 @@ if [[ $# == 0 ]]; then
   swift_args=(-c debug)
   version=0.0.0
   identifier=ai.supraluminal.sonny.mac.restored
-  cargo build --locked -p sonny
+  cargo build --locked -p sonny -p agent-runtime --bins
   target=$(cargo metadata --offline --no-deps --format-version 1 | python3 -c 'import json,sys;print(json.load(sys.stdin)["target_directory"])')
   helper="$target/debug/sonny"
-elif [[ $# -ge 3 && $1 == --release ]]; then
+  agent="$target/debug/agent"
+elif [[ $# -ge 4 && $1 == --release ]]; then
   version=$2
   identifier=ai.supraluminal.sonny.mac
   helper=$3
-  shift 3
+  # Where the daemon stays across upgrades, so the bundle names that.
+  agent=$4
+  shift 4
   # Homebrew supplies its standard release flags inside its build sandbox.
   swift_args=(-c release)
   if [[ $# -gt 0 ]]; then swift_args=("$@"); fi
@@ -23,7 +26,7 @@ elif [[ $# -ge 3 && $1 == --release ]]; then
     exit 1
   fi
 else
-  echo "Usage: $0 [--release VERSION SONNY_BINARY]" >&2
+  echo "Usage: $0 [--release VERSION SONNY_BINARY AGENT_BINARY]" >&2
   exit 1
 fi
 helper="$(cd "$(dirname "$helper")" && pwd)/$(basename "$helper")"
@@ -35,6 +38,7 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Helpers"
 mkdir -p "$app/Contents/Resources"
 swift -swift-version 6 Portrait.swift .build
 iconutil -c icns .build/Sonny.iconset -o "$app/Contents/Resources/Sonny.icns"
+printf '%s' "$agent" > "$app/Contents/Resources/AgentPath"
 cp .build/Portrait.png "$app/Contents/Resources/"
 install -m755 "$bin/Sonny" "$app/Contents/MacOS/Sonny"
 install -m755 "$helper" "$app/Contents/Helpers/sonny"

@@ -587,7 +587,7 @@ fn usage() -> String {
      sonny setup asks again for the provider and the default model, as the first run does.\n\
      sonny upgrade [--download] upgrades Sonny and its daemon to the latest release, as it was\n\
      installed, replaces the running daemon with the new one and has open windows reopen on it.\n\
-     sonny app reads one native client request from stdin and attaches to a running daemon\n\
+     sonny app streams native client requests and daemon updates on stdio\n\
      sonny acp [--store PATH] [--socket PATH] speaks the Agent Client Protocol on stdio\n\
      for T3 Code: a thread is its folder's lead, and each task opens as a thread of its own."
         .into()

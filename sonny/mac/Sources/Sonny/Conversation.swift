@@ -18,6 +18,7 @@ extension Desk {
   var answering: String?
   var loading = false
   var error: String?
+  var head: Int64?
   var older: Int64?
   var loaded = false
   var revision = 0
@@ -28,6 +29,18 @@ extension Desk {
   private var waitingFor: String?
   private var observing = false
   private var visible = 0
+  private var dirty = false
+  func changed() {
+    guard visible > 0 else {
+      loaded = false
+      return
+    }
+    guard !loading else {
+      dirty = true
+      return
+    }
+    Task { await load() }
+  }
   func appear() {
     visible += 1
     observeTurn()
@@ -52,7 +65,7 @@ extension Desk {
           if waitingFor == handle {
             waitingFor = nil
             lastSend = nil
-            self.error = "Could not follow the turn. Refresh for updates."
+            self.error = "Lost the turn receipt. Check delivery before sending again."
           }
         }
       }
@@ -61,28 +74,41 @@ extension Desk {
   init(_ session: Session) {
     self.session = session
     agent = session.agent
-    if session.host == .sample {
-      messages = Demo.history(session)
-      if session.agent.id == 0 { details = .sample }
-      loaded = true
-    }
   }
   func load(earlier: Bool = false) async {
-    guard session.host != .sample, !loading else { return }
+    guard !loading else { return }
     loading = true
-    defer { loading = false }
+    defer {
+      loading = false
+      if dirty {
+        dirty = false
+        changed()
+      }
+    }
     error = nil
     do {
       let r = try await Bridge.call(
-        session.host, Request(op: "read", target: .init(session), from: earlier ? older : nil))
+        session.host,
+        Request(
+          op: "read", target: .init(session), since: earlier ? nil : head,
+          from: earlier ? older : nil))
       if earlier {
         messages.insert(contentsOf: r.messages ?? [], at: 0)
+      } else if r.delta == true {
+        if let lines = r.messages, !lines.isEmpty {
+          messages += lines
+          revision += 1
+        }
       } else {
-        messages = r.messages ?? []
-        revision += 1
+        let fresh = r.messages ?? []
+        if fresh != messages {
+          messages = fresh
+          revision += 1
+        }
       }
       agent = r.agent ?? agent
-      older = r.from
+      if !earlier { head = r.head }
+      if r.delta != true { older = r.from }
       loaded = true
       if !earlier {
         let snapshot = try await Bridge.call(
@@ -96,14 +122,7 @@ extension Desk {
   }
   func submit(_ text: String, answer: String? = nil) {
     guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !sending else { return }
-    if session.host == .sample {
-      messages.append(Line("user", text))
-      if let answer { details?.questions.removeAll { $0.id == answer } }
-      clear(answer)
-      revision += 1
-      return
-    }
-    guard loaded, !loading else { return }
+    guard loaded else { return }
     sending = true
     Task {
       defer { sending = false }

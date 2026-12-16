@@ -33,21 +33,40 @@ class Loopback(test_sonny_app.AppTests):
 
     async def run_bridge(self, home):
         operations = []
+        sessions = []
 
         async def exchange(process):
-            if process.command != 'sonny app' or process.term_type:
+            sessions.append(process.command)
+            if process.command != "exec '/fixture/bin/sonny' app" or process.term_type:
                 process.exit(1)
                 return
-            data = await process.stdin.read()
-            operations.append(json.loads(data)['op'])
-            # No shell, client environment or arbitrary commands.
-            result = await asyncio.to_thread(
-                subprocess.run, [self.sonny, 'app'], cwd=self.path, env=self.env,
-                input=data, capture_output=True, timeout=20)
-            process.stdout.write(result.stdout)
-            # An SSH diagnostic must never be parsed as the host reply.
-            process.stderr.write(result.stderr + b"fixture diagnostic\n")
-            process.exit(result.returncode)
+            child = await asyncio.create_subprocess_exec(
+                self.sonny, 'app', cwd=self.path, env=self.env,
+                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL)
+
+            async def forward():
+                async for line in child.stdout:
+                    process.stdout.write(line)
+                    process.stderr.write(b"fixture diagnostic\n")
+
+            pump = asyncio.create_task(forward())
+            try:
+                async for line in process.stdin:
+                    request = json.loads(line)['request']
+                    operations.append(request['op'])
+                    if request['op'] == 'commons':
+                        process.exit(1)
+                        return
+                    child.stdin.write(line)
+                    await child.stdin.drain()
+                    if request['op'] == 'tasks':
+                        # Another client changes the store while the app is open.
+                        self.client.request('create', bot='other.lead', workspace=str(self.path))
+            finally:
+                child.stdin.close()
+                await child.wait()
+                await asyncio.gather(pump, return_exceptions=True)
 
         identity = asyncssh.generate_private_key('ssh-ed25519')
         host = asyncssh.generate_private_key('ssh-ed25519')
@@ -82,7 +101,8 @@ class Loopback(test_sonny_app.AppTests):
                                  '--filter', 'nativeSSHLoopback'],
                 env=dict(self.env, HOME=str(home), SONNY_TEST_LOOPBACK_CONFIG=str(config)),
                 check=True, timeout=120)
-        self.assertEqual(operations, ['leads', 'tasks', 'send', 'wait', 'read', 'read'])
+        self.assertEqual(len(sessions), 2)
+        self.assertEqual(operations, ['leads', 'tasks', 'send', 'wait', 'read', 'read', 'commons', 'leads'])
 
 
 if __name__ == '__main__':

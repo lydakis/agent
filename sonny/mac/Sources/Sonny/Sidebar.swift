@@ -42,7 +42,10 @@ struct Sidebar: View {
         Button {
           desk.dialogs = .hosts
         } label: {
-          Label(desk.hosts.count == 1 ? "Demo" : "Hosts", systemImage: "desktopcomputer").padding(7)
+          Label(
+            desk.hosts.isEmpty ? "Connect" : "Hosts",
+            systemImage: "desktopcomputer"
+          ).padding(7)
         }.help("Manage hosts")
         Spacer()
         Icon("magnifyingglass", "Find tab  ⌘K") { desk.dialogs = .find }

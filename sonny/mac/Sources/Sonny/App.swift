@@ -55,6 +55,11 @@ struct Shell: View {
     }
     .foregroundStyle(Color.ink)
     .buttonStyle(Hover())
+    .task { await desk.prepare() }
+    .onChange(of: desk.liveMargin, initial: true) { old, new in
+      if let old, old.host != new?.host { desk.watchMargin(old.host, nil) }
+      if let new { desk.watchMargin(new.host, new) }
+    }
     .onChange(of: reduce, initial: true) { desk.reduce = reduce }
     .alert(
       "Agent pins",
@@ -85,10 +90,25 @@ struct DialogView: View {
         .onAppear { text = desk.layout.current.title }
       case .hosts:
         Text("Connect to Sonny").font(.title2.bold())
-        Text(
-          "Use an existing daemon and tool host. Remote hosts need this build of sonny on their SSH path. Connect again after relaunch."
-        ).foregroundStyle(.secondary)
-        Button("This Mac") { connect(.local) }
+        Text("Choose an existing Sonny host. Connected hosts reconnect when you open the app.")
+          .foregroundStyle(.secondary)
+        ForEach(desk.hosts, id: \.self) { host in
+          HStack {
+            Text(host.label)
+            Spacer()
+            Button("Disconnect") { desk.disconnect(host) }
+          }
+          if let error = desk.errors[host] { Text(error).foregroundStyle(.orange) }
+        }
+        if !desk.hosts.contains(.local) { Button("This Mac") { connect(.local) } }
+        if let error = desk.settingsError { Text(error).foregroundStyle(.orange) }
+        ForEach(desk.destinations) { destination in
+          if !desk.hosts.contains(.ssh(destination.host)) {
+            Button(destination.name + " · " + destination.host) {
+              connect(.ssh(destination.host))
+            }
+          }
+        }
         HStack {
           TextField("SSH config alias", text: $text)
           Button("Connect") { connect(.ssh(text)) }.disabled(!Bridge.validAlias(text))

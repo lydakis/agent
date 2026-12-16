@@ -52,7 +52,12 @@ open .local/Sonny.app
 The local development bundle is ad hoc signed. It contains the Swift client,
 a Rust Sonny helper, and the portrait from Sonny's terminal welcome.
 
-## Try the offline demo
+## Use the workspace
+
+A normal launch opens an empty launcher until you select a host. Only
+**Connect** or **Workspace > Hosts** adds one. The app remembers your
+choices and reconnects at launch. Select **Disconnect** to forget a host.
+There is no automatic connection to every configured destination.
 
 - **New** or ⌘T reuses one launcher. Type a lead name or pick a project.
   **Projects** and **View all** open the full page with task disclosures.
@@ -63,31 +68,36 @@ a Rust Sonny helper, and the portrait from Sonny's terminal welcome.
   thumbnail to restore. ⌘W closes a view. No pane operation stops an agent.
 - ⌘D pins a workspace with its layout. ⌘K searches tabs. ⇧⌘S toggles the
   sidebar. ⇧⌘M minimizes a pane. ⇧⌘P goes to the full Projects page.
-- In Atlas, click the checklist to open Tasks. Select a task to open it
+- On a lead, click the checklist to open Tasks. Select a task to open it
   alongside. Its return arrow opens its lead. The right sidebar icon shows
   the focused conversation's margin. Other pages hide it until you focus a
   conversation again. Try the question count and the context footer.
-- Demo messages and demo agent pins are local to this run. There is no
-  model behind the sample conversations. User defaults retain tab and pane
-  metadata including agent identifiers, host aliases, titles and folders.
+- The app saves tab and pane metadata, including agent identifiers, host
+  aliases, titles and folders.
   Drafts, transcripts and margin bodies are kept in memory only.
 
 ## Attach to a host
 
-Choose **Workspace > Hosts**. Select this Mac or enter an existing SSH
-config alias. The host must already have its daemon and Sonny tool host
-running. For SSH, this revision of `sonny` must be on the noninteractive
-shell path. Use a host with an already trusted key. SSH uses `-T`, batch
-mode and strict host verification with key updates and forwarding disabled.
-Reconnect explicitly after launch.
-Existing Sonny Link arrangements stay on the host.
+Select **This Mac**, an existing Sonny destination, or an SSH alias. The host
+needs the matching build of Sonny, a running daemon and its tool host.
+The macOS app cannot update a remote installation. Use an already trusted
+SSH destination with noninteractive authentication.
 
-Each operation sends one JSON request on stdin to `sonny app` and reads
-one JSON reply on stdout. Remote requests run the same helper via SSH.
-The helper reads the host's store identity, checks the conversation name
-and bot id, and routes messages and answers to that existing agent.
-Submitting to an active agent steers its turn. If delivery is uncertain,
-refresh before retrying. A tab never creates a replacement agent.
+The app reads the host and executable path from `[sonny.links.NAME]` using
+the local helper. It never starts a link. For an alias without a configured
+`command`, it checks the remote PATH with common Homebrew and user bin
+directories appended. The configured command is a single executable path.
+
+Each connected host runs one persistent `sonny app` process. SSH uses
+`-T`, batch mode, strict verification, no host key updates or forwarding,
+and 15-second keepalives. The helper subscribes before announcing readiness.
+It multiplexes requests by ID and pushes change notices over the same stdio
+stream. The app rereads affected conversations and visible task lists,
+including work started elsewhere. Transcript reads use the last known node
+to fetch new entries. File-backed notes, Commons and pin changes are checked
+on the host every two seconds. On disconnect, the app reconnects with backoff
+and rebuilds its views. It never automatically replays a write whose outcome
+is unknown. Check the conversation or thread before retrying.
 
 **Pin Agent** on a title or task and `/pin` use Sonny's numbered per-store
 pins, shared with the TUI and shown in Projects. They are independent of
@@ -95,13 +105,19 @@ the workspace tiles. Unavailable pins remain until explicitly removed.
 
 ## Scope
 
-History is paged. The client shows user and assistant text and tool names.
-It waits for submissions it made and refreshes while visible. Work started
-elsewhere, questions, projects and other snapshots can need manual refresh.
-Task filtering covers loaded pages. Use **Load more** to fetch the next
-host page. Sky is a snapshot and Commons is read-only. The terminal still
-handles approvals, live margin templates, linked notes, session creation,
-full tool details and the wider slash-command set.
+- Use the plus on an existing lead to start a named lead in that project or
+  a child task with a brief. The host supplies project defaults. This client
+  does not provision hosts, configure roles or create project folders.
+- Send to an active conversation to steer it. Answer questions in the
+  footer and review pending manual approvals in the conversation. Check the
+  displayed rule before granting persistent permission.
+- Select a tool call or result to load its recorded JSON. Oversized history
+  items retain the daemon's notice. History and task lists are paged.
+  Task search covers loaded pages. **Load more** fetches another host page.
+- The focused margin renders the agent's text, files, linked notes and live
+  templates on its host. Sky shows lead and task activity. Commons supports
+  new threads and replies as `person`. The graphical client does not implement
+  the complete terminal command set, board management or all note interactions.
 
 ## Local verification
 
@@ -126,5 +142,7 @@ AGENT_TEST_RUNTIME=1 SONNY_TEST_BIN_DIR=.local/target/debug PYTHONPATH=. \
 
 Both integration suites use a temporary home, disposable daemon store and
 scripted model. The SSH test discovers a lead and task, submits to the task,
-waits for the response and reads both histories to check isolation. It does
-not test remote shell setup, host provisioning or a real model.
+waits for the response and reads both histories over one SSH session.
+It verifies a second client's changes arrive, drops the connection and
+checks automatic recovery without replaying the send. Remote shell setup,
+host provisioning and real models are outside this test.

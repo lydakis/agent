@@ -52,7 +52,8 @@ FORMULAS = {
     "sonny-mac": (
         "Native macOS workspace for Sonny leads and tasks",
         '  depends_on xcode: ["26.0", :build]\n  depends_on "lydakis/agent/sonny"\n  depends_on macos: :sequoia\n',
-        '''    system "sonny/mac/package.sh", "--release", version.to_s, formula_opt_bin("sonny")/"sonny", *std_swift_args
+        '''    system "sonny/mac/package.sh", "--release", version.to_s, formula_opt_bin("sonny")/"sonny",
+           formula_opt_bin("agent")/"agent", *std_swift_args
     libexec.install ".local/Sonny.app"
     (bin/"sonny-mac").write <<~SH
       #!/bin/bash

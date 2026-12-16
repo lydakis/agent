@@ -139,7 +139,9 @@ struct AgentPicker: View {
               }.buttonStyle(Hover(radius: 13, zoom: true))
             }
           }
-          if browse {
+          if desk.hosts.isEmpty {
+            Button("Connect to Sonny…") { desk.dialogs = .hosts }.buttonStyle(.borderedProminent)
+          } else if browse {
             VStack(spacing: 5) {
               HStack {
                 Text("Projects").fontWeight(.medium)
@@ -187,7 +189,7 @@ struct Projects: View {
   var focus: FocusState<UUID?>.Binding
   @Environment(Desk.self) var desk
   @State var query = ""
-  @State var open: Set<Session> = [Demo.session(0)]
+  @State var open: Set<Session> = []
   @State var idle: Set<Host> = []
   @State var others: Set<Host> = []
   var body: some View {
@@ -204,13 +206,14 @@ struct Projects: View {
             .textFieldStyle(.plain)
         }.foregroundStyle(.secondary).padding(9).background(
           .black.opacity(0.12), in: .rect(cornerRadius: 9))
+        if desk.hosts.isEmpty { Button("Connect to Sonny…") { desk.dialogs = .hosts } }
         ForEach(desk.hosts.reversed(), id: \.self) { host in
           HStack {
             Image(systemName: "desktopcomputer")
             Text(host.label).fontWeight(.medium)
             Spacer()
             if desk.loading.contains(host) { ProgressView().controlSize(.small) }
-            if host != .sample { Icon("arrow.clockwise", "Refresh") { desk.reload(host) } }
+
           }.foregroundStyle(Color.dim).padding(.top, 9)
           if let error = desk.errors[host] {
             Text(error).foregroundStyle(.orange).textSelection(.enabled)
@@ -303,6 +306,7 @@ struct Projects: View {
             Text(s.agent.role.capitalized).font(.system(size: 11)).foregroundStyle(Color.dim)
           }.padding(.vertical, 8)
         }.help(s.agent.name).contextMenu { PinAction(s: s) }
+        StartMenu(lead: s)
         Icon("rectangle.split.2x1", "Open alongside") { desk.visit(s, beside: true) }
       }
       if open.contains(s) {
@@ -399,9 +403,7 @@ struct TaskRows: View {
         }
       }
       if desk.fetching.contains(lead) { ProgressView().controlSize(.small) }
-    }.task(id: desk.hosts.contains(lead.host)) {
-      if desk.tasks[lead] == nil { desk.loadTasks(lead) }
-    }
+    }.onAppear { desk.watch(lead) }.onDisappear { desk.unwatch(lead) }
   }
 }
 
@@ -414,7 +416,7 @@ struct Tasks: View {
         HStack {
           Text(lead.agent.display).font(.title2.bold())
           Spacer()
-          Icon("arrow.clockwise", "Refresh tasks") { desk.loadTasks(lead) }
+          StartMenu(lead: lead)
         }
         Button {
           desk.visit(lead)

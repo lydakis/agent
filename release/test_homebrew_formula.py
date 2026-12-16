@@ -40,6 +40,7 @@ class FormulaTest(unittest.TestCase):
         self.assertNotIn('  head ', app)
         self.assertIn('system "sonny/mac/package.sh", "--release", version.to_s', app)
         self.assertIn('formula_opt_bin("sonny")/"sonny"', app)
+        self.assertIn('formula_opt_bin("agent")/"agent"', app)
         self.assertIn('libexec.install ".local/Sonny.app"', app)
         self.assertIn('exec /usr/bin/open "#{opt_libexec}/Sonny.app"', app)
         self.assertIn('"/usr/bin/codesign", "--verify"', app)

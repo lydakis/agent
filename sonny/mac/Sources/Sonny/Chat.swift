@@ -15,8 +15,9 @@ struct Chat: View {
         Text(error).foregroundStyle(.orange).lineLimit(5).textSelection(.enabled).padding(8)
       }
       if c.details?.paused == true { Text("Agents paused on host").foregroundStyle(.orange) }
-      if let n = c.details?.approvals, n > 0 {
-        Text("\(n) approval(s) waiting in Sonny TUI").foregroundStyle(.yellow)
+      if let error = desk.errors[s.host] { Text(error).foregroundStyle(.orange).lineLimit(3) }
+      if let cards = c.details?.approvals, !cards.isEmpty, desk.hosts.contains(s.host) {
+        ApprovalReview(conversation: c, cards: cards)
       }
       if let q = c.details?.questions.first(where: { $0.id == c.answering }) {
         ask(q).frame(maxHeight: 260)
@@ -26,7 +27,7 @@ struct Chat: View {
     }.frame(maxWidth: .infinity, maxHeight: .infinity)
       .background(Color(hex: 0x202b33))
       .id(s).task(id: desk.hosts.contains(s.host)) {
-        if !c.loaded && desk.hosts.contains(s.host) { await c.load() }
+        if desk.hosts.contains(s.host) { await c.load() }
       }
       .onAppear { c.appear() }.onDisappear { c.disappear() }
       .onExitCommand { if c.answering != nil { c.answering = nil } else { desk.margin = false } }
@@ -47,7 +48,7 @@ struct Chat: View {
           if c.agent.running || c.loading {
             HStack {
               ProgressView().controlSize(.small)
-              Text(c.loading ? "Reading…" : "Working · refresh for updates")
+              Text(c.loading ? "Reading…" : "Working…")
             }.foregroundStyle(.secondary)
           } else if let last = c.lastSend {
             Text(last).foregroundStyle(.secondary)
@@ -60,6 +61,8 @@ struct Chat: View {
   }
   @ViewBuilder func message(_ line: Line) -> some View {
     switch line.role {
+    case "tool" where line.node != nil && desk.hosts.contains(s.host):
+      if let node = line.node { ToolLine(session: s, title: line.text, node: node).id(node) }
     case "tool", "notice":
       Label(line.text, systemImage: line.role == "tool" ? "terminal" : "info.circle")
         .font(.system(size: 12)).foregroundStyle(Color.dim)
@@ -100,7 +103,10 @@ struct Chat: View {
             width: 28, height: 28)
         }
         .buttonStyle(Hover(radius: 15, fill: input.isEmpty ? .white.opacity(0.08) : .sea))
-        .disabled(input.isEmpty || c.loading || c.sending || !c.loaded).help("Send or steer  ↩")
+        .disabled(
+          input.isEmpty || c.sending || !c.loaded || !desk.hosts.contains(s.host)
+            || desk.errors[s.host] != nil
+        ).help("Send or steer  ↩")
       }
     }.padding(13).background(Color(hex: 0x2c3942), in: .rect(cornerRadius: 17))
       .overlay(
@@ -110,6 +116,7 @@ struct Chat: View {
   }
   var input: String { c.answering == nil ? c.draft : c.answerDraft }
   func send() {
+    guard desk.hosts.contains(s.host), desk.errors[s.host] == nil else { return }
     if c.answering == nil && input.hasPrefix("/") {
       switch input.trimmingCharacters(in: .whitespacesAndNewlines) {
       case "/status", "/tasks": if s.agent.lead { desk.show(.tasks(s)) } else { desk.margin = true }
@@ -167,10 +174,7 @@ struct Chat: View {
           }
       }
       if let left = c.details?.left { Text(left) }
-      if s.host != .sample && desk.hosts.contains(s.host) {
-        Icon("arrow.clockwise", "Refresh conversation") { Task { await c.load() } }.disabled(
-          c.loading || c.sending)
-      }
+      StartMenu(lead: s)
     }.font(.system(size: 11.5, weight: .medium)).foregroundStyle(Color.dim)
       .padding(.horizontal, 19).frame(height: 37).frame(maxWidth: 800)
   }
@@ -191,7 +195,7 @@ struct Chat: View {
               Text("\(i+1)  " + o.label + (o.recommended ? " · Recommended" : ""))
               Text(o.explanation).foregroundStyle(.secondary)
             }.padding(6).frame(maxWidth: .infinity, alignment: .leading)
-          }.disabled(c.loading || c.sending)
+          }.disabled(c.sending || !desk.hosts.contains(s.host) || desk.errors[s.host] != nil)
         }
       }.padding(14)
     }.background(.yellow.opacity(0.055))
