@@ -454,23 +454,29 @@ impl Fleet {
         let rows = crate::standing::rows(client, &names)
             .await
             .map_err(|e| e.to_string())?;
-        let gone: std::collections::HashSet<_> = names.iter().collect();
-        self.agents.retain(|a| !gone.contains(&a.name));
-        for name in &names {
-            self.questions.remove(name);
-        }
         let since = crate::now_ms().saturating_sub(crate::projects::IDLE_AFTER_MS);
+        // Kept as the live listing keeps it: open, a lead, or at work lately.
+        let live = |bot: &crate::standing::Agent| {
+            let recent = (bot.last.as_ref()).and_then(|l| l.finished_ms.or(l.started_ms));
+            !bot.closed
+                || bot.running_turn.is_some()
+                || project::is_lead(&bot.name)
+                || recent.is_some_and(|ms| ms >= since)
+        };
+        let gone: std::collections::HashSet<_> = names.iter().collect();
+        let questions = &mut self.questions;
+        self.agents.retain(|a| {
+            let kept = !gone.contains(&a.name) && live(a);
+            if !kept {
+                questions.remove(&a.name);
+            }
+            kept
+        });
+        for name in &names {
+            questions.remove(name);
+        }
         for bot in rows {
-            // Kept as the live listing keeps it: open, a lead, or at work lately.
-            let recent = bot
-                .last
-                .as_ref()
-                .and_then(|l| l.finished_ms.or(l.started_ms));
-            if bot.closed
-                && bot.running_turn.is_none()
-                && !project::is_lead(&bot.name)
-                && recent.is_none_or(|ms| ms < since)
-            {
+            if !live(&bot) {
                 continue;
             }
             // Its own asks only: the ledger's flags for this one agent.
