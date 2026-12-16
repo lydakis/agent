@@ -8088,12 +8088,17 @@ impl Turn {
             self.lift.is_armed(Steerer::Person),
             self.lift.is_armed(Steerer::Anyone),
         );
-        let yielded = !person && (timeout_ms.is_none() || anyone) && {
-            let handles = handles.clone();
-            (self.store)
-                .read("yielded_calls", move |db| db.yielded_calls(&handles))
-                .await?
-        };
+        // A call that yielded has a proc:N handle, so a wait that names a
+        // message needs no read.
+        let yielded = !person
+            && (timeout_ms.is_none() || anyone)
+            && handles.iter().all(|handle| handle.starts_with("proc:"))
+            && {
+                let handles = handles.clone();
+                (self.store)
+                    .read("yielded_calls", move |db| db.yielded_calls(&handles))
+                    .await?
+            };
         let timeout_ms = if person || anyone && !yielded {
             Some(0)
         } else if yielded {
