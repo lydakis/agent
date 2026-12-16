@@ -8220,11 +8220,11 @@ impl Database {
         Ok(self
             .conn
             .prepare_cached(
-                "WITH RECURSIVE up(id, maker) AS (
+                "WITH RECURSIVE makers(id, maker) AS (
                      SELECT id, created_by_id FROM bots WHERE id=?1
-                     UNION SELECT b.id, b.created_by_id FROM bots b JOIN up ON b.id=up.maker)
-                 SELECT id FROM up
-                 WHERE maker IS NULL OR NOT EXISTS(SELECT 1 FROM bots WHERE id=up.maker)",
+                     UNION SELECT b.id, b.created_by_id FROM bots b JOIN makers ON b.id=makers.maker)
+                 SELECT id FROM makers
+                 WHERE maker IS NULL OR NOT EXISTS(SELECT 1 FROM bots WHERE id=makers.maker)",
             )?
             .query_row([id], |r| r.get(0))
             .optional()?)
