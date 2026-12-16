@@ -2795,9 +2795,8 @@ pub fn folds(
     }
     let said = match name {
         "shell" => crate::calls::said(arguments["command"].as_str()?, output.unwrap_or(""), false)?,
-        "send_message" | "list_agents" | "pause_agents" | "spawn_agent" | "close_agent" => {
-            crate::calls::agents(name, arguments, output, false)?
-        }
+        "send_message" | "list_agents" | "pause_agents" | "spawn_agent" | "close_agent"
+        | "interrupt_agent" => crate::calls::agents(name, arguments, output, false)?,
         _ => crate::calls::declared(name, arguments, false)?,
     };
     // A task's name, not the turn it started.

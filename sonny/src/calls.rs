@@ -1342,6 +1342,10 @@ pub fn agents(name: &str, arguments: &Value, output: Option<&str>, failed: bool)
             said.verb = "Closed".into();
             said.what = arguments["name"].as_str()?.trim().to_owned();
         }
+        "interrupt_agent" => {
+            said.verb = "Interrupted".into();
+            said.what = arguments["name"].as_str()?.trim().to_owned();
+        }
         "pause_agents" => {
             said.verb = "Paused every agent".into();
             if let Some(reason) = arguments["reason"]
@@ -1858,6 +1862,12 @@ Keep the rest.'"#,
             ("Closed", "shop.review", 0)
         );
         assert_eq!(attempted(&said.verb), "Couldn't close");
+        let said = agents("interrupt_agent", &json!({"name": "shop.fix"}), None, false).unwrap();
+        assert_eq!(
+            (said.verb.as_str(), said.what.as_str()),
+            ("Interrupted", "shop.fix")
+        );
+        assert_eq!(attempted(&said.verb), "Couldn't interrupt");
         assert!(agents("wait", &json!({}), None, false).is_none());
     }
 

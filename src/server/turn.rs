@@ -28,8 +28,8 @@ use agent_runtime::{
         Waiting, Window, listed_command, unserved,
     },
     tools::{
-        Agents, Cord, Files, HISTORY_PAGE_BYTES, Outcome, POLL_YIELD_MS, Place, Prepared,
-        ReadSource, Registry, Spill, Stopper,
+        Agents, Cord, Files, HISTORY_PAGE_BYTES, MAX_FOREGROUND_MS, Outcome, POLL_YIELD_MS, Place,
+        Prepared, ReadSource, Registry, Spill, Stopper,
     },
 };
 use bytes::Bytes;
@@ -487,12 +487,13 @@ enum Lifting {
     Taken,
 }
 
-/// A running foreground command's time to yield, when its call names one:
-/// it moves to the background then, as Codex's unified exec yields a
-/// command, and is never killed. With none it runs until it ends.
+/// A running foreground command's time to yield, when its call names one,
+/// at most [`MAX_FOREGROUND_MS`] however long it asked, as Codex clamps
+/// `exec_command`'s yield time: it moves to the background then and is
+/// never killed. With none it runs until it ends.
 async fn yields(yield_ms: Option<u64>) {
     match yield_ms {
-        Some(ms) => tokio::time::sleep(Duration::from_millis(ms)).await,
+        Some(ms) => tokio::time::sleep(Duration::from_millis(ms.min(MAX_FOREGROUND_MS))).await,
         None => std::future::pending().await,
     }
 }
@@ -669,6 +670,11 @@ pub struct TurnTrace {
     /// Monotonic nanoseconds since `spawned_at` (+1, 0 = none) when the last
     /// non-summary provider stream ended.
     last_reply_ns: AtomicU64,
+    /// While the turn waits on a model call: when the model last showed
+    /// progress on it, in epoch milliseconds (its send, then each piece of
+    /// its output). 0 while none is in flight. Shared with the turn's
+    /// active entry, which `bots` reads.
+    pub progress: Arc<AtomicU64>,
 }
 impl Default for TurnTrace {
     fn default() -> Self {
@@ -682,6 +688,7 @@ impl TurnTrace {
             spawned_at: tokio::time::Instant::now(),
             called: AtomicBool::new(false),
             last_reply_ns: AtomicU64::new(0),
+            progress: Arc::default(),
         }
     }
     pub fn note_sent(&self, sent_at: tokio::time::Instant) {
@@ -821,7 +828,7 @@ impl Accounting {
     }
     /// Park on a cause a person can fix: the call is tried again after the
     /// hold's wait, no later than the bot's `hold_ms` allows, with a fresh
-    /// retry budget. Returns when.
+    /// retry budget. That try counts as a retry. Returns when.
     fn hold(&mut self, error: &Error, hold_ms: u64) -> u64 {
         let now = now_ms();
         let blocked = agent_runtime::store::Blocked {
@@ -829,7 +836,7 @@ impl Accounting {
             detail: error.detail.clone(),
             since_ms: *self.held_since.get_or_insert(now),
         };
-        self.call_attempts = 0;
+        self.call_attempts = 1;
         self.call_spent_ms = 0;
         self.parked_until = now + blocked.wait_ms(now, hold_ms);
         self.blocked = Some(blocked);
@@ -5055,6 +5062,9 @@ impl Turn {
         // it asked for cooled down, which its later attempts keep, a park's
         // resume among them.
         let mut slowed = std::mem::take(&mut accounting.call_standard);
+        // What tries that ended on a bound for the provider's silence
+        // waited from their send: their bound limits them, not the budget.
+        let mut silent = std::time::Duration::ZERO;
         loop {
             // This attempt's own time runs from here: its notices, its
             // items (a summary's read the store) and its send.
@@ -5216,7 +5226,12 @@ impl Turn {
                     .map_or(0, |&node| node as u64),
                 _ => 0,
             };
-            let sent = agent_runtime::provider::Sent::default();
+            // The turn's own calls, a summary before its call among them,
+            // say how long the model has been silent; one beside it does not.
+            let sent = match accounting.beside {
+                true => agent_runtime::provider::Sent::default(),
+                false => agent_runtime::provider::Sent::watched(self.trace.progress.clone()),
+            };
             let call = provider.complete_accounted(
                     ModelRequest {
                         model,
@@ -5279,6 +5294,9 @@ impl Turn {
                     Some(cut) if summary => Err(cut),
                     cut => Ok(agent_runtime::provider::Completion { cut, ..completion }),
                 });
+            if !accounting.beside {
+                self.trace.progress.store(0, Relaxed);
+            }
             // The daemon's clock runs again from the answer to the turn's
             // own call, whatever it was.
             if accounting.since.is_some() && !summary {
@@ -5401,10 +5419,15 @@ impl Turn {
                 accounting.report.usage = Some(priced_at(usage, &to.name, &to.model));
             }
             let paced_ms = accounting.totals().1 - paced_before;
+            if silence(&error.code)
+                && let Some(sent_at) = sent.get()
+            {
+                silent += sent_at.elapsed();
+            }
             let spent = prior_spent
                 + started
                     .elapsed()
-                    .saturating_sub(std::time::Duration::from_millis(paced_ms));
+                    .saturating_sub(std::time::Duration::from_millis(paced_ms) + silent);
             if let Some(block) = accounting.report.park_for {
                 // No HTTP call took place. Keep its retry state without
                 // incrementing attempts or cumulative dispatched retries.
@@ -5547,7 +5570,11 @@ impl Turn {
                 {
                     accounting.call_fallback = fallback.as_ref().map(Fallback::parked);
                     accounting.call_standard = slowed;
-                    accounting.hold(&error, record.settings.hold_ms());
+                    let at = accounting.hold(&error, record.settings.hold_ms());
+                    self.retried(json!({"attempt":attempt,"error":error.code,
+                        "detail":error.detail,"delay_ms":at.saturating_sub(now_ms()),
+                        "parked":true,"held":true}))
+                        .await?;
                     return Ok(None);
                 }
                 // A refusal says the model it was sent to again, or none.
@@ -7573,6 +7600,20 @@ impl AgentCall<'_> {
                     .any(|closed| closed["bot_id"].as_i64() == Some(bot_id));
                 answer
             }
+            Agents::Interrupt { name } => {
+                // As Codex's interrupt_agent: never the caller, whose turn
+                // ends by its own reply, and the status it had before.
+                if name == self.bot {
+                    return agent_runtime::fail_with(
+                        "not_permitted",
+                        "an agent cannot interrupt itself; end the turn instead",
+                    );
+                }
+                let before = request(json!({"op":"inspect","bot":name})).await?;
+                let stopped = request(json!({"op":"interrupt","bot":name})).await?;
+                json!({"name":name,"previous_status":before["status"],
+                    "turn":stopped["message"],"interrupted":stopped["interrupt_requested"]})
+            }
         };
         let mut outcome = Outcome::text(answer.to_string());
         outcome.ends_turn = closed_itself;
@@ -7786,6 +7827,7 @@ fn agent_row(bot: &Value) -> Value {
     for field in [
         "running_turn",
         "waiting_on",
+        "silent_ms",
         "last",
         "workspace",
         "created_by",
@@ -9136,6 +9178,18 @@ fn retryable(code: &str) -> bool {
             | "provider_socket_expired"
     ) || code.starts_with("provider_connection_")
         || code.starts_with("provider_http_5")
+}
+
+/// A try that ended because the provider sent nothing for a bound: none of
+/// the model's output for the stall bound, or no answer for the read bound.
+/// That bound limits each such try, so its wait does not count against the
+/// call's time budget, and the call gets its retries by count, as Codex's
+/// stream retries go.
+fn silence(code: &str) -> bool {
+    matches!(
+        code,
+        "provider_stream_stalled" | "provider_connection_timeout"
+    )
 }
 
 /// Failures for the provider's capacity, which a faster tier's call goes

@@ -132,7 +132,9 @@ pub const MIGRATIONS: &[Migration] = &[
         retire: "0.15.0",
     },
     // Every agent that made another before the tool host had makers
-    // follow what they made follows it, once a store, by the tool host.
+    // follow what they made follows it, once a store, by the tool host;
+    // one that is no lead, until it closes, which 0.12.15's step,
+    // `maker-follows`, had outlive the close.
     Migration {
         id: crate::tool_host::MAKERS_FOLLOW,
         retire: "0.14.0",

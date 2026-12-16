@@ -5146,7 +5146,7 @@ impl Database {
     /// before versioning, stores at versions 1 to 5 and stores from newer
     /// binaries are rejected; an older store from version 6 on is migrated
     /// forward, one version at a time, at open.
-    pub const SCHEMA: i32 = 132;
+    pub const SCHEMA: i32 = 133;
     /// The person's messages a compaction keeps verbatim, newest first:
     /// per-message text, and the total text plus `(ordinal, String)` entry
     /// metadata. Empty entries cost space too, so the retained list cannot
@@ -7846,7 +7846,17 @@ impl Database {
         names: Option<&[String]>,
     ) -> Result<Value> {
         match self.page(
-            after, limit, name, active, created_by, open, None, names, false, false,
+            after,
+            limit,
+            name,
+            active,
+            created_by,
+            open,
+            None,
+            names,
+            false,
+            false,
+            &|_| None,
         )? {
             Reply::Value(page) => Ok(page),
             Reply::Json(json) => Ok(serde_json::from_slice(&json)?),
@@ -7854,7 +7864,9 @@ impl Database {
     }
     /// The page [`Database::list`] reads, as the JSON a client is sent:
     /// each bot written once, as it is measured against the page's room,
-    /// and not encoded again to go out.
+    /// and not encoded again to go out. `silent` says how long a bot's
+    /// running turn's model call has gone without the model's output,
+    /// which the daemon knows and the store does not.
     #[allow(clippy::too_many_arguments)]
     pub fn list_json(
         &self,
@@ -7866,9 +7878,10 @@ impl Database {
         open: bool,
         turn_since: Option<i64>,
         names: Option<&[String]>,
+        silent: &dyn Fn(&str) -> Option<u64>,
     ) -> Result<Reply> {
         self.page(
-            after, limit, name, active, created_by, open, turn_since, names, false, true,
+            after, limit, name, active, created_by, open, turn_since, names, false, true, silent,
         )
     }
     /// A page as [`Database::list`] reads it, each bot with its record:
@@ -7886,7 +7899,17 @@ impl Database {
     ) -> Result<Value> {
         self.snapshot(|| {
             match self.page(
-                after, limit, name, active, None, open, None, None, true, false,
+                after,
+                limit,
+                name,
+                active,
+                None,
+                open,
+                None,
+                None,
+                true,
+                false,
+                &|_| None,
             )? {
                 Reply::Value(page) => Ok(page),
                 Reply::Json(json) => Ok(serde_json::from_slice(&json)?),
@@ -7906,6 +7929,7 @@ impl Database {
         names: Option<&[String]>,
         records: bool,
         written: bool,
+        silent: &dyn Fn(&str) -> Option<u64>,
     ) -> Result<Reply> {
         if names.is_some_and(|names| {
             !(1..=256).contains(&names.len()) || names.iter().any(|n| n.is_empty() || n.len() > 128)
@@ -8104,6 +8128,9 @@ impl Database {
             if let Some(profile) = r.get::<_, Option<String>>(33)? {
                 bot["profile"] = json!(profile);
             }
+            if let Some(ms) = bot["name"].as_str().and_then(silent) {
+                bot["silent_ms"] = json!(ms);
+            }
             if records {
                 let settings: Settings = match r.get::<_, Option<String>>(35)? {
                     None => Settings::default(),
@@ -8211,9 +8238,41 @@ impl Database {
         }
         Ok((before, running))
     }
+    /// The bot at the top of bot `id`'s tree: the one reached by following
+    /// each bot's maker (`created_by_id`) up from it, until one has no maker
+    /// or its maker is no longer stored. Each step reads one row by id.
+    /// `None` when `id` names no bot.
+    fn tree_root(&self, id: i64) -> Result<Option<i64>> {
+        // UNION, not UNION ALL: a maker seen twice ends the walk.
+        Ok(self
+            .conn
+            .prepare_cached(
+                "WITH RECURSIVE makers(id, maker) AS (
+                     SELECT id, created_by_id FROM bots WHERE id=?1
+                     UNION SELECT b.id, b.created_by_id FROM bots b JOIN makers ON b.id=makers.maker)
+                 SELECT id FROM makers
+                 WHERE maker IS NULL OR NOT EXISTS(SELECT 1 FROM bots WHERE id=makers.maker)",
+            )?
+            .query_row([id], |r| r.get(0))
+            .optional()?)
+    }
+    /// Whether a bot in the tree topped by `root` may act on bot `id`, as
+    /// Codex lets an agent act on any agent of its session: `id` is in the
+    /// same tree and is not its top.
+    fn in_tree_below(&self, root: Option<i64>, id: i64) -> Result<bool> {
+        Ok(root.is_some() && Some(id) != root && self.tree_root(id)? == root)
+    }
+    /// Whether bot `by` may act on bot `id` as one of its tree: `id` is in
+    /// `by`'s tree and is not its top. What `interrupt` checks on a bot's
+    /// own socket, as [`Database::close_all`] checks a close.
+    pub fn in_tree_of(&self, by: i64, id: i64) -> Result<bool> {
+        self.in_tree_below(self.tree_root(by)?, id)
+    }
     /// Close what `closing` names at `at`, as [`Database::close`] closes
-    /// one (with its `closed` event for each bot it closes), in one job. With `by`, the bot asking, only the bots it made,
-    /// and itself when named alone: any other is refused. Answers
+    /// one (with its `closed` event for each bot it closes), in one job.
+    /// With `by`, the bot asking, only the bots in its tree below the top
+    /// (see [`Database::tree_root`]), and itself when named alone: any other
+    /// is refused. Answers
     /// `{closed, refused, next_after}`: each closed bot with whether it was
     /// open, when it was closed and the turn it was running as it was
     /// marked; each refused one with why (`bot_not_found`, `not_permitted`).
@@ -8311,6 +8370,9 @@ impl Database {
             .conn
             .prepare_cached("UPDATE bots SET closed_ms=? WHERE name=? AND closed_ms IS NULL")?;
         let (mut closed, mut refused) = (Vec::new(), Vec::new());
+        // The top of the asking bot's tree, read once, when a bot it did
+        // not make is named.
+        let mut root = None;
         for row in rows {
             let (name, id, maker, before, running) = match row {
                 Ok(row) => row,
@@ -8323,9 +8385,32 @@ impl Database {
             // today; a selector that happens to match it leaves it open.
             let alone = matches!(closing, Closing::Completed { .. })
                 || matches!(closing, Closing::Names(names) if names.len() == 1);
-            if by.is_some_and(|by| maker != Some(by) && (by != id || !alone)) {
-                refused.push(json!({"bot":name,"error":"not_permitted",
-                    "message":format!("{name} was not made by this bot, so this bot may not close it")}));
+            let why = match by {
+                None => None,
+                Some(by) if by == id => (!alone).then(|| {
+                    format!("{name} is this bot, which closes itself only by its own name alone")
+                }),
+                Some(by) if maker == Some(by) => None,
+                Some(by) => {
+                    let root = match root {
+                        Some(root) => root,
+                        None => *root.insert(self.tree_root(by)?),
+                    };
+                    if self.in_tree_below(root, id)? {
+                        None
+                    } else if Some(id) == root {
+                        Some(format!(
+                            "{name} is at the top of this bot's tree, so this bot may not close it"
+                        ))
+                    } else {
+                        Some(format!(
+                            "{name} is outside this bot's tree, so this bot may not close it"
+                        ))
+                    }
+                }
+            };
+            if let Some(message) = why {
+                refused.push(json!({"bot":name,"error":"not_permitted","message":message}));
                 continue;
             }
             // Check after permission and in the same writer job as the
@@ -19792,11 +19877,14 @@ impl Database {
                 (Some(_), None) => return fail("invalid_tool_state"),
                 (None, _) => None,
             };
+            // A call its client yielded is never told when it ends: its
+            // result waits for a `wait` on its handle, as Codex keeps a
+            // yielded cell's for its `wait`.
             self.conn
                 .prepare_cached(
-                    "INSERT INTO processes(turn,bot,call_id,status,call) VALUES (?,?,?,'running',?)",
+                    "INSERT INTO processes(turn,bot,call_id,status,call,told) VALUES (?,?,?,'running',?,?)",
                 )?
-                .execute(params![turn, bot.name, call_id, kept])?;
+                .execute(params![turn, bot.name, call_id, kept, yielded.map(|_| 0)])?;
             let process = self.conn.last_insert_rowid();
             if let Some(request) = &request {
                 let held: Vec<Verdict> = (self.live.get(&turn))
@@ -25241,14 +25329,16 @@ fn store_size(bytes: u64) -> String {
 }
 
 /// The schemas whose step from the one before only adds: tables, columns
-/// with a default or none, indexes, views or triggers, and nothing else.
-/// Nothing the store held changes, so the step's way back in
+/// with a default or none, indexes, views or triggers, and nothing else;
+/// or, as 133 appends `interrupt_agent` to bots' tool lists, a change its
+/// way back undoes exactly. Nothing the store held is lost, so the step's way back in
 /// release/store_down.py gives the store back as it was, and the daemon
 /// takes no copy before steps that are all named here. Each step is named
 /// here by whoever writes it, as it is written; a step not named here is
 /// copied before, as every step was.
 const ADDS_ONLY: &[i32] = &[
     110, 112, 115, 116, 117, 118, 119, 120, 121, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132,
+    133,
 ];
 
 /// Whether every step from `from` to [`Database::SCHEMA`] only adds.
@@ -27071,6 +27161,17 @@ fn migrate_since_73(conn: &Connection, from: i32) -> Result<()> {
     // picked inside the index. Both new ones are in the common DDL.
     if from < 132 {
         conn.execute_batch("DROP INDEX IF EXISTS events_kind_cursor")?;
+    }
+
+    // 132 -> 133: every bot that closes agents with a tool interrupts them
+    // with one too.
+    if from < 133 {
+        conn.execute(
+            "UPDATE bots SET tools=tools||',interrupt_agent'
+             WHERE ','||tools||',' LIKE '%,close_agent,%'
+                 AND ','||tools||',' NOT LIKE '%,interrupt_agent,%'",
+            [],
+        )?;
     }
 
     Ok(())
