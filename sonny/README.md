@@ -4,7 +4,8 @@ Sonny is a terminal workspace built on [Agent](../README.md) for supervising **s
 
 [Install](#install) · [First run](#first-run) · [How it works](#how-it-works) · [Controls](#everyday-controls) · [Permissions](#permissions) · [Full reference](REFERENCE.md)
 
-Try the experimental [native macOS workspace](mac/README.md) for existing leads and tasks. It opens in an offline demo.
+Try the experimental [native macOS workspace](mac/README.md) for leads and tasks.
+Choose **Connect** to attach to a running Sonny host. The offline demo requires `--demo`.
 
 ## Why Sonny
 
