@@ -1005,16 +1005,21 @@ OpenAI's [Sign in with ChatGPT terms](https://openai.com/policies/sign-in-with-c
 to get past usage limits.
 
 A bot calls the instance its cache key ranks first (rendezvous hashing, so
-an instance added or removed moves only the bots that rank it first) among
-those no refusal closes for its model, and stays there so its prompt cache
-stays warm. A refusal that closes a pool (a rate limit, an overload, a
-quota) sends its call again at once to the next open instance in the bot's
-order, and its later calls go there until home opens, then back. Each move
+an instance added or removed moves only the bots that rank it first), its
+home, and stays there so its prompt cache stays warm. While a refusal that
+closes a pool (a rate limit, an overload, a quota) closes home for its
+model, its calls go to the next instance in the bot's order that would take
+them at once: open, with a place free in its ramp and no turn parked for
+one. The refused call goes there again at once, and later calls follow
+until home opens, then come back. When no other instance would take the
+call at once, it waits at home. An instance that would only park it costs
+the wait there and a prompt cache written on both (measured in a restart of
+150 bots over two accounts: bots that moved to a full account parked 30
+seconds there and then queued again at home, about 30 seconds of the burst). Each move
 is one live `instance_changed` event (`bot`, `turn`, `from`, `to`, and
 `error`, the refusal's code while it still closes the instance left, else
 null). On a socket, the bot's connection on the instance it left closes and
-the next call opens one on the new one. With every instance closed, the turn
-parks until the first opens. A refusal no other instance would answer
+the next call opens one on the new one. A refusal no other instance would answer
 differently (a rejected key, a failed sign-in, a model the account does not
 serve) is not a move: it fails or holds the turn, its detail starting with
 the instance's name and its facts naming it as `instance`. Weights, other

@@ -19408,3 +19408,25 @@ resuming) runs no changed code. A first build that read the store for every
 wait with no time, messages too, parked 5,000 in 10.9 to 18.3 s against
 main's 10.5 to 11.5 in four rounds; it now skips the read when a handle
 names a message.
+
+## A cold restart on Bedrock over two accounts, 2026-12-16
+
+A lab restart, synthetic data: 150 bots each take three turns at once
+after a restart that left every prompt cache cold, 42.2M tokens of context
+to write, over two accounts of 10M tokens a minute each. A mock serves
+Anthropic's Messages API with Runtime's quota rule (input, cache writes
+and `max_tokens` held from a call's start, the unused part refunded at its
+end, output burned down 5x, cache reads free), a cache per account, and a
+429 with no delay when a call does not fit. Every call sends the model's
+full 128,000. The quota alone needs about 92 seconds. Means of the runs:
+
+| Build | Runs | Cold writes done, s | All 450 turns done, s | Refusals | Moves to the other account | Bots that wrote their cache on both |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| main 94eeb22 | 3 | 164 | 292 | 98 | 100 | 1 bot in 3 runs |
+| main, bots pinned to one account | 3 | 134 | 265 | 94 | 0 | 0 |
+| moves only to an account that takes the call at once | 2 | 143 | 278 | 101 | 12 | 0 |
+
+- Moving cost time, not tokens: a bot refused at home moved to an account
+  whose ramp was full, parked 30 seconds there, and came home to wait again.
+- Turns 2 and 3 still take about 100 seconds after the burst, in every
+  build: the blind ramp grows one call a round after a refusal.

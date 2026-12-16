@@ -1091,6 +1091,15 @@ impl Pace {
             .map(|until| until.saturating_duration_since(Instant::now()))
             .filter(|left| !left.is_zero())
     }
+    /// Whether a call would go at once: the pool is open, and a ramp, if
+    /// one runs, has a place that no parked turn waits for.
+    pub fn takes_now(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        state
+            .blocked_until
+            .is_none_or(|until| until <= Instant::now())
+            && (state.ramp.as_ref()).is_none_or(|ramp| !ramp.full() && ramp.queued.len() == 0)
+    }
     /// The provider refused for pace; nothing is admitted before `after`.
     /// A refusal that names no delay closes the pool for one second, doubled
     /// up to 32 each time the pool reopens only to be refused again, until a
