@@ -245,7 +245,7 @@ async fn handle(client: &Client, request: Request) -> Result<Value, String> {
             let mut rows: Vec<_> = (listed.iter())
                 .filter(|r| {
                     let name = r["name"].as_str().unwrap_or_default();
-                    makers[name] != "" && crate::lead_of(name, &makers) == target.name
+                    !makers[name].is_empty() && crate::lead_of(name, &makers) == target.name
                 })
                 .filter_map(summary)
                 .collect();
