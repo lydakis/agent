@@ -19400,7 +19400,7 @@ message:
 | drain after release, s (median) | 3.3 | 3.5 |
 | drain after release, s (range) | 2.8 to 3.7 | 3.3 to 4.1 |
 | RSS parked, MiB (median) | 64.7 | 64.9 |
-| burst turns a second (median) | 700 | 686 |
+| burst turns a second (median) | 675 | 686 |
 
 The ranges overlap throughout. A wait on a message runs the same code as on
 main but for one check of its handles' text, and the drain (a parked wait
