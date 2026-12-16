@@ -47,12 +47,11 @@ struct Shell: View {
       }
       Stage(tab: desk.layout.current).id(desk.layout.selection)
         .padding(.leading, desk.layout.sidebar ? 190 : 5).padding([.trailing, .bottom], 5)
+      // Level with the window's own close, minimize and zoom buttons.
       Icon("sidebar.left", "Toggle sidebar") { desk.edit { $0.sidebar.toggle() } }
-        .foregroundStyle(Color.dim).padding(.leading, 91).padding(.top, 12)
+        .foregroundStyle(Color.dim).padding(.leading, 84)
     }
-    .overlay(alignment: .topLeading) {
-      WindowButtons().frame(width: 61, height: 16).padding(.leading, 18).padding(.top, 18)
-    }
+    .background(StillWindow())
     .foregroundStyle(Color.ink)
     .buttonStyle(Hover())
     .task { await desk.prepare() }
@@ -153,30 +152,13 @@ struct DialogView: View {
   }
 }
 
-// Leave the full-size content view in charge of title-bar hit testing.
-// Standard AppKit controls keep their normal actions and accessibility.
-struct WindowButtons: NSViewRepresentable {
-  final class Controls: NSView {
-    override func viewDidMoveToWindow() {
-      guard let window, subviews.isEmpty else { return }
-      let kinds: [NSWindow.ButtonType] = [.closeButton, .miniaturizeButton, .zoomButton]
-      window.isMovableByWindowBackground = false
-      for (i, kind) in kinds.enumerated() {
-        guard let button = NSWindow.standardWindowButton(kind, for: window.styleMask) else {
-          continue
-        }
-        window.standardWindowButton(kind)?.isHidden = true
-        button.setFrameOrigin(NSPoint(x: 23 * i, y: 1))
-        button.target = window
-        button.action =
-          [
-            #selector(NSWindow.performClose(_:)), #selector(NSWindow.performMiniaturize(_:)),
-            #selector(NSWindow.toggleFullScreen(_:)),
-          ][i]
-        addSubview(button)
-      }
-    }
+// Dragging a pane moves the pane, not the window: only the header strip
+// drags the window. The window keeps its own close, minimize and zoom
+// buttons.
+struct StillWindow: NSViewRepresentable {
+  final class Anchor: NSView {
+    override func viewDidMoveToWindow() { window?.isMovableByWindowBackground = false }
   }
-  func makeNSView(context: Context) -> Controls { Controls() }
-  func updateNSView(_ view: Controls, context: Context) {}
+  func makeNSView(context: Context) -> Anchor { Anchor() }
+  func updateNSView(_ view: Anchor, context: Context) {}
 }

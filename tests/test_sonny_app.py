@@ -55,11 +55,14 @@ class AppTests(ModelFixture):
 
         owner = create('atlas.lead')
         child = create('atlas.check', created_by='atlas.lead', created_by_id=owner)
+        create('atlas.deeper', created_by='atlas.check', created_by_id=child)
         page = self.app('leads')
         self.assertEqual([a['name'] for a in page['agents']], ['atlas.lead'])
         lead = dict(store=page['store'], name='atlas.lead', id=owner)
         task = dict(store=page['store'], name='atlas.check', id=child)
-        listed = self.app('tasks', target=lead)['agents'][0]
+        listed, deeper = self.app('tasks', target=lead)['agents']
+        # A task's own task is listed under the lead, as the terminal lists it.
+        self.assertEqual((deeper['name'], deeper['project']), ('atlas.deeper', 'atlas'))
         self.assertEqual(listed['id'], child)
         self.assertEqual(listed['questions'], 0)
         self.assertFalse(self.app('details', target=task)['details']['questions'])

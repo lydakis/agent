@@ -31853,7 +31853,7 @@ fn task_lead(bot: &str, listed: Option<&[standing::Agent]>) -> String {
 /// project's first lead. A lead is its own. Its project is the longest
 /// start of its name with a first lead, as [`project_of`] finds it, so
 /// `shop.web.page` is `shop.web`'s where both projects are.
-fn lead_of(bot: &str, makers: &HashMap<&str, &str>) -> String {
+pub(crate) fn lead_of(bot: &str, makers: &HashMap<&str, &str>) -> String {
     lead_through(
         bot,
         |at| makers.get(at).copied(),
