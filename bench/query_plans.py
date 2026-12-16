@@ -43,6 +43,8 @@ OPTIONAL = {'{glob}': ('', " AND t.bot GLOB :pattern AND t.bot >= :prefix AND t.
             '{ran}': ('', ' AND (running_turn IS NOT NULL OR COALESCE(last_finished_ms,last_started_ms) >= ?7)'),
             '{by_bot}': ('', ' ORDER BY t.bot'),
             '{record}': ('', ',settings,fallback,compaction_model'),
+            '{bots}': ('bots WHERE', 'metadata CROSS JOIN bots ON bots.id=metadata.bot_id '
+                                     'WHERE metadata.key=?8 AND metadata.value=?9 AND'),
             '{order}': ('ASC', 'DESC'),
             '{line}': ('', "AND m.id IN (SELECT id FROM messages WHERE {pick} AND status='queued' "
                            "UNION ALL SELECT id FROM messages WHERE {pick} AND status='ready')"),
@@ -131,7 +133,8 @@ def main():
         print(__doc__)
         return 2
     root = Path(__file__).resolve().parent.parent
-    modules = ('src/store/db.rs', 'src/store/db/message_pairs.rs', 'src/store/db/relations.rs', 'src/store/artifact.rs')
+    modules = ('src/store/db.rs', 'src/store/db/message_pairs.rs', 'src/store/db/metadata.rs', 'src/store/db/relations.rs',
+               'src/store/artifact.rs')
     source = '\n'.join((root / name).read_text().split('#[cfg(test)]', 1)[0] for name in modules)
     # One-time migrations may read a whole table by design; audit the runtime
     # paths. Every `fn migrate*` is one, including the backfills it calls.

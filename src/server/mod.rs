@@ -163,6 +163,7 @@ fn admission_bound(command: &Command, id: &Value, deliveries: usize, held: usize
             declare,
             settings,
             profile,
+            metadata,
             sets,
             select,
             approve_sets,
@@ -189,6 +190,9 @@ fn admission_bound(command: &Command, id: &Value, deliveries: usize, held: usize
             .map(|bytes| {
                 bytes
                     + held
+                    // Its metadata as held, at most the limit's: a larger
+                    // one is refused, and is not measured here.
+                    + metadata_json(metadata)
                     // The sets it names that no set holds, again; one made
                     // by another takes its creator's choice, at most a
                     // declared list's bytes, and those names again.
@@ -204,7 +208,8 @@ fn admission_bound(command: &Command, id: &Value, deliveries: usize, held: usize
                         }
                     }
             }),
-            output::encoded_len(&(bot, created_by, profile)),
+            output::encoded_len(&(bot, created_by, profile))
+                .map(|bytes| bytes + metadata_json(metadata)),
             // The workspace, the writable folders, the Unix sockets,
             // canonical, the command rules and the variables, which the
             // reply's settings repeat; a bot another makes takes its
@@ -523,6 +528,10 @@ enum Command {
         /// The profile its client composed it from, by name: kept on the
         /// bot and listed with it. The daemon reads nothing for it.
         profile: Option<String>,
+        /// Its client's metadata: keys of 1 to 64 of `A-Z a-z 0-9 . _ -`
+        /// and any JSON values, up to 4096 bytes in all, kept on the bot
+        /// and listed with it. The daemon reads nothing in it.
+        metadata: Option<serde_json::Map<String, Value>>,
     },
     /// A bot's record, as `inspect` gives it, and the path of its own
     /// socket, which listens while this session lasts: so a client can run
@@ -588,6 +597,10 @@ enum Command {
         /// takes it; `null` removes the bot's.
         #[serde(default, deserialize_with = "present")]
         profile: Option<Option<String>>,
+        /// Changes to its metadata, as `create` takes it: each key given
+        /// takes its value, `null` removes it, and the rest stay. Made at
+        /// once, while a turn runs too, and kept among its changes.
+        metadata: Option<serde_json::Map<String, Value>>,
     },
     /// Declare a tool set: `tools`, as `declare` takes them (the list, or
     /// the digest of one the daemon holds), under the name `set`, replacing
@@ -836,6 +849,9 @@ enum Command {
         /// What it says of an entry already in the bot's history, which
         /// happens when a turn takes it in.
         relates_to: Option<Relation>,
+        /// Changes to the bot's metadata, as `configure` takes them, made
+        /// in the same write as the message, or not at all, and kept with it.
+        metadata: Option<serde_json::Map<String, Value>>,
     },
     Interrupt {
         bot: String,
@@ -1199,6 +1215,9 @@ enum Command {
         /// Only these bots, by name: up to 256, each read by its name, so
         /// a client that heard some changed reads only their rows.
         names: Option<Vec<String>>,
+        /// Only bots whose metadata holds this one key with this value,
+        /// such as `{"app.team": "billing"}`.
+        metadata: Option<serde_json::Map<String, Value>>,
     },
     /// Stop the daemon. With `grace_ms`, it first drains for up to that
     /// long: nothing starts, and each running turn parks at its next
@@ -2415,6 +2434,9 @@ struct Configure {
         skip_serializing_if = "Option::is_none"
     )]
     profile: Option<Option<String>>,
+    /// Made at once, never kept for a turn's end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    metadata: Option<serde_json::Map<String, Value>>,
 }
 
 impl Configure {
@@ -2438,6 +2460,7 @@ impl Configure {
             && self.compaction_instructions.is_none()
             && self.compaction_model.is_none()
             && self.profile.is_none()
+            && self.metadata.is_none()
     }
 
     /// This change over `older`, one kept before it: what the two would
@@ -2485,7 +2508,8 @@ impl Configure {
             fallback,
             compaction_instructions,
             compaction_model,
-            profile
+            profile,
+            metadata
         );
         merged
     }
@@ -6774,7 +6798,11 @@ impl Service {
         self.find_declared(&mut change.declare).await?;
         // The tools go into what is kept only if it is kept, and then off
         // this thread: a fleet configured to the list it has pays nothing.
+        // Metadata is checked first, as it is read, and is not kept raw.
         let declaring = change.declare.take();
+        let metadata = (change.metadata.take())
+            .map(agent_runtime::store::metadata::checked)
+            .transpose()?;
         let raw = serde_json::to_value(&change)?;
         change.declare = declaring;
         let Configure {
@@ -6793,6 +6821,7 @@ impl Service {
             compaction_instructions,
             compaction_model,
             profile,
+            metadata: _,
         } = change;
         // Names, checked as names: a set or tool not held yet is kept, and
         // gives the bot nothing until it is.
@@ -6952,6 +6981,9 @@ impl Service {
         // alone do, once the whole change is checked; the rest is kept.
         let live = given_rules.as_ref().and(given.clone());
         let mut rest = raw.clone();
+        if let Some(fields) = rest.as_object_mut() {
+            fields.remove("metadata");
+        }
         if let Some(settings) = rest.get_mut("settings").and_then(Value::as_object_mut) {
             settings.remove("rules");
             if settings.is_empty()
@@ -6977,6 +7009,11 @@ impl Service {
                     };
                     let kept_tools = declare.clone();
                     let trial = running.is_some();
+                    // No turn reads it, so it is made now, while one runs too.
+                    let held = match &metadata {
+                        Some(changes) => db.set_metadata(id, changes)?,
+                        None => None,
+                    };
                     let write = move |db: &mut agent_runtime::store::Database| {
                         let mut changed: Vec<String> = Vec::new();
                         // What it follows first, so a gate given with it is
@@ -7076,30 +7113,43 @@ impl Service {
                         }
                         Ok((changed, kin))
                     };
-                    if let Some(turn) = running {
-                        db.trial(write)?;
-                        let (changed, kin) = match &live {
-                            Some(given) => db.set_settings_of_kin(
-                                &bot,
-                                Some(id),
-                                &["rules".to_owned()],
-                                given,
-                            )?,
-                            None => (Vec::new(), Vec::new()),
-                        };
-                        let mut rest = rest;
-                        if let Some(tools) = &kept_tools {
-                            rest["declare"] = serde_json::to_value(tools)?;
+                    let (mut answer, mut changed, kin) = match running {
+                        Some(turn) => {
+                            db.trial(write)?;
+                            let (changed, kin) = match &live {
+                                Some(given) => db.set_settings_of_kin(
+                                    &bot,
+                                    Some(id),
+                                    &["rules".to_owned()],
+                                    given,
+                                )?,
+                                None => (Vec::new(), Vec::new()),
+                            };
+                            let mut rest = rest;
+                            if let Some(tools) = &kept_tools {
+                                rest["declare"] = serde_json::to_value(tools)?;
+                            }
+                            let kept = match rest.as_object().is_some_and(serde_json::Map::is_empty)
+                            {
+                                true => json!({"bot":bot,"bot_id":id}),
+                                false => db.keep_configure(&bot, id, turn, &rest)?,
+                            };
+                            (kept, changed, kin)
                         }
-                        let mut kept = db.keep_configure(&bot, id, turn, &rest)?;
-                        kept["changed"] = json!(changed);
-                        return Ok((kept, kin));
+                        None => {
+                            let (changed, kin) = write(db)?;
+                            // What was kept is taken with it; a change of rules
+                            // alone lets go only of the older rules kept.
+                            db.taken_configure(id, rules_only)?;
+                            (json!({"bot":bot,"bot_id":id}), changed, kin)
+                        }
+                    };
+                    if let Some(held) = held {
+                        changed.push("metadata".into());
+                        answer["metadata"] = held;
                     }
-                    let (changed, kin) = write(db)?;
-                    // What was kept is taken with it; a change of rules alone
-                    // lets go only of the older rules kept.
-                    db.taken_configure(id, rules_only)?;
-                    Ok((json!({"bot":bot,"bot_id":id,"changed":changed}), kin))
+                    answer["changed"] = json!(changed);
+                    Ok((answer, kin))
                 })
             })
             .await?;
@@ -7689,7 +7739,11 @@ impl Service {
                 request_id,
                 starts_line,
                 profile,
+                metadata,
             } => {
+                let metadata = metadata
+                    .map(agent_runtime::store::metadata::checked)
+                    .transpose()?;
                 Choice {
                     sets: sets.clone().unwrap_or_default(),
                     select: select.clone().flatten(),
@@ -7828,6 +7882,7 @@ impl Service {
                                 request_id: request_id.as_deref(),
                                 starts_line,
                                 profile: profile.as_deref(),
+                                metadata: metadata.as_ref(),
                             },
                         )?;
                         let cursor = event.as_ref().and_then(|e| e["cursor"].as_i64());
@@ -8141,6 +8196,7 @@ impl Service {
                 compaction_instructions,
                 compaction_model,
                 profile,
+                metadata,
             } => {
                 let change = Configure {
                     instructions,
@@ -8158,6 +8214,7 @@ impl Service {
                     compaction_instructions,
                     compaction_model,
                     profile,
+                    metadata,
                 };
                 let asker = lane::Asker {
                     session,
@@ -8260,6 +8317,9 @@ impl Service {
                         let held = db.inspect_held(&bot, bot_id)?;
                         let mut record = serde_json::to_value(&held)?;
                         record["passes"] = json!(held.choice.passed_names(&held.sets, &held.own));
+                        if let Some(metadata) = db.metadata(held.bot_id)? {
+                            record["metadata"] = metadata;
+                        }
                         Ok(record)
                     }))
                     .await
@@ -9349,7 +9409,11 @@ impl Service {
                 open,
                 turn_since_ms,
                 names,
+                metadata,
             } => {
+                let metadata = metadata
+                    .map(agent_runtime::store::metadata::wanted)
+                    .transpose()?;
                 let reader = store.reader();
                 // How long a listed bot's model call has gone without the
                 // model's output, looked up for the page's bots alone.
@@ -9373,6 +9437,7 @@ impl Service {
                             open,
                             turn_since_ms,
                             names.as_deref(),
+                            metadata.as_ref(),
                             &silent,
                         )
                     }))
@@ -9877,10 +9942,14 @@ impl Service {
             output_schema,
             replaces,
             relates_to,
+            metadata,
         } = command
         else {
             unreachable!("only a submit is submitted")
         };
+        let metadata = metadata
+            .map(agent_runtime::store::metadata::checked)
+            .transpose()?;
         name("request_id", &request_id)?;
         if replaces.is_some_and(|message| message < 1) {
             return fail_with("invalid_replaces", "replaces names a message, 1 or more");
@@ -10088,6 +10157,7 @@ impl Service {
                 }
                 to => to,
             },
+            metadata,
         };
         // A slot is promised before the commit that may take it, so
         // admissions queued together cannot start more turns than
@@ -10706,6 +10776,15 @@ fn agent_bin() -> std::io::Result<std::path::PathBuf> {
     )
 }
 
+/// The bytes `metadata` may take in a reply as a bot holds it, without
+/// reading it: none, or at most the limit's.
+fn metadata_json(metadata: &Option<serde_json::Map<String, Value>>) -> usize {
+    match metadata {
+        Some(_) => agent_runtime::store::metadata::JSON_BYTES,
+        None => 0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -11133,6 +11212,7 @@ mod tests {
                         request_id: None,
                         starts_line: false,
                         profile: None,
+                        metadata: None,
                     },
                 )?;
                 let turn = db
@@ -11344,6 +11424,7 @@ mod tests {
                         request_id: None,
                         starts_line: false,
                         profile: None,
+                        metadata: None,
                     },
                 )?;
                 let turn = db
@@ -11618,6 +11699,7 @@ mod tests {
             request_id: None,
             starts_line: false,
             profile: None,
+            metadata: None,
         };
         let in_use = |providers: &[&str]| {
             let providers: Vec<String> = providers.iter().map(|p| (*p).to_owned()).collect();
@@ -11684,6 +11766,7 @@ mod tests {
             request_id: None,
             starts_line: false,
             profile: None,
+            metadata: None,
         };
         let turn = store
             .op("create", move |db| {
@@ -11885,6 +11968,7 @@ mod tests {
             wait_ms: None,
             output_schema: None,
             replaces: None,
+            metadata: None,
         }
     }
     /// Take requests the way the run loop does: an admission with room joins
@@ -11969,6 +12053,7 @@ mod tests {
                                 request_id: None,
                                 starts_line: false,
                                 profile: None,
+                                metadata: None,
                             },
                         )?;
                         let turn = db
@@ -12583,6 +12668,7 @@ mod tests {
                         request_id: None,
                         starts_line: false,
                         profile: None,
+                        metadata: None,
                     },
                 )?;
                 // No slot was free when it was accepted, so it queued.
@@ -12675,6 +12761,7 @@ mod tests {
                         request_id: None,
                         starts_line: false,
                         profile: None,
+                        metadata: None,
                     },
                 )
                 .map(|_| ())
@@ -13122,6 +13209,7 @@ mod tests {
             request_id: None,
             starts_line: false,
             profile: None,
+            metadata: None,
         }
     }
     #[test]
@@ -14897,6 +14985,7 @@ mod tests {
                             request_id: None,
                             starts_line: false,
                             profile: None,
+                            metadata: None,
                         },
                     )?;
                     creator = Some(bot);
@@ -15189,6 +15278,7 @@ mod tests {
                         request_id: None,
                         starts_line: false,
                         profile: None,
+                        metadata: None,
                     },
                 )?;
                 let turn = db

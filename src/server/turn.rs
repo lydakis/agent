@@ -7267,12 +7267,13 @@ impl AgentCall<'_> {
                 approvals: false,
                 record: false,
                 usage: None,
+                metadata,
                 after,
                 limit,
             } => {
                 let name = name.or_else(|| self.namespace_agents());
                 let page = request(json!({"op":"bots","name":name,"active":running,
-                    "open":!closed,"limit":limit,"after":after.as_str()}))
+                    "open":!closed,"limit":limit,"after":after.as_str(),"metadata":metadata}))
                 .await?;
                 let bots: Vec<Value> = (page["bots"].as_array().into_iter().flatten())
                     .map(agent_row)
@@ -7284,15 +7285,26 @@ impl AgentCall<'_> {
                 running,
                 closed,
                 record: true,
+                metadata,
                 after,
                 limit,
                 ..
             } => {
                 let name = name.or_else(|| self.namespace_agents());
                 let after = after.as_str().map(str::to_owned);
+                let metadata = metadata
+                    .map(agent_runtime::store::metadata::wanted)
+                    .transpose()?;
                 let page = (self.store)
                     .read("list", move |db| {
-                        db.records(after.as_deref(), limit, name.as_deref(), running, !closed)
+                        db.records(
+                            after.as_deref(),
+                            limit,
+                            name.as_deref(),
+                            running,
+                            !closed,
+                            metadata.as_ref(),
+                        )
                     })
                     .await?;
                 let bots: Vec<Value> = (page["bots"].as_array().into_iter().flatten())
@@ -7832,6 +7844,7 @@ fn agent_row(bot: &Value) -> Value {
         "workspace",
         "created_by",
         "profile",
+        "metadata",
         "closed_ms",
     ] {
         if !bot[field].is_null() {
@@ -10856,6 +10869,7 @@ mod tests {
                             request_id: None,
                             starts_line: false,
                             profile: None,
+                            metadata: None,
                         },
                     )?;
                     let turn = db
@@ -11089,6 +11103,7 @@ mod tests {
                         request_id: None,
                         starts_line: false,
                         profile: None,
+                        metadata: None,
                     },
                 )?;
                 Ok(db
@@ -11258,6 +11273,7 @@ mod tests {
                             request_id: None,
                             starts_line: false,
                             profile: None,
+                            metadata: None,
                         },
                     )?;
                     Ok(db
@@ -11407,6 +11423,7 @@ mod tests {
                         request_id: None,
                         starts_line: false,
                         profile: None,
+                        metadata: None,
                     },
                 )?;
                 let turn = (db.begin(
