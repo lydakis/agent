@@ -19578,3 +19578,39 @@ the binary's own pages: a fresh copy of the first build's binary, byte for
 byte the same, reads the same 2.7 MiB higher than the copy it was made
 from, so it is how a newly written file is mapped, not the daemon. Heap and
 anonymous memory are within 12 KiB.
+
+## Sonny's titles as metadata, and work for an agent that has some, 2026-12-16
+
+Sonny keeps a task's title and board in its agent's metadata
+(`sonny.title`, `sonny.board`) and reads them back with each page of bots,
+where it read a file beside the store for each agent before. `start_task`
+can give a finished agent new work in a fresh worktree.
+
+**Projects**, with a title on every agent (`bench/projects_open.py
+--titles`: the titles are written both as metadata and as the files the
+build before this one reads, so each build reads its own). The build before
+is this daemon with main's Sonny. Seconds, alternating rounds:
+
+| Agents | Measure | Before | After |
+| ---: | --- | ---: | ---: |
+| 12 | first open shown (2 rounds) | 0.05, 0.05 | 0.05, 0.05 |
+| 12 | each open after, median | 0.05 | 0.05 |
+| 10,000 | first open shown (3 rounds) | 0.27, 0.26, 0.27 | 0.16, 0.21, 0.21 |
+| 10,000 | each open after, median | 0.05-0.06 | 0.05 |
+| 10,000 | window CPU, opens after, median | 0.06-0.09 | 0.07-0.10 |
+| 10,000 | daemon CPU, opens after, median | 0.11-0.12 | 0.11-0.13 |
+| 10,000 | a second window's CPU, window / daemon | 0.07-0.08 / 0.10-0.13 | 0.08-0.11 / 0.11-0.15 |
+
+The first open at 10,000 is faster because the window no longer reads ten
+thousand files. The window's RSS after opening Projects at 10,000 read 53
+to 62 MiB on both builds, run to run.
+
+`start_task` from the lead's call to its answer, ms, on the scripted demo
+(two runs, each at two widths; two new tasks at once, the second waits for
+the first):
+
+| Case | Before | After |
+| --- | ---: | ---: |
+| new agent, first | 126-130 | 109-144 |
+| new agent, second | 246-265 | 217-261 |
+| finished agent, new task in a fresh worktree | none | 57-63 |

@@ -254,6 +254,7 @@ fn admission_bound(command: &Command, id: &Value, deliveries: usize, held: usize
             effort,
             delivery,
             replaces,
+            metadata,
             ..
         } => (
             // The handle of a replaced message names the bot once more.
@@ -267,7 +268,14 @@ fn admission_bound(command: &Command, id: &Value, deliveries: usize, held: usize
                 effort,
                 delivery,
             )),
-            output::encoded_len(&(bot, request_id)),
+            // Its event echoes the metadata changes it makes, at most the
+            // limits' bytes: larger ones are refused.
+            output::encoded_len(&(bot, request_id)).map(|bytes| {
+                bytes
+                    + metadata
+                        .as_ref()
+                        .map_or(0, |_| agent_runtime::store::metadata::CHANGES_JSON_BYTES)
+            }),
             0,
             Ok(0),
         ),

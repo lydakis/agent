@@ -1397,6 +1397,7 @@ struct Lead {
     name: String,
     id: Option<i64>,
     workspace: Option<String>,
+    title: Option<String>,
 }
 
 /// The calls held for the person and each open agent's questions. Keep
@@ -1437,6 +1438,7 @@ async fn seed(client: &Client, store: &Path) -> Option<Seeded> {
                         name: bot.name.clone(),
                         id: bot.bot_id,
                         workspace: bot.workspace.take(),
+                        title: bot.metadata.take().and_then(|kept| kept.title),
                     });
                 }
                 if !bot.closed && bot.head.is_some() && other(&bot.name, &named_as_sides) {
@@ -1545,8 +1547,13 @@ fn in_order(store: &Path, leads: Vec<Lead>) -> HashMap<String, usize> {
             name: crate::project::lead_project(&lead.name)
                 .unwrap_or("")
                 .to_owned(),
-            title: (titles.named(&lead.name, lead.id, lead.workspace.as_deref()))
-                .unwrap_or_default(),
+            title: (titles.named(
+                &lead.name,
+                lead.id,
+                lead.workspace.as_deref(),
+                lead.title.as_deref(),
+            ))
+            .unwrap_or_default(),
             folder: lead.workspace.unwrap_or_default(),
             lead: lead.name,
             ..Default::default()

@@ -179,10 +179,15 @@ fn start() -> Value {
             "type": "object",
             "properties": {
                 "name": {"type": "string", "minLength": 1, "maxLength": 100,
-                    "description": "A short name, valid as a git branch, that no agent of this project has \
-                        yet; Sonny puts your project's name and a dot before it."},
+                    "description": "A short name, valid as a git branch: a new task's, that no agent of \
+                        this project has yet, or one of your tasks' to add to; Sonny puts your project's \
+                        name and a dot before it."},
+                "agent": {"type": "string", "minLength": 1,
+                    "description": "One of your agents to put on this task, instead of starting a new one: \
+                        while it is idle, it moves to a fresh worktree on a new branch from the last commit, \
+                        its old folder kept, and the brief is its next message."},
                 "title": {"type": "string", "maxLength": crate::title::WRITTEN,
-                    "description": "Verb first, as Round half cents to even; a task joined keeps its own."},
+                    "description": "Verb first, as Round half cents to even."},
                 "brief": {"type": "string", "minLength": 1,
                     "description": "Everything the task needs, since it never sees your conversation."},
                 "profile": {"type": "string", "minLength": 1,
@@ -958,19 +963,26 @@ async fn called(reach: &Reach, invocation: &Invocation, name: &str, arguments: &
             };
             // A task with several agents already takes more as its next
             // numbers, on its board, by its title: more hands, not a new task.
-            let joined = match crate::board::on() && !short.is_empty() {
+            let (joined, highest) = match crate::board::on() && !short.is_empty() {
                 true => match reach.client().await {
                     Ok(client) => crate::task::agents_of(client, &whole).await,
-                    Err(_) => Vec::new(),
+                    Err(_) => (Vec::new(), 0),
                 },
-                false => Vec::new(),
+                false => (Vec::new(), 0),
             };
             let store = invocation.daemon().ok().map(|(store, _)| store);
-            // Its board, as any of its agents still follows it: a closed
-            // one follows none.
+            // Its board, as any of its agents keeps it in its metadata, or,
+            // started before metadata, still follows it.
             let member = (joined.iter().rev()).find_map(|(_, bot)| {
-                let name = bot["name"].as_str()?;
-                let board = crate::board::followed(store.as_deref()?, name)?;
+                let board = match bot["metadata"][crate::task::BOARD].as_str() {
+                    Some(board) => board.to_owned(),
+                    // What follows tells only of an agent started before
+                    // metadata: one kept since has its board there or none.
+                    None if bot["metadata"][crate::task::TASK].is_null() => {
+                        crate::board::followed(store.as_deref()?, bot["name"].as_str()?)?
+                    }
+                    None => return None,
+                };
                 Some((bot, board))
             });
             let (title, board) = match joined.last() {
@@ -992,37 +1004,90 @@ async fn called(reach: &Reach, invocation: &Invocation, name: &str, arguments: &
                             ),
                         ));
                     }
-                    let (name, id) = (
-                        bot["name"].as_str().unwrap_or_default(),
-                        bot["bot_id"].as_i64(),
-                    );
-                    let noted = (store.as_deref())
-                        .zip(id)
-                        .and_then(|(store, id)| crate::title::noted(store, name, id));
-                    let title = noted.or_else(|| text("title")).unwrap_or_default();
+                    let title = crate::title::given(store.as_deref(), bot)
+                        .or_else(|| text("title"))
+                        .unwrap_or_default();
                     (title, Some(board))
                 }
                 None => (text("title").unwrap_or_default(), text("board")),
             };
             let title = crate::title::checked(&title).map_err(|e| ("invalid_arguments", e))?;
+            // Each task by its name, status and title, as a refusal lists them.
+            let titled = |bot: &Value| {
+                let name = bot["name"].as_str().unwrap_or_default();
+                let status = bot["status"].as_str().unwrap_or("idle");
+                match crate::title::given(store.as_deref(), bot) {
+                    Some(title) => format!("{name} ({status}): {title}"),
+                    None => format!("{name} ({status})"),
+                }
+            };
+            let reason = text("reason").filter(|reason| !reason.trim().is_empty());
+            // One of the starter's agents, given this work instead of a new
+            // one: a lead's, of its project, or another's own line's.
+            let given = match text("agent") {
+                Some(given) => {
+                    let given = crate::task::named(&given, &line.project).ok_or((
+                        "invalid_arguments",
+                        "agent is an agent's name, without /".to_owned(),
+                    ))?;
+                    if !line.lead && !Line::made(reach, &given, &caller).await {
+                        return Err((
+                            "task_not_started",
+                            format!("{given} is not an agent you or yours started"),
+                        ));
+                    }
+                    let client = reach
+                        .client()
+                        .await
+                        .map_err(|e| ("no_daemon", e.to_string()))?;
+                    let Some(record) = crate::task::record_of_bot(client, &given).await else {
+                        return Err(("task_not_started", format!("{given} is no agent here")));
+                    };
+                    // A task of one agent started before its team was kept
+                    // in metadata takes no other.
+                    if joined.is_empty()
+                        && crate::task::record_of_bot(client, &whole).await.is_some()
+                    {
+                        return Err((
+                            "task_not_started",
+                            format!(
+                                "{whole} works from no board, so it takes no more agents: message \
+                                 it, or give {given} a task of its own"
+                            ),
+                        ));
+                    }
+                    // An agent with work still open is given more only for a
+                    // reason, as a new task is started beside others.
+                    if record["closed_ms"].is_null() && reason.is_none() {
+                        return Err((
+                            "agent_has_work",
+                            format!(
+                                "{given} still holds its work, {}. Message it to add to that work, \
+                                 or give it this again with reason saying why it should take it",
+                                titled(&record)
+                            ),
+                        ));
+                    }
+                    Some(given)
+                }
+                None => None,
+            };
             // Work that one of the starter's tasks may hold already goes to
-            // it, unless the starter says why it is separate. Joining one
-            // is that task's work.
-            if joined.is_empty() && text("reason").is_none_or(|reason| reason.trim().is_empty()) {
+            // it, unless the starter says why it is separate. Joining one,
+            // or giving it to one of them, is that task's work.
+            if joined.is_empty() && given.is_none() && reason.is_none() {
                 let there = match reach.client().await {
                     Ok(client) => crate::task::still_there(client, &line.project, &caller).await,
                     Err(_) => Vec::new(),
                 };
                 if !there.is_empty() {
-                    let listed: Vec<String> = (there.iter())
-                        .map(|(name, status)| format!("{name} ({status})"))
-                        .collect();
+                    let listed: Vec<String> = there.iter().map(titled).collect();
                     return Err((
                         "tasks_exist",
                         format!(
-                            "your tasks still there: {}. Work one of them holds goes to it; \
-                             start this one again with reason saying why it is separate",
-                            listed.join(", ")
+                            "your tasks still there: {}. Give one of them this work with agent, \
+                             or start this one again with reason saying why it is separate",
+                            listed.join("; ")
                         ),
                     ));
                 }
@@ -1077,11 +1142,60 @@ async fn called(reach: &Reach, invocation: &Invocation, name: &str, arguments: &
                     ),
                 ));
             }
+            if let Some(given) = &given {
+                let theirs = [
+                    "agents",
+                    "profile",
+                    "permissions",
+                    "model",
+                    "effort",
+                    "speed",
+                    "folder",
+                    "own_folder",
+                    "setup",
+                ];
+                if let Some(arg) = theirs.iter().find(|arg| !arguments[**arg].is_null()) {
+                    return Err((
+                        "invalid_arguments",
+                        format!(
+                            "{given} keeps its own profile, model and sandbox, and moves to a \
+                             worktree of this folder: give agent without {arg}"
+                        ),
+                    ));
+                }
+                let start = crate::task::Start {
+                    name: whole.clone(),
+                    title: Some(title.clone()),
+                    brief: text("brief").unwrap_or_default(),
+                    profile: None,
+                    permissions: None,
+                    setup: false,
+                    model: None,
+                    effort: None,
+                    speed: None,
+                    own_folder: false,
+                    here: false,
+                    folder: None,
+                    builds_on: None,
+                    env: invocation.env(),
+                    made_by: None,
+                    providers: Value::Null,
+                    board: board.clone(),
+                };
+                let said = crate::task::give(&line.folder, &line.project, given, &whole, &start)
+                    .map_err(|e| ("task_not_started", e))?;
+                if let Some(board) = &board
+                    && let Ok((store, _)) = invocation.daemon()
+                {
+                    crate::board::follow_kept(&store, &caller, board, invocation.bot_id);
+                }
+                return Ok(said);
+            }
             // A task on a board, or with several agents, numbers them from
             // 1, so one more joins it as the next; one that joins counts on
             // from the last.
             let numbered = board.is_some() || made.len() > 1;
-            let after = joined.last().map_or(0, |(n, _)| *n);
+            let after = highest;
             let mut said: Vec<String> = Vec::new();
             for (n, made) in made.into_iter().enumerate() {
                 let start = crate::task::Start {

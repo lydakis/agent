@@ -26,6 +26,10 @@ pub const BYTES: usize = 4096;
 /// The most bytes a bot's metadata takes as a JSON object: a key and
 /// value of one byte each are six with their quotes, colon and comma.
 pub const JSON_BYTES: usize = 3 * BYTES + 2;
+/// The most bytes the changes of one message or `configure` take as a
+/// JSON object: keys and values set as [`JSON_BYTES`], and keys removed,
+/// a one-byte key being nine with its quotes, colon, `null` and comma.
+pub const CHANGES_JSON_BYTES: usize = JSON_BYTES + 9 * BYTES;
 
 /// `given`, as a client sends it, checked: each key 1 to 64 of
 /// `A-Z a-z 0-9 . _ -`, and a `null` value removing its key. Keys and

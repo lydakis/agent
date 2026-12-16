@@ -49,6 +49,23 @@ def quiet(pids, limit=120, still=.03):
     return round(time.monotonic() - began - .5, 2)
 
 
+def titled(control, store):
+    """A title on every agent: as its `sonny.title` metadata, and as the
+    file `STORE.titles/NAME` holding its id and title."""
+    folder = Path(str(store.resolve()) + '.titles')
+    folder.mkdir(exist_ok=True)
+    after = None
+    while True:
+        page = need(control.request('bots', limit=256, **({'after': after} if after else {})), 'bots')
+        for bot in page['bots']:
+            title = f'Fix the sums in {bot["name"]} before the release'
+            need(control.request('configure', bot=bot['name'], metadata={'sonny.title': title}), 'configure')
+            (folder / bot['name']).write_text(f'{bot["bot_id"]}\n{title}\n')
+        after = page['next_after']
+        if after is None:
+            return
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--agent', required=True)
@@ -60,6 +77,9 @@ def main():
                         help='then, with the page open, this many tasks of other projects run turns back to back')
     parser.add_argument('--seconds', type=float, default=20)
     parser.add_argument('--seed')
+    parser.add_argument('--titles', action='store_true',
+                        help='every agent has a title, kept both as its metadata and in the files beside '
+                             'the store that Sonny wrote before metadata, so either build reads one')
     parser.add_argument('--other-build', action='store_true',
                         help='the new window opens as after an upgrade: what was kept was read by another build')
     parser.add_argument('--out', required=True)
@@ -129,8 +149,10 @@ def run(args, work):
                 daemon.wait(60)
                 shutil.copy(store, args.seed)
                 daemon, control = serve()
+        if args.titles:
+            titled(control, store)
         result = {'agent': agent, 'sonny': sonny, 'projects': args.projects,
-                  'agents': args.projects * (args.tasks + 1)}
+                  'agents': args.projects * (args.tasks + 1), 'titles': args.titles}
         window = Screen([sonny, '--store', str(store), '--socket', str(sock), '--agent', 'p0.lead',
                          '--no-sound', '--no-layout'], env, str(folders[0]), columns=150, rows=40)
         result['window_start_s'] = window.wait('composer', lambda line: 'Message' in line, 60)

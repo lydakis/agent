@@ -1602,7 +1602,7 @@ async fn read_projects(
                 let title = if title::is_project_lead(&lead.name) {
                     labels.folder(folder).0.clone()
                 } else {
-                    titles.of(&lead.name, lead.bot_id)
+                    (lead.title().map(str::to_owned)).or_else(|| titles.of(&lead.name, lead.bot_id))
                 };
                 let role = lead
                     .profile
@@ -1806,9 +1806,11 @@ fn project_mark(
             provider,
             workspace,
             profile,
+            metadata,
             closed,
         } = agent;
         (name, bot_id, head, running_turn, status).hash(&mut mark);
+        metadata.as_ref().map(|kept| &kept.title).hash(&mut mark);
         waiting_on.to_string().hash(&mut mark);
         (last, started_ms, expire_ms, created_by, created_by_id).hash(&mut mark);
         (model, provider, workspace, profile, closed).hash(&mut mark);
@@ -2128,7 +2130,7 @@ async fn read_status_of(
             listed_here.insert(name);
         }
         // Its title as noted; a lead with none takes its project's.
-        let title = titles.named(name, bot.bot_id, bot.workspace.as_deref());
+        let title = titles.named(name, bot.bot_id, bot.workspace.as_deref(), bot.title());
         // An idle agent no event moved stands as the last count built it,
         // its row left where it is kept; one that moved, or whose title
         // changed, is built again.
@@ -35330,7 +35332,7 @@ mod tests {
             {"name": "titled.helper", "bot_id": 2, "head": 5, "last": {"turn": 1, "status": "completed"},
                 "created_by": "titled.kept"},
             {"name": "titled.kept", "bot_id": 3, "head": 4, "last": {"turn": 1, "status": "completed"},
-                "created_by": "titled.lead"},
+                "created_by": "titled.lead", "metadata": {"sonny.title": "Keep the cache warm"}},
             {"name": "titled.lead", "bot_id": 1, "head": 2, "workspace": "WORKSPACE",
                 "last": {"turn": 1, "status": "completed"}},
         ]);
@@ -35349,6 +35351,7 @@ mod tests {
                 .replace("WORKSPACE", folder.to_str().unwrap()),
         )
         .unwrap();
+        let kept: crate::standing::Agent = serde_json::from_value(snapshot[1].clone()).unwrap();
         let client = daemon_answering(move |ask| match ask["op"].as_str().unwrap_or("") {
             "bots" => json!({"bots": snapshot, "cursor": 7, "next_after": null}),
             "follow" => json!({"following": ask["bot"]}),
@@ -35369,7 +35372,6 @@ mod tests {
         })
         .await;
         let store = dir.join("state.sqlite");
-        crate::title::note(&store, "titled.kept", 3, "Keep the cache warm").unwrap();
         let mut app = app(client);
         app.bot = "titled.lead".into();
         app.options.store = store.clone();
@@ -35390,16 +35392,13 @@ mod tests {
         assert!(firsts.lock().unwrap().is_empty());
         assert_eq!(crate::title::noted(&store, "titled.helper", 2), None);
         let mut titles = crate::title::Titles::read(&store);
-        assert_eq!(titles.named("titled.helper", Some(2), None), None);
-        // The task's title, noted as it started, is kept; the lead takes
-        // its project's.
-        assert_eq!(
-            titles.named("titled.kept", Some(3), None).as_deref(),
-            Some("Keep the cache warm")
-        );
+        assert_eq!(titles.named("titled.helper", Some(2), None, None), None);
+        // The task's title, kept in its metadata as it started, is shown;
+        // the lead takes its project's.
+        assert_eq!(kept.title(), Some("Keep the cache warm"));
         assert_eq!(
             titles
-                .named("titled.lead", Some(1), folder.to_str())
+                .named("titled.lead", Some(1), folder.to_str(), None)
                 .as_deref(),
             Some("Tally the logins")
         );

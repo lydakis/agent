@@ -109,6 +109,13 @@ pub fn start(here: &Path, project: &str, starter: &str, start: &Start) -> Result
     if short.is_empty() || !branch_name(name) {
         return Err(format!("{short:?} is not a name a git branch can have"));
     }
+    // An agent given other work moves to a folder NAME@TASK, which no
+    // task's name may be.
+    if short.contains('@') {
+        return Err(format!(
+            "{short:?} has an @; give the task a name without one"
+        ));
+    }
     // A workflow's workers are named so, and are no tasks.
     if crate::workflow::is_worker(name) {
         return Err(format!(
@@ -153,9 +160,22 @@ pub fn start(here: &Path, project: &str, starter: &str, start: &Start) -> Result
     if let Some(speed) = start.speed.clone().filter(|s| !s.is_empty()) {
         flags.extend(["--speed".to_owned(), speed]);
     }
+    // The lead's mode, whose sandbox the task works in, and Sonny's git for
+    // it in a sandbox too unless the lead has none; and the lead's state
+    // folder, which the task writes as the lead does.
+    let lead = bot_record(&agent, &start.env, starter);
+    // The task a helper builds on, by its folder's name: its own, or the
+    // one it moved to once given other work.
+    let worktrees = home_dir()?.join(".agent/worktrees");
+    let builds_on = (start.builds_on.as_deref()).map(|task| {
+        (lead.as_ref())
+            .and_then(|lead| moved_to(lead, &worktrees))
+            .filter(|key| key.split_once('@').is_some_and(|(owner, _)| owner == task))
+            .unwrap_or_else(|| task.to_owned())
+    });
     // A helper works in the repository inside the lead's folder that its
     // task works in, unless told another.
-    let theirs = match (&start.builds_on, start.own_folder) {
+    let theirs = match (&builds_on, start.own_folder) {
         (Some(task), false) if start.folder.is_none() => match recorded(task) {
             Some((source, Made::Worktree(repo))) if same(&source, here) => Some(repo),
             _ => None,
@@ -194,10 +214,6 @@ pub fn start(here: &Path, project: &str, starter: &str, start: &Start) -> Result
     // with as they were at its last commit: files a task wrote.
     let mut helped = None;
     let mut written = false;
-    // The lead's mode, whose sandbox the task works in, and Sonny's git for
-    // it in a sandbox too unless the lead has none; and the lead's state
-    // folder, which the task writes as the lead does.
-    let lead = bot_record(&agent, &start.env, starter);
     let held = (lead.as_ref())
         .and_then(crate::approvals::mode)
         .unwrap_or_else(crate::approvals::default);
@@ -235,54 +251,15 @@ pub fn start(here: &Path, project: &str, starter: &str, start: &Start) -> Result
         () => {
             // On the last commit of the branch of the task it helps, in
             // the repository the helper is made of, when it has one there.
-            let base = (start.builds_on.as_deref()).and_then(|task| branch_of(&at, task));
-            if let (Some(task), Some(_)) = (&start.builds_on, &base) {
+            let base = (builds_on.as_deref()).and_then(|task| branch_of(&at, task));
+            if let (Some(task), Some(_)) = (&builds_on, &base) {
                 helped = worktree_of(&at, task);
                 written = true;
             }
             worktree(&at, name, base.as_deref().unwrap_or("HEAD"), confine)?
         }
     };
-    // A worktree's files come from commits a task can write, which may
-    // make the lead's subfolder a link out of it: the task would then work
-    // wherever it leads, with the sandbox's leave to write there. So each
-    // folder down to the task's is opened without following a link, and
-    // made when the commit has none, as when its last file was removed.
-    if let Undo::Worktree { path, .. } = &place.undo {
-        let below = place.dir.strip_prefix(path).ok().and_then(|below| {
-            (below.components())
-                .map(|part| match part {
-                    std::path::Component::Normal(part) => Some(part),
-                    _ => None,
-                })
-                .collect::<Option<Vec<_>>>()
-        });
-        let made = match below {
-            Some(parts) => crate::git::folders(path, &parts, true).map_err(|e| e.to_string()),
-            None => Err("not a folder inside it".to_owned()),
-        };
-        if let Err(e) = made {
-            undo(&place.undo);
-            return Err(format!(
-                "{}: the task's folder in its worktree {}, leading out of it or no folder: {e}",
-                place.dir.display(),
-                path.display()
-            ));
-        }
-    }
-    // The task's folder in its worktree is the worktree's own, not one a
-    // link committed in its place leads out of it to.
-    if let Some((_, path)) = &place.copy {
-        let tree = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
-        if !std::fs::canonicalize(&place.dir).is_ok_and(|dir| dir.starts_with(&tree)) {
-            undo(&place.undo);
-            return Err(format!(
-                "{} is a link in the repository's last commit, leading out of it; start the \
-                 task from a folder that is not",
-                at.display()
-            ));
-        }
-    }
+    in_worktree(&place, &at)?;
     // A task given a folder writes the git folder of the repository its
     // worktree was made of, which must be inside the lead's, as the
     // lead's own is: not a repository elsewhere that a link or a `.git`
@@ -485,6 +462,14 @@ pub fn start(here: &Path, project: &str, starter: &str, start: &Start) -> Result
     if let Some(namespace) = crate::project::namespace(name) {
         flags.extend(["--namespace".to_owned(), namespace.to_owned()]);
     }
+    // What Sonny keeps on it: its title, the task it works on (the name
+    // without the number one of a task's several agents ends in) and its
+    // board.
+    let task = match name.rsplit_once('.') {
+        Some((task, n)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => task,
+        _ => name,
+    };
+    flags.extend(["--metadata".to_owned(), metadata(task, start).to_string()]);
     // The profile it runs as, kept on it: the one asked for, else what the
     // project tells every task.
     if let Some(profile) =
@@ -578,18 +563,12 @@ pub fn start(here: &Path, project: &str, starter: &str, start: &Start) -> Result
         _ => Vec::new(),
     };
     if let Some(store) = &store {
-        // Noted by the id it started with, which no agent given its name
-        // later has.
+        // Followed by the id it started with, which no agent given its
+        // name later has: the board's work reaches it as it moves.
         let started: Value = serde_json::from_slice(&output.stdout).unwrap_or_default();
-        if let Some(id) = started["bot_id"].as_i64() {
-            if let Some(title) = &start.title {
-                let _ = crate::title::note(store, name, id, title);
-            }
-            // The board's work reaches it as it moves.
-            if let Some(board) = &start.board {
-                let follow = crate::board::works_from(board, Some(id));
-                let _ = crate::lookout::subs::ensure(store, name, follow);
-            }
+        if let (Some(id), Some(board)) = (started["bot_id"].as_i64(), &start.board) {
+            let follow = crate::board::works_from(board, Some(id));
+            let _ = crate::lookout::subs::ensure(store, name, follow);
         }
     }
     let mut said = vec![format!(
@@ -614,6 +593,250 @@ pub fn start(here: &Path, project: &str, starter: &str, start: &Start) -> Result
         ));
     }
     Ok(said.join("\n"))
+}
+
+/// The metadata Sonny keeps on an agent `start` puts on `task`: its
+/// title, its task and its board.
+fn metadata(task: &str, start: &Start) -> Value {
+    let mut kept = json!({TASK: task});
+    if let Some(title) = &start.title {
+        kept[crate::title::KEY] = json!(title);
+    }
+    if let Some(board) = &start.board {
+        kept[BOARD] = json!(board);
+    }
+    kept
+}
+
+/// The key of an agent's metadata naming the task it works on, which
+/// its task's other agents share.
+pub const TASK: &str = "sonny.task";
+/// The key naming the board a task's agent works from.
+pub const BOARD: &str = "sonny.board";
+
+/// Put the agent `bot`, one of `starter`'s in `project` whose lead's
+/// folder is `here`, on the task `task` (whole) that `start` describes:
+/// while it is idle, it moves to a fresh worktree on a new branch from
+/// the last commit, `BOT@TASK`, its old folder and branch left as they
+/// are, and takes the brief, with the task's title and board kept on it,
+/// in one message. Outside git, or where the project's tasks share its
+/// folder, it stays where it is.
+pub fn give(
+    here: &Path,
+    project: &str,
+    bot: &str,
+    task: &str,
+    start: &Start,
+) -> Result<String, String> {
+    let agent = crate::agent_bin_or_missing()?;
+    let Some(record) = bot_record(&agent, &start.env, bot).filter(|record| record["name"] == bot)
+    else {
+        return Err(format!("{bot} is no agent of this daemon"));
+    };
+    // A lead keeps its project's folder.
+    if crate::project::is_lead_record(&record) {
+        return Err(format!(
+            "{bot} is a project's lead, which works in the project's folder: message it"
+        ));
+    }
+    if let Some(turn) = record["running_turn"].as_i64() {
+        return Err(format!(
+            "{bot} is in turn {turn}: give it this work once it is idle, or message it"
+        ));
+    }
+    if start.brief.trim().is_empty() {
+        return Err("a task starts with a brief".into());
+    }
+    // Its sandbox lets it write the repository it works in: one working in
+    // another is started anew there instead.
+    let elsewhere = (record["workspace"].as_str())
+        .and_then(|dir| crate::approvals::repository(Path::new(dir)))
+        .is_some_and(|theirs| {
+            crate::approvals::repository(here).is_some_and(|ours| ours != theirs)
+        });
+    if elsewhere {
+        return Err(format!(
+            "{bot} works in another repository: start a new task for this one, or message it"
+        ));
+    }
+    let info = crate::project::read(here)?;
+    let shared =
+        info["task_in"] == "project" || git(here, &["rev-parse", "--show-toplevel"]).is_err();
+    // A key no agent's name is, and no folder or branch has yet.
+    let short = task.strip_prefix(&format!("{project}.")).unwrap_or(task);
+    let home = home_dir()?;
+    let taken = |key: &str| {
+        home.join(".agent/worktrees").join(key).exists()
+            || git(
+                here,
+                &[
+                    "rev-parse",
+                    "--verify",
+                    "--quiet",
+                    &format!("refs/heads/agent/{key}"),
+                ],
+            )
+            .is_ok()
+    };
+    let key = (1..)
+        .map(|n| match n {
+            1 => format!("{bot}@{short}"),
+            n => format!("{bot}@{short}-{n}"),
+        })
+        .find(|key| !taken(key))
+        .unwrap_or_default();
+    if !shared && !branch_name(&key) {
+        return Err(format!("{key:?} is not a name a git branch can have"));
+    }
+    let mode = crate::approvals::mode(&record).unwrap_or_else(crate::approvals::default);
+    let confine = crate::approvals::sandbox(mode, here, None)
+        .get("sandbox")
+        .and_then(Value::as_str)
+        != Some("danger-full-access");
+    let place = match shared {
+        true => None,
+        false => Some(worktree(here, &key, "HEAD", confine)?),
+    };
+    if let Some(place) = &place {
+        in_worktree(place, here)?;
+    }
+    let store = started_on(start);
+    // Its store noted first, so a folder whose agent moved in is never
+    // another daemon's to take, even if Sonny stops before it hears back.
+    if let (Some(store), Some(_)) = (&store, &place) {
+        let _ = record_store(&key, store);
+    }
+    let pwd = shell_pwd(start);
+    let (brief, _) = match place.as_ref().and_then(|place| place.copy.as_ref()) {
+        Some((from, to)) => in_copy(std::slice::from_ref(&start.brief), from, to, pwd.as_deref()),
+        None => (vec![start.brief.clone()], 0),
+    };
+    let mut brief = brief.join(" ");
+    if let Some(board) = &start.board {
+        brief.push_str(&board_line(board));
+    }
+    let mut command = Command::new(&agent);
+    command
+        .envs(start.env.iter().map(|(key, value)| (key, value)))
+        .args(["run", "--detach", "--delivery", "reject", "--bot", bot]);
+    if let Some(place) = &place {
+        command.arg("--workspace").arg(&place.dir);
+    }
+    // A board it worked from before goes, unless this task has one.
+    let mut kept = metadata(task, start);
+    if start.board.is_none() {
+        kept[BOARD] = Value::Null;
+    }
+    command.args(["--metadata", &kept.to_string(), "--", "-"]);
+    let ran = agent_client::process::spawn(
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    )
+    .and_then(|child| given(child, brief));
+    let output = match ran {
+        Ok(output) if output.status.success() => output,
+        failed => {
+            // Undone only when the daemon says the agent is not in it: an
+            // answer lost after the move leaves the agent there.
+            if let Some(place) = &place
+                && bot_record(&agent, &start.env, bot)
+                    .is_some_and(|now| now["workspace"].as_str() != place.dir.to_str())
+            {
+                undo(&place.undo);
+            }
+            return Err(match failed {
+                Ok(output) => format!(
+                    "{bot} did not take {task}: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ),
+                Err(e) => format!("running {}: {e}", agent.display()),
+            });
+        }
+    };
+    if let (Some(store), Some(board)) = (&store, &start.board) {
+        let follow = crate::board::works_from(board, record["bot_id"].as_i64());
+        let _ = crate::lookout::subs::ensure(store, bot, follow);
+    }
+    let mut said = vec![format!(
+        "{bot} took {task}: {}",
+        String::from_utf8_lossy(&output.stdout).trim()
+    )];
+    if let Some(place) = &place {
+        said.push(format!(
+            "It works in {} on agent/{key}; its folder before stays as it was.",
+            place.dir.display()
+        ));
+    }
+    // Room for the folder it moved to, as a start makes it.
+    let keep = agent_client::config::load()?.sonny.task_worktrees;
+    let removed = match (&store, &place) {
+        (Some(store), Some(_)) => {
+            let socket = env_of(start, "AGENT_SOCKET").map(PathBuf::from);
+            match crate::daemon_paths(Some(store.clone()), socket) {
+                Ok((store, socket)) => make_room(&key, (&store, &socket), keep),
+                Err(_) => Vec::new(),
+            }
+        }
+        _ => Vec::new(),
+    };
+    if !removed.is_empty() {
+        said.push(format!(
+            "Past [sonny] task_worktrees ({keep}), removed the worktrees of the least recently \
+             active tasks, which stay open, each made again from its branch when work reaches \
+             it: {}.",
+            removed.join(", ")
+        ));
+    }
+    Ok(said.join("\n"))
+}
+
+/// The task's folder in its worktree, made where the commit has none, and
+/// checked to be the worktree's own; the worktree undone when it is not.
+/// `at` is the lead's folder the task works from.
+fn in_worktree(place: &Place, at: &Path) -> Result<(), String> {
+    // A worktree's files come from commits a task can write, which may
+    // make the lead's subfolder a link out of it: the task would then work
+    // wherever it leads, with the sandbox's leave to write there. So each
+    // folder down to the task's is opened without following a link, and
+    // made when the commit has none, as when its last file was removed.
+    if let Undo::Worktree { path, .. } = &place.undo {
+        let below = place.dir.strip_prefix(path).ok().and_then(|below| {
+            (below.components())
+                .map(|part| match part {
+                    std::path::Component::Normal(part) => Some(part),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()
+        });
+        let made = match below {
+            Some(parts) => crate::git::folders(path, &parts, true).map_err(|e| e.to_string()),
+            None => Err("not a folder inside it".to_owned()),
+        };
+        if let Err(e) = made {
+            undo(&place.undo);
+            return Err(format!(
+                "{}: the task's folder in its worktree {}, leading out of it or no folder: {e}",
+                place.dir.display(),
+                path.display()
+            ));
+        }
+    }
+    // The task's folder in its worktree is the worktree's own, not one a
+    // link committed in its place leads out of it to.
+    if let Some((_, path)) = &place.copy {
+        let tree = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+        if !std::fs::canonicalize(&place.dir).is_ok_and(|dir| dir.starts_with(&tree)) {
+            undo(&place.undo);
+            return Err(format!(
+                "{} is a link in the repository's last commit, leading out of it; start the \
+                 task from a folder that is not",
+                at.display()
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Whether two paths name one folder, links followed.
@@ -1224,10 +1447,9 @@ fn bot_record(agent: &Path, env: &[(String, String)], name: &str) -> Option<Valu
     serde_json::from_slice(&output.stdout).ok()
 }
 
-/// The tasks `starter` started in `project` that are still there, by
-/// name and status, as the daemon lists the bots of the project: none when
-/// it cannot say.
-pub async fn still_there(client: &Client, project: &str, starter: &str) -> Vec<(String, String)> {
+/// The tasks `starter` started in `project` that are still there, as the
+/// daemon lists the bots of the project: none when it cannot say.
+pub async fn still_there(client: &Client, project: &str, starter: &str) -> Vec<Value> {
     match listed(client, &format!("{project}.*")).await {
         Some(bots) => own(&bots, starter),
         None => Vec::new(),
@@ -1267,7 +1489,12 @@ pub async fn left_behind(client: &Client, here: &Path, project: &str) -> Vec<(St
         let name = entry.file_name().to_string_lossy().into_owned();
         if !name.starts_with(&format!("{project}."))
             || !entry.file_type().is_ok_and(|kind| kind.is_dir())
-            || bots.iter().any(|bot| bot["name"] == name.as_str())
+            || bots.iter().any(|bot| {
+                bot["name"]
+                    == name
+                        .split_once('@')
+                        .map_or(name.as_str(), |(owner, _)| owner)
+            })
             || other_store(&name, store.as_deref()).is_some()
         {
             continue;
@@ -1337,16 +1564,12 @@ impl std::fmt::Display for Size {
 }
 
 /// Of `bots`, those `lead` made itself, side chats left out.
-fn own(bots: &[Value], lead: &str) -> Vec<(String, String)> {
+fn own(bots: &[Value], lead: &str) -> Vec<Value> {
     (bots.iter())
         .filter(|bot| bot["created_by"] == lead && bot["expire_ms"].is_null())
         // A workflow's workers are its run's, not tasks.
         .filter(|bot| !bot["name"].as_str().is_some_and(crate::workflow::is_worker))
-        .filter_map(|bot| {
-            let name = bot["name"].as_str()?;
-            let status = bot["status"].as_str().unwrap_or("idle");
-            Some((name.to_owned(), status.to_owned()))
-        })
+        .cloned()
         .collect()
 }
 
@@ -1360,32 +1583,60 @@ pub fn board_line(board: &str) -> String {
     )
 }
 
-/// The agents of the task `name` (whole, with its project) that has
-/// several, NAME.1 on, closed or not, each by its number; empty when it
-/// has none or the daemon can't be read.
-pub async fn agents_of(client: &Client, name: &str) -> Vec<(u64, Value)> {
-    let listed = listed(client, &format!("{name}.*")).await;
-    let mut agents: Vec<(u64, Value)> = (listed.into_iter().flatten())
-        .filter_map(|bot| {
-            let n = (bot["name"].as_str()?.strip_prefix(name)?.strip_prefix('.'))
-                .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))?
-                .parse()
-                .ok()?;
-            Some((n, bot))
-        })
+/// The agents of the task `name`, closed ones too, each by its number,
+/// 0 for one that has none (an agent given the task's work, or its one
+/// agent): those whose metadata names the task, and those started as its
+/// numbered agents before metadata, by name. With them, the highest
+/// number an agent of the name has, its agents given other work too, so a
+/// new one takes a number none has.
+pub async fn agents_of(client: &Client, name: &str) -> (Vec<(u64, Value)>, u64) {
+    let numbered = format!("{name}.*");
+    let (kept, named) = tokio::join!(
+        every(client, json!({"metadata": {TASK: name}})),
+        listed(client, &numbered)
+    );
+    let number = |bot: &Value| {
+        (bot["name"].as_str()?.strip_prefix(name)?.strip_prefix('.'))
+            .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))?
+            .parse()
+            .ok()
+    };
+    // A side chat carries its agent's metadata, and is no member.
+    let mut agents: Vec<(u64, Value)> = (kept.into_iter().flatten())
+        .filter(|bot| bot["expire_ms"].is_null())
+        .map(|bot| (number(&bot).unwrap_or(0), bot))
         .collect();
+    // By name, only those started before metadata: one whose metadata
+    // names a task is that task's.
+    let mut highest = 0;
+    for bot in named.into_iter().flatten() {
+        highest = highest.max(number(&bot).unwrap_or(0));
+        if let Some(n) = number(&bot)
+            && bot["metadata"][TASK].is_null()
+            && !agents.iter().any(|(_, kept)| kept["name"] == bot["name"])
+        {
+            agents.push((n, bot));
+        }
+    }
     agents.sort_by_key(|(n, _)| *n);
-    agents
+    let highest = highest.max(agents.last().map_or(0, |(n, _)| *n));
+    (agents, highest)
 }
 
 /// The daemon's records of the agents `name` matches, as `agent ls
 /// --name` lists them, or None when it can't be read.
 async fn listed(client: &Client, name: &str) -> Option<Vec<Value>> {
+    every(client, json!({"name": name})).await
+}
+
+/// Every page of `bots` for `filter`, or None when it can't be read.
+async fn every(client: &Client, filter: Value) -> Option<Vec<Value>> {
     let (mut bots, mut after) = (Vec::new(), Value::Null);
     loop {
-        let page = (client.request("bots", json!({"name": name, "after": after, "limit": 256})))
-            .await
-            .ok()?;
+        let mut ask = filter.clone();
+        ask["after"] = after;
+        ask["limit"] = json!(256);
+        let page = client.request("bots", ask).await.ok()?;
         bots.extend(page["bots"].as_array()?.iter().cloned());
         after = page["next_after"].clone();
         if after.is_null() {
@@ -2234,18 +2485,42 @@ fn shell_quote(path: &Path) -> String {
 /// work reaches it (`restore`).
 pub fn remove(
     here: &Path,
-    name: &str,
+    asked: &str,
     discard: bool,
     close: bool,
     (store, socket): (&Path, &Path),
 ) -> Result<String, String> {
     let agent = crate::agent_bin_or_missing()?;
-    let branch = format!("agent/{name}");
-    let path = home_dir()?.join(".agent/worktrees").join(name);
-    if let Some(other) = other_store(name, Some(store)) {
-        return Err(another_store(name, &other));
+    // The agent, and the folder to remove: closing it, the one it works
+    // in, its own or the NAME@TASK one it moved to once given other work;
+    // otherwise the folder named, its agent's only while the agent works
+    // there, and none of a NAME@TASK folder's closes it.
+    let worktrees = home_dir()?.join(".agent/worktrees");
+    let (name, given) = match asked.split_once('@') {
+        Some((owner, _)) => (owner, true),
+        None => (asked, false),
+    };
+    let close = close && !given;
+    let found = listing(&agent, (store, socket), name)?;
+    let moved = (found.as_ref()).and_then(|bot| moved_to(bot, &worktrees));
+    let key = match (close, &moved) {
+        (true, Some(moved))
+            if moved
+                .split_once('@')
+                .is_some_and(|(owner, _)| owner == name) =>
+        {
+            moved.clone()
+        }
+        _ => asked.to_owned(),
+    };
+    let key = key.as_str();
+    let found = found.filter(|_| moved.as_deref().is_none_or(|moved| moved == key));
+    let branch = format!("agent/{key}");
+    let path = worktrees.join(key);
+    if let Some(other) = other_store(key, Some(store)) {
+        return Err(another_store(key, &other));
     }
-    let (worktree, folder) = match (path.exists(), recorded(name)) {
+    let (worktree, folder) = match (path.exists(), recorded(key)) {
         (false, _) => (None, None),
         (true, Some((source, _))) if source != here => {
             return Err(format!(
@@ -2275,14 +2550,14 @@ pub fn remove(
     // What would be lost, checked before anything changes.
     if !discard {
         kept(
-            name,
+            key,
             worktree.as_ref().map(|(_, path)| path.as_path()),
             folder.is_some(),
         )?;
     }
     // Its newest turns while it is there: one not finished, running or
     // waiting to, keeps the task as it is.
-    let bot = listing(&agent, (store, socket), name)?;
+    let bot = found;
     // The turn the daemon says runs, however many messages steered into it
     // since, each a turn of its own already ended.
     if let Some(running) = bot.as_ref().and_then(|bot| bot["running_turn"].as_i64()) {
@@ -2325,7 +2600,7 @@ pub fn remove(
         // no hook runs.
         let path = path.to_string_lossy();
         crate::git::plain(repo, &["worktree", "remove", "--force", &path])?;
-        if let Ok(record) = store_record_of(name) {
+        if let Ok(record) = store_record_of(key) {
             let _ = std::fs::remove_file(record);
         }
         let delete = if discard { "-D" } else { "-d" };
@@ -2351,17 +2626,17 @@ pub fn remove(
                 ),
             });
         }
-        if let Ok(record) = record_of(name) {
+        if let Ok(record) = record_of(key) {
             let _ = std::fs::remove_file(record);
         }
         return Ok(format!("{did} worktree."));
     }
     if let Some(path) = &folder {
         std::fs::remove_dir_all(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        if let Ok(record) = record_of(name) {
+        if let Ok(record) = record_of(key) {
             let _ = std::fs::remove_file(record);
         }
-        if let Ok(record) = store_record_of(name) {
+        if let Ok(record) = store_record_of(key) {
             let _ = std::fs::remove_file(record);
         }
         return Ok(format!("{} folder.", did("deleted")));
@@ -2371,6 +2646,16 @@ pub fn remove(
         (false, Some(_)) => Err(format!("{name} has no folder to remove")),
         (_, None) => Err(format!("no task or folder of a task is named {name}")),
     }
+}
+
+/// The folder in `worktrees` that `bot` works in, by its name there, if
+/// it works in one.
+fn moved_to(bot: &Value, worktrees: &Path) -> Option<String> {
+    let dir = Path::new(bot["workspace"].as_str()?);
+    let real = std::fs::canonicalize(worktrees).ok();
+    let below =
+        (dir.strip_prefix(worktrees).ok()).or_else(|| dir.strip_prefix(real.as_deref()?).ok())?;
+    Some(below.components().next()?.as_os_str().to_str()?.to_owned())
 }
 
 /// Why `name`'s folder is kept from a removal without `discard`: a
@@ -2547,14 +2832,24 @@ fn make_room(new: &str, (store, socket): (&Path, &Path), keep: u64) -> Vec<Strin
                     return Vec::new();
                 };
                 let mut found = Vec::new();
+                let worktrees = home.join(".agent/worktrees");
                 for (name, recorded) in folders {
-                    let asked = json!({"name": name, "limit": 1});
+                    // Its agent's while the agent works in it: NAME's, or
+                    // NAME@TASK's once NAME moved there for other work. A
+                    // folder its agent moved out of is no one's.
+                    let owner = name
+                        .split_once('@')
+                        .map_or(name.as_str(), |(owner, _)| owner);
+                    let asked = json!({"name": owner, "limit": 1});
                     let Ok(page) = runtime.block_on(client.request("bots", asked)) else {
                         runtime.block_on(client.close());
                         return Vec::new();
                     };
                     let bot = (page["bots"].as_array().into_iter().flatten())
-                        .find(|bot| bot["name"] == name.as_str())
+                        .find(|bot| {
+                            bot["name"] == owner
+                                && moved_to(bot, &worktrees).is_none_or(|key| key == name)
+                        })
                         .cloned();
                     // Unrecorded and not on this daemon: maybe another's,
                     // from before records were kept.
@@ -2575,7 +2870,6 @@ fn make_room(new: &str, (store, socket): (&Path, &Path), keep: u64) -> Vec<Strin
                     runtime.block_on(client.close());
                     return Vec::new();
                 };
-                let worktrees = home.join(".agent/worktrees");
                 let real = |path: &Path| std::fs::canonicalize(path).ok();
                 for task in &mut found {
                     let folder = real(&worktrees.join(&task.name));
@@ -2592,12 +2886,13 @@ fn make_room(new: &str, (store, socket): (&Path, &Path), keep: u64) -> Vec<Strin
                     };
                     // A call still waiting on its verdict, as a lifted one
                     // does past its turn, would run in the folder taken.
-                    let asked = json!({"bot": task.name, "limit": 1});
+                    let asked = json!({"bot": bot["name"], "limit": 1});
                     match runtime.block_on(client.request("approvals", asked)) {
                         Ok(page) if page["approvals"].as_array().is_some_and(Vec::is_empty) => {}
                         _ => return true,
                     }
-                    match runtime.block_on(crate::needs::scan(&client, &task.name)) {
+                    let name = bot["name"].as_str().unwrap_or_default();
+                    match runtime.block_on(crate::needs::scan(&client, name)) {
                         Some(seen) => !seen.open(crate::resolved::closed(bot), false).is_empty(),
                         // Unread, it may be waiting on the person.
                         None => true,
@@ -3463,13 +3758,10 @@ mod tests {
             json!({"name": "shop.lead.side-1a2b3c", "status": "idle",
                 "created_by": "shop.lead", "expire_ms": 900_000}),
         ];
-        assert_eq!(
-            own(&bots, "shop.lead"),
-            [
-                ("shop.fix".to_owned(), "idle".to_owned()),
-                ("shop.docs".to_owned(), "running".to_owned())
-            ]
-        );
+        let names: Vec<Value> = (own(&bots, "shop.lead").iter())
+            .map(|bot| bot["name"].clone())
+            .collect();
+        assert_eq!(names, [json!("shop.fix"), json!("shop.docs")]);
     }
 
     #[test]

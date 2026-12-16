@@ -1,10 +1,11 @@
 //! A task's title: a few words the person knows its work by, beside its
 //! name, which stays the handle. `start_task` sets it, written by whoever
-//! starts the task, and Sonny notes it beside the store, as it notes the
-//! profile a task was started as; the daemon keeps none. Any other agent
-//! (a helper made with `spawn_agent`, a `/new` agent) has none and shows
-//! its name. A lead takes its project's, which the project file keeps
-//! where the person can change it. A title noted before this stays.
+//! starts the task, in the agent's metadata under [`KEY`], and sets it
+//! again when it gives the agent other work. Any other agent (a helper
+//! made with `spawn_agent`, a `/new` agent) has none and shows its name. A
+//! lead takes its project's, which the project file keeps where the
+//! person can change it. An agent started before metadata has the title
+//! Sonny noted beside the store then, read from there.
 use std::path::{Path, PathBuf};
 
 /// The most characters a title takes, a sentence that fits the pane's
@@ -13,8 +14,12 @@ use std::path::{Path, PathBuf};
 /// letter.
 pub const WRITTEN: usize = 30;
 
-/// Where Sonny keeps the title each agent was started with: beside the
-/// store, one file per agent, in this folder, found once for each store.
+/// The key of an agent's metadata its title is kept under.
+pub const KEY: &str = "sonny.title";
+
+/// Where Sonny noted the title each agent was started with before
+/// metadata: beside the store, one file per agent, in this folder, found
+/// once for each store.
 fn folder(store: &Path) -> PathBuf {
     static FOUND: std::sync::LazyLock<
         std::sync::Mutex<std::collections::HashMap<PathBuf, PathBuf>>,
@@ -42,7 +47,7 @@ struct Names {
 static NAMES: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<PathBuf, Names>>> =
     std::sync::LazyLock::new(Default::default);
 
-/// Each title read or noted, by its folder, then its agent's name and id.
+/// Each title read, by its folder, then its agent's name and id.
 type Read = std::collections::HashMap<PathBuf, std::collections::HashMap<(String, i64), String>>;
 static READ: std::sync::LazyLock<std::sync::Mutex<Read>> =
     std::sync::LazyLock::new(Default::default);
@@ -51,55 +56,13 @@ fn changed_at(dir: &Path) -> Option<std::time::SystemTime> {
     std::fs::metadata(dir).and_then(|meta| meta.modified()).ok()
 }
 
-/// What was read or noted of `bot` in `dir`, for every listing after.
+/// What was read of `bot` in `dir`, for every listing after.
 fn known(dir: &Path, bot: &str, id: i64, title: &str) {
     let mut read = READ.lock().unwrap_or_else(|e| e.into_inner());
     let read = read.entry(dir.to_owned()).or_default();
     read.insert((bot.to_owned(), id), title.to_owned());
     let mut names = NAMES.lock().unwrap_or_else(|e| e.into_inner());
     (names.entry(dir.to_owned()).or_default().names).insert(bot.into());
-}
-
-/// Note `title` as the title of `bot`, the agent of id `id`: its id
-/// first, so an agent given the name later takes none of it.
-pub fn note(store: &Path, bot: &str, id: i64, title: &str) -> std::io::Result<()> {
-    write(&folder(store), bot, id, title)
-}
-
-fn write(dir: &Path, bot: &str, id: i64, title: &str) -> std::io::Result<()> {
-    write_all(&[(dir.to_owned(), bot.to_owned(), id, title.to_owned())])
-}
-
-/// Write each title noted, each folder made and its time read once for
-/// the run of notes in it (a window's are all in its store's).
-fn write_all(jobs: &[(PathBuf, String, i64, String)]) -> std::io::Result<()> {
-    let mut done = Ok(());
-    for run in jobs.chunk_by(|a, b| a.0 == b.0) {
-        let dir = &run[0].0;
-        let made = !dir.is_dir();
-        if let Err(error) = std::fs::create_dir_all(dir) {
-            done = Err(error);
-            continue;
-        }
-        let before = changed_at(dir);
-        for (dir, bot, id, title) in run {
-            match std::fs::write(dir.join(bot), format!("{id}\n{}\n", title.trim())) {
-                Ok(()) => known(dir, bot, *id, title.trim()),
-                Err(error) => done = Err(error),
-            }
-        }
-        let after = changed_at(dir);
-        // Its own notes leave the names as read, in a folder they made
-        // too: only another's reads them again.
-        let mut names = NAMES.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(names) = names.get_mut(dir).filter(|names| match names.at {
-            Some(_) => names.at == before,
-            None => made,
-        }) {
-            names.at = after;
-        }
-    }
-    done
 }
 
 /// The titles noted beside a store, for a listing of many agents: the
@@ -129,7 +92,7 @@ impl Noted {
     /// was noted for another agent of that name.
     pub fn of(&self, bot: &str, id: Option<i64>) -> Option<String> {
         let id = id?;
-        // One read or noted here, its file written yet or not.
+        // One read here before.
         let read = READ.lock().unwrap_or_else(|e| e.into_inner());
         let key = (bot.to_owned(), id);
         if let Some(title) = read.get(&self.dir).and_then(|read| read.get(&key)) {
@@ -169,6 +132,13 @@ pub fn checked(title: &str) -> Result<String, String> {
 /// The title noted for `bot`, the agent of id `id`, read from its file.
 pub fn noted(store: &Path, bot: &str, id: i64) -> Option<String> {
     noted_in(&folder(store), bot, id)
+}
+
+/// The title `bot`, a row of the daemon's `bots`, was given: the one its
+/// metadata keeps, else the one noted beside `store` before metadata.
+pub fn given(store: Option<&Path>, bot: &serde_json::Value) -> Option<String> {
+    (bot["metadata"][KEY].as_str().map(str::to_owned))
+        .or_else(|| noted(store?, bot["name"].as_str()?, bot["bot_id"].as_i64()?))
 }
 
 /// [`noted`] in the folder `dir`: each read once for the process.
@@ -221,19 +191,28 @@ impl Titles {
     /// The title of `bot`, a row of the daemon's `bots`.
     pub fn of(&mut self, bot: &serde_json::Value) -> Option<String> {
         let name = bot["name"].as_str()?;
-        self.named(name, bot["bot_id"].as_i64(), bot["workspace"].as_str())
+        let kept = bot["metadata"][KEY].as_str();
+        self.named(
+            name,
+            bot["bot_id"].as_i64(),
+            bot["workspace"].as_str(),
+            kept,
+        )
     }
 
-    /// The title of the agent `name`, with its `bot_id` and `workspace`.
+    /// The title of the agent `name`, with its `bot_id`, `workspace` and
+    /// the title its metadata keeps.
     pub fn named(
         &mut self,
         name: &str,
         id: Option<i64>,
         workspace: Option<&str>,
+        kept: Option<&str>,
     ) -> Option<String> {
-        match is_project_lead(name) {
-            true => self.project(workspace.unwrap_or("")),
-            false => self.noted.of(name, id),
+        match (is_project_lead(name), kept) {
+            (true, _) => self.project(workspace.unwrap_or("")),
+            (false, Some(kept)) => Some(kept.to_owned()),
+            (false, None) => self.noted.of(name, id),
         }
     }
 
@@ -288,8 +267,14 @@ pub fn cut(title: &str, room: usize) -> String {
 mod tests {
     use super::*;
 
+    /// A title noted beside the store, as Sonny noted them before metadata.
+    fn note(store: &Path, bot: &str, id: i64, title: &str) -> std::io::Result<()> {
+        std::fs::create_dir_all(folder(store))?;
+        std::fs::write(folder(store).join(bot), format!("{id}\n{title}\n"))
+    }
+
     #[test]
-    fn a_listing_sees_its_own_notes_and_another_window_s() {
+    fn a_listing_reads_the_titles_noted_before_metadata() {
         let dir = std::env::temp_dir().join(format!("sonny-titles-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let store = dir.join("state.sqlite");
@@ -300,8 +285,7 @@ mod tests {
         );
         // Another agent of that name takes none of it.
         assert_eq!(Noted::read(&store).of("calc.fix", Some(9)), None);
-        // Another window's note, written straight to the folder.
-        std::fs::write(folder(&store).join("calc.docs"), "3\nDocument the sums\n").unwrap();
+        note(&store, "calc.docs", 3, "Document the sums").unwrap();
         assert_eq!(
             Noted::read(&store).of("calc.docs", Some(3)).as_deref(),
             Some("Document the sums")
@@ -391,6 +375,10 @@ mod tests {
         );
         // Another agent given the name later takes none of it.
         assert_eq!(titles(&bot("tally.halves", 9)), None);
+        // The title its metadata keeps goes before one noted.
+        let mut kept = bot("tally.halves", 2);
+        kept["metadata"] = serde_json::json!({"sonny.title": "Round cents half up"});
+        assert_eq!(titles(&kept).as_deref(), Some("Round cents half up"));
         // A title noted before stays, as a /new lead's from before.
         note(&store, "tally.lead.notes", 3, "Draft the release notes").unwrap();
         assert_eq!(
