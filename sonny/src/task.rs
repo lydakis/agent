@@ -641,6 +641,18 @@ pub fn give(
     if start.brief.trim().is_empty() {
         return Err("a task starts with a brief".into());
     }
+    // Its sandbox lets it write the repository it works in: one working in
+    // another is started anew there instead.
+    let elsewhere = (record["workspace"].as_str())
+        .and_then(|dir| crate::approvals::repository(Path::new(dir)))
+        .is_some_and(|theirs| {
+            crate::approvals::repository(here).is_some_and(|ours| ours != theirs)
+        });
+    if elsewhere {
+        return Err(format!(
+            "{bot} works in another repository: start a new task for this one, or message it"
+        ));
+    }
     let info = crate::project::read(here)?;
     let shared =
         info["task_in"] == "project" || git(here, &["rev-parse", "--show-toplevel"]).is_err();
@@ -1568,8 +1580,10 @@ pub fn board_line(board: &str) -> String {
 /// The agents of the task `name`, closed ones too, each by its number,
 /// 0 for one that has none (an agent given the task's work, or its one
 /// agent): those whose metadata names the task, and those started as its
-/// numbered agents before metadata, by name.
-pub async fn agents_of(client: &Client, name: &str) -> Vec<(u64, Value)> {
+/// numbered agents before metadata, by name. With them, the highest
+/// number an agent of the name has, its agents given other work too, so a
+/// new one takes a number none has.
+pub async fn agents_of(client: &Client, name: &str) -> (Vec<(u64, Value)>, u64) {
     let numbered = format!("{name}.*");
     let (kept, named) = tokio::join!(
         every(client, json!({"metadata": {TASK: name}})),
@@ -1586,7 +1600,9 @@ pub async fn agents_of(client: &Client, name: &str) -> Vec<(u64, Value)> {
         .collect();
     // By name, only those started before metadata: one whose metadata
     // names a task is that task's.
+    let mut highest = 0;
     for bot in named.into_iter().flatten() {
+        highest = highest.max(number(&bot).unwrap_or(0));
         if let Some(n) = number(&bot)
             && bot["metadata"][TASK].is_null()
             && !agents.iter().any(|(_, kept)| kept["name"] == bot["name"])
@@ -1595,7 +1611,8 @@ pub async fn agents_of(client: &Client, name: &str) -> Vec<(u64, Value)> {
         }
     }
     agents.sort_by_key(|(n, _)| *n);
-    agents
+    let highest = highest.max(agents.last().map_or(0, |(n, _)| *n));
+    (agents, highest)
 }
 
 /// The daemon's records of the agents `name` matches, as `agent ls

@@ -963,12 +963,12 @@ async fn called(reach: &Reach, invocation: &Invocation, name: &str, arguments: &
             };
             // A task with several agents already takes more as its next
             // numbers, on its board, by its title: more hands, not a new task.
-            let joined = match crate::board::on() && !short.is_empty() {
+            let (joined, highest) = match crate::board::on() && !short.is_empty() {
                 true => match reach.client().await {
                     Ok(client) => crate::task::agents_of(client, &whole).await,
-                    Err(_) => Vec::new(),
+                    Err(_) => (Vec::new(), 0),
                 },
-                false => Vec::new(),
+                false => (Vec::new(), 0),
             };
             let store = invocation.daemon().ok().map(|(store, _)| store);
             // Its board, as any of its agents keeps it in its metadata, or,
@@ -976,7 +976,12 @@ async fn called(reach: &Reach, invocation: &Invocation, name: &str, arguments: &
             let member = (joined.iter().rev()).find_map(|(_, bot)| {
                 let board = match bot["metadata"][crate::task::BOARD].as_str() {
                     Some(board) => board.to_owned(),
-                    None => crate::board::followed(store.as_deref()?, bot["name"].as_str()?)?,
+                    // What follows tells only of an agent started before
+                    // metadata: one kept since has its board there or none.
+                    None if bot["metadata"][crate::task::TASK].is_null() => {
+                        crate::board::followed(store.as_deref()?, bot["name"].as_str()?)?
+                    }
+                    None => return None,
                 };
                 Some((bot, board))
             });
@@ -1190,7 +1195,7 @@ async fn called(reach: &Reach, invocation: &Invocation, name: &str, arguments: &
             // 1, so one more joins it as the next; one that joins counts on
             // from the last.
             let numbered = board.is_some() || made.len() > 1;
-            let after = joined.last().map_or(0, |(n, _)| *n);
+            let after = highest;
             let mut said: Vec<String> = Vec::new();
             for (n, made) in made.into_iter().enumerate() {
                 let start = crate::task::Start {
