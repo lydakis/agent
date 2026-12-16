@@ -730,6 +730,21 @@ class WaitTests(ModelFixture):
         for n, call in enumerate(ids, 1):
             self.assertEqual(self.tool_output(client, 'Bob', call)['stdout'], str(n))
 
+    def test_a_command_holds_its_turn_30_s_at_most(self):
+        # However long its timeout_ms, as Codex's exec_command clamps its
+        # yield time: a client's note waits no longer behind it.
+        client = self.client('echo,shell,wait')
+        client.request('create', bot='Bob', workspace=str(self.path))
+        prompt = 'calls:' + json.dumps([['shell', {'command': 'sleep 35; printf done', 'timeout_ms': 600000}]])
+        turn = client.request('submit', bot='Bob', request_id='l', prompt=prompt)['result']['message']
+        client.receive(lambda m: m.get('event') == 'tool_started' and m.get('turn') == turn)
+        note = client.request('submit', bot='Bob', request_id='n', prompt='steer:look', delivery='steer',
+                              origin='lookout')['result']['message']
+        self.assertEqual(client.finished(note, 40)['data']['status'], 'taken')
+        # It moved to the background before its 35 s were up.
+        yielded = self.tool_output(client, 'Bob', 'shell-1')
+        self.assertEqual((yielded['background'], yielded['yielded']), (True, True))
+
     def test_a_steered_command_still_yields_on_its_own_time(self):
         client = self.client('echo,shell,wait')
         client.request('create', bot='Bob', workspace=str(self.path))
