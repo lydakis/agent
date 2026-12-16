@@ -11,7 +11,7 @@ struct StartMenu: View {
   @State private var busy = false
   var available: Bool { desk.hosts.contains(lead.host) && desk.errors[lead.host] == nil }
   var body: some View {
-    if lead.host != .sample && lead.agent.lead {
+    if lead.agent.lead {
       Icon("plus.circle", "Start a task or lead") { open = true }.disabled(!available)
         .sheet(isPresented: $open) {
           VStack(alignment: .leading, spacing: 16) {

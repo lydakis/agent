@@ -140,7 +140,6 @@ struct Update: Decodable {
         p.environment = env
       }
       p.arguments = ["app"]
-    case .sample: throw Problem(message: "Demo works offline.")
     case .ssh(let alias):
       guard validAlias(alias) else { throw Problem(message: "Invalid SSH destination.") }
       let command: String
