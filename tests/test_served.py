@@ -995,6 +995,21 @@ class ServedToolTests(ServedFixture):
         # As Codex's scheduled input is the user's.
         self.assert_yields({'origin': 'automation', 'as_person': True})
 
+    def test_a_yielded_script_s_end_starts_no_turn(self):
+        # As Codex keeps a yielded cell's result for its `wait`: the turn
+        # ends before the script does, and no note of its end starts
+        # another turn with nothing to do.
+        results, status = self.steered_script('', code=self.STEPS, waits=False)
+        self.assertEqual(status, 'completed')
+        self.assertTrue(json.loads(results[0][1])['yielded'], results[0])
+        deadline = time.monotonic() + 10
+        while (self.path / 'steps').read_text().count('\n') < 5:
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(.1)
+        time.sleep(1)
+        events = self.daemon.request('events', bot='calc.lead', after=0, limit=256)['result']['events']
+        self.assertEqual([e['data'] for e in events if e['data'].get('origin') == 'background'], [])
+
     def assert_runs_on(self, sender):
         """A message from `sender` joins while a script runs: the script is
         not cut short, but runs to its end in its own call, and the turn
