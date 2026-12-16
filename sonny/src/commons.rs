@@ -3018,6 +3018,14 @@ struct Posts {
     of: usize,
 }
 
+pub(crate) fn thread_page(dir: &Path, name: &str, from: usize) -> Result<Value, String> {
+    valid_name(name)?;
+    let page = page_of(&dir.join(format!("{name}.jsonl")), from)?;
+    let next = page.from + page.posts.len();
+    let posts: Vec<_> = page.posts.iter().map(shown_post).collect();
+    Ok(json!({"posts":posts,"next":(next < page.of).then_some(next)}))
+}
+
 /// The most of a thread's file its page reads at a time: the rest as
 /// the reader scrolls to them.
 const PAGE_BYTES: usize = 64 * 1024;

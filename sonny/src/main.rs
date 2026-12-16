@@ -10,6 +10,7 @@
 //! has run and how to stop it.
 mod acp;
 mod answered;
+mod app;
 mod approvals;
 mod asked;
 mod asks;
@@ -586,6 +587,7 @@ fn usage() -> String {
      sonny setup asks again for the provider and the default model, as the first run does.\n\
      sonny upgrade [--download] upgrades Sonny and its daemon to the latest release, as it was\n\
      installed, replaces the running daemon with the new one and has open windows reopen on it.\n\
+     sonny app streams native client requests and daemon updates on stdio\n\
      sonny acp [--store PATH] [--socket PATH] speaks the Agent Client Protocol on stdio\n\
      for T3 Code: a thread is its folder's lead, and each task opens as a thread of its own."
         .into()
@@ -4245,6 +4247,7 @@ fn main() -> std::process::ExitCode {
                 })
             }),
         Some((agent, rest)) if agent == "agent" => pass_to_agent(rest),
+        Some((verb, rest)) if verb == "app" => app::run(rest),
         // T3 Code runs this as a provider, a process for each thread.
         Some((verb, rest)) if verb == acp::VERB => acp::run(rest),
         _ => {
@@ -31850,7 +31853,7 @@ fn task_lead(bot: &str, listed: Option<&[standing::Agent]>) -> String {
 /// project's first lead. A lead is its own. Its project is the longest
 /// start of its name with a first lead, as [`project_of`] finds it, so
 /// `shop.web.page` is `shop.web`'s where both projects are.
-fn lead_of(bot: &str, makers: &HashMap<&str, &str>) -> String {
+pub(crate) fn lead_of(bot: &str, makers: &HashMap<&str, &str>) -> String {
     lead_through(
         bot,
         |at| makers.get(at).copied(),

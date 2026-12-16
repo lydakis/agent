@@ -89,7 +89,7 @@ pub fn read(file: &Path) -> Vec<String> {
     read_names(file).unwrap_or_default()
 }
 
-fn read_names(file: &Path) -> std::io::Result<Vec<String>> {
+pub(crate) fn read_names(file: &Path) -> std::io::Result<Vec<String>> {
     match std::fs::read_to_string(file) {
         Ok(text) => Ok(parse(&text)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
@@ -129,6 +129,21 @@ fn changed(file: &Path, changes: &[Change]) -> Vec<String> {
         return read(file);
     }
     names
+}
+
+/// A synchronous client needs to distinguish an unavailable file from
+/// a successful unpin of the last agent.
+pub(crate) fn change(file: &Path, change: Change) -> Result<(), String> {
+    let _one = lock(file)?;
+    let mut names = read_names(file).map_err(|e| e.to_string())?;
+    let was = names.clone();
+    if apply(&mut names, &change) == Came::Full {
+        return Err(Came::Full.said());
+    }
+    if names != was {
+        write(file, &names)?;
+    }
+    Ok(())
 }
 
 /// The lock beside `file` (`FILE.lock`), held while it is read and

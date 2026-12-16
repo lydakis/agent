@@ -4,6 +4,9 @@ Sonny is a terminal workspace built on [Agent](../README.md) for supervising **s
 
 [Install](#install) · [First run](#first-run) · [How it works](#how-it-works) · [Controls](#everyday-controls) · [Permissions](#permissions) · [Full reference](REFERENCE.md)
 
+Try the experimental [native macOS workspace](mac/README.md) for leads and tasks.
+Choose **Connect** to attach to a running Sonny host.
+
 ## Why Sonny
 
 - **Delegate to a lead, supervise in parallel.** Hand off multiple tasks at once. Each task gets its own git worktree and durable conversation; questions and approvals bubble up to your lead window. Scale across folders with `/projects` or the `superlead` profile.

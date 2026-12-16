@@ -166,7 +166,7 @@ const TASKS: &str = "tasks() and task() fill only what a window shows: a prompt 
 /// whether it calls `tasks()` or `task()`, in its blanks and tags alone:
 /// text outside them, `{% raw %}` blocks, comments and quoted words are
 /// words.
-fn named(template: &str) -> (Vec<String>, bool) {
+pub(crate) fn named(template: &str) -> (Vec<String>, bool) {
     let (mut sources, mut tasks) = (Vec::new(), false);
     let mut rest = template;
     let mut raw = false;
