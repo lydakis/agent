@@ -9351,16 +9351,17 @@ impl Service {
                 names,
             } => {
                 let reader = store.reader();
-                // How long each running turn's model call has gone without
-                // the model's output, read once from the live turns.
-                let now = now_ms();
-                let silent = (self.active.iter())
-                    .filter_map(|(bot, active)| {
-                        let at = active.progress.load(std::sync::atomic::Ordering::Relaxed);
-                        (at != 0 && active.running().is_some())
-                            .then(|| (bot.clone(), now.saturating_sub(at)))
-                    })
-                    .collect();
+                // How long a listed bot's model call has gone without the
+                // model's output, looked up for the page's bots alone.
+                let progress = self.active.progress();
+                let silent = move |bot: &str| {
+                    let at = progress
+                        .lock()
+                        .unwrap()
+                        .get(bot)?
+                        .load(std::sync::atomic::Ordering::Relaxed);
+                    (at != 0).then(|| now_ms().saturating_sub(at))
+                };
                 self.observe(session, output, id, async move {
                     (reader.read("list", move |db| {
                         db.list_json(

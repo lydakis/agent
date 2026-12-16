@@ -7856,7 +7856,7 @@ impl Database {
             names,
             false,
             false,
-            &HashMap::new(),
+            &|_| None,
         )? {
             Reply::Value(page) => Ok(page),
             Reply::Json(json) => Ok(serde_json::from_slice(&json)?),
@@ -7864,8 +7864,8 @@ impl Database {
     }
     /// The page [`Database::list`] reads, as the JSON a client is sent:
     /// each bot written once, as it is measured against the page's room,
-    /// and not encoded again to go out. `silent` is how long each running
-    /// turn's model call has gone without the model's output, by bot,
+    /// and not encoded again to go out. `silent` says how long a bot's
+    /// running turn's model call has gone without the model's output,
     /// which the daemon knows and the store does not.
     #[allow(clippy::too_many_arguments)]
     pub fn list_json(
@@ -7878,7 +7878,7 @@ impl Database {
         open: bool,
         turn_since: Option<i64>,
         names: Option<&[String]>,
-        silent: &HashMap<String, u64>,
+        silent: &dyn Fn(&str) -> Option<u64>,
     ) -> Result<Reply> {
         self.page(
             after, limit, name, active, created_by, open, turn_since, names, false, true, silent,
@@ -7909,7 +7909,7 @@ impl Database {
                 None,
                 true,
                 false,
-                &HashMap::new(),
+                &|_| None,
             )? {
                 Reply::Value(page) => Ok(page),
                 Reply::Json(json) => Ok(serde_json::from_slice(&json)?),
@@ -7929,7 +7929,7 @@ impl Database {
         names: Option<&[String]>,
         records: bool,
         written: bool,
-        silent: &HashMap<String, u64>,
+        silent: &dyn Fn(&str) -> Option<u64>,
     ) -> Result<Reply> {
         if names.is_some_and(|names| {
             !(1..=256).contains(&names.len()) || names.iter().any(|n| n.is_empty() || n.len() > 128)
@@ -8128,7 +8128,7 @@ impl Database {
             if let Some(profile) = r.get::<_, Option<String>>(33)? {
                 bot["profile"] = json!(profile);
             }
-            if let Some(ms) = bot["name"].as_str().and_then(|name| silent.get(name)) {
+            if let Some(ms) = bot["name"].as_str().and_then(silent) {
                 bot["silent_ms"] = json!(ms);
             }
             if records {

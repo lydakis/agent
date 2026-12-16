@@ -8042,17 +8042,9 @@ fn a_bot_page_written_once_is_the_bytes_its_value_encodes_to() {
     }
     db.close("bot-001", 7).unwrap();
     let written = |after: Option<&str>, limit, name: Option<&str>| match db
-        .list_json(
-            after,
-            limit,
-            name,
-            false,
-            None,
-            false,
-            None,
-            None,
-            &Default::default(),
-        )
+        .list_json(after, limit, name, false, None, false, None, None, &|_| {
+            None
+        })
         .unwrap()
     {
         agent_runtime::output::Reply::Json(json) => json,
@@ -8107,17 +8099,9 @@ fn a_bot_page_since_a_time_keeps_the_bots_with_a_turn_since_closed_or_not() {
     start(&mut db, "shop.running");
     let since = |db: &Database, ms: i64, name: Option<&str>| -> Vec<String> {
         let page = match db
-            .list_json(
-                None,
-                64,
-                name,
-                false,
-                None,
-                false,
-                Some(ms),
-                None,
-                &Default::default(),
-            )
+            .list_json(None, 64, name, false, None, false, Some(ms), None, &|_| {
+                None
+            })
             .unwrap()
         {
             agent_runtime::output::Reply::Json(json) => {
@@ -8138,17 +8122,9 @@ fn a_bot_page_since_a_time_keeps_the_bots_with_a_turn_since_closed_or_not() {
     assert_eq!(since(&db, 0, Some("*.done")), ["shop.done"]);
     assert_eq!(since(&db, i64::MAX, None), ["shop.running"]);
     assert_eq!(
-        db.list_json(
-            None,
-            64,
-            None,
-            false,
-            None,
-            false,
-            Some(-1),
-            None,
-            &Default::default()
-        )
+        db.list_json(None, 64, None, false, None, false, Some(-1), None, &|_| {
+            None
+        })
         .err()
         .unwrap()
         .code,
@@ -8412,7 +8388,7 @@ fn open_pages_follow_close_and_reopen_without_losing_a_makers_closed_children() 
                 true,
                 Some(0),
                 None,
-                &Default::default(),
+                &|_| None,
             )
             .unwrap();
         let page = match reply {

@@ -19435,7 +19435,8 @@ full 128,000. The quota alone needs about 92 seconds. Means of the runs:
 
 A stream's read loop now counts the events between pieces of the model's
 output and, on each piece, stores the time in one atomic the turn shares
-with its active entry; a `bots` page reads those atomics once. Matched
+with its active entry; a `bots` page looks up the atomics of its own bots
+alone, in a map the live turns keep beside theirs. Matched
 screen as the Perf workflow runs it (Sonny's screen left out: this
 container has no ALSA to build Sonny), three rounds alternating main
 37514c9 and this change, release builds in one target folder, Linux
