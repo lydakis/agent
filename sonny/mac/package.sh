@@ -36,8 +36,11 @@ cd sonny/mac
 # Xcode ships. With the Command Line Tools alone, build against their
 # macOS 26 SDK, whose SwiftUI needs none.
 developer=${DEVELOPER_DIR:-$(xcode-select -p)}
-if [[ ! -e $developer/Platforms/MacOSX.platform/Developer/usr/lib/swift/host/plugins/libSwiftUIMacros.dylib ]]; then
-  sdk=$(find "$developer/SDKs" -maxdepth 1 -name 'MacOSX26*.sdk' 2>/dev/null | sort -V | tail -n 1)
+sdks=$(dirname "$(xcrun --sdk macosx --show-sdk-path)")
+version=$(xcrun --sdk macosx --show-sdk-version)
+if (( ${version%%.*} >= 27 )) &&
+   [[ ! -e $developer/Platforms/MacOSX.platform/Developer/usr/lib/swift/host/plugins/libSwiftUIMacros.dylib ]]; then
+  sdk=$(find "$sdks" -maxdepth 1 -name 'MacOSX26*.sdk' | sort -V | tail -n 1 || true)
   if [[ -z $sdk ]]; then
     echo "Building Sonny for macOS needs Xcode 26 or later, or the Command Line Tools with the macOS 26 SDK." >&2
     exit 1
