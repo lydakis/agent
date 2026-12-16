@@ -64,6 +64,15 @@ fn daemon(scratch: &Path) -> PathBuf {
                             }
                             serde_json::json!({"result": {"bots": bots, "next_after": null}})
                         }
+                        // Nothing waits on a verdict or the person, and
+                        // no command runs.
+                        Some("approvals") => serde_json::json!({"result": {"approvals": []}}),
+                        Some("flagged") => {
+                            serde_json::json!({"result": {"flagged": [], "next_after": null}})
+                        }
+                        Some("processes") => {
+                            serde_json::json!({"result": {"processes": [], "next_after": null}})
+                        }
                         _ => serde_json::json!({"error": "unknown_op", "message": "lab"}),
                     };
                     answer["id"] = asked["id"].clone();
@@ -683,6 +692,64 @@ fn a_done_worktree_task_is_closed_and_its_worktree_removed_with_its_merged_branc
     let (ok, err) = lab.task(false, false);
     assert!(!ok && err.contains("demo.fix is a task already"), "{err}");
     assert!(!worktree.exists());
+}
+
+#[test]
+fn past_task_worktrees_a_start_frees_an_idle_task_s_folder_and_leaves_it_open() {
+    let lab = Lab::new("make-room");
+    std::fs::create_dir_all(lab.home.join(".agent")).unwrap();
+    std::fs::write(
+        lab.home.join(".agent/config.toml"),
+        "[sonny]\ntask_worktrees = 2\n",
+    )
+    .unwrap();
+    let src = lab.repo.join("src");
+    let start = |name: &str| {
+        let call = serde_json::json!({"title": "Synthetic work", "name": name, "brief": "b"});
+        let (ok, said) = lab.tool(&src, "start_task", call, false);
+        assert!(ok, "{said}");
+        said
+    };
+    // demo.review is idle, waiting on its pull request's review, with a
+    // commit not merged; demo.busy finished later.
+    let listed = serde_json::json!([
+        {"name": "demo.review", "bot_id": 4, "running_turn": null, "waiting_on": null,
+            "last": {"turn": 2, "finished_ms": 10}},
+        {"name": "demo.busy", "bot_id": 5, "running_turn": null, "waiting_on": null,
+            "last": {"turn": 3, "finished_ms": 20}},
+        {"name": "demo.next", "bot_id": 6},
+    ]);
+    std::fs::write(lab.scratch.join("run.log.ls"), listed.to_string()).unwrap();
+    start("review");
+    let review = lab.home.join(".agent/worktrees/demo.review");
+    std::fs::write(review.join("fix.txt"), "fix\n").unwrap();
+    lab.git(&review, &["add", "."]);
+    lab.git(&review, &["commit", "-qm", "fix"]);
+    let said = start("busy");
+    assert!(!said.contains("task_worktrees"), "{said}");
+    // A third folder is one past the limit: the least recently active
+    // task's folder goes, and the task stays open, so its follows stay.
+    let said = start("next");
+    assert!(
+        said.contains("removed the worktrees of the least recently active tasks, which stay open")
+            && said.ends_with(": demo.review."),
+        "{said}"
+    );
+    assert!(!review.exists());
+    assert!(lab.home.join(".agent/worktrees/demo.busy").exists());
+    assert_eq!(lab.done("demo.review"), None, "closed");
+    // Its branch keeps its work, which its folder is made again from.
+    assert_eq!(
+        lab.git(
+            &lab.repo,
+            &["log", "-1", "--format=%s", "agent/demo.review"]
+        ),
+        "fix"
+    );
+    // remove_task still closes it, with no folder left to remove.
+    let call = serde_json::json!({"task": "demo.review"});
+    let (ok, said) = lab.tool(&src, "remove_task", call, false);
+    assert_eq!((ok, said.as_str()), (true, "Closed demo.review."));
 }
 
 #[test]

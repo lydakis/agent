@@ -1628,7 +1628,7 @@ Renders every open agent on the daemon as a live constellation (you at the cente
 
 ### Tasks, decisions (`ask`), and action steps
 
-- **Worktree tasks (`start_task` / `remove_task`):** Each task gets its own git worktree (`agent/NAME`), runs `.agents/setup` if present, rewrites lead-folder paths to its worktree, and stays under `[sonny] task_worktrees` (15 by default; oldest idle clean folders prune automatically). Tasks can spawn helpers up to `[daemon] depth` generations (default `2`).
+- **Worktree tasks (`start_task` / `remove_task`):** Each task gets its own git worktree (`agent/NAME`), runs `.agents/setup` if present, rewrites lead-folder paths to its worktree, and stays under `[sonny] task_worktrees` (15 by default; oldest idle clean folders prune automatically, their tasks left open). Tasks can spawn helpers up to `[daemon] depth` generations (default `2`).
 - **Decision cards (`ask`):** Presents 2–4 Markdown options with what each means, a recommendation, and whether it is a one-way door (`one_way`). One that can be undone goes on with the recommendation once `[sonny] ask_wait_minutes` passes (60 by default; 0 goes on at once); a one-way door waits, with a reminder at that time. Type a number, click an option, or type your own words; press `Esc` to set open questions aside and write freely. Agents check recent answers by calling `ask` with no question (`sonny ask list` from a shell) and settle superseded cards with `close_ask`.
 - **Human-only steps (`ask` with no options):** The line to run (e.g., an interactive login) is in the card's why as a code block. Run it inside Sonny with `!COMMAND` while the card is focused to share output and answer the card in one step, or say in words how it went.
 
@@ -2470,12 +2470,14 @@ Renders every open agent on the daemon as a live constellation (you at the cente
   an agent, with `agent rm`. A store keeps `[sonny] task_worktrees` task
   folders, 15 by default, as Codex's app keeps its newest worktrees: past
   it, a start that made a folder removes the least recently active tasks'
-  (by their last turn's end) as `remove_task` does, never one working or
+  folders (by their last turn's end) as `remove_task` does, but leaves
+  those tasks open with their follows, so a review or board they wait on
+  still reaches them; never one working or
   another agent or a running command works in, with a call waiting on its verdict or a question open, with uncommitted
   changes or submodules, a folder of its own or another daemon's, and its
   answer names those it removed. A start in a folder already there makes
   room for none. A task whose worktree was removed, `remove_task` or
-  this, that runs again (an invite, a message) gets it back at the same
+  this, that runs again (a message, a Lookout note, an invite) gets it back at the same
   path from its kept branch, as the Codex app restores a worktree it
   cleaned up: when the tool host sees its turn start, and before Sonny
   runs one of its tools, written to the tool host's log. With its branch
