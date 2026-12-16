@@ -1,0 +1,181 @@
+//! Metadata: what a client keeps on a bot, under keys it names, such as
+//! a title it shows. The daemon never reads it on a turn: it keeps it,
+//! lists it with the bot, finds bots by one key and value, and copies it
+//! to forks.
+//!
+//! Every change is kept too, in `metadata_changes`: one sent with a
+//! message rides on it, by the message's id; one made alone is a row of
+//! its own. A deleted bot's changes go with it.
+
+use super::epoch_ms;
+use crate::{Error, Result, fail_with};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Map, Value};
+use std::collections::BTreeMap;
+
+/// Changes to a bot's metadata, by key: a value as JSON text sets the key,
+/// `None` removes it.
+pub type Metadata = BTreeMap<String, Option<String>>;
+
+/// The most bytes a key may have.
+pub const KEY_BYTES: usize = 64;
+/// The most bytes a bot's metadata may hold, its keys and values as JSON
+/// text together.
+pub const BYTES: usize = 4096;
+
+/// `given`, as a client sends it, checked: each key 1 to 64 of
+/// `A-Z a-z 0-9 . _ -`, and a `null` value removing its key.
+pub fn checked(given: Map<String, Value>) -> Result<Metadata> {
+    given
+        .into_iter()
+        .map(|(key, value)| {
+            let valid = !key.is_empty()
+                && key.len() <= KEY_BYTES
+                && key
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b));
+            if !valid {
+                return Err(Error::with(
+                    "invalid_metadata",
+                    format!("a metadata key is 1 to {KEY_BYTES} of A-Z a-z 0-9 . _ -"),
+                ));
+            }
+            let value = (!value.is_null()).then(|| value.to_string());
+            Ok((key, value))
+        })
+        .collect()
+}
+
+/// One key and its value, which `bots` finds bots by.
+pub fn wanted(given: Map<String, Value>) -> Result<(String, String)> {
+    let mut checked = checked(given)?.into_iter();
+    match (checked.next(), checked.next()) {
+        (Some((key, Some(value))), None) => Ok((key, value)),
+        _ => fail_with(
+            "invalid_bot_filter",
+            "metadata names one key and the value it has",
+        ),
+    }
+}
+
+/// `changes` as a client sent them, `null` for a key removed.
+pub(super) fn echoed(changes: &Metadata) -> Result<Value> {
+    let mut echoed = Map::new();
+    for (key, value) in changes {
+        let value = match value {
+            Some(text) => serde_json::from_str(text)?,
+            None => Value::Null,
+        };
+        echoed.insert(key.clone(), value);
+    }
+    Ok(Value::Object(echoed))
+}
+
+/// Make `changes` to `bot`'s metadata, refused whole if it would hold
+/// more than [`BYTES`]. Kept in its changes with `message`, the message
+/// it was sent with, as sent; made alone, only if it changed anything.
+/// Whether it did.
+pub(super) fn set(
+    conn: &Connection,
+    bot: i64,
+    changes: &Metadata,
+    message: Option<i64>,
+) -> Result<bool> {
+    let mut changed = false;
+    for (key, value) in changes {
+        changed |= match value {
+            Some(value) => conn
+                .prepare_cached(
+                    "INSERT INTO metadata(bot_id,key,value) VALUES (?1,?2,?3)
+                     ON CONFLICT(bot_id,key) DO UPDATE SET value=?3 WHERE value IS NOT ?3",
+                )?
+                .execute(params![bot, key, value])?,
+            None => conn
+                .prepare_cached("DELETE FROM metadata WHERE bot_id=? AND key=?")?
+                .execute(params![bot, key])?,
+        } > 0;
+    }
+    if changed {
+        let bytes: i64 = conn
+            .prepare_cached(
+                "SELECT IFNULL(SUM(length(CAST(key AS BLOB))+length(CAST(value AS BLOB))),0)
+                 FROM metadata WHERE bot_id=?",
+            )?
+            .query_row([bot], |r| r.get(0))?;
+        if bytes > BYTES as i64 {
+            return Err(Error::with(
+                "metadata_limit",
+                format!("a bot's metadata may hold up to {BYTES} bytes, its keys and values"),
+            )
+            .facts(serde_json::json!({"bytes":bytes})));
+        }
+    }
+    if changed || message.is_some() {
+        conn.prepare_cached(
+            "INSERT INTO metadata_changes(bot_id,message,changes,written_ms) VALUES (?,?,?,?)",
+        )?
+        .execute(params![
+            bot,
+            message,
+            echoed(changes)?.to_string(),
+            epoch_ms()
+        ])?;
+    }
+    Ok(changed)
+}
+
+/// The changes `message` was sent with, if any.
+pub(super) fn of_message(conn: &Connection, message: i64) -> Result<Option<Metadata>> {
+    let changes: Option<String> = conn
+        .prepare_cached("SELECT changes FROM metadata_changes WHERE message=?")?
+        .query_row([message], |r| r.get(0))
+        .optional()?;
+    changes
+        .map(|text| match serde_json::from_str(&text)? {
+            Value::Object(given) => checked(given),
+            _ => fail_with("storage_error", "metadata changes are an object"),
+        })
+        .transpose()
+}
+
+/// `bot`'s metadata, or none when it holds none.
+pub(super) fn of(conn: &Connection, bot: i64) -> Result<Option<Value>> {
+    let held: Option<String> = conn
+        .prepare_cached(CURRENT)?
+        .query_row([bot], |r| r.get(0))
+        .optional()?;
+    Ok(held.map(|text| serde_json::from_str(&text)).transpose()?)
+}
+
+/// A bot's metadata as one JSON object, NULL when it holds none, for the
+/// bot whose id is `?1`.
+const CURRENT: &str = "SELECT json_group_object(key,json(value)) FROM metadata WHERE bot_id=?1
+    HAVING count(*)";
+
+/// The same, as a column of a page of `bots`.
+pub(super) const COLUMN: &str = "(SELECT json_group_object(key,json(value)) FROM metadata
+    WHERE bot_id=bots.id HAVING count(*))";
+
+/// `source`'s metadata copied to `fork`, kept as `fork`'s first change.
+pub(super) fn forked(conn: &Connection, source: i64, fork: i64) -> Result<()> {
+    conn.prepare_cached(
+        "INSERT INTO metadata(bot_id,key,value) SELECT ?2,key,value FROM metadata WHERE bot_id=?1",
+    )?
+    .execute(params![source, fork])?;
+    conn.prepare_cached(
+        "INSERT INTO metadata_changes(bot_id,message,changes,written_ms)
+         SELECT ?1,NULL,json_group_object(key,json(value)),?2 FROM metadata WHERE bot_id=?1
+         HAVING count(*)",
+    )?
+    .execute(params![fork, epoch_ms()])?;
+    Ok(())
+}
+
+/// A deleted bot's metadata and its changes go.
+pub(super) fn deleted(conn: &Connection, bot: i64) -> Result<()> {
+    conn.prepare_cached("DELETE FROM metadata WHERE bot_id=?")?
+        .execute([bot])?;
+    conn.prepare_cached("DELETE FROM metadata_changes WHERE bot_id=?")?
+        .execute([bot])?;
+    Ok(())
+}

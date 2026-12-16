@@ -290,7 +290,7 @@ impl Tool {
                 "required":["to","message"],"additionalProperties":false}),
             ),
             Tool::ListAgents => (
-                "List bots by name: each one's status, running turn, what it waits on, workspace, model, the bot that made it (created_by), the profile it was made in (profile), and how its last turn ended. name is a pattern where * is any run of characters and ? any one, such as *.lead or shop.*; without one, the bots in this one's namespace, the group its client puts it in (shop.* for an agent in namespace shop), or every bot when it has none. running=true lists only those with a turn running. approvals=true lists instead the calls of those bots waiting on a gate, each with its bot, turn, tool, the start of its arguments, the tags it waits on, and the handle of one that waits on in the background. Pages hold up to limit (default 50, at most 256); pass next_after as after for the next. Agents closed with close_agent are left out unless closed=true, which lists them too, each with closed_ms. record=true lists each one with its record too: its tools, those its client declared by name, its approval gates, budget and tokens spent, fallback, summarizer model and settings, with the variables of its env by name alone; not its instructions. usage=true sums instead the tokens spent by the turns of those bots that started at or after since_ms (Unix ms), and before until_ms when given: in all, by bot (the limit that spent most, the rest summed as other_bots), and by model and speed, with what each wrote to the provider's cache.",
+                "List bots by name: each one's status, running turn, what it waits on, workspace, model, the bot that made it (created_by), the profile it was made in (profile), its metadata, the keys and values its client keeps on it (metadata), and how its last turn ended. name is a pattern where * is any run of characters and ? any one, such as *.lead or shop.*; without one, the bots in this one's namespace, the group its client puts it in (shop.* for an agent in namespace shop), or every bot when it has none. running=true lists only those with a turn running. metadata, one key and its value such as {\"app.team\":\"billing\"}, lists only those whose metadata holds it. approvals=true lists instead the calls of those bots waiting on a gate, each with its bot, turn, tool, the start of its arguments, the tags it waits on, and the handle of one that waits on in the background. Pages hold up to limit (default 50, at most 256); pass next_after as after for the next. Agents closed with close_agent are left out unless closed=true, which lists them too, each with closed_ms. record=true lists each one with its record too: its tools, those its client declared by name, its approval gates, budget and tokens spent, fallback, summarizer model and settings, with the variables of its env by name alone; not its instructions. usage=true sums instead the tokens spent by the turns of those bots that started at or after since_ms (Unix ms), and before until_ms when given: in all, by bot (the limit that spent most, the rest summed as other_bots), and by model and speed, with what each wrote to the provider's cache.",
                 json!({"type":"object","properties":{
                 "name":{"type":"string","minLength":1,"maxLength":256},
                 "running":{"type":"boolean"},
@@ -298,6 +298,7 @@ impl Tool {
                 "approvals":{"type":"boolean"},
                 "record":{"type":"boolean"},
                 "usage":{"type":"boolean"},
+                "metadata":{"type":"object","minProperties":1,"maxProperties":1},
                 "since_ms":{"type":"integer","minimum":0},
                 "until_ms":{"type":"integer","minimum":0},
                 "after":{"type":["string","integer"]},
@@ -311,7 +312,7 @@ impl Tool {
                 "required":["reason"],"additionalProperties":false}),
             ),
             Tool::SpawnAgent => (
-                "Start a new agent, made by this one, on work of its own: it works in this agent's folder, in its sandbox and under its approval gates, never more loosely, with this agent's tools, and the message is its first. name is the new agent's whole name, or, with no dot, a name in this agent's namespace, the group its client puts it in: review from shop.lead, in namespace shop, names shop.review. It starts fresh, told the preamble every new agent is told; with agents=true, also the folder's AGENTS.md files, skills and memory; with profile, those in the role its file .agents/agents/PROFILE.md describes, in the folder or the home folder, with the role's model, tools and sandbox; or with instructions, exactly that text instead, which takes neither agents nor profile. model (PROVIDER/MODEL) and effort default to this agent's, or to the profile's model. With fork=true it starts instead from a copy of this agent's conversation so far, with its instructions, tools and model, and takes no instructions, agents, profile, model or effort. A request_id sent again starts nothing new; without one, the call's own is used. schema, a JSON Schema object, makes the reply of its first turn JSON that follows it, as the provider's structured output. Returns the new agent's name and the handle of its first message, BOT/N, which wait and history take; close it with close_agent once its work is done.",
+                "Start a new agent, made by this one, on work of its own: it works in this agent's folder, in its sandbox and under its approval gates, never more loosely, with this agent's tools, and the message is its first. name is the new agent's whole name, or, with no dot, a name in this agent's namespace, the group its client puts it in: review from shop.lead, in namespace shop, names shop.review. It starts fresh, told the preamble every new agent is told; with agents=true, also the folder's AGENTS.md files, skills and memory; with profile, those in the role its file .agents/agents/PROFILE.md describes, in the folder or the home folder, with the role's model, tools and sandbox; or with instructions, exactly that text instead, which takes neither agents nor profile. model (PROVIDER/MODEL) and effort default to this agent's, or to the profile's model. metadata, keys of 1 to 64 of A-Z a-z 0-9 . _ - and their values, up to 4096 bytes in all, is kept on the new agent and listed with it. With fork=true it starts instead from a copy of this agent's conversation so far, with its instructions, tools, model and metadata, and takes no instructions, agents, profile, model, effort or metadata. A request_id sent again starts nothing new; without one, the call's own is used. schema, a JSON Schema object, makes the reply of its first turn JSON that follows it, as the provider's structured output. Returns the new agent's name and the handle of its first message, BOT/N, which wait and history take; close it with close_agent once its work is done.",
                 json!({"type":"object","properties":{
                 "name":{"type":"string","minLength":1,"maxLength":128},
                 "message":{"type":"string","minLength":1},
@@ -334,6 +335,7 @@ impl Tool {
                 "approve":{"type":"array","items":{"type":"string"},"maxItems":64,"description":"Tools whose calls wait for approver's verdict, beside the gates it keeps from this agent"},
                 "approver":{"type":"string","minLength":1,"maxLength":128},
                 "approve_expire_ms":{"type":"integer","minimum":1,"maximum":86400000},
+                "metadata":{"type":"object"},
                 "quote":{"type":"array","items":{"type":"string","minLength":3,"maxLength":256},"maxItems":16,"description":"Messages copied after the first message, as send_message's quote"},
                 "schema":{"type":"object","description":"JSON Schema the reply of its first turn follows"},
                 "request_id":{"type":"string","minLength":1,"maxLength":128}},
@@ -1435,6 +1437,8 @@ pub enum Agents {
         record: bool,
         /// The tokens spent by turns started in this window, in Unix ms.
         usage: Option<(i64, Option<i64>)>,
+        /// Only agents whose metadata holds this one key with this value.
+        metadata: Option<serde_json::Map<String, serde_json::Value>>,
         after: serde_json::Value,
         limit: usize,
     },
@@ -2681,11 +2685,18 @@ impl Registry {
                     usage: bool,
                     since_ms: Option<i64>,
                     until_ms: Option<i64>,
+                    metadata: Option<serde_json::Map<String, serde_json::Value>>,
                     #[serde(default)]
                     after: serde_json::Value,
                     limit: Option<usize>,
                 }
                 let args: List = serde_json::from_str(args).map_err(invalid)?;
+                if args.metadata.is_some() && (args.approvals || args.usage) {
+                    return fail_with(
+                        "invalid_tool_arguments",
+                        "metadata finds agents to list, not their approvals or usage",
+                    );
+                }
                 let limit = args.limit.unwrap_or(50);
                 if !(1..=256).contains(&limit)
                     || args
@@ -2728,6 +2739,7 @@ impl Registry {
                     approvals: args.approvals,
                     record: args.record,
                     usage,
+                    metadata: args.metadata,
                     after: args.after,
                     limit,
                 })
@@ -2770,6 +2782,7 @@ impl Registry {
                     approve: Option<Vec<String>>,
                     approver: Option<String>,
                     approve_expire_ms: Option<u64>,
+                    metadata: Option<serde_json::Map<String, serde_json::Value>>,
                     #[serde(default)]
                     quote: Vec<String>,
                     schema: Option<serde_json::Value>,
@@ -2808,11 +2821,12 @@ impl Registry {
                 let fresh_only = args.settings.is_some()
                     || args.compaction_instructions.is_some()
                     || args.compaction_model.is_some()
-                    || args.fallback.is_some();
+                    || args.fallback.is_some()
+                    || args.metadata.is_some();
                 if args.fork && fresh_only {
                     return fail_with(
                         "invalid_tool_arguments",
-                        "a fork keeps this agent's settings and compaction",
+                        "a fork keeps this agent's settings, compaction and metadata",
                     );
                 }
                 if !args.fork && (args.checkpoint.is_some() || args.expire_ms.is_some()) {
@@ -2844,6 +2858,7 @@ impl Registry {
                 put("approve", json!(args.approve));
                 put("approver", json!(args.approver));
                 put("approve_expire_ms", json!(args.approve_expire_ms));
+                put("metadata", json!(args.metadata));
                 Prepared::Agents(Agents::Spawn {
                     name,
                     message: args.message,

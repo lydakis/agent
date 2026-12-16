@@ -2305,6 +2305,33 @@ answer's `changed`. Bots made before schema 110 have none; Sonny moves the
 roles it noted beside the store for the agents it started onto them once,
 with `configure`.
 
+`metadata` is what a client keeps on a bot under keys it names, such as a
+title it shows (protocol 140, schema 133). It is an object of keys of 1 to
+64 of `A-Z a-z 0-9 . _ -` (else `invalid_metadata`) and any JSON values,
+up to 4,096 bytes in all, its keys and values as JSON text. More is
+refused whole with `metadata_limit` and the `bytes` it would hold, never
+cut. The daemon never reads it on a turn, and neither it nor its changes enter
+a bot's history: it keeps it in a table of its own, one row per key, indexed by key and value.
+`create` takes it, and the `created` event carries what the bot holds.
+`configure` changes it: each key given is set, and `null` removes it. The
+change is made at once, while a turn runs too, never kept for the turn's
+end, and the answer names `metadata` in `changed` with what the bot now
+holds. `submit` takes it too, made in the same commit as the message, and
+the message's event (`accepted`, `queued` or `attached`) carries the
+changes as sent; a keyed resend with other changes is an
+`idempotency_conflict`. `run --metadata JSON` sends it on `create` for a
+new bot, on `submit` for one that exists. A fork copies its source's, and
+its `forked` event carries it. `inspect`, the record and `bots` pages
+carry what a bot holds, and leave it out when it holds none. `bots` takes
+`metadata`, one key and its value (`{"app.team": "billing"}`), and lists
+only the bots that hold it, read from the index first; anything else is
+`invalid_bot_filter`. Every change is kept in `metadata_changes`: one sent
+with a message by the message's id, one made alone, or a fork's copy, as a
+row of its own, with when it was written. A deleted bot's metadata and its
+changes go with it. `list_agents` gives an agent the same: each agent's
+metadata, and `metadata` with one key and value to list only those holding
+it; `spawn_agent` takes `metadata` for a new agent, and a fork refuses it.
+
 `from: {bot, turn}` on `submit` says a bot's model wrote the prompt, in
 that turn; a prompt without it is a person's. The CLI sends it from
 `AGENT_BOT` and `AGENT_TURN`, and refuses a shell environment that has one

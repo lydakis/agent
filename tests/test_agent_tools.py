@@ -549,6 +549,61 @@ class AgentToolsTests(ModelFixture):
         bad = client.request('configure', bot='shop.plain', profile='../x')
         self.assertEqual(bad['error'], 'invalid_name', bad)
 
+    def test_an_agent_keeps_its_metadata_and_is_found_by_one_key(self):
+        client = self.client(TOOLS)
+        client.request('create', bot='shop.lead', workspace=str(self.path), settings=grouped('shop.lead'))
+        self.run_calls(client, 'shop.lead', 'go',
+                       ('spawn_agent', {'name': 'fix', 'message': 'q',
+                                        'metadata': {'app.title': 'Fix the login page', 'app.team': 'billing'}}),
+                       ('spawn_agent', {'name': 'plain', 'message': 'q'}),
+                       ('spawn_agent', {'name': 'copy', 'message': 'q', 'fork': True,
+                                        'metadata': {'app.title': 'A copy'}}),
+                       ('spawn_agent', {'name': 'odd', 'message': 'q', 'metadata': {'bad key': 1}}))
+        self.assertIn('a fork keeps', self.output(client, 'shop.lead', 'spawn_agent-3'))
+        self.assertIn('invalid_metadata', self.output(client, 'shop.lead', 'spawn_agent-4'))
+        fix = client.request('inspect', bot='shop.fix')['result']
+        self.assertEqual(fix['metadata'], {'app.team': 'billing', 'app.title': 'Fix the login page'})
+        self.assertNotIn('metadata', client.request('inspect', bot='shop.plain')['result'])
+        # Its client changes it while a turn runs: made at once, nothing kept
+        # for the turn's end, and said by the change's event.
+        busy = client.request('submit', bot='shop.fix', request_id='busy', prompt='wait')['result']['message']
+        self.model.requests.get(timeout=3)
+        changed = client.request('configure', bot='shop.fix',
+                                 metadata={'app.title': 'Fix the signup page', 'app.team': None})['result']
+        self.assertEqual(changed['changed'], ['metadata'], changed)
+        self.assertEqual(changed['metadata'], {'app.title': 'Fix the signup page'})
+        self.assertNotIn('configure_pending', changed)
+        fix = client.request('inspect', bot='shop.fix')['result']
+        self.assertEqual(fix['metadata'], {'app.title': 'Fix the signup page'})
+        self.assertIsNone(fix.get('configure_pending'), fix)
+        client.request('interrupt', bot='shop.fix', turn=busy)
+        client.finished(busy)
+        # With a message, in its own write, said by the message's event.
+        sent = client.request('submit', bot='shop.plain', request_id='next', prompt='hi', delivery='queue',
+                              metadata={'app.team': 'billing'})['result']
+        self.assertEqual(client.request('inspect', bot='shop.plain')['result']['metadata'], {'app.team': 'billing'})
+        events = client.request('events', bot='shop.plain', after=0, limit=256)['result']['events']
+        [event] = [e for e in events if e.get('message') == sent['message'] and 'metadata' in e['data']]
+        self.assertEqual(event['data']['metadata'], {'app.team': 'billing'})
+        too_much = client.request('submit', bot='shop.plain', request_id='big', prompt='hi', delivery='queue',
+                                  metadata={'app.note': 'x' * 4096})
+        self.assertEqual(too_much['error'], 'metadata_limit', too_much)
+        client.finished(sent['message'])
+        # The listing an agent reads names it, and finds agents by one key.
+        self.run_calls(client, 'shop.lead', 'list',
+                       ('list_agents', {}),
+                       ('list_agents', {'metadata': {'app.team': 'billing'}}),
+                       ('list_agents', {'metadata': {'app.team': 'billing'}, 'record': True}),
+                       ('list_agents', {'metadata': {'app.team': 'billing', 'app.title': 'x'}}))
+        rows = {row['name']: row for row in json.loads(self.output(client, 'shop.lead', 'list_agents-1'))['bots']}
+        self.assertEqual(rows['shop.fix']['metadata'], {'app.title': 'Fix the signup page'})
+        for call in ('list_agents-2', 'list_agents-3'):
+            found = json.loads(self.output(client, 'shop.lead', call))['bots']
+            self.assertEqual([row['name'] for row in found], ['shop.plain'], found)
+        self.assertIn('invalid_bot_filter', self.output(client, 'shop.lead', 'list_agents-4'))
+        page = client.request('bots', metadata={'app.title': 'Fix the signup page'})['result']
+        self.assertEqual([bot['name'] for bot in page['bots']], ['shop.fix'])
+
     def test_a_fork_takes_no_profile_and_a_missing_profile_is_refused(self):
         client = self.client(TOOLS)
         client.request('create', bot='shop.lead', workspace=str(self.path), settings=grouped('shop.lead'))

@@ -1,4 +1,5 @@
 mod message_pairs;
+pub mod metadata;
 
 use super::history_index::{Moment, race};
 use super::{artifact, audit};
@@ -1708,6 +1709,8 @@ pub struct Binding<'a> {
     pub starts_line: bool,
     /// The profile its client composed it from, by name, kept on the bot.
     pub profile: Option<&'a str>,
+    /// Its client's metadata, kept on the bot.
+    pub metadata: Option<&'a metadata::Metadata>,
 }
 /// What became of the message a submission replaces: withdrawn by it
 /// while still in line, or how it had ended already.
@@ -1807,6 +1810,9 @@ pub struct TurnOptions {
     /// What the message says of an entry already in the bot's history,
     /// which happens when a turn takes it in.
     pub relates_to: Option<RelatesTo>,
+    /// Changes to the bot's metadata, made as the message is sent and
+    /// kept with it.
+    pub metadata: Option<metadata::Metadata>,
 }
 /// A message's provenance as its first admission checked it: its
 /// sender's bot id, and the words it quoted as JSON.
@@ -5146,7 +5152,7 @@ impl Database {
     /// before versioning, stores at versions 1 to 5 and stores from newer
     /// binaries are rejected; an older store from version 6 on is migrated
     /// forward, one version at a time, at open.
-    pub const SCHEMA: i32 = 132;
+    pub const SCHEMA: i32 = 133;
     /// The person's messages a compaction keeps verbatim, newest first:
     /// per-message text, and the total text plus `(ordinal, String)` entry
     /// metadata. Empty entries cost space too, so the retained list cannot
@@ -5562,6 +5568,14 @@ impl Database {
             CREATE TABLE IF NOT EXISTS forks(bot_id INTEGER NOT NULL, source INTEGER NOT NULL,
                 node INTEGER NOT NULL, upto INTEGER NOT NULL, PRIMARY KEY(bot_id,source))
                 WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS metadata(bot_id INTEGER NOT NULL, key TEXT NOT NULL,
+                value TEXT NOT NULL, PRIMARY KEY(bot_id,key)) WITHOUT ROWID;
+            CREATE INDEX IF NOT EXISTS metadata_value ON metadata(key,value);
+            CREATE TABLE IF NOT EXISTS metadata_changes(id INTEGER PRIMARY KEY, bot_id INTEGER NOT NULL,
+                message INTEGER, changes TEXT NOT NULL, written_ms INTEGER NOT NULL);
+            CREATE INDEX IF NOT EXISTS metadata_changes_bot ON metadata_changes(bot_id,id);
+            CREATE INDEX IF NOT EXISTS metadata_changes_message ON metadata_changes(message)
+                WHERE message IS NOT NULL;
             CREATE TABLE IF NOT EXISTS bot_sequence(singleton INTEGER PRIMARY KEY CHECK(singleton=1),
                 last_id INTEGER NOT NULL CHECK(last_id>=0));
             INSERT OR IGNORE INTO bot_sequence VALUES (1,0);
@@ -6963,6 +6977,22 @@ impl Database {
             .collect();
         json!({"sets": listed})
     }
+    /// Make `changes` to the metadata of the bot with identity `id`, all
+    /// or none, kept among its changes: the metadata it holds then, if
+    /// they changed it.
+    pub fn set_metadata(&mut self, id: i64, changes: &metadata::Metadata) -> Result<Option<Value>> {
+        let tx = self.conn.savepoint()?;
+        if !metadata::set(&tx, id, changes, None)? {
+            return Ok(None);
+        }
+        let held = metadata::of(&tx, id)?.unwrap_or_else(|| json!({}));
+        tx.commit()?;
+        Ok(Some(held))
+    }
+    /// The metadata of the bot with identity `id`, if it holds any.
+    pub fn metadata(&self, id: i64) -> Result<Option<Value>> {
+        metadata::of(&self.conn, id)
+    }
     /// Name the profile a bot's instructions are composed from, or none;
     /// whether it changed.
     pub fn set_profile(
@@ -7846,7 +7876,7 @@ impl Database {
         names: Option<&[String]>,
     ) -> Result<Value> {
         match self.page(
-            after, limit, name, active, created_by, open, None, names, false, false,
+            after, limit, name, active, created_by, open, None, names, None, false, false,
         )? {
             Reply::Value(page) => Ok(page),
             Reply::Json(json) => Ok(serde_json::from_slice(&json)?),
@@ -7866,9 +7896,10 @@ impl Database {
         open: bool,
         turn_since: Option<i64>,
         names: Option<&[String]>,
+        metadata: Option<&(String, String)>,
     ) -> Result<Reply> {
         self.page(
-            after, limit, name, active, created_by, open, turn_since, names, false, true,
+            after, limit, name, active, created_by, open, turn_since, names, metadata, false, true,
         )
     }
     /// A page as [`Database::list`] reads it, each bot with its record:
@@ -7883,10 +7914,11 @@ impl Database {
         name: Option<&str>,
         active: bool,
         open: bool,
+        metadata: Option<&(String, String)>,
     ) -> Result<Value> {
         self.snapshot(|| {
             match self.page(
-                after, limit, name, active, None, open, None, None, true, false,
+                after, limit, name, active, None, open, None, None, metadata, true, false,
             )? {
                 Reply::Value(page) => Ok(page),
                 Reply::Json(json) => Ok(serde_json::from_slice(&json)?),
@@ -7904,6 +7936,7 @@ impl Database {
         open: bool,
         turn_since: Option<i64>,
         names: Option<&[String]>,
+        metadata: Option<&(String, String)>,
         records: bool,
         written: bool,
     ) -> Result<Reply> {
@@ -8001,13 +8034,29 @@ impl Database {
         } else {
             ""
         };
+        // Those holding one key's value: read from the metadata's index
+        // first, whatever the name's range holds, each bot then by its id,
+        // and the few found put in name order.
+        let bots = match metadata {
+            Some((key, value)) => {
+                while values.len() < 7 {
+                    values.push(&rusqlite::types::Null);
+                }
+                values.push(key);
+                values.push(value);
+                "metadata CROSS JOIN bots ON bots.id=metadata.bot_id
+                 WHERE metadata.key=?8 AND metadata.value=?9 AND"
+            }
+            None => "bots WHERE",
+        };
         let mut statement = self.conn.prepare_cached(&format!(
             "SELECT name,head,workspace,status,running_turn,provider,family,model,reasoning,budget_tokens,tokens_used,tools,
                     input_tokens,cached_input_tokens,id,created_by,created_by_id,gates,allowed,expire_ms,expires_at,
                     work,budget_counts,depth,started_ms,waiting_on,last_turn,last_status,
                     last_started_ms,last_finished_ms,last_error,declared,closed_ms,profile,
-                    tool_choice{record}
-             FROM bots WHERE {from}{maker}{activity}{ran} ORDER BY name LIMIT ?2",
+                    tool_choice,{held}{record}
+             FROM {bots} {from}{maker}{activity}{ran} ORDER BY name LIMIT ?2",
+            held = metadata::COLUMN,
             record = if records { ",settings,fallback,compaction_model" } else { "" }
         ))?;
         let mut rows = statement.query(values.as_slice())?;
@@ -8104,8 +8153,11 @@ impl Database {
             if let Some(profile) = r.get::<_, Option<String>>(33)? {
                 bot["profile"] = json!(profile);
             }
+            if let Some(held) = raw_json(r, 35)? {
+                bot["metadata"] = json!(held);
+            }
             if records {
-                let settings: Settings = match r.get::<_, Option<String>>(35)? {
+                let settings: Settings = match r.get::<_, Option<String>>(36)? {
                     None => Settings::default(),
                     Some(text) => serde_json::from_str(&text)?,
                 };
@@ -8114,8 +8166,8 @@ impl Database {
                 let mut resolved = settings.resolved();
                 resolved["env"] = json!(env);
                 bot["settings"] = resolved;
-                bot["fallback"] = json!(r.get::<_, Option<String>>(36)?);
-                bot["compaction_model"] = json!(r.get::<_, Option<String>>(37)?);
+                bot["fallback"] = json!(r.get::<_, Option<String>>(37)?);
+                bot["compaction_model"] = json!(r.get::<_, Option<String>>(38)?);
                 // What its choice resolved to, or its own list.
                 if let Some(digest) = bot["declared_digest"].as_str() {
                     let names = match lists.get(digest) {
@@ -8460,6 +8512,9 @@ impl Database {
             if let Some(profile) = binding.profile {
                 request["profile"] = json!(profile);
             }
+            if let Some(metadata) = binding.metadata {
+                request["metadata"] = json!(metadata);
+            }
             request
         });
         if let Some(bot) = self.resent(name, binding.request_id, request.as_ref())? {
@@ -8580,6 +8635,12 @@ impl Database {
             "created_by":binding.created_by,"created_by_id":created_by_id,"depth":depth});
         if let Some(profile) = binding.profile {
             data["profile"] = json!(profile);
+        }
+        if let Some(changes) = binding.metadata
+            && metadata::set(&tx, id, changes, None)?
+            && let Some(held) = metadata::of(&tx, id)?
+        {
+            data["metadata"] = held;
         }
         if let Some(gates) = &gates {
             data["gates"] = serde_json::from_str(gates)?;
@@ -11748,6 +11809,8 @@ impl Database {
                             fact: false,
                             // Read from its relation below.
                             relates_to: None,
+                            // And from what it changed.
+                            metadata: None,
                         },
                         r.get(7)?,
                         r.get(13)?,
@@ -11801,8 +11864,10 @@ impl Database {
                 // Admission alone: not kept with the turn.
                 fact: _,
                 relates_to: _,
+                metadata: _,
             } = &saved_options;
             let relates_to = relations::kept(&self.conn, turn)?;
+            let metadata = metadata::of_message(&self.conn, turn)?;
             let images = saved_images.map(|kept| pictures_digest(&kept));
             let differs = [
                 ("prompt", saved != prompt),
@@ -11824,6 +11889,7 @@ impl Database {
                 ("wait_ms", *wait_ms != same.wait_ms),
                 ("output_schema", *output_schema != same.output_schema),
                 ("relates_to", relates_to != same.relates_to),
+                ("metadata", metadata != same.metadata),
                 (
                     "images",
                     images != stored_images(&same.images)?.map(|json| pictures_digest(&json)),
@@ -12045,6 +12111,9 @@ impl Database {
         if let Some(to) = &options.relates_to {
             relations::keep(&tx, bot.bot_id, turn, to)?;
         }
+        if let Some(changes) = &options.metadata {
+            metadata::set(&tx, bot.bot_id, changes, Some(turn))?;
+        }
         if moved {
             // A running turn that named no folder keeps the one it began in.
             if let Some(running) = bot.running_turn {
@@ -12084,9 +12153,13 @@ impl Database {
             );
             (if attach { "attached" } else { "queued" }, data)
         };
-        // Its event says what it relates to, as `submit` was given it.
+        // Its event says what it relates to, and what it changed of the
+        // bot's metadata, as `submit` was given them.
         if let Some(to) = &options.relates_to {
             data["relates_to"] = to.echoed();
+        }
+        if let Some(changes) = &options.metadata {
+            data["metadata"] = metadata::echoed(changes)?;
         }
         // A steer that joins a running turn on another model, effort or
         // speed makes them the bot's own, as Codex keeps a turn's settings:
@@ -20615,6 +20688,10 @@ impl Database {
         if let Some(profile) = &parent.profile {
             data["profile"] = json!(profile);
         }
+        metadata::forked(&tx, parent.bot_id, id)?;
+        if let Some(held) = metadata::of(&tx, id)? {
+            data["metadata"] = held;
+        }
         if let Some(gates) = &gates {
             data["gates"] = serde_json::from_str(gates)?;
         }
@@ -21113,6 +21190,8 @@ impl Database {
                 "DELETE FROM flags WHERE bot_id=(SELECT id FROM bots WHERE name=?)",
                 [name],
             )?;
+            let id: i64 = tx.query_row("SELECT id FROM bots WHERE name=?", [name], |r| r.get(0))?;
+            metadata::deleted(&tx, id)?;
         }
         // Operational records, a piece of turns at a time.
         let turns: Vec<i64> = tx
@@ -25249,6 +25328,7 @@ fn store_size(bytes: u64) -> String {
 /// copied before, as every step was.
 const ADDS_ONLY: &[i32] = &[
     110, 112, 115, 116, 117, 118, 119, 120, 121, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132,
+    133,
 ];
 
 /// Whether every step from `from` to [`Database::SCHEMA`] only adds.
@@ -27072,6 +27152,13 @@ fn migrate_since_73(conn: &Connection, from: i32) -> Result<()> {
     if from < 132 {
         conn.execute_batch("DROP INDEX IF EXISTS events_kind_cursor")?;
     }
+    // 132 -> 133: bots keep metadata, their clients' keys and values, and
+    // every change of it; both tables are in the common DDL. What
+    // release/store_down.py took back to the file beside the store comes
+    // back from it.
+    if from < 133 {
+        migrate_metadata(conn)?;
+    }
 
     Ok(())
 }
@@ -27110,6 +27197,50 @@ fn migrate_context(conn: &Connection) -> Result<()> {
              ORDER BY t.id DESC,e.id DESC LIMIT 1)
          WHERE context_tokens IS NULL;",
     )?;
+    Ok(())
+}
+
+/// 132 -> 133: see [`migrate_since_73`]. The metadata a way back kept
+/// beside the store, of bots it still holds, put back.
+fn migrate_metadata(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS metadata(bot_id INTEGER NOT NULL, key TEXT NOT NULL,
+            value TEXT NOT NULL, PRIMARY KEY(bot_id,key)) WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS metadata_changes(id INTEGER PRIMARY KEY, bot_id INTEGER NOT NULL,
+            message INTEGER, changes TEXT NOT NULL, written_ms INTEGER NOT NULL);",
+    )?;
+    let Some(store) = conn.path().filter(|path| !path.is_empty()) else {
+        return Ok(());
+    };
+    let kept = match std::fs::read_to_string(format!("{store}.metadata.jsonl")) {
+        Ok(kept) => kept,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(Error::with("store_migration_metadata", error.to_string())),
+    };
+    let mut held = conn.prepare(
+        "INSERT OR IGNORE INTO metadata(bot_id,key,value)
+         SELECT ?1,?2,?3 WHERE EXISTS(SELECT 1 FROM bots WHERE id=?1)",
+    )?;
+    let mut change = conn.prepare(
+        "INSERT OR IGNORE INTO metadata_changes(id,bot_id,message,changes,written_ms)
+         SELECT ?1,?2,?3,?4,?5 WHERE EXISTS(SELECT 1 FROM bots WHERE id=?2)",
+    )?;
+    for line in kept.lines().filter(|line| !line.trim().is_empty()) {
+        let row: Value = serde_json::from_str(line)
+            .map_err(|e| Error::with("store_migration_metadata", e.to_string()))?;
+        match row["key"].as_str() {
+            Some(key) => {
+                held.execute(params![row["bot_id"].as_i64(), key, row["value"].as_str()])?
+            }
+            None => change.execute(params![
+                row["id"].as_i64(),
+                row["bot_id"].as_i64(),
+                row["message"].as_i64(),
+                row["changes"].as_str(),
+                row["written_ms"].as_i64()
+            ])?,
+        };
+    }
     Ok(())
 }
 
@@ -29933,6 +30064,7 @@ mod tests {
             request_id: None,
             starts_line: false,
             profile: None,
+            metadata: None,
         };
         for bot in ["lead", "busy"] {
             writer.create(bot, Some("/synthetic"), binding()).unwrap();
@@ -30621,6 +30753,7 @@ mod tests {
                 request_id: None,
                 starts_line: false,
                 profile: None,
+                metadata: None,
             }
         }
 
