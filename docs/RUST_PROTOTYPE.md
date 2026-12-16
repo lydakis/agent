@@ -1400,7 +1400,10 @@ model's output (text, thinking or a tool call's arguments) arrives within
 `--stall-timeout` (10 minutes by default), over HTTP and WebSocket alike;
 keepalives, status, metadata and events of unknown types never renew that
 bound, and time spent publishing deltas to followers does not count against
-it. Provider error bodies are reduced to a bounded `detail` string; codes never contain URLs or keys.
+it. Its `detail` says what the stream sent meanwhile: `no model output for
+600 s (other events: 4)`, or `nothing came for 600 s`; an idle read that
+waited out its 120 seconds mid-stream is the same stall, `nothing came for
+120 s`. Provider error bodies are reduced to a bounded `detail` string; codes never contain URLs or keys.
 Tests exercise provider behavior through synthetic endpoints; the live runs
 are listed in [EVIDENCE.md](EVIDENCE.md).
 
@@ -3057,7 +3060,10 @@ A model call has no side effects, so a failed one is retried by rebuilding
 the request from the store: within 5 minutes, up to 8 attempts for capacity
 (any 5xx, as `_should_retry` in anthropic-sdk-python 4421d56 treats it,
 observed 2026-09-26), transport failures, or a stalled stream and up to 64 for refusals for pace, which the pool
-spaces and which are not the request's fault; never for a response the model
+spaces and which are not the request's fault. A try that ended because the
+provider went silent (`provider_stream_stalled`, `provider_connection_timeout`)
+is limited by its own bound, so its wait does not count toward the 5 minutes:
+such tries get their 8 attempts by count, as Codex retries a dropped stream; never for a response the model
 could not finish (`provider_incomplete`) or a client error. A response the
 provider failed for a cause of its own (`provider_response_failed`) is
 capacity, as Codex retries it. A call at a faster
@@ -3085,7 +3091,8 @@ and refills continuously, so it never idles waiting for a reset. Rate limits wai
 the pool; other transient failures back off from 250 ms doubling to 30 s with
 a deterministic spread of up to a fifth, which matters only when several
 daemons share one key. A tool is never rerun. Each retry is a durable `retry`
-event of its turn (attempt, error, detail, delay, whether it parked), and a
+event of its turn (attempt, error, detail, delay, whether it parked, and
+`held` when the call is held instead; see below), and a
 turn's record carries `retries`, `paced_ms` and `summary_ms` in `turns`. `retries` counts
 additional attempts that entered HTTP dispatch; cancelling during backoff or
 pacing does not count an unsent retry. `paced_ms` includes a partially elapsed
@@ -3247,7 +3254,8 @@ told by a `held` event, `{blocked, resume_at_ms}`, and its turn view's
 `waiting_on` says the same (schema 78 keeps the cause on the row, `held`, and
 the next try in `due_ms`). Either is tried again after as long as the hold
 has lasted, from a minute up to an hour, so each wait about doubles the last,
-with a fresh retry budget; `since_ms` is when the run of holds began, kept
+with a fresh retry budget; a call's hold is told by its `retry` event, and
+the try after it counts in `retries`; `since_ms` is when the run of holds began, kept
 until a call is answered. Time held on a call counts in `paced_ms`.
 
 `{"op":"held","after":TURN?,"limit":N?,"bot":NAME?}` lists the held turns
@@ -5556,6 +5564,7 @@ says what every agent is doing and a client asks no agent for its turns.
 | `running_turn` | The turn running or parked, `null` when none |
 | `started_ms` | When the running turn started, `null` when none runs |
 | `waiting_on` | For `waiting`, `paced` and `held`: what that turn's own `waiting_on` says (its call, approval with its `holder` and `since_ms`, answer, load, `resume_at_ms`, `blocked`, `retrying`); `null` otherwise |
+| `silent_ms` | While the running turn's model call is in flight: how long since the model last sent any of its output, or since the call was sent if none yet; absent otherwise. Status and keepalives do not count (protocol 141). Only `bots` pages carry it |
 | `last` | `{turn, status, started_ms, finished_ms, error}` for the bot's newest turn that ran, or that failed before it started (`started_ms` null, `error` its code); `null` before any |
 
 A message steered into a running turn, one riding the next call, and one

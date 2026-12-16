@@ -1,4 +1,5 @@
-"""A provider stream that only sends keepalives is retried, not held forever."""
+"""A provider stream that only sends keepalives is retried, not held forever, and
+the bot listing says how long the model has been silent meanwhile."""
 import http.server
 import json
 import os
@@ -71,11 +72,17 @@ class ProviderStallTests(unittest.TestCase):
             client.request('create', bot='Bob', workspace=directory)
             started = time.monotonic()
             turn = client.request('submit', bot='Bob', request_id='r', prompt='hello')['result']['message']
+            time.sleep(.6)
+            bob, = client.request('bots')['result']['bots']
+            # The stream's first frames were the model's last output.
+            self.assertTrue(300 <= bob['silent_ms'] < 1000, bob)
             retry = client.receive(lambda e: e.get('event') == 'retry' and e.get('turn') == turn)
             self.assertEqual((retry['data']['attempt'], retry['data']['error']), (1, 'provider_stream_stalled'))
+            self.assertTrue(retry['data']['detail'].startswith('no model output for 1 s (other events: '))
             # The bound runs from the last content frame, not the last byte.
             self.assertGreaterEqual(time.monotonic() - started, 1)
             finished = client.finished(turn)
             self.assertEqual(finished['data']['status'], 'completed')
             self.assertEqual(server.calls, 2)
             self.assertEqual(client.request('turns', bot='Bob')['result']['turns'][0]['retries'], 1)
+            self.assertNotIn('silent_ms', client.request('bots')['result']['bots'][0])
