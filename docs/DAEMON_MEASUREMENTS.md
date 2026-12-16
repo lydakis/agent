@@ -19389,20 +19389,22 @@ bot moved in the gate's two rounds and not in a third (1.69 and 1.68 KiB on
 main, 1.76 and 1.62 with the change); no state per bot changed.
 
 At the high end, `bench.fleet_screen --bots 10000 --max-active 1024
---parked 5000 --no-restart`, four rounds a side, alternating which went
+--parked 5000 --no-restart`, seven rounds a side, alternating which went
 first, 5,000 turns each parking on a `wait` with no time on one anchor's
 message:
 
 | Measure | Main | Change |
 | --- | ---: | ---: |
-| park 5,000, s (median) | 11.5 | 11.2 |
-| park 5,000, s (range) | 9.5 to 13.6 | 9.3 to 12.1 |
-| drain after release, s (median) | 3.2 | 3.8 |
-| RSS parked, MiB (median) | 64.7 | 66.2 |
-| burst turns a second (median) | 672 | 689 |
+| park 5,000, s (median) | 11.2 | 12.0 |
+| park 5,000, s (range) | 9.5 to 13.6 | 9.3 to 13.2 |
+| drain after release, s (median) | 3.3 | 3.5 |
+| drain after release, s (range) | 2.8 to 3.7 | 3.3 to 4.1 |
+| RSS parked, MiB (median) | 64.7 | 64.9 |
+| burst turns a second (median) | 700 | 686 |
 
-A first build that read for every wait with no time, messages too, parked
-5,000 in 10.9 to 18.3 s against main's 10.5 to 11.5; skipping the read
-when a handle names a message brought it back within main's spread. Drain
-runs no changed code (a parked wait resumes as before) and stays within
-the spread between rounds (2.8 to 4.1 s on both binaries).
+The ranges overlap throughout. A wait on a message runs the same code as on
+main but for one check of its handles' text, and the drain (a parked wait
+resuming) runs no changed code. A first build that read the store for every
+wait with no time, messages too, parked 5,000 in 10.9 to 18.3 s against
+main's 10.5 to 11.5 in four rounds; it now skips the read when a handle
+names a message.
