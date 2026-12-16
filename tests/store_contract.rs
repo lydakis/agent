@@ -93,6 +93,7 @@ fn binding() -> Binding<'static> {
         request_id: None,
         starts_line: false,
         profile: None,
+        metadata: None,
     }
 }
 /// Compaction planning as a turn runs it: a catch-up walk goes in pieces,
@@ -342,6 +343,7 @@ fn historical_fork_and_exact_resume_preserve_independent_lineage() {
         output_schema: None,
         fact: false,
         relates_to: None,
+        metadata: None,
     };
     let alt = db
         .begin("Alternative", "r1", "different", true, &branch, |_, _| {
@@ -7549,6 +7551,7 @@ fn turn_options_are_recorded_and_part_of_idempotency() {
         output_schema: None,
         fact: false,
         relates_to: None,
+        metadata: None,
     };
     let started = db
         .begin("Bob", "r1", "work", true, &options, allow_provider)
@@ -7691,6 +7694,7 @@ fn a_bot_without_a_default_workspace_needs_one_per_submission() {
         output_schema: None,
         fact: false,
         relates_to: None,
+        metadata: None,
     };
     let turn = db
         .begin("Nomad", "r1", "work", true, &options, allow_provider)
@@ -8042,9 +8046,18 @@ fn a_bot_page_written_once_is_the_bytes_its_value_encodes_to() {
     }
     db.close("bot-001", 7).unwrap();
     let written = |after: Option<&str>, limit, name: Option<&str>| match db
-        .list_json(after, limit, name, false, None, false, None, None, &|_| {
-            None
-        })
+        .list_json(
+            after,
+            limit,
+            name,
+            false,
+            None,
+            false,
+            None,
+            None,
+            None,
+            &|_| None,
+        )
         .unwrap()
     {
         agent_runtime::output::Reply::Json(json) => json,
@@ -8099,9 +8112,18 @@ fn a_bot_page_since_a_time_keeps_the_bots_with_a_turn_since_closed_or_not() {
     start(&mut db, "shop.running");
     let since = |db: &Database, ms: i64, name: Option<&str>| -> Vec<String> {
         let page = match db
-            .list_json(None, 64, name, false, None, false, Some(ms), None, &|_| {
-                None
-            })
+            .list_json(
+                None,
+                64,
+                name,
+                false,
+                None,
+                false,
+                Some(ms),
+                None,
+                None,
+                &|_| None,
+            )
             .unwrap()
         {
             agent_runtime::output::Reply::Json(json) => {
@@ -8122,9 +8144,18 @@ fn a_bot_page_since_a_time_keeps_the_bots_with_a_turn_since_closed_or_not() {
     assert_eq!(since(&db, 0, Some("*.done")), ["shop.done"]);
     assert_eq!(since(&db, i64::MAX, None), ["shop.running"]);
     assert_eq!(
-        db.list_json(None, 64, None, false, None, false, Some(-1), None, &|_| {
-            None
-        })
+        db.list_json(
+            None,
+            64,
+            None,
+            false,
+            None,
+            false,
+            Some(-1),
+            None,
+            None,
+            &|_| { None }
+        )
         .err()
         .unwrap()
         .code,
@@ -8387,6 +8418,7 @@ fn open_pages_follow_close_and_reopen_without_losing_a_makers_closed_children() 
                 Some(lead),
                 true,
                 Some(0),
+                None,
                 None,
                 &|_| None,
             )
@@ -10159,6 +10191,7 @@ fn forks_start_at_any_answered_message_and_default_to_the_head() {
                 output_schema: None,
                 fact: false,
                 relates_to: None,
+                metadata: None,
             },
             allow_provider,
         )
@@ -30350,7 +30383,7 @@ fn page_without_records_resolves_shared_tool_lists_for_tool_choice_bots() {
     drop(own_b);
 
     let light = db.list(None, 32, None, false, None, false, None).unwrap();
-    let full = db.records(None, 32, None, false, false).unwrap();
+    let full = db.records(None, 32, None, false, false, None).unwrap();
     let light_bots = light["bots"].as_array().unwrap();
     let full_bots = full["bots"].as_array().unwrap();
     assert_eq!(light_bots.len(), 8);
@@ -30366,4 +30399,379 @@ fn page_without_records_resolves_shared_tool_lists_for_tool_choice_bots() {
         };
         assert_eq!(f["declared"], want, "bot {i}");
     }
+}
+
+/// Changes to a bot's metadata, as a client sends them.
+fn metadata(changes: Value) -> agent_runtime::store::metadata::Metadata {
+    let Value::Object(changes) = changes else {
+        panic!("metadata is an object");
+    };
+    agent_runtime::store::metadata::checked(changes).unwrap()
+}
+/// Every change kept of a bot's metadata, oldest first: what it changed,
+/// and the message it came with.
+fn metadata_changes(path: &std::path::Path, bot: i64) -> Vec<(Value, Option<i64>)> {
+    let conn = Connection::open(path).unwrap();
+    let mut statement = conn
+        .prepare("SELECT changes,message FROM metadata_changes WHERE bot_id=? ORDER BY id")
+        .unwrap();
+    statement
+        .query_map([bot], |r| {
+            Ok((
+                serde_json::from_str(&r.get::<_, String>(0)?).unwrap(),
+                r.get(1)?,
+            ))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+/// Schema 134: a bot keeps the metadata its client gives it, shown by its
+/// `created` event and `bots` pages and copied to its forks, each change
+/// kept. A change sets a key, `null` removes one, and one that would hold
+/// more than 4096 bytes is refused whole.
+#[test]
+fn a_bot_keeps_its_metadata_and_every_change_of_it() {
+    let (_root, path) = store_path();
+    let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+    let given = metadata(json!({"app.title":"Fix the login page","app.size":3}));
+    let (made, event) = db
+        .create(
+            "shop.fix",
+            Some("/synthetic"),
+            Binding {
+                metadata: Some(&given),
+                request_id: Some("fix"),
+                ..binding()
+            },
+        )
+        .unwrap();
+    let held = json!({"app.size":3,"app.title":"Fix the login page"});
+    assert_eq!(event.unwrap()["data"]["metadata"], held);
+    assert_eq!(db.metadata(made.bot_id).unwrap(), Some(held.clone()));
+    // A keyed resend with other metadata is another request.
+    let other = metadata(json!({"app.title":"Something else"}));
+    let refused = db
+        .create(
+            "shop.fix",
+            Some("/synthetic"),
+            Binding {
+                metadata: Some(&other),
+                request_id: Some("fix"),
+                ..binding()
+            },
+        )
+        .unwrap_err();
+    assert_eq!(refused.code, "idempotency_conflict");
+    let (plain, event) = db
+        .create("shop.plain", Some("/synthetic"), binding())
+        .unwrap();
+    assert!(event.unwrap()["data"].get("metadata").is_none());
+    assert_eq!(db.metadata(plain.bot_id).unwrap(), None);
+
+    // Changed, a key removed, and the same again changes nothing.
+    let renamed = metadata(json!({"app.title":"Fix the signup page","app.size":null}));
+    assert_eq!(
+        db.set_metadata(made.bot_id, &renamed).unwrap(),
+        Some(json!({"app.title":"Fix the signup page"}))
+    );
+    assert_eq!(db.set_metadata(made.bot_id, &renamed).unwrap(), None);
+    // More than the limit is refused as it is read, before it is written
+    // out whole.
+    let Value::Object(huge) = json!({"app.note":"x".repeat(1 << 20)}) else {
+        unreachable!()
+    };
+    let refused = agent_runtime::store::metadata::checked(huge).unwrap_err();
+    assert_eq!(refused.code, "metadata_limit");
+    // So are more keys removed than a bot could hold.
+    let removed = (0..1000)
+        .map(|n| (format!("app.k{n}"), Value::Null))
+        .collect();
+    let refused = agent_runtime::store::metadata::checked(removed).unwrap_err();
+    assert_eq!(refused.code, "metadata_limit");
+    // Too much beside what the bot holds is refused whole: it keeps what
+    // it had.
+    let big = metadata(json!({"app.note":"x".repeat(4060)}));
+    let refused = db.set_metadata(made.bot_id, &big).unwrap_err();
+    assert_eq!(refused.code, "metadata_limit");
+    assert_eq!(
+        db.metadata(made.bot_id).unwrap(),
+        Some(json!({"app.title":"Fix the signup page"}))
+    );
+    assert_eq!(
+        metadata_changes(&path, made.bot_id),
+        [
+            (held, None),
+            (
+                json!({"app.size":null,"app.title":"Fix the signup page"}),
+                None
+            )
+        ]
+    );
+
+    // A fork holds its source's, kept as its first change.
+    let (copy, forked) = db
+        .fork("shop.fix", "shop.fix-copy", Fork::default())
+        .unwrap();
+    let now = json!({"app.title":"Fix the signup page"});
+    assert_eq!(forked.unwrap()["data"]["metadata"], now);
+    assert_eq!(metadata_changes(&path, copy.bot_id), [(now.clone(), None)]);
+    let page = db
+        .list(None, 256, Some("shop.*"), false, None, false, None)
+        .unwrap();
+    let listed = |name: &str| {
+        (page["bots"].as_array().unwrap().iter())
+            .find(|bot| bot["name"] == name)
+            .unwrap()
+            .get("metadata")
+            .cloned()
+    };
+    assert_eq!(listed("shop.fix"), Some(now.clone()));
+    assert_eq!(listed("shop.fix-copy"), Some(now));
+    assert_eq!(listed("shop.plain"), None);
+
+    // A deleted bot's metadata and its changes go with it.
+    db.delete_bot("shop.fix-copy").unwrap();
+    assert_eq!(metadata_changes(&path, copy.bot_id), []);
+    assert_eq!(
+        count(
+            &path,
+            &format!("SELECT COUNT(*) FROM metadata WHERE bot_id={}", copy.bot_id)
+        ),
+        0
+    );
+}
+
+/// Schema 134: metadata sent with a message is made in the message's own
+/// write, kept with it and said by its event; a message refused changes
+/// nothing, and a resend with other metadata is another request.
+#[test]
+fn metadata_sent_with_a_message_lands_with_it_or_not_at_all() {
+    let (_root, path) = store_path();
+    let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+    let (bot, _) = db.create("Bob", Some("/synthetic"), binding()).unwrap();
+    let titled = TurnOptions {
+        metadata: Some(metadata(json!({"app.title":"Fix the login page"}))),
+        ..TurnOptions::default()
+    };
+    let started = db
+        .begin(
+            "Bob",
+            "r1",
+            "fix the login page",
+            true,
+            &titled,
+            allow_provider,
+        )
+        .unwrap();
+    assert_eq!(
+        started.entry.unwrap()["data"]["metadata"],
+        json!({"app.title":"Fix the login page"})
+    );
+    assert_eq!(
+        db.metadata(bot.bot_id).unwrap(),
+        Some(json!({"app.title":"Fix the login page"}))
+    );
+    assert_eq!(
+        metadata_changes(&path, bot.bot_id),
+        [(
+            json!({"app.title":"Fix the login page"}),
+            Some(started.turn)
+        )]
+    );
+    // Resent, it is the same message; with other metadata, another request.
+    let again = db
+        .begin(
+            "Bob",
+            "r1",
+            "fix the login page",
+            true,
+            &titled,
+            allow_provider,
+        )
+        .unwrap();
+    assert!(!again.fresh);
+    let retitled = TurnOptions {
+        metadata: Some(metadata(json!({"app.title":"Fix the signup page"}))),
+        ..TurnOptions::default()
+    };
+    let refused = db
+        .begin(
+            "Bob",
+            "r1",
+            "fix the login page",
+            true,
+            &retitled,
+            allow_provider,
+        )
+        .unwrap_err();
+    assert_eq!(refused.code, "idempotency_conflict");
+    assert_eq!(refused.facts.unwrap()["field"], json!("metadata"));
+    // A busy bot refuses a `reject` message, and its metadata with it.
+    let refused = db
+        .begin(
+            "Bob",
+            "r2",
+            "now the signup page",
+            true,
+            &retitled,
+            allow_provider,
+        )
+        .unwrap_err();
+    assert_eq!(refused.code, "bot_busy");
+    // One over the limit refuses its message too.
+    let big = TurnOptions {
+        delivery: Delivery::Queue,
+        metadata: Some(metadata(json!({"app.note":"x".repeat(4060)}))),
+        ..TurnOptions::default()
+    };
+    let refused = db
+        .begin("Bob", "r3", "and this", true, &big, allow_provider)
+        .unwrap_err();
+    assert_eq!(refused.code, "metadata_limit");
+    assert_eq!(
+        db.metadata(bot.bot_id).unwrap(),
+        Some(json!({"app.title":"Fix the login page"}))
+    );
+    assert_eq!(metadata_changes(&path, bot.bot_id).len(), 1);
+    assert_eq!(
+        count(&path, "SELECT COUNT(*) FROM messages WHERE bot='Bob'"),
+        1
+    );
+}
+
+/// Schema 134: `bots` finds the bots whose metadata holds one key's value,
+/// read by the metadata's index, in name order and paged as any page, with
+/// the page's other filters.
+#[test]
+fn bots_are_found_by_one_key_of_their_metadata() {
+    let (_root, path) = store_path();
+    let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+    for (name, team) in [
+        ("shop.c", Some("billing")),
+        ("shop.a", Some("billing")),
+        ("shop.b", Some("search")),
+        ("web.d", Some("billing")),
+        ("shop.e", None),
+    ] {
+        let given = team.map(|team| metadata(json!({"app.team":team,"app.size":1})));
+        db.create(
+            name,
+            Some("/synthetic"),
+            Binding {
+                metadata: given.as_ref(),
+                ..binding()
+            },
+        )
+        .unwrap();
+    }
+    db.close("web.d", 1).unwrap();
+    let team = ("app.team".to_owned(), json!("billing").to_string());
+    let found = |db: &Database, after: Option<&str>, limit, name: Option<&str>, open| {
+        let page = match db
+            .list_json(
+                after,
+                limit,
+                name,
+                false,
+                None,
+                open,
+                None,
+                None,
+                Some(&team),
+                &|_| None,
+            )
+            .unwrap()
+        {
+            agent_runtime::output::Reply::Json(json) => {
+                serde_json::from_slice::<Value>(&json).unwrap()
+            }
+            agent_runtime::output::Reply::Value(value) => value,
+        };
+        let names: Vec<String> = (page["bots"].as_array().unwrap().iter())
+            .map(|bot| bot["name"].as_str().unwrap().to_owned())
+            .collect();
+        (names, page["next_after"].clone())
+    };
+    assert_eq!(
+        found(&db, None, 64, None, false).0,
+        ["shop.a", "shop.c", "web.d"]
+    );
+    assert_eq!(
+        found(&db, None, 2, None, false),
+        (
+            vec!["shop.a".to_owned(), "shop.c".to_owned()],
+            json!("shop.c")
+        )
+    );
+    assert_eq!(found(&db, Some("shop.c"), 2, None, false).0, ["web.d"]);
+    assert_eq!(
+        found(&db, None, 64, Some("shop.*"), false).0,
+        ["shop.a", "shop.c"]
+    );
+    assert_eq!(found(&db, None, 64, None, true).0, ["shop.a", "shop.c"]);
+    // A value changed or removed is found no more.
+    let moved = metadata(json!({"app.team":"search"}));
+    let a = db.inspect("shop.a").unwrap().bot_id;
+    db.set_metadata(a, &moved).unwrap();
+    assert_eq!(found(&db, None, 64, None, false).0, ["shop.c", "web.d"]);
+    // Read inside the metadata's index, each bot then by its id.
+    let conn = Connection::open(&path).unwrap();
+    let plan: Vec<String> = conn
+        .prepare(
+            "EXPLAIN QUERY PLAN SELECT name FROM metadata CROSS JOIN bots ON bots.id=metadata.bot_id
+             WHERE metadata.key='app.team' AND metadata.value='\"billing\"' AND name > '' ORDER BY name",
+        )
+        .unwrap()
+        .query_map([], |r| r.get(3))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert!(plan[0].contains("metadata_value"), "{plan:?}");
+    assert!(plan[1].contains("bots_id"), "{plan:?}");
+}
+
+/// Schema 134: a store from 133 takes the metadata tables at start, and
+/// what release/store_down.py kept beside it comes back, of bots it holds.
+#[test]
+fn a_store_from_133_takes_metadata_and_what_a_way_back_kept() {
+    let (_root, path) = store_path();
+    let id = {
+        let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+        db.create("shop.fix", Some("/synthetic"), binding())
+            .unwrap()
+            .0
+            .bot_id
+    };
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch("DROP TABLE metadata; DROP TABLE metadata_changes; PRAGMA user_version=133;")
+        .unwrap();
+    let kept = [
+        json!({"bot_id":id,"key":"app.title","value":"\"Fix the login page\""}),
+        json!({"bot_id":id + 100,"key":"app.title","value":"\"Gone\""}),
+        json!({"id":7,"bot_id":id,"message":null,"changes":"{\"app.title\":\"Fix the login page\"}","written_ms":1}),
+    ];
+    std::fs::write(
+        format!("{}.metadata.jsonl", path.display()),
+        kept.iter()
+            .map(|row| format!("{row}\n"))
+            .collect::<String>(),
+    )
+    .unwrap();
+    let db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+    assert_eq!(
+        count(&path, "PRAGMA user_version"),
+        i64::from(Database::SCHEMA)
+    );
+    assert_eq!(
+        db.metadata(id).unwrap(),
+        Some(json!({"app.title":"Fix the login page"}))
+    );
+    assert_eq!(count(&path, "SELECT COUNT(*) FROM metadata"), 1);
+    assert_eq!(
+        metadata_changes(&path, id),
+        [(json!({"app.title":"Fix the login page"}), None)]
+    );
 }

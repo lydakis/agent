@@ -125,6 +125,8 @@ struct Options {
     /// The profile a client composed a new bot's instructions from itself,
     /// kept on the bot by name; nothing is read for it.
     profile_name: Option<String>,
+    /// `run --metadata`: changes to the bot's metadata, a JSON object.
+    metadata: Option<Value>,
     detach: bool,
     no_spawn: bool,
     /// `start --replace`: the daemon running now is replaced, whatever
@@ -222,6 +224,7 @@ fn parse(args: &[String]) -> Result<Options> {
         agents: false,
         profile: None,
         profile_name: None,
+        metadata: None,
         detach: false,
         no_spawn: false,
         replace: false,
@@ -316,6 +319,10 @@ fn parse(args: &[String]) -> Result<Options> {
                     "--model" => options.model = Some(value),
                     "--profile" => options.profile = Some(value),
                     "--profile-name" => options.profile_name = Some(value),
+                    "--metadata" => match serde_json::from_str(&value) {
+                        Ok(object @ Value::Object(_)) => options.metadata = Some(object),
+                        _ => return fail_with("usage", "--metadata is a JSON object"),
+                    },
                     "--delivery" => options.delivery = Some(value),
                     "--approval" => {
                         options.approval = Some(value);
@@ -2455,7 +2462,8 @@ fn run(options: &Options) -> Result<i32> {
             "settings":settings,"request_id":request_id,
             // The role it is composed in, or the one its client composed
             // it in, kept on the bot.
-            "profile":options.profile.as_ref().or(options.profile_name.as_ref())});
+            "profile":options.profile.as_ref().or(options.profile_name.as_ref()),
+            "metadata":options.metadata});
         if let Some(select) = &select {
             create["select"] = select.clone();
         }
@@ -2567,7 +2575,8 @@ fn run(options: &Options) -> Result<i32> {
                 "replaces":replaces,
                 "budget_tokens":options.turn_budget_tokens,
                 "budget_counts":options.turn_budget_tokens.and(options.budget_counts),
-                "wait_ms":wait_ms}),
+                "wait_ms":wait_ms,
+                "metadata":if created { None } else { options.metadata.as_ref() }}),
         )
         .map_err(|error| ways_past_busy(&bot, error))?;
     // An attached message has no turn of its own to follow.

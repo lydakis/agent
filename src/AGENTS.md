@@ -67,3 +67,7 @@ mechanism, and borrow a client's word only where it means the same thing.
 - **namespace**: the group a client puts a bot in, a setting: its agent
   tools list `NAMESPACE.*` and name the bots it makes `NAMESPACE.NAME`.
   The daemon never reads one from a name.
+- **metadata**: keys and values a client keeps on a bot, such as a title
+  it shows, found by one key and its value. The daemon never reads it on
+  a turn, and its changes never enter a bot's context. Not a **profile**,
+  which names what a bot was composed from.

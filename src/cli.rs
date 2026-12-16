@@ -20,7 +20,7 @@ const COMMANDS: &[Command] = &[
         name: "run",
         about: "Send a prompt to a bot, or make one with --new; prints the turn as it runs",
         usage: "run [OPTIONS] [--] PROMPT...",
-        flags: "--bot --new --created-by --fork --allow --expires --detach --delivery --attach-wait --turn --model --workspace --effort --speed --turn-budget-tokens --budget-counts --image --quote --replaces --agents --profile --profile-name --request-id --bot-id --pretty --no-spawn",
+        flags: "--bot --new --created-by --fork --allow --expires --detach --delivery --attach-wait --turn --model --workspace --effort --speed --turn-budget-tokens --budget-counts --image --quote --replaces --agents --profile --profile-name --metadata --request-id --bot-id --pretty --no-spawn",
         settings: "--tools --without --instructions --instructions-file --budget-tokens --compaction-instructions --compaction-instructions-file --compaction-model --no-compaction --fallback --approval --approve --context-bytes --context-items --note-turns --compact-at --compact-keep --compact-tokens --post-turn-compact-percent --usable-window-percent --max-rounds --max-drops --max-restarts --keep-turns --approval-hold --max-output-tokens --cache-ttl --sandbox --writable --network --trailer --quiet-background --hold --unix-socket --domain --outputs --namespace",
         startup: true,
     },
@@ -398,6 +398,10 @@ fn print_flags(flags: &str) {
             "--profile-name" => (
                 "ROLE",
                 "The profile a new bot's instructions were composed from by its client, kept on the bot as --profile keeps ROLE; nothing is read",
+            ),
+            "--metadata" => (
+                "JSON",
+                "Metadata a client keeps on the bot, a JSON object: a new bot is made with it; an existing one's changes with the message, null removing a key",
             ),
             "--effort" => (
                 "LEVEL",
@@ -1076,7 +1080,7 @@ pub fn prepare(args: Vec<String>) -> Result<Option<Vec<String>>> {
             return fail_with("usage", "run --fork needs --bot to name the copy");
         }
         // A fork keeps all its source chose but a budget of its own.
-        if let Some(flag) = ["--agents", "--profile", "--profile-name"]
+        if let Some(flag) = ["--agents", "--profile", "--profile-name", "--metadata"]
             .into_iter()
             .chain(c.settings.split_whitespace())
             .find(|f| *f != "--budget-tokens" && has(f))

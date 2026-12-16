@@ -33,7 +33,8 @@ pub use db::{
     RelatesTo, Replaced, Resumed, Room, SANDBOX, SETTINGS, Served, Settings, Shared, Shrinkable,
     Spend, Started, Step, StepAsk, StepOpened, Stepped, StepsOf, Strip, Switch, TRAILER,
     TURN_VIEW_ACCOUNTING, Trailer, Translation, TurnBudget, TurnOptions, Unproven, UsageQuery,
-    Waiting, Wake, Window, WindowStart, Work, cache_hit, glob, listed_command, share, unserved,
+    Waiting, Wake, Window, WindowStart, Work, cache_hit, glob, listed_command, metadata, share,
+    unserved,
 };
 
 /// A read on a reader's connection, given what counts its reader free
@@ -2082,6 +2083,7 @@ mod tests {
                             request_id: None,
                             starts_line: false,
                             profile: None,
+                            metadata: None,
                         },
                     )?;
                 }
@@ -2259,6 +2261,7 @@ mod tests {
                         request_id: None,
                         starts_line: false,
                         profile: None,
+                        metadata: None,
                     },
                 )?;
                 db.connection().execute("DELETE FROM events", [])?;
@@ -2478,6 +2481,7 @@ mod tests {
                         request_id: None,
                         starts_line: false,
                         profile: None,
+                        metadata: None,
                     },
                 )?;
                 let options = TurnOptions {
