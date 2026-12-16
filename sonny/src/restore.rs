@@ -1,7 +1,8 @@
 //! A task's worktree made again when its agent runs again. Past
 //! `[sonny] task_worktrees`, a start removes the least recently active
-//! task worktrees and keeps each branch that holds commits not merged; an
-//! invite or a message can wake such a task later, whose folder is gone.
+//! task worktrees, leaving their tasks open, and keeps each branch that
+//! holds commits not merged; a message, a Lookout note or an invite can
+//! wake such a task later, whose folder is gone.
 //! As the Codex app restores a worktree it cleaned up once its chat is
 //! opened again, Sonny makes it again at the same path from its kept
 //! branch `agent/NAME`: when the tool host sees a message taken into the
