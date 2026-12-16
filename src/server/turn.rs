@@ -7568,6 +7568,20 @@ impl AgentCall<'_> {
                     .any(|closed| closed["bot_id"].as_i64() == Some(bot_id));
                 answer
             }
+            Agents::Interrupt { name } => {
+                // As Codex's interrupt_agent: never the caller, whose turn
+                // ends by its own reply, and the status it had before.
+                if name == self.bot {
+                    return agent_runtime::fail_with(
+                        "not_permitted",
+                        "an agent cannot interrupt itself; end the turn instead",
+                    );
+                }
+                let before = request(json!({"op":"inspect","bot":name})).await?;
+                let stopped = request(json!({"op":"interrupt","bot":name})).await?;
+                json!({"name":name,"previous_status":before["status"],
+                    "turn":stopped["message"],"interrupted":stopped["interrupt_requested"]})
+            }
         };
         let mut outcome = Outcome::text(answer.to_string());
         outcome.ends_turn = closed_itself;

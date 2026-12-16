@@ -32,7 +32,7 @@ mod terminal;
 pub use patch::Patch;
 /// The daemon's tools a script may run as daemon steps (`run_step`): every
 /// one but those [`Tool::direct_only`] keeps for the model's own calls.
-pub const STEP_TOOLS: [&str; 15] = [
+pub const STEP_TOOLS: [&str; 16] = [
     "shell",
     "echo",
     "read",
@@ -46,6 +46,7 @@ pub const STEP_TOOLS: [&str; 15] = [
     "pause_agents",
     "spawn_agent",
     "close_agent",
+    "interrupt_agent",
     "history",
     "wait",
 ];
@@ -139,6 +140,7 @@ enum Tool {
     PauseAgents,
     SpawnAgent,
     CloseAgent,
+    InterruptAgent,
 }
 impl Tool {
     /// Why the tool is a direct call only and never a step of a script:
@@ -154,6 +156,7 @@ impl Tool {
             | Tool::PauseAgents
             | Tool::SpawnAgent
             | Tool::CloseAgent
+            | Tool::InterruptAgent
             | Tool::History
             | Tool::Wait
             | Tool::Echo
@@ -184,6 +187,7 @@ impl Tool {
             "pause_agents" => Tool::PauseAgents,
             "spawn_agent" => Tool::SpawnAgent,
             "close_agent" => Tool::CloseAgent,
+            "interrupt_agent" => Tool::InterruptAgent,
             _ => return None,
         })
     }
@@ -205,6 +209,7 @@ impl Tool {
             Tool::PauseAgents => "pause_agents",
             Tool::SpawnAgent => "spawn_agent",
             Tool::CloseAgent => "close_agent",
+            Tool::InterruptAgent => "interrupt_agent",
         }
     }
     fn schema(self) -> ToolSchema {
@@ -348,6 +353,12 @@ impl Tool {
                 "after":{"type":"string","minLength":1,"maxLength":128},
                 "limit":{"type":"integer","minimum":1,"maximum":256}},
                 "additionalProperties":false}),
+            ),
+            Tool::InterruptAgent => (
+                "Stop the turn another agent is running, if any. It may stop any agent in its tree, every agent made from the same first agent, one making the next, except that first agent. It stays open and keeps its history, and a message starts it again. Not this agent itself: to stop, end the turn. Returns its name, its status before (idle, running, waiting or paced), the turn it was running, if any, and whether that turn was stopped.",
+                json!({"type":"object","properties":{
+                "name":{"type":"string","minLength":1,"maxLength":128}},
+                "required":["name"],"additionalProperties":false}),
             ),
             Tool::Wait => (
                 "Suspend until every handle resolves, without holding any execution capacity. Handles are 'BOT/N' (a message sent to a peer agent, numbered as run gives it) or 'proc:N' (a background or detached shell, a command or call that yielded, or a call a message moved to the background while it waited on its approval). Each result reports the outcome: for a message that opened a turn, that turn's status and final text, with before_steer, the last text it wrote before it was steered, when it ended on a reply to a steer; for one another turn took in, status taken and that turn's number, to wait on in turn; or a process's output and exit code.
@@ -1468,7 +1479,7 @@ pub enum Agents {
         schema: Option<serde_json::Value>,
         request_id: Option<String>,
     },
-    /// Close agents this one made: by name, by names, or a pattern's.
+    /// Close agents of this one's tree: by name, by names, or a pattern's.
     Close {
         name: Option<String>,
         names: Option<Vec<String>>,
@@ -1476,6 +1487,8 @@ pub enum Agents {
         after: Option<String>,
         limit: Option<usize>,
     },
+    /// Stop the turn another agent of this one's tree runs, if any.
+    Interrupt { name: String },
 }
 
 /// A quote's handle, `BOT/N` or `BOT/N:reply`, as `submit` takes it.
@@ -1796,9 +1809,9 @@ impl Registry {
     /// of them a bot may call is the bot's own, chosen at creation.
     pub fn all() -> Result<Self> {
         Self::new(if cfg!(unix) {
-            "echo,shell,read,write,edit,apply_patch,wait,history,web_search,web_fetch,write_stdin,send_message,list_agents,pause_agents,spawn_agent,close_agent"
+            "echo,shell,read,write,edit,apply_patch,wait,history,web_search,web_fetch,write_stdin,send_message,list_agents,pause_agents,spawn_agent,close_agent,interrupt_agent"
         } else {
-            "echo,read,write,edit,apply_patch,wait,history,web_search,web_fetch,send_message,list_agents,pause_agents,spawn_agent,close_agent"
+            "echo,read,write,edit,apply_patch,wait,history,web_search,web_fetch,send_message,list_agents,pause_agents,spawn_agent,close_agent,interrupt_agent"
         })
     }
     pub fn new(names: &str) -> Result<Self> {
@@ -2882,6 +2895,15 @@ impl Registry {
                     after: args.after,
                     limit: args.limit,
                 })
+            }
+            Tool::InterruptAgent => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Interrupt {
+                    name: String,
+                }
+                let args: Interrupt = serde_json::from_str(args).map_err(invalid)?;
+                Prepared::Agents(Agents::Interrupt { name: args.name })
             }
             Tool::Wait => {
                 let args: Wait = serde_json::from_str(args).map_err(invalid)?;
@@ -6360,6 +6382,7 @@ mod tests {
             Tool::PauseAgents,
             Tool::SpawnAgent,
             Tool::CloseAgent,
+            Tool::InterruptAgent,
         ] {
             assert!(STEP_TOOLS.contains(&agents.name()));
             assert!(!STAR_TOOLS.contains(&agents.name()));

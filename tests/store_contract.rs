@@ -27603,6 +27603,33 @@ fn a_closed_bot_is_listed_only_when_asked_until_a_turn_of_its_starts() {
 }
 
 #[test]
+fn schema_133_bots_that_close_agents_with_a_tool_interrupt_them_too() {
+    let (_root, path) = store_path();
+    {
+        let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+        for name in ["Bob", "Carol"] {
+            db.create(name, Some("/synthetic"), binding()).unwrap();
+        }
+    }
+    // As 132 wrote it: what release/store_down.py's step leaves.
+    let old = Connection::open(&path).unwrap();
+    old.execute_batch(
+        "UPDATE bots SET tools='shell,send_message,close_agent' WHERE name='Bob';
+         UPDATE bots SET tools='shell,read' WHERE name='Carol';
+         PRAGMA user_version=132;",
+    )
+    .unwrap();
+    drop(old);
+    assert!(Database::only_adds(132));
+    let db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+    assert_eq!(
+        db.inspect("Bob").unwrap().tools,
+        ["shell", "send_message", "close_agent", "interrupt_agent"]
+    );
+    assert_eq!(db.inspect("Carol").unwrap().tools, ["shell", "read"]);
+}
+
+#[test]
 fn schema_105_bots_that_message_with_tools_make_and_close_agents_too() {
     let (_root, path) = store_path();
     {
@@ -27635,7 +27662,9 @@ fn schema_105_bots_that_message_with_tools_make_and_close_agents_too() {
             "list_agents",
             "pause_agents",
             "spawn_agent",
-            "close_agent"
+            "close_agent",
+            // And, from 133, the tool that interrupts them.
+            "interrupt_agent"
         ]
     );
     assert_eq!(db.inspect("Carol").unwrap().tools, ["shell", "read"]);

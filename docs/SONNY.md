@@ -1225,7 +1225,7 @@ section, no `m`) and a task's agents are each their own row.
 
 ![A lead pulling the cord with the pause_agents tool, its reason under the row, and the banner every window shows](sonny/agent-tools-pause.png)
 
-Agents also coordinate peers natively through daemon tools (`send_message`, `list_agents`, `spawn_agent`, `close_agent`), which Sonny renders as clean folded rows:
+Agents also coordinate peers natively through daemon tools (`send_message`, `list_agents`, `spawn_agent`, `close_agent`, `interrupt_agent`), which Sonny renders as clean folded rows:
 
 ![The steps view: a lead starting a reviewer with spawn_agent, then closing it with close_agent once its work is done](sonny/spawn-close-agent.png)
 

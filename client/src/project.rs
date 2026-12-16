@@ -730,6 +730,7 @@ mod tests {
                     "pause_agents",
                     "spawn_agent",
                     "close_agent",
+                    "interrupt_agent",
                     "web_fetch"
                 ]),
                 &json!("keep")

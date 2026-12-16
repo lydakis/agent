@@ -5146,7 +5146,7 @@ impl Database {
     /// before versioning, stores at versions 1 to 5 and stores from newer
     /// binaries are rejected; an older store from version 6 on is migrated
     /// forward, one version at a time, at open.
-    pub const SCHEMA: i32 = 132;
+    pub const SCHEMA: i32 = 133;
     /// The person's messages a compaction keeps verbatim, newest first:
     /// per-message text, and the total text plus `(ordinal, String)` entry
     /// metadata. Empty entries cost space too, so the retained list cannot
@@ -8234,6 +8234,12 @@ impl Database {
     /// same tree and is not its top.
     fn in_tree_below(&self, root: Option<i64>, id: i64) -> Result<bool> {
         Ok(root.is_some() && Some(id) != root && self.tree_root(id)? == root)
+    }
+    /// Whether bot `by` may act on bot `id` as one of its tree: `id` is in
+    /// `by`'s tree and is not its top. What `interrupt` checks on a bot's
+    /// own socket, as [`Database::close_all`] checks a close.
+    pub fn in_tree_of(&self, by: i64, id: i64) -> Result<bool> {
+        self.in_tree_below(self.tree_root(by)?, id)
     }
     /// Close what `closing` names at `at`, as [`Database::close`] closes
     /// one (with its `closed` event for each bot it closes), in one job.
@@ -25293,14 +25299,16 @@ fn store_size(bytes: u64) -> String {
 }
 
 /// The schemas whose step from the one before only adds: tables, columns
-/// with a default or none, indexes, views or triggers, and nothing else.
-/// Nothing the store held changes, so the step's way back in
+/// with a default or none, indexes, views or triggers, and nothing else;
+/// or, as 133 appends `interrupt_agent` to bots' tool lists, a change its
+/// way back undoes exactly. Nothing the store held is lost, so the step's way back in
 /// release/store_down.py gives the store back as it was, and the daemon
 /// takes no copy before steps that are all named here. Each step is named
 /// here by whoever writes it, as it is written; a step not named here is
 /// copied before, as every step was.
 const ADDS_ONLY: &[i32] = &[
     110, 112, 115, 116, 117, 118, 119, 120, 121, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132,
+    133,
 ];
 
 /// Whether every step from `from` to [`Database::SCHEMA`] only adds.
@@ -27123,6 +27131,17 @@ fn migrate_since_73(conn: &Connection, from: i32) -> Result<()> {
     // picked inside the index. Both new ones are in the common DDL.
     if from < 132 {
         conn.execute_batch("DROP INDEX IF EXISTS events_kind_cursor")?;
+    }
+
+    // 132 -> 133: every bot that closes agents with a tool interrupts them
+    // with one too.
+    if from < 133 {
+        conn.execute(
+            "UPDATE bots SET tools=tools||',interrupt_agent'
+             WHERE ','||tools||',' LIKE '%,close_agent,%'
+                 AND ','||tools||',' NOT LIKE '%,interrupt_agent,%'",
+            [],
+        )?;
     }
 
     Ok(())
