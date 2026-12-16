@@ -237,7 +237,8 @@ it ended (`exit_code`, `success`, `timed_out`, `signal`, `wall_time_ms`, or
 reads: `{"finished":{"proc:7":{"exit_code":0,"success":true,"wall_time_ms":5012}}}`.
 It is queued behind any work the bot has, so a turn that starts takes it at its
 first boundary. A command a wait delivered is never told, nor a terminal whose
-end a `write_stdin` (or the call that started it) returned. Each is told once:
+end a `write_stdin` (or the call that started it) returned, nor a call its
+client yielded (`yield_call`, below). Each is told once:
 `processes.told` holds the steer's turn (0 for one the bot saw end, and for
 every command that ended before schema 77). A bot that takes no work when
 its commands end (being deleted, out of budget, past the pending bounds) is
@@ -1399,7 +1400,10 @@ model's output (text, thinking or a tool call's arguments) arrives within
 `--stall-timeout` (10 minutes by default), over HTTP and WebSocket alike;
 keepalives, status, metadata and events of unknown types never renew that
 bound, and time spent publishing deltas to followers does not count against
-it. Provider error bodies are reduced to a bounded `detail` string; codes never contain URLs or keys.
+it. Its `detail` says what the stream sent meanwhile: `no model output for
+600 s (other events: 4)`, or `nothing came for 600 s`; an idle read that
+waited out its 120 seconds mid-stream is the same stall, `nothing came for
+120 s`. Provider error bodies are reduced to a bounded `detail` string; codes never contain URLs or keys.
 Tests exercise provider behavior through synthetic endpoints; the live runs
 are listed in [EVIDENCE.md](EVIDENCE.md).
 
@@ -3085,7 +3089,10 @@ A model call has no side effects, so a failed one is retried by rebuilding
 the request from the store: within 5 minutes, up to 8 attempts for capacity
 (any 5xx, as `_should_retry` in anthropic-sdk-python 4421d56 treats it,
 observed 2026-09-26), transport failures, or a stalled stream and up to 64 for refusals for pace, which the pool
-spaces and which are not the request's fault; never for a response the model
+spaces and which are not the request's fault. A try that ended because the
+provider went silent (`provider_stream_stalled`, `provider_connection_timeout`)
+is limited by its own bound, so its wait does not count toward the 5 minutes:
+such tries get their 8 attempts by count, as Codex retries a dropped stream; never for a response the model
 could not finish (`provider_incomplete`) or a client error. A response the
 provider failed for a cause of its own (`provider_response_failed`) is
 capacity, as Codex retries it. A call at a faster
@@ -3113,7 +3120,8 @@ and refills continuously, so it never idles waiting for a reset. Rate limits wai
 the pool; other transient failures back off from 250 ms doubling to 30 s with
 a deterministic spread of up to a fifth, which matters only when several
 daemons share one key. A tool is never rerun. Each retry is a durable `retry`
-event of its turn (attempt, error, detail, delay, whether it parked), and a
+event of its turn (attempt, error, detail, delay, whether it parked, and
+`held` when the call is held instead; see below), and a
 turn's record carries `retries`, `paced_ms` and `summary_ms` in `turns`. `retries` counts
 additional attempts that entered HTTP dispatch; cancelling during backoff or
 pacing does not count an unsent retry. `paced_ms` includes a partially elapsed
@@ -3275,7 +3283,8 @@ told by a `held` event, `{blocked, resume_at_ms}`, and its turn view's
 `waiting_on` says the same (schema 78 keeps the cause on the row, `held`, and
 the next try in `due_ms`). Either is tried again after as long as the hold
 has lasted, from a minute up to an hour, so each wait about doubles the last,
-with a fresh retry budget; `since_ms` is when the run of holds began, kept
+with a fresh retry budget; a call's hold is told by its `retry` event, and
+the try after it counts in `retries`; `since_ms` is when the run of holds began, kept
 until a call is answered. Time held on a call counts in `paced_ms`.
 
 `{"op":"held","after":TURN?,"limit":N?,"bot":NAME?}` lists the held turns
@@ -4636,7 +4645,11 @@ TEXT}`, with the output's pictures after it; `call_lifted` says
 live or parked. The daemon gains no timer: when to yield is the client's
 policy. A yielded call has no deadline (schema 106 marks its row `yielded`),
 so no `expires_ms` ends it: its answer, given later with `tool_result`,
-ends it and is told and collected as a lifted call's, pictures included;
+ends it and is collected as a lifted call's, pictures included, but never
+told: no `background` steer says it ended, so no turn starts for it, and a
+`wait` on its handle reads it, as Codex keeps a yielded cell's result until
+its `wait` (`code-mode-runtime/src/cell_actor/types.rs`
+`route_observation`, checked 2026-12-16);
 `wait` with `terminate`, or `write_stdin` with `kill`, stops it, and
 `lifted_ended` with `outcome: "stopped"` tells its client to stop the
 work. Its daemon steps run on, and what they kept stays readable until the
@@ -5580,6 +5593,7 @@ says what every agent is doing and a client asks no agent for its turns.
 | `running_turn` | The turn running or parked, `null` when none |
 | `started_ms` | When the running turn started, `null` when none runs |
 | `waiting_on` | For `waiting`, `paced` and `held`: what that turn's own `waiting_on` says (its call, approval with its `holder` and `since_ms`, answer, load, `resume_at_ms`, `blocked`, `retrying`); `null` otherwise |
+| `silent_ms` | While the running turn's model call is in flight: how long since the model last sent any of its output, or since the call was sent if none yet; absent otherwise. Status and keepalives do not count (protocol 141). Only `bots` pages carry it |
 | `last` | `{turn, status, started_ms, finished_ms, error}` for the bot's newest turn that ran, or that failed before it started (`started_ms` null, `error` its code); `null` before any |
 
 A message steered into a running turn, one riding the next call, and one

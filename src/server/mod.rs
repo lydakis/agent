@@ -3099,6 +3099,9 @@ struct Active {
     /// Command rules a `configure` gave while the turn runs, which its next
     /// round takes.
     given_rules: Arc<std::sync::Mutex<Option<Arc<agent_runtime::rules::Rules>>>>,
+    /// The turn's [`turn::TurnTrace::progress`]: when the model last showed
+    /// progress on the call the turn waits on, 0 while none is in flight.
+    progress: Arc<std::sync::atomic::AtomicU64>,
 }
 impl Active {
     /// The running turn, unless it has committed or is committing its end;
@@ -6509,6 +6512,7 @@ impl Service {
             lift.arm(by);
         }
         let given_rules: Arc<std::sync::Mutex<_>> = Arc::default();
+        let trace = turn::TurnTrace::new(self.turn_timings.clone());
         let slot = (self.active)
             .start(bot.clone(), |slot| Active {
                 turn,
@@ -6519,6 +6523,7 @@ impl Service {
                 lift: lift.clone(),
                 slot,
                 given_rules: given_rules.clone(),
+                progress: trace.progress.clone(),
             })
             .slot
             .clone();
@@ -6559,7 +6564,7 @@ impl Service {
             tailing: Default::default(),
             failed: Default::default(),
             estimate: Default::default(),
-            trace: turn::TurnTrace::new(self.turn_timings.clone()),
+            trace,
         };
         let task = Arc::new(task);
         let tails = self.tails.sender.clone();
@@ -9410,6 +9415,17 @@ impl Service {
                     .map(agent_runtime::store::metadata::wanted)
                     .transpose()?;
                 let reader = store.reader();
+                // How long a listed bot's model call has gone without the
+                // model's output, looked up for the page's bots alone.
+                let progress = self.active.progress();
+                let silent = move |bot: &str| {
+                    let at = progress
+                        .lock()
+                        .unwrap()
+                        .get(bot)?
+                        .load(std::sync::atomic::Ordering::Relaxed);
+                    (at != 0).then(|| now_ms().saturating_sub(at))
+                };
                 self.observe(session, output, id, async move {
                     (reader.read("list", move |db| {
                         db.list_json(
@@ -9422,6 +9438,7 @@ impl Service {
                             turn_since_ms,
                             names.as_deref(),
                             metadata.as_ref(),
+                            &silent,
                         )
                     }))
                     .await
@@ -10877,6 +10894,7 @@ mod tests {
             lift: Arc::default(),
             slot: Slot::alone(),
             given_rules: Default::default(),
+            progress: Default::default(),
         };
         assert!(active.cancel(turn::INTERRUPTED));
         assert!(active.cancel(turn::SHUTDOWN));
@@ -11257,6 +11275,7 @@ mod tests {
                 lift: Arc::default(),
                 slot,
                 given_rules: Default::default(),
+                progress: Default::default(),
             }),
             next_task: 1,
             jobs: JoinSet::new(),
@@ -11354,6 +11373,7 @@ mod tests {
             lift: Arc::default(),
             slot: Slot::alone(),
             given_rules: Default::default(),
+            progress: Default::default(),
         };
         // A pause only parks the turn: an interrupt after it ends it.
         let (cancel, cause) = watch::channel(None);
@@ -11490,6 +11510,7 @@ mod tests {
                 lift: Arc::default(),
                 slot,
                 given_rules: Default::default(),
+                progress: Default::default(),
             }),
             next_task: 1,
             jobs: JoinSet::new(),
@@ -11821,6 +11842,7 @@ mod tests {
                     lift: Arc::default(),
                     slot,
                     given_rules: Default::default(),
+                    progress: Default::default(),
                 })
             }),
             next_task: 0,
@@ -12362,6 +12384,7 @@ mod tests {
             lift: Arc::default(),
             slot,
             given_rules: Default::default(),
+            progress: Default::default(),
         });
         let later = now_ms() + 60_000;
         for exit in [Reaped::Paced(later), Reaped::Parked] {
@@ -12406,6 +12429,7 @@ mod tests {
             lift: Arc::default(),
             slot,
             given_rules: Default::default(),
+            progress: Default::default(),
         });
         service.pool_wake("Bob".into(), bob);
         service

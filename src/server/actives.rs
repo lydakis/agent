@@ -9,10 +9,14 @@ use std::{
     collections::HashMap,
     ops::Deref,
     sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
 };
+
+/// Each live turn's [`Active::progress`], by bot, for a reader off the
+/// runtime thread to look up the bots it lists.
+pub(super) type Progress = Arc<Mutex<HashMap<String, Arc<AtomicU64>>>>;
 
 /// One turn's claim on an active slot. It is released once, by whichever
 /// comes first: the task submitting its end, or the turn leaving the map.
@@ -43,6 +47,7 @@ impl Slot {
 pub(super) struct Actives {
     map: HashMap<String, Active>,
     holding: Arc<AtomicUsize>,
+    progress: Progress,
 }
 
 impl Deref for Actives {
@@ -62,8 +67,12 @@ impl Actives {
             released: Arc::default(),
             holding: self.holding.clone(),
         };
-        let entry = self.map.entry(bot);
         let active = active(slot);
+        self.progress
+            .lock()
+            .unwrap()
+            .insert(bot.clone(), active.progress.clone());
+        let entry = self.map.entry(bot);
         match entry {
             std::collections::hash_map::Entry::Occupied(mut held) => {
                 held.insert(active).slot.release();
@@ -75,6 +84,7 @@ impl Actives {
 
     pub(super) fn remove(&mut self, bot: &str) -> Option<Active> {
         let active = self.map.remove(bot)?;
+        self.progress.lock().unwrap().remove(bot);
         active.slot.release();
         Some(active)
     }
@@ -82,6 +92,7 @@ impl Actives {
     /// Every live turn, leaving none.
     pub(super) fn drain(&mut self) -> impl Iterator<Item = Active> {
         let map = std::mem::take(&mut self.map);
+        self.progress.lock().unwrap().clear();
         map.values().for_each(|active| active.slot.release());
         map.into_values()
     }
@@ -92,6 +103,11 @@ impl Actives {
     /// start the next.
     pub(super) fn holding(&self) -> usize {
         self.holding.load(Ordering::Acquire)
+    }
+
+    /// The live turns' progress, shared.
+    pub(super) fn progress(&self) -> Progress {
+        self.progress.clone()
     }
 }
 
@@ -128,6 +144,7 @@ mod tests {
             lift: Arc::default(),
             slot,
             given_rules: Default::default(),
+            progress: Default::default(),
         }
     }
 
@@ -156,5 +173,30 @@ mod tests {
         assert_eq!(active.drain().count(), 1);
         b.release();
         assert_eq!((active.holding(), active.len()), (0, 0));
+    }
+
+    #[test]
+    fn the_shared_progress_follows_the_live_turns() {
+        let mut active = Actives::default();
+        let progress = active.progress();
+        let bots = || {
+            let mut bots: Vec<_> = progress.lock().unwrap().keys().cloned().collect();
+            bots.sort();
+            bots
+        };
+        active
+            .start("A".into(), turn(1))
+            .progress
+            .store(7, Ordering::Relaxed);
+        active.start("B".into(), turn(2));
+        assert_eq!(bots(), ["A", "B"]);
+        assert_eq!(progress.lock().unwrap()["A"].load(Ordering::Relaxed), 7);
+        // A turn that replaces A's is the one read.
+        active.start("A".into(), turn(3));
+        assert_eq!(progress.lock().unwrap()["A"].load(Ordering::Relaxed), 0);
+        active.remove("B");
+        assert_eq!(bots(), ["A"]);
+        active.drain().for_each(drop);
+        assert!(bots().is_empty());
     }
 }

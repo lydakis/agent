@@ -332,6 +332,7 @@ impl Session {
         delta: &mut F,
         stall: Duration,
         admission: &mut Option<tokio::sync::SemaphorePermit<'_>>,
+        sent: Option<&super::Sent>,
     ) -> std::result::Result<(), Failure>
     where
         F: FnMut(Delta) -> Fut,
@@ -345,10 +346,12 @@ impl Session {
         }
         let deadline = tokio::time::sleep(stall);
         tokio::pin!(deadline);
+        // Events since the model's last output, which a stall names.
+        let mut quiet = 0;
         while !parser.done() {
             let message = tokio::select! {
                 message = self.socket.next() => message,
-                () = &mut deadline => return Err(Failure::transport(Error::new("provider_stream_stalled"))),
+                () = &mut deadline => return Err(Failure::transport(super::stalled(stall, quiet))),
             };
             let text = match message {
                 // Startup is bounded until the provider answers, as on HTTP;
@@ -368,8 +371,15 @@ impl Session {
             match parser.frame(text.as_bytes()) {
                 Ok(Frame::Delta(part)) => delta(part).await.map_err(Failure::call)?,
                 Ok(Frame::Output) => {}
-                Ok(Frame::Quiet) => continue,
+                Ok(Frame::Quiet) => {
+                    quiet += 1;
+                    continue;
+                }
                 Err(error) => return Err(Failure::event(error, text.as_str())),
+            }
+            quiet = 0;
+            if let Some(sent) = sent {
+                sent.progressed();
             }
             deadline.as_mut().reset(tokio::time::Instant::now() + stall);
         }

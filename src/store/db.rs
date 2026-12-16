@@ -7876,7 +7876,18 @@ impl Database {
         names: Option<&[String]>,
     ) -> Result<Value> {
         match self.page(
-            after, limit, name, active, created_by, open, None, names, None, false, false,
+            after,
+            limit,
+            name,
+            active,
+            created_by,
+            open,
+            None,
+            names,
+            None,
+            false,
+            false,
+            &|_| None,
         )? {
             Reply::Value(page) => Ok(page),
             Reply::Json(json) => Ok(serde_json::from_slice(&json)?),
@@ -7884,7 +7895,9 @@ impl Database {
     }
     /// The page [`Database::list`] reads, as the JSON a client is sent:
     /// each bot written once, as it is measured against the page's room,
-    /// and not encoded again to go out.
+    /// and not encoded again to go out. `silent` says how long a bot's
+    /// running turn's model call has gone without the model's output,
+    /// which the daemon knows and the store does not.
     #[allow(clippy::too_many_arguments)]
     pub fn list_json(
         &self,
@@ -7897,9 +7910,11 @@ impl Database {
         turn_since: Option<i64>,
         names: Option<&[String]>,
         metadata: Option<&(String, String)>,
+        silent: &dyn Fn(&str) -> Option<u64>,
     ) -> Result<Reply> {
         self.page(
             after, limit, name, active, created_by, open, turn_since, names, metadata, false, true,
+            silent,
         )
     }
     /// A page as [`Database::list`] reads it, each bot with its record:
@@ -7918,7 +7933,18 @@ impl Database {
     ) -> Result<Value> {
         self.snapshot(|| {
             match self.page(
-                after, limit, name, active, None, open, None, None, metadata, true, false,
+                after,
+                limit,
+                name,
+                active,
+                None,
+                open,
+                None,
+                None,
+                metadata,
+                true,
+                false,
+                &|_| None,
             )? {
                 Reply::Value(page) => Ok(page),
                 Reply::Json(json) => Ok(serde_json::from_slice(&json)?),
@@ -7939,6 +7965,7 @@ impl Database {
         metadata: Option<&(String, String)>,
         records: bool,
         written: bool,
+        silent: &dyn Fn(&str) -> Option<u64>,
     ) -> Result<Reply> {
         if names.is_some_and(|names| {
             !(1..=256).contains(&names.len()) || names.iter().any(|n| n.is_empty() || n.len() > 128)
@@ -8151,6 +8178,9 @@ impl Database {
             }
             if let Some(profile) = r.get::<_, Option<String>>(33)? {
                 bot["profile"] = json!(profile);
+            }
+            if let Some(ms) = bot["name"].as_str().and_then(silent) {
+                bot["silent_ms"] = json!(ms);
             }
             // Its metadata as kept, written into the page as it is, and
             // read only for a page sent as values.
@@ -19931,11 +19961,14 @@ impl Database {
                 (Some(_), None) => return fail("invalid_tool_state"),
                 (None, _) => None,
             };
+            // A call its client yielded is never told when it ends: its
+            // result waits for a `wait` on its handle, as Codex keeps a
+            // yielded cell's for its `wait`.
             self.conn
                 .prepare_cached(
-                    "INSERT INTO processes(turn,bot,call_id,status,call) VALUES (?,?,?,'running',?)",
+                    "INSERT INTO processes(turn,bot,call_id,status,call,told) VALUES (?,?,?,'running',?,?)",
                 )?
-                .execute(params![turn, bot.name, call_id, kept])?;
+                .execute(params![turn, bot.name, call_id, kept, yielded.map(|_| 0)])?;
             let process = self.conn.last_insert_rowid();
             if let Some(request) = &request {
                 let held: Vec<Verdict> = (self.live.get(&turn))
