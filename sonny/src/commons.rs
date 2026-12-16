@@ -3015,13 +3015,48 @@ pub struct Read {
     posts: Vec<PostsRead>,
 }
 
-/// An open thread's page, by name: its file's stamp, and its posts when
-/// the file changed since they were read.
+/// An open thread's page, by name: its file's stamp, and what was read
+/// when the file changed since: the posts from the one it starts at.
 type PostsRead = (
     String,
     Option<crate::kept::Stamp>,
-    Option<Result<Vec<Value>, String>>,
+    Option<Result<Posts, String>>,
 );
+
+/// A thread's posts from `from` on, and how many it holds in all.
+#[derive(Debug)]
+pub struct Posts {
+    from: usize,
+    posts: Vec<Value>,
+    of: usize,
+}
+
+/// The most of a thread's file its page reads at a time: the rest as
+/// the reader scrolls to them.
+const PAGE_BYTES: usize = 64 * 1024;
+
+/// The posts of the thread at `path` from `from`, as many as
+/// [`PAGE_BYTES`] of its file holds (one at least), through its index.
+fn page_of(path: &Path, from: usize) -> Result<Posts, String> {
+    let log = Log::open(path)?;
+    let (mut posts, mut bytes) = (Vec::new(), 0);
+    for line in log.lines(from)? {
+        let line = line?;
+        bytes += line.len();
+        posts.push(
+            serde_json::from_slice(&line)
+                .map_err(|e| format!("commons_failed: {}: {e}", path.display()))?,
+        );
+        if bytes >= PAGE_BYTES {
+            break;
+        }
+    }
+    Ok(Posts {
+        from,
+        posts,
+        of: log.posts(),
+    })
+}
 
 /// A row the pick lands on, by what it is.
 #[derive(Clone, Debug, PartialEq)]
@@ -3065,8 +3100,11 @@ enum Page {
     },
     Thread {
         name: String,
-        /// Its posts as last read, or why they could not be.
+        /// Its posts as far as read, from the first, or why they could
+        /// not be: the rest are read as the reader scrolls to them.
         posts: Result<Vec<Value>, String>,
+        /// How many posts it holds.
+        of: usize,
         /// Its file's size and time when they were read.
         stamp: Option<crate::kept::Stamp>,
         /// The link picked, by its place among those drawn.
@@ -3187,9 +3225,18 @@ impl View {
     pub fn reader(&mut self) -> impl FnOnce() -> Read + Send + 'static {
         let dir = self.dir.clone();
         let mut known = std::mem::take(&mut self.known);
-        let pages: Vec<(String, Option<crate::kept::Stamp>)> = (self.pages.iter())
+        let pages: Vec<(String, Option<crate::kept::Stamp>, usize, usize)> = (self.pages.iter())
             .filter_map(|page| match page {
-                Page::Thread { name, stamp, .. } => Some((name.clone(), *stamp)),
+                Page::Thread {
+                    name,
+                    stamp,
+                    posts,
+                    of,
+                    ..
+                } => {
+                    let read = posts.as_ref().map_or(0, Vec::len);
+                    Some((name.clone(), *stamp, read, *of))
+                }
                 Page::Board { .. } => None,
             })
             .collect();
@@ -3199,11 +3246,24 @@ impl View {
             let sent = sent(&dir);
             let listed = list(&dir, 0, usize::MAX, &mut known, &sent, None, None);
             let posts = (pages.into_iter())
-                .map(|(name, stamp)| {
-                    // Read again only once it changed.
+                .map(|(name, stamp, read, of)| {
+                    // Read again only once it changed: its next page when
+                    // every post was read, else only how many it holds.
                     let path = dir.join(format!("{name}.jsonl"));
                     let now = crate::kept::stamp(&path);
-                    let posts = (now.is_none() || now != stamp).then(|| self::posts(&path));
+                    let posts = (now.is_none() || now != stamp).then(|| {
+                        let held = Log::open(&path)?.posts();
+                        match (read == of, held < read) {
+                            // Shorter than read: read from the first again.
+                            (_, true) => page_of(&path, 0),
+                            (true, false) => page_of(&path, read),
+                            (false, false) => Ok(Posts {
+                                from: read,
+                                posts: Vec::new(),
+                                of: held,
+                            }),
+                        }
+                    });
                     (name, now, posts)
                 })
                 .collect();
@@ -3271,12 +3331,32 @@ impl View {
             };
             for page in &mut self.pages {
                 if let Page::Thread {
-                    name, posts, stamp, ..
+                    name,
+                    posts,
+                    stamp,
+                    of,
+                    ..
                 } = page
                     && *name == read
                 {
                     *stamp = now;
-                    *posts = read_posts.clone();
+                    match &read_posts {
+                        Err(error) => *posts = Err(error.clone()),
+                        Ok(read) if read.from == 0 => {
+                            *posts = Ok(read.posts.clone());
+                            *of = read.of;
+                        }
+                        Ok(read) => {
+                            *of = read.of;
+                            // Only where they go on from: a page scrolled to
+                            // meanwhile read them already.
+                            if let Ok(posts) = posts
+                                && posts.len() == read.from
+                            {
+                                posts.extend(read.posts.iter().cloned());
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -3740,14 +3820,44 @@ impl View {
 
     fn open_thread_page(&mut self, name: String) {
         let path = self.dir.join(format!("{name}.jsonl"));
-        let posts = valid_name(&name).and_then(|_| self::posts(&path));
+        let stamp = crate::kept::stamp(&path);
+        let read = valid_name(&name).and_then(|_| page_of(&path, 0));
+        let of = read.as_ref().map_or(0, |read| read.of);
         self.pages.push(Page::Thread {
             name,
-            posts,
-            stamp: crate::kept::stamp(&path),
+            posts: read.map(|read| read.posts),
+            of,
+            stamp,
             link: None,
             links: Vec::new(),
         });
+    }
+
+    /// The thread open shown `back` rows up from its last row drawn, on
+    /// a `screen` rows tall: its next page read once that last row is
+    /// within a screen of the view.
+    pub fn shown_back(&mut self, back: usize, screen: usize) {
+        let dir = self.dir.clone();
+        let Some(Page::Thread {
+            name,
+            posts: Ok(posts),
+            of,
+            ..
+        }) = self.pages.last_mut()
+        else {
+            return;
+        };
+        if posts.len() >= *of || back > screen {
+            return;
+        }
+        match page_of(&dir.join(format!("{name}.jsonl")), posts.len()) {
+            Ok(read) => {
+                posts.extend(read.posts);
+                *of = read.of;
+            }
+            Err(error) => self.notice = Some(error),
+        }
+        self.changed = self.changed.wrapping_add(1);
     }
 
     /// A key on a thread's page: the arrows pick among its links in view,
@@ -6293,6 +6403,66 @@ mod tests {
             json!([{"thread": "wal", "title": "SQLite WAL checkpoint stalls"},
                 {"thread": "ckpt", "title": "Checkpoint tuning"}])
         );
+    }
+
+    #[test]
+    fn a_long_thread_s_page_reads_on_as_it_is_scrolled_to() {
+        let home = &home("view-long");
+        let path = dir(home).join("long.jsonl");
+        std::fs::create_dir_all(dir(home)).unwrap();
+        let mut log = Log::new(&path);
+        let post = |at: usize| {
+            let mut post =
+                json!({"by": "a.x", "at": at, "text": format!("post {at} {}", "x".repeat(200))});
+            if at == 0 {
+                post["title"] = json!("A long thread");
+            }
+            post
+        };
+        for at in 0..3000 {
+            log.append(&post(at)).unwrap();
+        }
+        let whole = posts(&path).unwrap();
+        let mut view = View::open(home, "a".into());
+        view.open_thread_page("long".into());
+        let read = |view: &View| match view.pages.last() {
+            Some(Page::Thread {
+                posts: Ok(posts),
+                of,
+                ..
+            }) => (posts.clone(), *of),
+            _ => panic!("no thread open"),
+        };
+        // Opened, it reads a page, not the thread.
+        let (first, of) = read(&view);
+        assert_eq!(of, 3000);
+        assert!(!first.is_empty() && first.len() < 1000, "{}", first.len());
+        assert_eq!(first[..], whole[..first.len()]);
+        // Far from its end nothing more is read; within a screen of it,
+        // the next page.
+        view.shown_back(100, 40);
+        assert_eq!(read(&view).0.len(), first.len());
+        view.shown_back(40, 40);
+        assert!(read(&view).0.len() > first.len());
+        // A post written meanwhile is counted, and read once scrolled to.
+        Log::open(&path).unwrap().append(&post(3000)).unwrap();
+        view.reload();
+        assert_eq!(read(&view).1, 3001);
+        while read(&view).0.len() < read(&view).1 {
+            view.shown_back(0, 40);
+        }
+        let mut whole = whole;
+        whole.push(post(3000));
+        assert_eq!(read(&view).0, whole);
+        // Read to its end, the next post comes with the reload.
+        Log::open(&path).unwrap().append(&post(3001)).unwrap();
+        view.reload();
+        whole.push(post(3001));
+        assert_eq!(read(&view), (whole.clone(), 3002));
+        // Drawn as the thread read whole draws.
+        let card = view.card(80).0;
+        assert!(card.len() > 3002, "{}", card.len());
+        let _ = std::fs::remove_dir_all(home);
     }
 
     #[test]

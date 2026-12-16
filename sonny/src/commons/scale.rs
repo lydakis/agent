@@ -231,3 +231,43 @@ fn lock_holds_beside_a_long_thread() {
         }
     }
 }
+
+#[test]
+#[ignore]
+fn the_thread_screen_as_a_thread_grows() {
+    println!("posts\tpost_bytes\topen\tredraw\tnew_post\t(ms, median)");
+    for count in sizes() {
+        let home = home(&format!("screen-{count}"));
+        let dir = dir(&home);
+        seed(&dir, "big", count, false);
+        let mut view = View::open(&home, "a".into());
+        // The first open after an upgrade may read the thread whole.
+        view.open_thread_page("big".into());
+        let open = median(5, |_| {
+            view.pages.clear();
+            view.open_thread_page("big".into());
+            view.card(100);
+        });
+        let redraw = median(5, |_| {
+            view.card(100);
+        });
+        let new_post = median(5, |run| {
+            let said = call(
+                &home,
+                "a.r",
+                json!({"reply": {"thread": "big", "text": format!("reply {run}")}}),
+            );
+            said.unwrap();
+            view.reload();
+            view.card(100);
+        });
+        println!(
+            "{count}\t{}\t{}\t{}\t{}",
+            text_bytes(),
+            ms(open),
+            ms(redraw),
+            ms(new_post)
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+}
