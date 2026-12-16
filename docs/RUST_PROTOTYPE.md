@@ -91,7 +91,7 @@ It supplies no agent behavior: `create` names the bot's model, instructions,
 and tools, the bot keeps all three, a fork inherits them, and a later
 client's environment changes nothing about an existing bot. The CLI resolves
 `--model` or `AGENT_MODEL`, `--instructions` or its built-in text, and
-`--tools` or `shell,write_stdin,read,write,wait,history,send_message,list_agents,pause_agents,spawn_agent,close_agent` with `apply_patch` for a
+`--tools` or `shell,write_stdin,read,write,wait,history,send_message,list_agents,pause_agents,spawn_agent,close_agent,interrupt_agent` with `apply_patch` for a
 Responses model and `edit` otherwise, plus `web_search` where the provider
 offers it and `web_fetch` for any, unless `web_search = "disabled"` in `~/.agent/config.toml`, before it asks. A bot's
 tools are what the model is shown and what dispatch allows: a call to any
@@ -122,7 +122,7 @@ of the well-known key variables (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`,
 `OPENROUTER_API_KEY`) are set. Like `AGENT_MODEL`, `AGENT_PROVIDER` is a default
 for starting a daemon: a running daemon is not checked against it, since every
 bot's shell inherits the daemon's environment. No other credential discovery happens. `--no-spawn` refuses to start a
-daemon. Default tools are `shell,write_stdin,read,write,wait,history,send_message,list_agents,pause_agents,spawn_agent,close_agent` and the file editor
+daemon. Default tools are `shell,write_stdin,read,write,wait,history,send_message,list_agents,pause_agents,spawn_agent,close_agent,interrupt_agent` and the file editor
 the model's family is trained on, `apply_patch` (Responses) or `edit`, and
 `web_search` where the provider offers it, and `web_fetch`.
 
@@ -181,7 +181,8 @@ filesystem state; the caller is responsible for the workspace matching what the
 history assumes, exactly as with forks.
 
 The same CLI create, submit, resume, fork, inspect, and interrupt operations
-apply to all named bots. A bot can use `close_agent` on a peer it created.
+apply to all named bots. A bot can use `close_agent` on any other bot of its
+tree (made from the same first bot), except that first bot.
 Closing a bot preserves its history, and a later message reopens it.
 
 `agent run --detach` commits a submission and prints its bot, turn, request ID,
@@ -2287,7 +2288,7 @@ stale child-to-parent submissions after name reuse. The record, the `created` an
 carry both; the two events also carry the record's list fields (`id`,
 `provider`, `model`, `workspace`, `status`, `running_turn`), so a follower
 seats a new bot without a request per creation. Bots remain peers: the field is lineage for people and
-clients, never authority. Each record, both events and `bots` pages also carry `depth`, the
+clients, and authority only in that a bot closes only bots of its tree. Each record, both events and `bots` pages also carry `depth`, the
 generations below the bot that starts the bot's line, which `--max-depth` bounds; `starts_line:
 true` on `create` makes a bot with a creator start a line of its own, at 0, and is refused on a
 sandboxed bot's own socket (`not_permitted`), since a confined bot that could start lines could make
@@ -2511,7 +2512,21 @@ A turn that had already ended answers with how it ended and
 `interrupt_requested: false`, so a repeated interrupt, or one that crossed the
 turn's own end, succeeds. A turn the bot never had is `turn_not_found`; a
 turn that is starting, or that is not the one running, is `stale_turn`.
-Protocol 8 adds the turn view.
+Protocol 8 adds the turn view. Protocol 140 lets `interrupt` name no
+`turn`: it stops the turn the bot runs, running or parked, as one named
+does, and a bot running none is left as it is, answered
+`{"bot","running_turn":null,"interrupt_requested":false}`.
+
+`interrupt_agent` takes an agent's whole `name` and stops the turn it
+runs: it reads the agent's status, then asks `interrupt` with no `turn`,
+as the calling bot, and answers `{name, previous_status, turn,
+interrupted}`: its status before (`idle`, `running`, `waiting` or
+`paced`), the turn it ran (`null` for none) and whether that turn was
+stopped. An idle agent is no error. The agent stays open, its history
+whole, and a message starts it again. It refuses the caller itself, as
+Codex's does ("an agent cannot interrupt itself"), and a bot's socket
+refuses any bot outside the caller's tree, or at its top, as
+`not_permitted` (see `close`).
 
 A turn an interrupt ends (error `cancelled`, running or parked) leaves one
 note in its bot's history, after everything the turn holds, in the same
@@ -3640,7 +3655,8 @@ for it.
 
 The daemon registers `echo`, `shell`, `read`, `write`, `edit`, `apply_patch`,
 `wait`, `history`, `web_search`, `web_fetch`, `write_stdin`, `send_message`,
-`list_agents`, `pause_agents`, `spawn_agent` and `close_agent`; each bot is created with the subset it may call (`run --tools`),
+`list_agents`, `pause_agents`, `spawn_agent`, `close_agent` and
+`interrupt_agent`; each bot is created with the subset it may call (`run --tools`),
 which is what its model is shown and what dispatch allows. The
 registry validates tool names and arguments before execution; a tool that fails
 (unknown tool, invalid arguments, missing file, ambiguous edit, output
@@ -3656,9 +3672,8 @@ its own socket answers the `agent` in a sandboxed bot's shell (see the
 request table under [sandbox](#sandbox)), for every bot, sandboxed or not: a
 message reads as that turn's (`from`), never another's; it steers, joining
 the running turn at its next step or starting one, as Codex's agent mail
-joins the running turn, and takes no `delivery`; `interrupt` stops a
-running turn only of the caller or a bot it made, and the message then
-waits for a turn of its own (`queue`); a `schema` is sent as the message's
+joins the running turn, and takes no `delivery` (to stop a turn, an agent
+calls `interrupt_agent`); a `schema` is sent as the message's
 `output_schema`, so the reply of the turn it starts is JSON that follows
 it, and such a message too waits for a turn of its own; and `pause_agents`
 names the caller as who pulled the cord. A message's `request_id` is the call's own unless
@@ -3683,7 +3698,9 @@ the commentary around a stop: its `turn_finished` says
 `"ended_by_call": true`, and `wait` gives it no text (protocol 117).
 
 `spawn_agent` and `close_agent` make and close agents the same way, as
-Codex's `spawn_agent` and `close_agent` do, and `spawn_agent` takes what
+Codex's `spawn_agent` and `close_agent` do, and `interrupt_agent` stops
+another's turn as Codex's `interrupt_agent` does
+(`codex-rs/core/src/agent/control/interrupt.rs`). `spawn_agent` takes what
 `run --new` and `fork` take but a tool list: as one Codex, Claude Code or
 Pi spawns, the agent it makes has the caller's tools, and only a profile,
 which a person writes, narrows them.
@@ -3745,15 +3762,25 @@ stops what it runs, where only the tool did (a stop that failed, leaving
 the turn parked, is `stop_failed` with the `turn`, `error` and why, and
 one name alone is refused with that error); each refused one with
 `error` (`bot_not_found`, `not_permitted`) and why. Each bot is checked by
-the rule a single name always met: a bot's own socket closes the bots it
-made, and itself only when named alone, whose own turn runs on; a person's
-connections close any. One name alone is refused outright, as before; a
+the rule a single name always met: a bot's own socket closes the bots of
+its tree, and itself only when named alone, whose own turn runs on; a
+person's connections close any. One name alone is refused outright, as before; a
 selector lists its refusals and closes the rest, in one store job. History
 is never touched. `agent close --bot NAME|GLOB [--no-turn-since DURATION]`
 or `agent close NAME...` pages through and prints `{closed, refused}`,
 exiting 1 when any was refused or its stop failed, and `close_agent` takes `name`, `names`,
-`no_turn_since_ms`, `after` and `limit` and answers the same; it closes
-what its agent made, as Codex's does, never the agent itself.
+`no_turn_since_ms`, `after` and `limit` and answers the same, never
+closing the agent itself unless it names only itself.
+
+A bot's tree is every bot reached from the same first bot by following
+`created_by_id`: its first bot is the one reached by walking makers up
+until one has none, or its maker is no longer stored, so a bot whose maker
+was deleted starts a tree of its own. A bot may close any bot of its tree
+except that first one, as Codex lets an agent close any agent of its
+session and never interrupt the session's root. The check reads one row
+by id per maker up from each, in the store job that marks the bots, and
+refuses one outside as `not_permitted`, saying it is outside this bot's
+tree or at its top.
 
 Protocol 136 lets a client close one agent only if it is still idle after
 the turn it waited for:
@@ -4020,7 +4047,8 @@ command reaches another bot's. A request on it:
 | `audit_trim` | `not_permitted`: the audit trail is the person's record of what agents did |
 | `create`, `fork` | Made by the caller, whatever `created_by` names (another is `not_permitted`), so the bot inherits its sandbox; its workspace and `writable` folders, and a fork's source's, must be ones the caller may write. A fork with `allow: []`, which only answers, may be of any bot |
 | `submit` | Reads as the caller's: `from` its turn when the request names it (the CLI does, from `AGENT_TURN`), else with its name as `origin`; `from` naming another bot is `not_permitted`. A workspace for a sandboxed bot must be one the caller may write |
-| `delete`, `prune`, `compact`, `interrupt`, `stop_process`, `process_output` | The caller itself, or a bot it made; another is `not_permitted` |
+| `delete`, `prune`, `compact`, `stop_process`, `process_output` | The caller itself, or a bot it made; another is `not_permitted` |
+| `interrupt` | The caller itself, or any bot of its tree but the tree's top, as `close` checks one; another is `not_permitted` |
 | Everything else | As on the daemon's socket |
 
 The folder of these sockets stays read-only in every root, so no bot can

@@ -839,7 +839,8 @@ enum Command {
     },
     Interrupt {
         bot: String,
-        turn: i64,
+        /// Without one, the turn the bot runs, if any.
+        turn: Option<i64>,
     },
     Events {
         bot: String,
@@ -5260,10 +5261,28 @@ impl Service {
             }
             // Each bot a selector names is checked as it is closed.
             Command::Close { by, .. } => *by = Some(me.bot_id),
+            // Any bot of its tree but the top, as it closes one.
+            Command::Interrupt { bot, .. } => {
+                let target = self.inspect_ordered(bot).await?;
+                if target.bot_id != me.bot_id && target.created_by_id != Some(me.bot_id) {
+                    let (by, id) = (me.bot_id, target.bot_id);
+                    let reached = (self.store)
+                        .op("in_tree_of", move |db| db.in_tree_of(by, id))
+                        .await?;
+                    if !reached {
+                        return fail_with(
+                            "not_permitted",
+                            format!(
+                                "{bot} is outside this bot's tree or at its top, so this bot \
+                                 may not interrupt it"
+                            ),
+                        );
+                    }
+                }
+            }
             Command::Delete { bot, .. }
             | Command::Prune { bot, .. }
             | Command::Compact { bot, .. }
-            | Command::Interrupt { bot, .. }
             | Command::StopProcess { bot, .. }
             | Command::ProcessOutput { bot, .. } => {
                 match self.inspect_ordered(bot).await {
@@ -7376,6 +7395,19 @@ impl Service {
     /// Stop `bot`'s turn `turn`: a running one is cancelled, a message in
     /// line withdrawn, a parked turn ended here. Answers the turn's view,
     /// with whether the stop was asked for, or how it had already ended.
+    /// Interrupt the turn `bot` runs, whether a task runs it or it is
+    /// parked, as [`Service::interrupt`] interrupts a named one. With none,
+    /// nothing changes: the answer says so with `running_turn: null`.
+    async fn interrupt_running(&mut self, bot: String) -> Result<Value> {
+        let turn = match self.active.get(&bot) {
+            Some(active) => Some(active.turn),
+            None => self.inspect_ordered(&bot).await?.running_turn,
+        };
+        match turn {
+            Some(turn) => self.interrupt(bot, turn).await,
+            None => Ok(json!({"bot":bot,"running_turn":null,"interrupt_requested":false})),
+        }
+    }
     async fn interrupt(&mut self, bot: String, turn: i64) -> Result<Value> {
         let store = &self.store;
         // The reply is the turn view: as it stood when the interrupt
@@ -7922,8 +7954,8 @@ impl Service {
                 }
                 let mut answer = match (bot, names) {
                     (Some(name), None) if !pattern => {
-                        // One bot by name: one not there, or not the
-                        // caller's, is refused outright.
+                        // One bot by name: one not there, or outside the
+                        // caller's tree, is refused outright.
                         let answer = store
                             .op("close", move |db| {
                                 use agent_runtime::store::Closing;
@@ -9791,7 +9823,11 @@ impl Service {
                 self.submit(command, None, session, output, id, bound, workspace_error)
                     .await
             }
-            Command::Interrupt { bot, turn } => self.interrupt(bot, turn).await,
+            Command::Interrupt {
+                bot,
+                turn: Some(turn),
+            } => self.interrupt(bot, turn).await,
+            Command::Interrupt { bot, turn: None } => self.interrupt_running(bot).await,
             Command::Shutdown { grace_ms } => {
                 if grace_ms > 86_400_000 {
                     return fail_with("invalid_timeout", "grace_ms may be up to 86400000");
@@ -11435,7 +11471,7 @@ mod tests {
             .dispatch(
                 Command::Interrupt {
                     bot: "Bob".into(),
-                    turn: turn + 1,
+                    turn: Some(turn + 1),
                 },
                 0,
                 &output,
@@ -11462,7 +11498,7 @@ mod tests {
             .dispatch(
                 Command::Interrupt {
                     bot: "Bob".into(),
-                    turn,
+                    turn: Some(turn),
                 },
                 0,
                 &output,
@@ -12724,7 +12760,7 @@ mod tests {
             .dispatch(
                 Command::Interrupt {
                     bot: "Bob".into(),
-                    turn: bob,
+                    turn: Some(bob),
                 },
                 0,
                 &output,
@@ -13190,7 +13226,7 @@ mod tests {
             service.must_settle(
                 Some(&Command::Interrupt {
                     bot: "A".into(),
-                    turn: 1
+                    turn: Some(1)
                 }),
                 0,
                 &output,
@@ -15059,7 +15095,7 @@ mod tests {
                 submit("A", "r1"),
                 Command::Interrupt {
                     bot: "A".into(),
-                    turn: 1,
+                    turn: Some(1),
                 },
             ],
             &output,

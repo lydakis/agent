@@ -130,6 +130,7 @@ pub fn default_tools(
         "pause_agents",
         "spawn_agent",
         "close_agent",
+        "interrupt_agent",
     ];
     if search == config::WebSearch::Live {
         // Search is the provider's to offer; the daemon fetches a page
@@ -1198,6 +1199,7 @@ mod tests {
                 "pause_agents",
                 "spawn_agent",
                 "close_agent",
+                "interrupt_agent",
                 "web_fetch"
             ]
         );
@@ -1218,6 +1220,7 @@ mod tests {
                 "pause_agents",
                 "spawn_agent",
                 "close_agent",
+                "interrupt_agent",
                 "web_search",
                 "web_fetch"
             ]

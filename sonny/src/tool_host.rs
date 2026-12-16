@@ -204,27 +204,58 @@ fn made_by(bot: &str, record: &Value) -> Option<String> {
 }
 
 /// The one-time step that has each agent that made another before this
-/// build follow what it made ([`follow_made`]), once a store.
-pub const MAKERS_FOLLOW: &str = "maker-follows";
+/// build follow what it made ([`follow_made`]), once a store. 0.12.15's
+/// step, `maker-follows`, had every maker's follow outlive its close, so a
+/// store that ran it runs this one too.
+pub const MAKERS_FOLLOW: &str = "maker-follows-close";
 
 /// Has every agent the daemon lists as another's maker follow it, as the
-/// host has each new maker since, reading the list a page at a time.
-/// Whether every page came and every follow was written.
+/// host has each new maker since, reading the list a page at a time: a
+/// follow 0.12.15 wrote to outlive a close that isn't a lead's
+/// ([`Sub::maker`]) is written again to end at it, or ends now if its
+/// agent is closed, as the close would have ended it. Whether every page
+/// came and every follow was written.
+///
+/// [`Sub::maker`]: crate::lookout::subs::Sub::maker
 async fn follow_made(client: &Client, store: PathBuf) -> bool {
-    use crate::lookout::subs::{Sub, ensure};
+    use crate::lookout::subs::{Sub, end, ensure, put};
     let mut makers = std::collections::BTreeSet::new();
+    let mut closed = std::collections::HashSet::new();
     let mut pages = Pages::default();
     loop {
         match pages.next(client, None).await {
             Ok(Some(rows)) => {
-                makers.extend((rows.iter()).filter_map(|bot| made_by(bot["name"].as_str()?, bot)))
+                for bot in &rows {
+                    let Some(name) = bot["name"].as_str() else {
+                        continue;
+                    };
+                    makers.extend(made_by(name, bot));
+                    if !bot["closed_ms"].is_null() {
+                        closed.insert(name.to_owned());
+                    }
+                }
             }
             Ok(None) => break,
             Err(()) => return false,
         }
     }
     let written = tokio::task::spawn_blocking(move || {
-        (makers.iter()).all(|maker| ensure(&store, maker, Sub::maker(maker)).is_ok())
+        (makers.iter()).all(|maker| {
+            let sub = Sub::maker(maker);
+            let written = match (sub.outlives_close, closed.contains(maker)) {
+                (true, _) => ensure(&store, maker, sub),
+                (false, false) => put(&store, maker, sub),
+                (false, true) => end(
+                    &store,
+                    maker,
+                    &Sub {
+                        outlives_close: true,
+                        ..sub
+                    },
+                ),
+            };
+            written.is_ok()
+        })
     });
     matches!(written.await, Ok(true))
 }
@@ -813,11 +844,11 @@ mod tests {
         assert_eq!(made("created", "shop.lead", json!({})), None);
         assert_eq!(made("closed", "shop.reader", by), None);
         // A lead's is its own `tasks` follow; anyone else's hears only what
-        // it made.
+        // it made, and ends when it closes.
         let fix = crate::lookout::subs::Sub::maker("shop.fix");
         assert_eq!(
             (fix.tasks_of, fix.agents, fix.outlives_close),
-            (vec!["shop.fix".to_owned()], vec![], true)
+            (vec!["shop.fix".to_owned()], vec![], false)
         );
         let lead = crate::lookout::subs::Sub::lead("shop.lead", "shop");
         assert_eq!(crate::lookout::subs::Sub::maker("shop.lead"), lead);
