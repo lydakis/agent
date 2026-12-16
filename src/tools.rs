@@ -83,10 +83,14 @@ const KEPT_END: usize = (ARTIFACT_BYTES - 256) / 2;
 /// The most of one stream a file in a bot's outputs folder holds, written
 /// as the command runs: a sanity bound on one that writes without end.
 pub const SPILL_BYTES: u64 = 1 << 30;
-/// How long a foreground command holds its turn before it moves to the
-/// background and keeps running, as Codex's unified exec yields one: no
-/// clock kills a command its call did not bound.
+/// A foreground command's timeout_ms when its call names none.
 const DEFAULT_SHELL_TIMEOUT_MS: u64 = 120_000;
+/// The longest a foreground command holds its turn, whatever its
+/// timeout_ms, before it moves to the background and keeps running, as
+/// Codex's unified exec yields one within 30 s: a message for the turn
+/// waits no longer behind it. No clock kills a command its call did not
+/// bound.
+pub const MAX_FOREGROUND_MS: u64 = MAX_YIELD_MS;
 const MAX_WAIT_TIMEOUT_MS: u64 = 86_400_000;
 /// A command, foreground or background, may be bounded for as long as a
 /// `wait` on it may last.
@@ -220,7 +224,7 @@ impl Tool {
                 "properties":{"text":{"type":"string"}},"required":["text"],"additionalProperties":false}),
             ),
             Tool::Shell => (
-                "Run a noninteractive bash command (sh where bash is not installed) in the workspace, or in workdir when given (relative to the workspace unless absolute). stdout and stderr are returned separately; each is truncated to a head and tail beyond 64 KiB, and retained whole in a file the result names under files, up to 1 GiB, or, where there is no such file, up to 1 MiB: past that, its first and last 512 KiB. The command keeps running. Past timeout_ms (default 120 s, up to a day) a command moves to the background and keeps running: the result is its proc handle, yielded=true and its last lines. With background=true only timeout_ms ends it, killed with timed_out. Every result reports wall_time_ms. Commands run with no terminal: TERM=dumb, NO_COLOR=1, and cat as the pager; AI_AGENT=agent tells tools an agent runs them. When the command returns, every process it started is killed, so `cmd &` does not outlive it. With background=true the command is started and a proc handle is returned immediately; collect its result later with wait. If no wait collects it, its end comes as a message once no turn of yours runs: {\"finished\":{\"proc:N\":{how it ended}}}; wait on the handle reads the output. A message that arrives while a command runs is taken once it ends or yields. A background command runs until it exits, its timeout_ms passes, kill=true on its handle stops it, or the daemon stops; once the daemon's background commands fill its process bound, starting one more kills a command of the agent holding the most: the one it started or waited on least recently, never one of its 8 most recent (a smaller bound's number). With detach=true it starts in its own session and returns a proc handle and pid at once; it outlives the turn and the daemon until it exits, a pause or kill=true, its output discarded unless redirected, its end told as a background command's. With tty=true it runs in a terminal, for a REPL or a program that prompts: the result is what it wrote within yield_time_ms (default 1000) and, while it runs, a proc handle for write_stdin.",
+                "Run a noninteractive bash command (sh where bash is not installed) in the workspace, or in workdir when given (relative to the workspace unless absolute). stdout and stderr are returned separately; each is truncated to a head and tail beyond 64 KiB, and retained whole in a file the result names under files, up to 1 GiB, or, where there is no such file, up to 1 MiB: past that, its first and last 512 KiB. The command keeps running. Past timeout_ms (default and at most 30 s) a command moves to the background and keeps running: the result is its proc handle, yielded=true and its last lines. With background=true only timeout_ms ends it, killed with timed_out. Every result reports wall_time_ms. Commands run with no terminal: TERM=dumb, NO_COLOR=1, and cat as the pager; AI_AGENT=agent tells tools an agent runs them. When the command returns, every process it started is killed, so `cmd &` does not outlive it. With background=true the command is started and a proc handle is returned immediately; collect its result later with wait. If no wait collects it, its end comes as a message once no turn of yours runs: {\"finished\":{\"proc:N\":{how it ended}}}; wait on the handle reads the output. A message that arrives while a command runs is taken once it ends or yields. A background command runs until it exits, its timeout_ms passes, kill=true on its handle stops it, or the daemon stops; once the daemon's background commands fill its process bound, starting one more kills a command of the agent holding the most: the one it started or waited on least recently, never one of its 8 most recent (a smaller bound's number). With detach=true it starts in its own session and returns a proc handle and pid at once; it outlives the turn and the daemon until it exits, a pause or kill=true, its output discarded unless redirected, its end told as a background command's. With tty=true it runs in a terminal, for a REPL or a program that prompts: the result is what it wrote within yield_time_ms (default 1000) and, while it runs, a proc handle for write_stdin.",
                 json!({"type":"object","properties":{"command":{"type":"string"},
                 "workdir":{"type":"string"},
                 "timeout_ms":{"type":"integer","minimum":1,"maximum":MAX_SHELL_TIMEOUT_MS},
@@ -6116,6 +6120,66 @@ async fn shell(
     peek: Option<&Peek>,
     slot: Slot,
 ) -> Result<(Captured, Captured, Exit, Duration)> {
+    let run = |sandbox, held, slot| {
+        run(
+            command,
+            workspace,
+            timeout,
+            registry,
+            environment,
+            sandbox,
+            held,
+            spill,
+            peek,
+            slot,
+        )
+    };
+    // A sandbox that could not start ran nothing: one of the folders it was
+    // to show went in the moment after its policy was built, as a
+    // repository's `worktrees` folder goes with its last linked worktree.
+    // It is built again from the folders as they are now and started once
+    // more; one that still can't start fails the call, in bubblewrap's words.
+    let (slot, fresh) = match run(sandbox, held, slot).await? {
+        Ok(done) => return Ok(done),
+        Err((slot, said)) => {
+            // Building it reads the folders: off the runtime thread.
+            let built = sandbox.cloned();
+            let fresh =
+                tokio::task::spawn_blocking(move || built.and_then(|built| built.rebuilt()))
+                    .await
+                    .map_err(|_| Error::new("sandbox_unavailable"))?;
+            match fresh {
+                Some(fresh) => (slot, fresh?),
+                None => return Err(Error::with("sandbox_unavailable", said)),
+            }
+        }
+    };
+    let mut held = crate::sandbox::hold(&fresh).await;
+    run(Some(&fresh), Some(&mut held), slot)
+        .await?
+        .map_err(|(_, said)| Error::with("sandbox_unavailable", said))
+}
+
+/// One start of a command: done, or its sandbox never started it, with its
+/// slot given back and bubblewrap's words on why.
+#[cfg(unix)]
+type Ran = std::result::Result<(Captured, Captured, Exit, Duration), (Slot, String)>;
+
+/// [`shell`] once.
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+async fn run(
+    command: &str,
+    workspace: &Path,
+    timeout: Option<Duration>,
+    registry: &Registry,
+    environment: &[(String, String)],
+    sandbox: Option<&Policy>,
+    held: Option<&mut crate::sandbox::Hold>,
+    spill: Option<&Spill>,
+    peek: Option<&Peek>,
+    slot: Slot,
+) -> Result<Ran> {
     use std::process::Stdio;
     if let Some(peek) = peek {
         peek.runs_in(workspace);
@@ -6126,7 +6190,7 @@ async fn shell(
     if *stopping.borrow_and_update() {
         return Err(not_started_by_shutdown());
     }
-    let (mut process, ended, handed) = sh(
+    let (mut process, mut ended, handed) = sh(
         &["-c", command],
         workspace,
         registry,
@@ -6134,6 +6198,7 @@ async fn shell(
         sandbox,
         false,
     )?;
+    let begun = ended.started();
     process
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -6242,6 +6307,15 @@ async fn shell(
         }
         status
     };
+    // Bubblewrap exits 1 when it can't make the sandbox; any other end,
+    // a signal's above all, may have come after the command ran.
+    if matches!(status, Ended::Exited(status) if status.code() == Some(1))
+        && begun.never()
+        && let Some(slot) = owned.slot.take()
+    {
+        let said = String::from_utf8_lossy(&err.head).trim().to_owned();
+        return Ok(Err((slot, said)));
+    }
     let exit = match status {
         Ended::Exited(status) => Exit::Status(status),
         Ended::TimedOut => Exit::TimedOut,
@@ -6250,7 +6324,7 @@ async fn shell(
     let elapsed = started.elapsed();
     // A stream's file is finished by its caller, once the command's slot
     // is given back: see `Captured::settle`.
-    Ok((out, err, exit, elapsed))
+    Ok(Ok((out, err, exit, elapsed)))
 }
 
 #[cfg(not(unix))]
@@ -6537,6 +6611,70 @@ mod tests {
         assert_eq!(ended.code, "daemon_paused");
         assert!(registry.stops.lock().unwrap().running.is_empty());
         assert!(!registry.stop(7));
+    }
+
+    /// A folder its sandbox was to show that goes after the policy was
+    /// built, before the sandbox starts: bubblewrap can't start it, so the
+    /// command runs in one built again from the folders as they are now.
+    /// One that can't be built again fails the call in bubblewrap's words,
+    /// never as the command's own failure.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_sandbox_whose_folder_went_before_it_started_is_built_again() {
+        if crate::sandbox::available().is_err() {
+            return;
+        }
+        let base = std::env::temp_dir().join(format!("agent-gone-{}", std::process::id()));
+        std::fs::create_dir_all(base.join("work")).unwrap();
+        let base = std::fs::canonicalize(&base).unwrap();
+        let (workspace, gone) = (base.join("work"), base.join("gone"));
+        let daemon = crate::sandbox::Daemon::default();
+        let registry = Registry::new("shell").unwrap();
+        let built = || {
+            std::fs::create_dir_all(&gone).unwrap();
+            let writable = [gone.to_string_lossy().into_owned()];
+            let policy = Policy::new(
+                Some(crate::sandbox::Mode::WorkspaceWrite),
+                Some(&workspace),
+                &writable,
+                false,
+                &daemon,
+            )
+            .unwrap()
+            .unwrap();
+            std::fs::remove_dir(&gone).unwrap();
+            policy
+        };
+        let run = async |policy: &Policy| {
+            let slot = registry.slot().await.unwrap();
+            shell(
+                "echo ran",
+                &workspace,
+                None,
+                &registry,
+                &[],
+                Some(policy),
+                None,
+                None,
+                None,
+                slot,
+            )
+            .await
+        };
+        let (out, _, exit, _) = run(&built()).await.unwrap();
+        assert!(matches!(exit, Exit::Status(status) if status.success()));
+        assert_eq!(out.finish(false).0, b"ran\n");
+        let unbuilt = Policy {
+            rebuild: None,
+            ..built()
+        };
+        let refused = run(&unbuilt).await.err().unwrap();
+        assert_eq!(refused.code, "sandbox_unavailable");
+        assert!(
+            (refused.detail.as_deref()).is_some_and(|said| said.contains(&*gone.to_string_lossy())),
+            "{refused:?}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// A sandboxed command starts without copying the daemon's memory. A

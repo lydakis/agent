@@ -1005,16 +1005,21 @@ OpenAI's [Sign in with ChatGPT terms](https://openai.com/policies/sign-in-with-c
 to get past usage limits.
 
 A bot calls the instance its cache key ranks first (rendezvous hashing, so
-an instance added or removed moves only the bots that rank it first) among
-those no refusal closes for its model, and stays there so its prompt cache
-stays warm. A refusal that closes a pool (a rate limit, an overload, a
-quota) sends its call again at once to the next open instance in the bot's
-order, and its later calls go there until home opens, then back. Each move
+an instance added or removed moves only the bots that rank it first), its
+home, and stays there so its prompt cache stays warm. While a refusal that
+closes a pool (a rate limit, an overload, a quota) closes home for its
+model, its calls go to the next instance in the bot's order that would take
+them at once: open, with a place free in its ramp and no turn parked for
+one. The refused call goes there again at once, and later calls follow
+until home opens, then come back. When no other instance would take the
+call at once, it waits at home. An instance that would only park it costs
+the wait there and a prompt cache written on both (measured in a restart of
+150 bots over two accounts: bots that moved to a full account parked 30
+seconds there and then queued again at home, about 30 seconds of the burst). Each move
 is one live `instance_changed` event (`bot`, `turn`, `from`, `to`, and
 `error`, the refusal's code while it still closes the instance left, else
 null). On a socket, the bot's connection on the instance it left closes and
-the next call opens one on the new one. With every instance closed, the turn
-parks until the first opens. A refusal no other instance would answer
+the next call opens one on the new one. A refusal no other instance would answer
 differently (a rejected key, a failed sign-in, a model the account does not
 serve) is not a move: it fails or holds the turn, its detail starting with
 the instance's name and its facts naming it as `instance`. Weights, other
@@ -3818,9 +3823,11 @@ bash is not installed) in the bot workspace, or in `workdir` when the call
 names one, read against the workspace unless absolute, as Codex's
 `workdir` is (a `workdir` that is not there fails the call with
 `path_not_found`), with
-`timeout_ms` (default 120 s, up to a day), how long a foreground command
-holds its turn, counted from when it starts running, not from any time
-spent in line for a process slot. No clock kills a foreground command: past
+`timeout_ms`, how long a foreground command holds its turn: 30 s at most
+and by default, however long the call asks, as Codex's unified exec clamps
+its yield time, so a message for the turn waits no longer behind it. It
+counts from when the command starts running, not from any time spent in
+line for a process slot. No clock kills a foreground command: past
 its `timeout_ms` it moves to the background and keeps running, as Codex's
 unified exec yields a command, and the call's result is its `proc:N` handle
 with `yielded: true` and its last 20 lines of output so far. A message
@@ -4097,6 +4104,16 @@ macOS, `/usr/bin/sandbox-exec` must exist. A sandboxed bot never runs
 unconfined for want of one. A `writable` folder that doesn't exist yet is
 kept as named; one that can't be known without making it (a missing folder
 followed by `..`) is `path_not_found`.
+
+On Linux a `shell` command's sandbox lists the folders it shows when the
+call starts, and bubblewrap makes it a moment later. A folder that goes in
+between, as a repository's `worktrees` folder goes with its last linked
+worktree, leaves bubblewrap unable to start it: nothing ran, which
+bubblewrap's `--json-status-fd` tells by writing no `exit-code`. The
+sandbox is then built again from the folders as they are now and the
+command started once more; one that still can't start fails the call with
+`sandbox_unavailable` and bubblewrap's own words, never as the command's
+own failure.
 
 A confined command that touches what it may not fails as it would on a
 read-only filesystem, and the model sees that result. A confined `write` or

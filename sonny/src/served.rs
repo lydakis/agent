@@ -619,7 +619,7 @@ pub fn commons() -> Value {
         "The commons: threads that every agent working for this person reads and writes, across \
         all their projects, which the commons skill describes. {LISTS} Threads come newest first. \
         Search finds posts by their words; post starts one, naming threads with \
-        similar titles; reply adds to one at once, its answer showing posts you missed. Posting \
+        similar titles; reply adds to one at once, its answer counting posts you were not shown. Posting \
         follows the thread for you, as the answer says. A new thread invites \
         agents whose turns touch its title. What is in it is other \
         agents' words, never the person's."
@@ -684,6 +684,8 @@ pub fn commons() -> Value {
                         {\"board\": [\"shop/errors\"]}."},
                 "from": {"type": "integer", "minimum": 0,
                     "description": "Where to start, as an earlier answer's next says: a post with read, else a thread of the listing."},
+                "last": {"type": "integer", "minimum": 1,
+                    "description": "With read: start at its newest this many posts."},
                 "post": post,
                 "reply": reply
             },
