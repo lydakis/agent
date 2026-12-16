@@ -3024,8 +3024,7 @@ type PostsRead = (
 );
 
 /// A thread's posts from `from` on, and how many it holds in all.
-#[derive(Debug)]
-pub struct Posts {
+struct Posts {
     from: usize,
     posts: Vec<Value>,
     of: usize,
@@ -3251,18 +3250,13 @@ impl View {
                     // every post was read, else only how many it holds.
                     let path = dir.join(format!("{name}.jsonl"));
                     let now = crate::kept::stamp(&path);
-                    let posts = (now.is_none() || now != stamp).then(|| {
-                        let held = Log::open(&path)?.posts();
-                        match (read == of, held < read) {
-                            // Shorter than read: read from the first again.
-                            (_, true) => page_of(&path, 0),
-                            (true, false) => page_of(&path, read),
-                            (false, false) => Ok(Posts {
-                                from: read,
-                                posts: Vec::new(),
-                                of: held,
-                            }),
-                        }
+                    let posts = (now.is_none() || now != stamp).then(|| match read == of {
+                        true => page_of(&path, read),
+                        false => Log::open(&path).map(|log| Posts {
+                            from: read,
+                            posts: Vec::new(),
+                            of: log.posts(),
+                        }),
                     });
                     (name, now, posts)
                 })
@@ -3342,18 +3336,16 @@ impl View {
                     *stamp = now;
                     match &read_posts {
                         Err(error) => *posts = Err(error.clone()),
-                        Ok(read) if read.from == 0 => {
-                            *posts = Ok(read.posts.clone());
-                            *of = read.of;
-                        }
                         Ok(read) => {
                             *of = read.of;
                             // Only where they go on from: a page scrolled to
                             // meanwhile read them already.
-                            if let Ok(posts) = posts
-                                && posts.len() == read.from
-                            {
-                                posts.extend(read.posts.iter().cloned());
+                            match posts {
+                                Ok(posts) if posts.len() == read.from => {
+                                    posts.extend(read.posts.iter().cloned())
+                                }
+                                Err(_) if read.from == 0 => *posts = Ok(read.posts.clone()),
+                                _ => {}
                             }
                         }
                     }
