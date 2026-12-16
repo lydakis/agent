@@ -224,6 +224,10 @@ class AppTests(ModelFixture):
         c.request('create', bot='atlas.lead', workspace=str(self.path))
         p = subprocess.Popen([self.sonny, 'app'], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                              text=True, env=self.env)
+        # Cleanups run last first: kill, wait, then close the pipes.
+        self.addCleanup(p.stdout.close)
+        self.addCleanup(p.stdin.close)
+        self.addCleanup(p.wait)
         self.addCleanup(p.kill)
 
         def leads(id, **fields):
