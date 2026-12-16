@@ -1,5 +1,7 @@
-//! One JSON exchange per invocation, including over ssh -T. Attach only.
-//! The host's existing daemon and tool host keep ownership of every turn.
+//! The native workspace stays connected to the host daemon over stdio.
+mod actions;
+mod stream;
+mod widgets;
 use agent_client::Client;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -7,7 +9,7 @@ use std::io::Read;
 
 use crate::{asks, commons, margin, needs, project};
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 struct Target {
     store: String,
     name: String,
@@ -18,6 +20,31 @@ struct Target {
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
     Leads,
+    Watch {
+        target: Option<Target>,
+    },
+    Start {
+        target: Target,
+        name: String,
+        brief: Option<String>,
+    },
+    Decide {
+        target: Target,
+        turn: i64,
+        call: String,
+        token: i64,
+        decision: String,
+    },
+    Post {
+        store: String,
+        thread: String,
+        title: Option<String>,
+        text: String,
+    },
+    Tool {
+        target: Target,
+        node: i64,
+    },
     Pin {
         target: Target,
     },
@@ -44,6 +71,7 @@ enum Request {
     Read {
         target: Target,
         from: Option<i64>,
+        since: Option<i64>,
     },
     Send {
         target: Target,
@@ -57,31 +85,18 @@ enum Request {
 }
 
 pub fn run(args: &[String]) -> Result<(), String> {
+    if args == ["hosts"] {
+        return stream::hosts();
+    }
     if !args.is_empty() {
-        return Err("usage: sonny app < request.json".into());
+        return Err("usage: sonny app [hosts]".into());
     }
-    let mut bytes = Vec::new();
-    std::io::stdin()
-        .take(1048577)
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
-    if bytes.len() > 1048576 {
-        return Err("request exceeds 1 MiB".into());
-    }
-    let request = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
     let (_, socket) = crate::daemon_paths(None, None)?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
+    tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .map_err(|e| e.to_string())?;
-    let reply = runtime.block_on(async {
-        let (client, _events) = Client::connect(&socket)
-            .await
-            .map_err(|e| format!("Open Sonny on this host first. {e}"))?;
-        handle(&client, request).await
-    })?;
-    println!("{reply}");
-    Ok(())
+        .map_err(|e| e.to_string())?
+        .block_on(stream::serve(&socket))
 }
 
 fn summary(row: &Value) -> Option<Value> {
@@ -123,6 +138,54 @@ async fn lookup(client: &Client, target: &Target) -> Result<Value, String> {
 async fn handle(client: &Client, request: Request) -> Result<Value, String> {
     let store = client.store().ok_or("Missing store identity")?;
     match request {
+        Request::Start {
+            target,
+            name,
+            brief,
+        } => actions::start(client, &target, name, brief).await,
+        Request::Decide {
+            target,
+            turn,
+            call,
+            token,
+            decision,
+        } => actions::decide(client, &target, turn, &call, token, &decision).await,
+        Request::Post {
+            store: expected,
+            thread,
+            title,
+            text,
+        } => {
+            if expected != store {
+                return Err("Different store. Reopen Commons.".into());
+            }
+            actions::post(thread, title, text)?;
+            Ok(json!({"store":store,"accepted":true}))
+        }
+        Request::Tool { target, node } => {
+            lookup(client, &target).await?;
+            let items = client
+                .request("history_items", json!({"bot":target.name,"nodes":[node]}))
+                .await
+                .map_err(|e| e.to_string())?;
+            let calls: Vec<_> = crate::responses(&items["items"][0]["item"])
+                .into_iter()
+                .filter(|i| {
+                    matches!(
+                        i["type"].as_str(),
+                        Some("function_call" | "function_call_output")
+                    )
+                })
+                .collect();
+            if calls.is_empty() {
+                return Err("Tool history unavailable".into());
+            }
+            lookup(client, &target).await?;
+            Ok(
+                json!({"store":store,"tool":serde_json::to_string_pretty(&calls).map_err(|e|e.to_string())?}),
+            )
+        }
+        Request::Watch { .. } => unreachable!("handled by stream"),
         Request::Leads => {
             let agents = projects(client).await?;
             let mut response = pins(client).await?;
@@ -250,7 +313,11 @@ async fn handle(client: &Client, request: Request) -> Result<Value, String> {
             }
             Ok(json!({"store":store,"pending":pending,"status":outcome["status"]}))
         }
-        Request::Read { target, from } => {
+        Request::Read {
+            target,
+            from,
+            since,
+        } => {
             lookup(client, &target).await?;
             let page = client
                 .request(
@@ -266,8 +333,13 @@ async fn handle(client: &Client, request: Request) -> Result<Value, String> {
                 .filter_map(|n| n["node"].as_i64())
                 .rev()
                 .collect();
+            // Send only the suffix following the client's known head. A
+            // changed branch or a gap larger than a page needs a new page.
+            let cut = since
+                .filter(|_| from.is_none())
+                .and_then(|known| nodes.iter().position(|n| *n == known));
             let mut messages = Vec::new();
-            let mut left = &nodes[..];
+            let mut left = &nodes[cut.map_or(0, |i| i + 1)..];
             while !left.is_empty() {
                 let read = client
                     .request("history_items", json!({"bot":target.name,"nodes":left}))
@@ -284,7 +356,9 @@ async fn handle(client: &Client, request: Request) -> Result<Value, String> {
             }
             // History reads name a bot, so discard the page if it was replaced.
             let row = lookup(client, &target).await?;
-            Ok(json!({"store":store,"messages":messages,"from":page["next_from"],"agent":row}))
+            Ok(
+                json!({"store":store,"messages":messages,"head":nodes.last(),"delta":cut.is_some(),"from":page["next_from"],"agent":row}),
+            )
         }
     }
 }
@@ -312,7 +386,7 @@ async fn pins(client: &Client) -> Result<Value, String> {
 }
 
 // Reuse the TUI's live listing, ownership, folder labels and ask ledger.
-// Do not write the TUI's cached Projects page from this one-shot reader.
+// Do not write the TUI's cached Projects page from this reader.
 async fn projects(client: &Client) -> Result<Vec<Value>, String> {
     use std::collections::HashMap;
     let listed = crate::standing::list_live(client, crate::EVERY_PROJECT)
@@ -397,30 +471,12 @@ async fn details(client: &Client, target: &Target) -> Result<Value, String> {
         .await
         .ok_or("Could not read questions")?
         .open(agent["closed"] == true, agent["running"] == true);
-    let approvals = needs::listing(client, Some(bot))
-        .await
-        .map_err(|e| e.to_string())?
-        .len();
-    let mut notes = margin::Margin::default();
-    let relations = margin::relations(client, bot, None)
-        .await
-        .ok_or("Could not read margin")?;
-    let ready = notes.bring(relations).is_some();
-    let widgets: Vec<_> = notes
-        .notes()
+    let approvals: Vec<_> = actions::approvals(client, bot)
+        .await?
         .iter()
-        .map(|note| {
-            let body = match &note.body {
-                margin::Body::Markdown(text) => text.as_str(),
-                margin::Body::Read { text, .. } => text.as_str(),
-                margin::Body::File(path) => path.as_str(),
-                margin::Body::From { .. } | margin::Body::Template(_) => {
-                    "Live widget · view in Sonny TUI"
-                }
-            };
-            json!({"title":note.title,"body":body,"kind":note.kind.name(),"opens":note.opens})
-        })
+        .map(actions::card)
         .collect();
+    let (widgets, ready) = widgets::render(client, &agent).await?;
     lookup(client, target).await?;
     let questions: Vec<_> = open.iter().map(question).collect();
     Ok(
@@ -462,8 +518,16 @@ fn lines(entry: &Value) -> Vec<Value> {
     crate::responses(&entry["item"])
         .iter()
         .filter_map(|item| {
-            if item["type"] == "function_call" {
-                return Some(json!({"role":"tool","text":item["name"].as_str()?}));
+            if matches!(
+                item["type"].as_str(),
+                Some("function_call" | "function_call_output")
+            ) {
+                let mut line =
+                    json!({"role":"tool","text":item["name"].as_str().unwrap_or("Tool result")});
+                if let Some(node) = entry["node"].as_i64() {
+                    line["node"] = json!(node);
+                }
+                return Some(line);
             }
             let role = item["role"].as_str()?;
             if !matches!(role, "assistant" | "user") {

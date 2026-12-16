@@ -7,11 +7,22 @@ import Testing
 private let fixture = ProcessInfo.processInfo.environment["SONNY_TEST_LOOPBACK_CONFIG"]
 
 @Test(.enabled(if: fixture != nil))
-func nativeSSHLoopback() async throws {
+@MainActor func nativeSSHLoopback() async throws {
   let config = URL(fileURLWithPath: try #require(fixture))
   let host = Host.ssh("127.0.0.1")
-  func call(_ request: Request) async throws -> Reply {
-    try await Bridge.call(host, request, sshConfig: config)
+  var changed = Set<String>()
+  Bridge.sshConfig = config
+  Bridge.addresses = [Address(name: "fixture", host: "127.0.0.1", command: "/fixture/bin/sonny")]
+  Bridge.changed = { _, frame in changed.formUnion(frame.bots ?? []) }
+  defer {
+    Bridge.disconnected = nil
+    Bridge.sshConfig = nil
+    Bridge.changed = nil
+    Bridge.addresses = []
+    Bridge.close(host)
+  }
+  @MainActor func call(_ request: Request) async throws -> Reply {
+    try await Bridge.call(host, request)
   }
   let page = try await call(Request(op: "leads"))
   let leads = try #require(page.agents)
@@ -34,4 +45,29 @@ func nativeSSHLoopback() async throws {
   #expect(messages.contains { $0.role == "assistant" && !$0.text.isEmpty })
   let parent = try await call(Request(op: "read", target: .init(lead)))
   #expect(parent.messages == [])
+  for _ in 0..<100 {
+    if changed.contains("other.lead") && changed.contains("atlas.check") { break }
+    try await Task.sleep(for: .milliseconds(30))
+  }
+  #expect(changed.contains("other.lead"))
+  #expect(changed.contains("atlas.check"))
+
+  // The fixture drops the session when it gets this request. Exercise
+  // the same reconnect path as Desk.prepare without reading local settings.
+  let desk = Desk(defaults: try #require(UserDefaults(suiteName: UUID().uuidString)))
+  desk.hosts = [host]
+  Bridge.disconnected = { host, error in desk.lost(host, error) }
+  do {
+    _ = try await call(Request(op: "commons"))
+    Issue.record("Expected a dropped connection")
+  } catch {
+    #expect(desk.errors[host] != nil)
+  }
+  for _ in 0..<150 {
+    if desk.leads[host]?.count == 2 { break }
+    try await Task.sleep(for: .milliseconds(40))
+  }
+  #expect(desk.errors[host] == nil)
+  #expect(Set(desk.leads[host]?.map(\.agent.name) ?? []) == ["atlas.lead", "other.lead"])
+  desk.disconnect(host)
 }

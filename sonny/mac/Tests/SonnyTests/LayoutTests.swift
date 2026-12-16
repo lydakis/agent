@@ -194,3 +194,21 @@ import Testing
   w.restore(original[1])
   #expect(w.visible.map(\.id) == original)
 }
+
+@MainActor @Test func launchOnlyShowsSyntheticDataWhenExplicitlyRequested() throws {
+  let defaults = try #require(UserDefaults(suiteName: UUID().uuidString))
+  let desk = Desk(defaults: defaults, demo: false)
+  #expect(desk.hosts.isEmpty && desk.leads.isEmpty)
+  #expect(desk.layout.current.isLauncher)
+  let demo = Desk(defaults: defaults, demo: true)
+  #expect(demo.hosts == [.sample])
+  demo.save()
+  #expect(defaults.data(forKey: "liveLayout") == nil)
+}
+
+@MainActor @Test func hostCommandIncludesHomebrewAndKeepalives() throws {
+  let host = Host.ssh("sample-host")
+  let process = try Bridge.process(host, config: nil)
+  #expect(process.arguments?.last?.contains("/home/linuxbrew/.linuxbrew/bin") == true)
+  #expect(process.arguments?.contains("-oServerAliveInterval=15") == true)
+}

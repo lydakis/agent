@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import tempfile
 import time
 import unittest
 
@@ -22,15 +23,29 @@ class AppTests(ModelFixture):
         self.client = SocketClient(binary / 'agent', store, self.url, 'echo', env=self.env)
         self.addCleanup(self.client.close)
         self.env['AGENT_SOCKET'] = str(self.client.socket_path)
+        self.env['PATH'] = f'{binary}:/usr/bin:/bin'
+        self.env['AGENT_BIN'] = str(binary / 'agent')
 
     def app(self, op, *, refused=False, **fields):
-        p = subprocess.run([self.sonny, 'app'], input=json.dumps(dict(op=op, **fields)),
+        p = subprocess.run([self.sonny, 'app'], input=json.dumps(dict(id=1, request=dict(op=op, **fields)))+"\n",
                            text=True, capture_output=True, env=self.env, timeout=10)
-        if refused:
-            self.assertNotEqual(p.returncode, 0)
-            return p.stderr
         self.assertEqual(p.returncode, 0, p.stderr)
-        return json.loads(p.stdout)
+        frames = [json.loads(line) for line in p.stdout.splitlines()]
+        self.assertEqual(frames[0]['event'], 'ready')
+        reply, = [frame for frame in frames if frame.get('id') == 1]
+        if refused:
+            self.assertIn('error', reply)
+            return reply['error']
+        self.assertIn('reply', reply, reply.get('error'))
+        return reply['reply']
+
+    def test_host_choices_only_return_connection_fields(self):
+        settings = self.path / '.agent/config.toml'
+        settings.parent.mkdir(exist_ok=True)
+        settings.write_text('[sonny.links.test]\nhost = "example"\ncommand = "/fixture/bin/sonny"\nmachine = "other"\n')
+        page = subprocess.check_output([self.sonny, 'app', 'hosts'], env=self.env, timeout=10)
+        self.assertEqual(json.loads(page), {'hosts': [
+            {'host': 'example', 'name': 'test', 'command': '/fixture/bin/sonny'}]})
 
     def test_attach_to_lead_and_steer_its_own_child(self):
         def create(name, **opts):
@@ -64,6 +79,10 @@ class AppTests(ModelFixture):
             time.sleep(.05)
         self.assertEqual([m['text'] for m in read['messages'] if m['role'] == 'user'], ['check'])
         self.assertEqual(self.app('read', target=lead)['messages'], [])
+        unchanged = self.app('read', target=task, since=read['head'])
+        self.assertTrue(unchanged['delta'])
+        self.assertEqual(unchanged['messages'], [])
+        self.assertFalse(self.app('read', target=task, since=-1)['delta'])
 
     def test_accepted_submission_can_still_fail(self):
         self.model.refused_prompts = {'refuse'}
@@ -78,7 +97,7 @@ class AppTests(ModelFixture):
 
     def test_agent_authored_margin(self):
         bot = 'atlas.lead'
-        note = dict(id='map', title='Field test', markdown='North loop', kind='pinned')
+        note = dict(id='map', title='Field test', markdown='North {{ 1 + 1 }}', live=True, kind='pinned')
         tool = dict(name='margin', description='Note', parameters={'type': 'object'}, answered_by='sonny')
         c = self.client
         c.request('create', bot=bot, workspace=str(self.path), declare=[tool])
@@ -97,7 +116,60 @@ class AppTests(ModelFixture):
         target = dict(store=page['store'], name=bot, id=page['agents'][0]['id'])
         details = self.app('details', target=target)['details']
         self.assertTrue(details['ready'])
-        self.assertEqual(details['notes'][0]['body'], 'North loop')
+        self.assertEqual(details['notes'][0]['body'], 'North 2')
+        self.assertTrue(details['notes'][0]['live'])
+        tools = [m for m in self.app('read', target=target)['messages'] if m['role'] == 'tool']
+        self.assertTrue(tools)
+        self.assertIn('margin', self.app('tool', target=target, node=tools[0]['node'])['tool'])
+
+    def test_human_approval_is_scoped_to_the_pending_request(self):
+        bot = 'atlas.lead'
+        c = self.client
+        owner = c.request('create', bot=bot, workspace=str(self.path),
+                          approve=['echo'], approver='manual')['result']['bot_id']
+        turn = c.request('submit', bot=bot, request_id='a', prompt='tool:silent')['result']['message']
+        c.followers[bot].receive(lambda m: m.get('event') == 'turn_waiting' and m['data'].get('approval'))
+        target = dict(store=self.app('leads')['store'], name=bot, id=owner)
+        card, = self.app('details', target=target)['details']['approvals']
+        self.assertEqual(card['turn'], turn)
+        self.assertEqual(card['tool'], 'echo')
+        args = dict(target=target, call=card['call'], turn=turn, decision='allow')
+        self.app('decide', token=card['token']+1, refused=True, **args)
+        self.assertTrue(self.app('decide', token=card['token'], **args)['accepted'])
+        self.assertEqual(c.finished(turn)['data']['status'], 'completed')
+        self.app('decide', token=card['token'], refused=True, **args)
+
+    def test_post_and_reply_as_person(self):
+        store = self.app('commons')['store']
+        self.app('post', store='other', thread='test', title='Title', text='wrong', refused=True)
+        self.app('post', store=store, thread='test', title='Title', text='First')
+        self.app('post', store=store, thread='test', text='Second')
+        self.assertEqual(self.app('commons')['threads'][0]['posts'], 2)
+        posts = self.app('commons', thread='test')['posts']
+        self.assertEqual([(p['by'], p['text']) for p in posts], [('person', 'First'), ('person', 'Second')])
+
+    def test_start_lead(self):
+        folder = self.path / 'atlas'
+        folder.mkdir()
+        owner = self.client.request('create', bot='atlas.lead', workspace=str(folder))['result']['bot_id']
+        target = dict(store=self.app('leads')['store'], name='atlas.lead', id=owner)
+        created = self.app('start', target=target, name='review')['agent']
+        self.assertEqual(created['name'], 'atlas.lead.review')
+        self.assertTrue(created['lead'])
+        self.app('start', target=target, name='review', refused=True)
+
+    def test_start_task(self):
+        # ModelFixture lives in the source checkout. A task in that folder
+        # would create a real worktree and branch in the outer repository.
+        folder = tempfile.TemporaryDirectory(dir='/tmp')
+        self.addCleanup(folder.cleanup)
+        owner = self.client.request('create', bot='atlas.lead', workspace=folder.name)['result']['bot_id']
+        target = dict(store=self.app('leads')['store'], name='atlas.lead', id=owner)
+        self.app('start', target=target, name='walk', brief=' ', refused=True)
+        started = self.app('start', target=target, name='walk', brief='Check route')['agent']
+        self.assertEqual(started['name'], 'atlas.walk')
+        self.assertEqual(started['parent'], owner)
+
 
     def test_child_question_and_answer(self):
         c = self.client

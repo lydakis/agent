@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-cargo build --locked -p sonny
+cargo build --locked -p sonny -p agent-runtime --bins
 target=$(cargo metadata --offline --no-deps --format-version 1 | python3 -c 'import json,sys;print(json.load(sys.stdin)["target_directory"])')
 app="$PWD/.local/Sonny.app"
 cd sonny/mac
@@ -11,6 +11,7 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Helpers"
 mkdir -p "$app/Contents/Resources"
 swift -swift-version 6 Portrait.swift .build
 iconutil -c icns .build/Sonny.iconset -o "$app/Contents/Resources/Sonny.icns"
+printf '%s' "$target/debug/agent" > "$app/Contents/Resources/AgentPath"
 cp .build/Portrait.png "$app/Contents/Resources/"
 install -m755 "$bin/Sonny" "$app/Contents/MacOS/Sonny"
 install -m755 "$target/debug/sonny" "$app/Contents/Helpers/sonny"
