@@ -1,31 +1,55 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-cargo build --locked -p sonny
-target=$(cargo metadata --offline --no-deps --format-version 1 | python3 -c 'import json,sys;print(json.load(sys.stdin)["target_directory"])')
+if [[ $# == 0 ]]; then
+  swift_args=(-c debug)
+  version=0.0.0
+  identifier=ai.supraluminal.sonny.mac.restored
+  cargo build --locked -p sonny
+  target=$(cargo metadata --offline --no-deps --format-version 1 | python3 -c 'import json,sys;print(json.load(sys.stdin)["target_directory"])')
+  helper="$target/debug/sonny"
+elif [[ $# -ge 3 && $1 == --release ]]; then
+  version=$2
+  identifier=ai.supraluminal.sonny.mac
+  helper=$3
+  shift 3
+  # Homebrew supplies its standard release flags inside its build sandbox.
+  swift_args=(-c release)
+  if [[ $# -gt 0 ]]; then swift_args=("$@"); fi
+  if [[ ! $version =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]] ||
+     ! grep -Fxq "version = \"$version\"" sonny/Cargo.toml ||
+     [[ $("$helper" --version) != "sonny $version" ]]; then
+    echo "Expected source and Sonny helper for $version. Upgrade lydakis/agent/sonny first." >&2
+    exit 1
+  fi
+else
+  echo "Usage: $0 [--release VERSION SONNY_BINARY]" >&2
+  exit 1
+fi
+helper="$(cd "$(dirname "$helper")" && pwd)/$(basename "$helper")"
 app="$PWD/.local/Sonny.app"
 cd sonny/mac
-swift build
-bin=$(swift build --show-bin-path)
+swift build "${swift_args[@]}"
+bin=$(swift build "${swift_args[@]}" --show-bin-path)
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Helpers"
 mkdir -p "$app/Contents/Resources"
 swift -swift-version 6 Portrait.swift .build
 iconutil -c icns .build/Sonny.iconset -o "$app/Contents/Resources/Sonny.icns"
 cp .build/Portrait.png "$app/Contents/Resources/"
 install -m755 "$bin/Sonny" "$app/Contents/MacOS/Sonny"
-install -m755 "$target/debug/sonny" "$app/Contents/Helpers/sonny"
+install -m755 "$helper" "$app/Contents/Helpers/sonny"
 strip -S "$app/Contents/Helpers/sonny"
-cat > "$app/Contents/Info.plist" <<'PLIST'
+cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
 <key>CFBundleIconFile</key><string>Sonny</string>
 <key>CFBundleName</key><string>Sonny</string>
 <key>CFBundleExecutable</key><string>Sonny</string>
-<key>CFBundleIdentifier</key><string>ai.supraluminal.sonny.mac.restored</string>
+<key>CFBundleIdentifier</key><string>$identifier</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.1</string>
-<key>CFBundleVersion</key><string>1</string>
+<key>CFBundleShortVersionString</key><string>$version</string>
+<key>CFBundleVersion</key><string>$version</string>
 <key>LSMinimumSystemVersion</key><string>15.0</string>
 </dict></plist>
 PLIST

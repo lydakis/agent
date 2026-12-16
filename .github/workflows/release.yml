@@ -126,7 +126,7 @@ jobs:
         run: |
           version="${RELEASE_TAG#v}"
           mkdir dist
-          # The formulas for the daemon and Sonny build both from this
+          # The daemon, terminal and optional Mac formulas build from this
           # commit's source on the person's machine; nothing in it is signed.
           # It is the commit's tree with the stamped manifests and nothing
           # else changed: Homebrew builds it without git, so its binaries
@@ -138,7 +138,8 @@ jobs:
           git archive --format=tar.gz --prefix="agent-${version}/" \
             -o "dist/agent-${version}.tar.gz" "$tree"
           tar -tzf "dist/agent-${version}.tar.gz" > "$RUNNER_TEMP/source.txt"
-          for file in Cargo.toml Cargo.lock client/Cargo.toml sonny/Cargo.toml voice/Cargo.toml; do
+          for file in Cargo.toml Cargo.lock client/Cargo.toml sonny/Cargo.toml voice/Cargo.toml \
+            sonny/mac/Package.swift sonny/mac/package.sh sonny/mac/Portrait.swift sonny/src/banner.rs; do
             grep -qx "agent-${version}/$file" "$RUNNER_TEMP/source.txt"
           done
           for file in Cargo.toml client/Cargo.toml sonny/Cargo.toml voice/Cargo.toml; do
@@ -146,7 +147,7 @@ jobs:
             tar -xzOf "dist/agent-${version}.tar.gz" "agent-${version}/$file" |
               grep -x "version = \"${version}\"" > /dev/null
           done
-          for name in agent sonny; do
+          for name in agent sonny sonny-mac; do
             python3 release/homebrew_formula.py "$name" "$version" \
               "dist/agent-${version}.tar.gz" "dist/${name}-formula.rb"
             ruby -c "dist/${name}-formula.rb"
@@ -155,7 +156,7 @@ jobs:
           printf '%s\n' "$RELEASE_COMMIT" > dist/source-commit.txt
           cd dist
           shasum -a 256 "agent-${version}.tar.gz" agent-formula.rb sonny-formula.rb \
-            source-commit.txt > checksums.txt
+            sonny-mac-formula.rb source-commit.txt > checksums.txt
           shasum -a 256 --check checksums.txt
       - name: Attest the release assets
         # Publishing verifies this: assets swapped on the draft afterwards,
@@ -166,6 +167,7 @@ jobs:
             dist/agent-*.tar.gz
             dist/agent-formula.rb
             dist/sonny-formula.rb
+            dist/sonny-mac-formula.rb
             dist/source-commit.txt
       - name: Verify release tag before publishing
         env:
@@ -191,7 +193,7 @@ jobs:
             options+=(--prerelease)
           fi
           gh release create "$RELEASE_TAG" dist/agent-*.tar.gz dist/checksums.txt \
-            dist/agent-formula.rb dist/sonny-formula.rb dist/source-commit.txt \
+            dist/agent-formula.rb dist/sonny-formula.rb dist/sonny-mac-formula.rb dist/source-commit.txt \
             --verify-tag --draft --title "$RELEASE_TAG" --generate-notes "${options[@]}"
 
   linux:

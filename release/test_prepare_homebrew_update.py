@@ -154,7 +154,7 @@ class HomebrewUpdateTest(unittest.TestCase):
 
 class FormulaUpdateTest(unittest.TestCase):
     def test_each_formula_is_checked_and_versioned_by_the_source_archive(self):
-        for name in ["agent", "sonny"]:
+        for name in ["agent", "sonny", "sonny-mac"]:
             with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 assets = root / "assets"

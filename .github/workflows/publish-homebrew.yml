@@ -24,7 +24,7 @@ jobs:
       github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.event == 'release' &&
       !contains(github.event.workflow_run.head_branch, '-')
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 60
     permissions:
       contents: read
@@ -77,7 +77,7 @@ jobs:
           gh release download "$RELEASE_TAG" --repo lydakis/agent \
             --pattern checksums.txt --pattern source-commit.txt \
             --pattern "agent-${RELEASE_TAG#v}.tar.gz" --pattern agent-formula.rb \
-            --pattern sonny-formula.rb --dir "$RUNNER_TEMP/release"
+            --pattern sonny-formula.rb --pattern sonny-mac-formula.rb --dir "$RUNNER_TEMP/release"
       - name: Verify the assets were built by the release workflow
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -85,7 +85,7 @@ jobs:
         run: |
           cd "$RUNNER_TEMP/release"
           for asset in "agent-${RELEASE_TAG#v}.tar.gz" agent-formula.rb sonny-formula.rb \
-            source-commit.txt; do
+            sonny-mac-formula.rb source-commit.txt; do
             gh attestation verify "$asset" --repo lydakis/agent \
               --signer-workflow lydakis/agent/.github/workflows/release.yml \
               --deny-self-hosted-runners
@@ -103,7 +103,7 @@ jobs:
           RELEASE_TAG: ${{ steps.release.outputs.tag }}
           RELEASE_COMMIT: ${{ steps.release.outputs.commit }}
         run: |
-          for name in agent sonny; do
+          for name in agent sonny sonny-mac; do
             python3 release/prepare_homebrew_update.py --kind "$name" "$RELEASE_TAG" \
               "$RUNNER_TEMP/release.json" "$RUNNER_TEMP/release" \
               "tap/Formula/$name.rb" "$RUNNER_TEMP/tap-$name.json" \
@@ -130,9 +130,9 @@ jobs:
           tap_parent="$(brew --repository)/Library/Taps/lydakis"
           mkdir -p "$tap_parent"
           ln -sfn "$GITHUB_WORKSPACE/tap" "$tap_parent/homebrew-agent"
-          for name in agent sonny; do
+          for name in agent sonny sonny-mac; do
             # Homebrew 6 loads nothing from a third-party tap it is not told
-            # to trust; trust only the two formulas this job checks.
+            # to trust; trust only the three formulas this job checks.
             brew trust --formula "lydakis/agent/$name"
             ruby -c "tap/Formula/$name.rb"
             # The formula alone: the tap also keeps an older `agent` cask,
@@ -144,14 +144,18 @@ jobs:
           # they will on the person's machine.
           brew install --formula lydakis/agent/sonny
           brew test lydakis/agent/agent lydakis/agent/sonny
+          # Install the app separately so the terminal-only path stays covered.
+          brew install --formula lydakis/agent/sonny-mac
+          brew test lydakis/agent/sonny-mac
+          brew uninstall --formula lydakis/agent/sonny-mac
           brew uninstall --formula lydakis/agent/sonny lydakis/agent/agent
       - name: Publish validated formulas
         if: steps.prepare.outputs.formula_changed == 'true'
         env:
           GH_TOKEN: ${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN }}
         run: |
-          # The daemon first: Sonny's formula depends on it.
-          for name in agent sonny; do
+          # Publish dependencies before their clients.
+          for name in agent sonny sonny-mac; do
             if [ -f "$RUNNER_TEMP/tap-$name.json" ]; then
               gh api --method PUT "repos/lydakis/homebrew-agent/contents/Formula/$name.rb" \
                 --input "$RUNNER_TEMP/tap-$name.json" --jq .commit.html_url
