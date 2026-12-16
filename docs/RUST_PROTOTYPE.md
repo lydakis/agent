@@ -91,7 +91,7 @@ It supplies no agent behavior: `create` names the bot's model, instructions,
 and tools, the bot keeps all three, a fork inherits them, and a later
 client's environment changes nothing about an existing bot. The CLI resolves
 `--model` or `AGENT_MODEL`, `--instructions` or its built-in text, and
-`--tools` or `shell,write_stdin,read,write,wait,history,send_message,list_agents,pause_agents,spawn_agent,close_agent` with `apply_patch` for a
+`--tools` or `shell,write_stdin,read,write,wait,history,send_message,list_agents,pause_agents,spawn_agent,close_agent,interrupt_agent` with `apply_patch` for a
 Responses model and `edit` otherwise, plus `web_search` where the provider
 offers it and `web_fetch` for any, unless `web_search = "disabled"` in `~/.agent/config.toml`, before it asks. A bot's
 tools are what the model is shown and what dispatch allows: a call to any
@@ -122,7 +122,7 @@ of the well-known key variables (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`,
 `OPENROUTER_API_KEY`) are set. Like `AGENT_MODEL`, `AGENT_PROVIDER` is a default
 for starting a daemon: a running daemon is not checked against it, since every
 bot's shell inherits the daemon's environment. No other credential discovery happens. `--no-spawn` refuses to start a
-daemon. Default tools are `shell,write_stdin,read,write,wait,history,send_message,list_agents,pause_agents,spawn_agent,close_agent` and the file editor
+daemon. Default tools are `shell,write_stdin,read,write,wait,history,send_message,list_agents,pause_agents,spawn_agent,close_agent,interrupt_agent` and the file editor
 the model's family is trained on, `apply_patch` (Responses) or `edit`, and
 `web_search` where the provider offers it, and `web_fetch`.
 
@@ -181,7 +181,8 @@ filesystem state; the caller is responsible for the workspace matching what the
 history assumes, exactly as with forks.
 
 The same CLI create, submit, resume, fork, inspect, and interrupt operations
-apply to all named bots. A bot can use `close_agent` on a peer it created.
+apply to all named bots. A bot can use `close_agent` on any other bot of its
+tree (made from the same first bot), except that first bot.
 Closing a bot preserves its history, and a later message reopens it.
 
 `agent run --detach` commits a submission and prints its bot, turn, request ID,
@@ -236,7 +237,8 @@ it ended (`exit_code`, `success`, `timed_out`, `signal`, `wall_time_ms`, or
 reads: `{"finished":{"proc:7":{"exit_code":0,"success":true,"wall_time_ms":5012}}}`.
 It is queued behind any work the bot has, so a turn that starts takes it at its
 first boundary. A command a wait delivered is never told, nor a terminal whose
-end a `write_stdin` (or the call that started it) returned. Each is told once:
+end a `write_stdin` (or the call that started it) returned, nor a call its
+client yielded (`yield_call`, below). Each is told once:
 `processes.told` holds the steer's turn (0 for one the bot saw end, and for
 every command that ended before schema 77). A bot that takes no work when
 its commands end (being deleted, out of budget, past the pending bounds) is
@@ -1004,16 +1006,21 @@ OpenAI's [Sign in with ChatGPT terms](https://openai.com/policies/sign-in-with-c
 to get past usage limits.
 
 A bot calls the instance its cache key ranks first (rendezvous hashing, so
-an instance added or removed moves only the bots that rank it first) among
-those no refusal closes for its model, and stays there so its prompt cache
-stays warm. A refusal that closes a pool (a rate limit, an overload, a
-quota) sends its call again at once to the next open instance in the bot's
-order, and its later calls go there until home opens, then back. Each move
+an instance added or removed moves only the bots that rank it first), its
+home, and stays there so its prompt cache stays warm. While a refusal that
+closes a pool (a rate limit, an overload, a quota) closes home for its
+model, its calls go to the next instance in the bot's order that would take
+them at once: open, with a place free in its ramp and no turn parked for
+one. The refused call goes there again at once, and later calls follow
+until home opens, then come back. When no other instance would take the
+call at once, it waits at home. An instance that would only park it costs
+the wait there and a prompt cache written on both (measured in a restart of
+150 bots over two accounts: bots that moved to a full account parked 30
+seconds there and then queued again at home, about 30 seconds of the burst). Each move
 is one live `instance_changed` event (`bot`, `turn`, `from`, `to`, and
 `error`, the refusal's code while it still closes the instance left, else
 null). On a socket, the bot's connection on the instance it left closes and
-the next call opens one on the new one. With every instance closed, the turn
-parks until the first opens. A refusal no other instance would answer
+the next call opens one on the new one. A refusal no other instance would answer
 differently (a rejected key, a failed sign-in, a model the account does not
 serve) is not a move: it fails or holds the turn, its detail starting with
 the instance's name and its facts naming it as `instance`. Weights, other
@@ -1393,7 +1400,10 @@ model's output (text, thinking or a tool call's arguments) arrives within
 `--stall-timeout` (10 minutes by default), over HTTP and WebSocket alike;
 keepalives, status, metadata and events of unknown types never renew that
 bound, and time spent publishing deltas to followers does not count against
-it. Provider error bodies are reduced to a bounded `detail` string; codes never contain URLs or keys.
+it. Its `detail` says what the stream sent meanwhile: `no model output for
+600 s (other events: 4)`, or `nothing came for 600 s`; an idle read that
+waited out its 120 seconds mid-stream is the same stall, `nothing came for
+120 s`. Provider error bodies are reduced to a bounded `detail` string; codes never contain URLs or keys.
 Tests exercise provider behavior through synthetic endpoints; the live runs
 are listed in [EVIDENCE.md](EVIDENCE.md).
 
@@ -2284,7 +2294,7 @@ stale child-to-parent submissions after name reuse. The record, the `created` an
 carry both; the two events also carry the record's list fields (`id`,
 `provider`, `model`, `workspace`, `status`, `running_turn`), so a follower
 seats a new bot without a request per creation. Bots remain peers: the field is lineage for people and
-clients, never authority. Each record, both events and `bots` pages also carry `depth`, the
+clients, and authority only in that a bot closes only bots of its tree. Each record, both events and `bots` pages also carry `depth`, the
 generations below the bot that starts the bot's line, which `--max-depth` bounds; `starts_line:
 true` on `create` makes a bot with a creator start a line of its own, at 0, and is refused on a
 sandboxed bot's own socket (`not_permitted`), since a confined bot that could start lines could make
@@ -2508,7 +2518,21 @@ A turn that had already ended answers with how it ended and
 `interrupt_requested: false`, so a repeated interrupt, or one that crossed the
 turn's own end, succeeds. A turn the bot never had is `turn_not_found`; a
 turn that is starting, or that is not the one running, is `stale_turn`.
-Protocol 8 adds the turn view.
+Protocol 8 adds the turn view. Protocol 140 lets `interrupt` name no
+`turn`: it stops the turn the bot runs, running or parked, as one named
+does, and a bot running none is left as it is, answered
+`{"bot","running_turn":null,"interrupt_requested":false}`.
+
+`interrupt_agent` takes an agent's whole `name` and stops the turn it
+runs: it reads the agent's status, then asks `interrupt` with no `turn`,
+as the calling bot, and answers `{name, previous_status, turn,
+interrupted}`: its status before (`idle`, `running`, `waiting` or
+`paced`), the turn it ran (`null` for none) and whether that turn was
+stopped. An idle agent is no error. The agent stays open, its history
+whole, and a message starts it again. It refuses the caller itself, as
+Codex's does ("an agent cannot interrupt itself"), and a bot's socket
+refuses any bot outside the caller's tree, or at its top, as
+`not_permitted` (see `close`).
 
 A turn an interrupt ends (error `cancelled`, running or parked) leaves one
 note in its bot's history, after everything the turn holds, in the same
@@ -3036,7 +3060,10 @@ A model call has no side effects, so a failed one is retried by rebuilding
 the request from the store: within 5 minutes, up to 8 attempts for capacity
 (any 5xx, as `_should_retry` in anthropic-sdk-python 4421d56 treats it,
 observed 2026-09-26), transport failures, or a stalled stream and up to 64 for refusals for pace, which the pool
-spaces and which are not the request's fault; never for a response the model
+spaces and which are not the request's fault. A try that ended because the
+provider went silent (`provider_stream_stalled`, `provider_connection_timeout`)
+is limited by its own bound, so its wait does not count toward the 5 minutes:
+such tries get their 8 attempts by count, as Codex retries a dropped stream; never for a response the model
 could not finish (`provider_incomplete`) or a client error. A response the
 provider failed for a cause of its own (`provider_response_failed`) is
 capacity, as Codex retries it. A call at a faster
@@ -3064,7 +3091,8 @@ and refills continuously, so it never idles waiting for a reset. Rate limits wai
 the pool; other transient failures back off from 250 ms doubling to 30 s with
 a deterministic spread of up to a fifth, which matters only when several
 daemons share one key. A tool is never rerun. Each retry is a durable `retry`
-event of its turn (attempt, error, detail, delay, whether it parked), and a
+event of its turn (attempt, error, detail, delay, whether it parked, and
+`held` when the call is held instead; see below), and a
 turn's record carries `retries`, `paced_ms` and `summary_ms` in `turns`. `retries` counts
 additional attempts that entered HTTP dispatch; cancelling during backoff or
 pacing does not count an unsent retry. `paced_ms` includes a partially elapsed
@@ -3226,7 +3254,8 @@ told by a `held` event, `{blocked, resume_at_ms}`, and its turn view's
 `waiting_on` says the same (schema 78 keeps the cause on the row, `held`, and
 the next try in `due_ms`). Either is tried again after as long as the hold
 has lasted, from a minute up to an hour, so each wait about doubles the last,
-with a fresh retry budget; `since_ms` is when the run of holds began, kept
+with a fresh retry budget; a call's hold is told by its `retry` event, and
+the try after it counts in `retries`; `since_ms` is when the run of holds began, kept
 until a call is answered. Time held on a call counts in `paced_ms`.
 
 `{"op":"held","after":TURN?,"limit":N?,"bot":NAME?}` lists the held turns
@@ -3632,7 +3661,8 @@ for it.
 
 The daemon registers `echo`, `shell`, `read`, `write`, `edit`, `apply_patch`,
 `wait`, `history`, `web_search`, `web_fetch`, `write_stdin`, `send_message`,
-`list_agents`, `pause_agents`, `spawn_agent` and `close_agent`; each bot is created with the subset it may call (`run --tools`),
+`list_agents`, `pause_agents`, `spawn_agent`, `close_agent` and
+`interrupt_agent`; each bot is created with the subset it may call (`run --tools`),
 which is what its model is shown and what dispatch allows. The
 registry validates tool names and arguments before execution; a tool that fails
 (unknown tool, invalid arguments, missing file, ambiguous edit, output
@@ -3648,9 +3678,8 @@ its own socket answers the `agent` in a sandboxed bot's shell (see the
 request table under [sandbox](#sandbox)), for every bot, sandboxed or not: a
 message reads as that turn's (`from`), never another's; it steers, joining
 the running turn at its next step or starting one, as Codex's agent mail
-joins the running turn, and takes no `delivery`; `interrupt` stops a
-running turn only of the caller or a bot it made, and the message then
-waits for a turn of its own (`queue`); a `schema` is sent as the message's
+joins the running turn, and takes no `delivery` (to stop a turn, an agent
+calls `interrupt_agent`); a `schema` is sent as the message's
 `output_schema`, so the reply of the turn it starts is JSON that follows
 it, and such a message too waits for a turn of its own; and `pause_agents`
 names the caller as who pulled the cord. A message's `request_id` is the call's own unless
@@ -3675,7 +3704,9 @@ the commentary around a stop: its `turn_finished` says
 `"ended_by_call": true`, and `wait` gives it no text (protocol 117).
 
 `spawn_agent` and `close_agent` make and close agents the same way, as
-Codex's `spawn_agent` and `close_agent` do, and `spawn_agent` takes what
+Codex's `spawn_agent` and `close_agent` do, and `interrupt_agent` stops
+another's turn as Codex's `interrupt_agent` does
+(`codex-rs/core/src/agent/control/interrupt.rs`). `spawn_agent` takes what
 `run --new` and `fork` take but a tool list: as one Codex, Claude Code or
 Pi spawns, the agent it makes has the caller's tools, and only a profile,
 which a person writes, narrows them.
@@ -3737,15 +3768,25 @@ stops what it runs, where only the tool did (a stop that failed, leaving
 the turn parked, is `stop_failed` with the `turn`, `error` and why, and
 one name alone is refused with that error); each refused one with
 `error` (`bot_not_found`, `not_permitted`) and why. Each bot is checked by
-the rule a single name always met: a bot's own socket closes the bots it
-made, and itself only when named alone, whose own turn runs on; a person's
-connections close any. One name alone is refused outright, as before; a
+the rule a single name always met: a bot's own socket closes the bots of
+its tree, and itself only when named alone, whose own turn runs on; a
+person's connections close any. One name alone is refused outright, as before; a
 selector lists its refusals and closes the rest, in one store job. History
 is never touched. `agent close --bot NAME|GLOB [--no-turn-since DURATION]`
 or `agent close NAME...` pages through and prints `{closed, refused}`,
 exiting 1 when any was refused or its stop failed, and `close_agent` takes `name`, `names`,
-`no_turn_since_ms`, `after` and `limit` and answers the same; it closes
-what its agent made, as Codex's does, never the agent itself.
+`no_turn_since_ms`, `after` and `limit` and answers the same, never
+closing the agent itself unless it names only itself.
+
+A bot's tree is every bot reached from the same first bot by following
+`created_by_id`: its first bot is the one reached by walking makers up
+until one has none, or its maker is no longer stored, so a bot whose maker
+was deleted starts a tree of its own. A bot may close any bot of its tree
+except that first one, as Codex lets an agent close any agent of its
+session and never interrupt the session's root. The check reads one row
+by id per maker up from each, in the store job that marks the bots, and
+refuses one outside as `not_permitted`, saying it is outside this bot's
+tree or at its top.
 
 Protocol 136 lets a client close one agent only if it is still idle after
 the turn it waited for:
@@ -3762,9 +3803,11 @@ bash is not installed) in the bot workspace, or in `workdir` when the call
 names one, read against the workspace unless absolute, as Codex's
 `workdir` is (a `workdir` that is not there fails the call with
 `path_not_found`), with
-`timeout_ms` (default 120 s, up to a day), how long a foreground command
-holds its turn, counted from when it starts running, not from any time
-spent in line for a process slot. No clock kills a foreground command: past
+`timeout_ms`, how long a foreground command holds its turn: 30 s at most
+and by default, however long the call asks, as Codex's unified exec clamps
+its yield time, so a message for the turn waits no longer behind it. It
+counts from when the command starts running, not from any time spent in
+line for a process slot. No clock kills a foreground command: past
 its `timeout_ms` it moves to the background and keeps running, as Codex's
 unified exec yields a command, and the call's result is its `proc:N` handle
 with `yielded: true` and its last 20 lines of output so far. A message
@@ -4012,7 +4055,8 @@ command reaches another bot's. A request on it:
 | `audit_trim` | `not_permitted`: the audit trail is the person's record of what agents did |
 | `create`, `fork` | Made by the caller, whatever `created_by` names (another is `not_permitted`), so the bot inherits its sandbox; its workspace and `writable` folders, and a fork's source's, must be ones the caller may write. A fork with `allow: []`, which only answers, may be of any bot |
 | `submit` | Reads as the caller's: `from` its turn when the request names it (the CLI does, from `AGENT_TURN`), else with its name as `origin`; `from` naming another bot is `not_permitted`. A workspace for a sandboxed bot must be one the caller may write |
-| `delete`, `prune`, `compact`, `interrupt`, `stop_process`, `process_output` | The caller itself, or a bot it made; another is `not_permitted` |
+| `delete`, `prune`, `compact`, `stop_process`, `process_output` | The caller itself, or a bot it made; another is `not_permitted` |
+| `interrupt` | The caller itself, or any bot of its tree but the tree's top, as `close` checks one; another is `not_permitted` |
 | Everything else | As on the daemon's socket |
 
 The folder of these sockets stays read-only in every root, so no bot can
@@ -4040,6 +4084,16 @@ macOS, `/usr/bin/sandbox-exec` must exist. A sandboxed bot never runs
 unconfined for want of one. A `writable` folder that doesn't exist yet is
 kept as named; one that can't be known without making it (a missing folder
 followed by `..`) is `path_not_found`.
+
+On Linux a `shell` command's sandbox lists the folders it shows when the
+call starts, and bubblewrap makes it a moment later. A folder that goes in
+between, as a repository's `worktrees` folder goes with its last linked
+worktree, leaves bubblewrap unable to start it: nothing ran, which
+bubblewrap's `--json-status-fd` tells by writing no `exit-code`. The
+sandbox is then built again from the folders as they are now and the
+command started once more; one that still can't start fails the call with
+`sandbox_unavailable` and bubblewrap's own words, never as the command's
+own failure.
 
 A confined command that touches what it may not fails as it would on a
 read-only filesystem, and the model sees that result. A confined `write` or
@@ -4562,7 +4616,11 @@ TEXT}`, with the output's pictures after it; `call_lifted` says
 live or parked. The daemon gains no timer: when to yield is the client's
 policy. A yielded call has no deadline (schema 106 marks its row `yielded`),
 so no `expires_ms` ends it: its answer, given later with `tool_result`,
-ends it and is told and collected as a lifted call's, pictures included;
+ends it and is collected as a lifted call's, pictures included, but never
+told: no `background` steer says it ended, so no turn starts for it, and a
+`wait` on its handle reads it, as Codex keeps a yielded cell's result until
+its `wait` (`code-mode-runtime/src/cell_actor/types.rs`
+`route_observation`, checked 2026-12-16);
 `wait` with `terminate`, or `write_stdin` with `kill`, stops it, and
 `lifted_ended` with `outcome: "stopped"` tells its client to stop the
 work. Its daemon steps run on, and what they kept stays readable until the
@@ -5506,6 +5564,7 @@ says what every agent is doing and a client asks no agent for its turns.
 | `running_turn` | The turn running or parked, `null` when none |
 | `started_ms` | When the running turn started, `null` when none runs |
 | `waiting_on` | For `waiting`, `paced` and `held`: what that turn's own `waiting_on` says (its call, approval with its `holder` and `since_ms`, answer, load, `resume_at_ms`, `blocked`, `retrying`); `null` otherwise |
+| `silent_ms` | While the running turn's model call is in flight: how long since the model last sent any of its output, or since the call was sent if none yet; absent otherwise. Status and keepalives do not count (protocol 141). Only `bots` pages carry it |
 | `last` | `{turn, status, started_ms, finished_ms, error}` for the bot's newest turn that ran, or that failed before it started (`started_ms` null, `error` its code); `null` before any |
 
 A message steered into a running turn, one riding the next call, and one

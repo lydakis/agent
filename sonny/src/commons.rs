@@ -183,8 +183,8 @@ const SEEN: &str = ".seen";
 /// reading it, posting in it, a search that showed it whole, or the
 /// lookout's note. A reply posts at once, as a reply in a chat or an
 /// issue's comments does: a post only adds to the thread, so nothing it
-/// missed is overwritten. Its answer shows the posts its agent had not
-/// been shown (`missed`), and they then count as shown. A board step's own
+/// missed is overwritten. Its answer counts the posts its agent had not
+/// been shown (`unseen`), which stay unshown until read. A board step's own
 /// checks (where its work stands, who holds it) guard the step.
 const SHOWN: &str = ".shown";
 
@@ -239,9 +239,13 @@ pub fn call_as(
     let from = given.unwrap_or(0);
     let filter = filter(arguments)?;
     if let Some(name) = arguments["read"].as_str() {
-        return match given {
-            Some(from) => read(&dir, name, author, reader, from),
-            None => read_unseen(&dir, name, author, reader),
+        return match (given, arguments["last"].as_u64()) {
+            (Some(_), Some(_)) => Err("commons_invalid: read takes from or last, not both".into()),
+            (Some(from), None) => read(&dir, name, author, reader, |_| from),
+            (None, Some(last)) => read(&dir, name, author, reader, |all| {
+                all.saturating_sub(last as usize)
+            }),
+            (None, None) => read_unseen(&dir, name, author, reader),
         };
     }
     if let Some(words) = arguments["search"].as_str() {
@@ -1707,36 +1711,23 @@ pub(crate) fn add_locked(
     let mut log = Log::open(&dir.join(format!("{name}.jsonl")))?;
     let earlier = log.posts();
     let by = post["by"].as_str().unwrap_or_default();
-    let who = reader;
-    let upto = shown(dir, name, who);
-    // What it missed, as `read` gives it from there, its first page now
-    // shown; a later page stays unshown until read.
-    let missed = (upto < earlier)
-        .then(|| read_locked(dir, name, by, who, upto))
-        .transpose()?;
+    let unseen = earlier.saturating_sub(shown(dir, name, reader));
     // Where its work stood before this post, and the board it is on.
     let (title, work) = (log.head.title().clone(), log.head.work.clone());
     let board = (log.head.board())
         .or(post["board"].as_str())
         .map(str::to_owned);
     log.append(post)?;
-    if missed.is_none() {
-        saw(dir, name, by);
-    }
-    if missed
-        .as_ref()
-        .is_none_or(|missed| missed["next"].is_null())
-    {
-        show(dir, name, who, earlier + 1);
+    saw(dir, name, by);
+    // Shown runs unbroken from the first post, so its own post counts as
+    // shown only when it had been shown every one before it.
+    if unseen == 0 {
+        show(dir, name, reader, earlier + 1);
     }
     answered(dir, name, by);
     let mut said = json!({"thread": name, "title": title, "posts": earlier + 1});
-    if let Some(mut missed) = missed {
-        if let Some(fields) = missed.as_object_mut() {
-            fields.remove("thread");
-            fields.remove("title");
-        }
-        said["missed"] = missed;
+    if unseen > 0 {
+        said["unseen"] = json!(unseen);
     }
     // A thread on a board says so, so its writer follows it as one.
     if let Some(board) = board {
@@ -1914,13 +1905,49 @@ fn size(post: &Value) -> usize {
     post.to_string().len()
 }
 
-/// An agent's read of a thread from its post `from`, as many posts as
-/// fit, with `next` where the rest start. A read from the start is
-/// counted, so whoever looks later can tell which threads agents read.
-/// The person's reads in `/commons` are not.
-fn read(dir: &Path, name: &str, author: &str, who: &str, from: usize) -> Result<Value, String> {
+/// An agent's read of a thread from the post `from` gives for its count
+/// of posts (a post given, or the newest few), as many posts as fit, with
+/// `next` where the rest start. A read from the start is counted, so
+/// whoever looks later can tell which threads agents read. The person's
+/// reads in `/commons` are not.
+fn read(
+    dir: &Path,
+    name: &str,
+    author: &str,
+    who: &str,
+    from: impl FnOnce(usize) -> usize,
+) -> Result<Value, String> {
     let _lock = lock(dir)?;
-    read_locked(dir, name, author, who, from)
+    let (mut shown, log) = thread(dir, name)?;
+    let from = from(log.posts());
+    let (mut posts, mut bytes) = (Vec::new(), 0);
+    for post in log.from(from)? {
+        let post = shown_post(&post?);
+        bytes += size(&post);
+        if !posts.is_empty() && bytes > READ_BYTES {
+            break;
+        }
+        posts.push(post);
+    }
+    let next = from + posts.len();
+    shown["posts"] = json!(posts);
+    if from > 0 {
+        shown["from"] = json!(from);
+    }
+    if next < log.posts() {
+        shown["next"] = json!(next);
+        shown["of"] = json!(log.posts());
+    }
+    saw(dir, name, author);
+    // Only from where it had been shown on: a later page read alone
+    // leaves the posts before it unshown.
+    if from <= self::shown(dir, name, who) {
+        show(dir, name, who, next);
+    }
+    if from == 0 {
+        count_reads(dir, &[name]);
+    }
+    Ok(shown)
 }
 
 /// An agent's read of a thread with no `from`, opening where it left off,
@@ -2002,45 +2029,6 @@ fn read_unseen(dir: &Path, name: &str, author: &str, who: &str) -> Result<Value,
     // The hidden posts stay unshown: shown runs unbroken from the first.
     show(dir, name, who, if hidden > 0 { upto.max(1) } else { all });
     if start == 0 || hidden > 0 {
-        count_reads(dir, &[name]);
-    }
-    Ok(shown)
-}
-
-/// `read`, under the lock the caller holds.
-fn read_locked(
-    dir: &Path,
-    name: &str,
-    author: &str,
-    who: &str,
-    from: usize,
-) -> Result<Value, String> {
-    let (mut shown, log) = thread(dir, name)?;
-    let (mut posts, mut bytes) = (Vec::new(), 0);
-    for post in log.from(from)? {
-        let post = shown_post(&post?);
-        bytes += size(&post);
-        if !posts.is_empty() && bytes > READ_BYTES {
-            break;
-        }
-        posts.push(post);
-    }
-    let next = from + posts.len();
-    shown["posts"] = json!(posts);
-    if from > 0 {
-        shown["from"] = json!(from);
-    }
-    if next < log.posts() {
-        shown["next"] = json!(next);
-        shown["of"] = json!(log.posts());
-    }
-    saw(dir, name, author);
-    // Only from where it had been shown on: a later page read alone
-    // leaves the posts before it unshown.
-    if from <= self::shown(dir, name, who) {
-        show(dir, name, who, next);
-    }
-    if from == 0 {
         count_reads(dir, &[name]);
     }
     Ok(shown)
@@ -4769,7 +4757,7 @@ mod tests {
     }
 
     #[test]
-    fn a_reply_after_posts_its_author_missed_posts_at_once_and_shows_them() {
+    fn a_reply_after_posts_its_author_missed_posts_at_once_and_counts_them() {
         let home = home("missed");
         let send =
             |by: &str, arguments: Value| super::call(&home, by, None, by, None, None, &arguments);
@@ -4784,47 +4772,51 @@ mod tests {
         let reply = |text: &str| json!({"reply": {"thread": "t", "text": text}});
         let first = send("b.y", reply("Fake HOME")).unwrap();
         assert_eq!(first["posts"], 2);
-        assert!(first.get("missed").is_none(), "{first}");
+        assert!(first.get("unseen").is_none(), "{first}");
+        assert_eq!(shown(&dir(&home), "t", "b.y"), 2);
         // The second was not shown the first's answer: posted all the
-        // same, as a chat posts it, with the post it missed.
+        // same, as a chat posts it, counting the post it missed.
         let second = send("c.z", reply("Fake HOME")).unwrap();
         assert!(second.get("posted").is_none(), "{second}");
         assert_eq!(second["posts"], 3);
-        assert_eq!(second["missed"]["from"], 1);
-        assert_eq!(second["missed"]["posts"].as_array().unwrap().len(), 1);
-        assert_eq!(second["missed"]["posts"][0]["by"], "b.y");
+        assert_eq!(second["unseen"], 1);
+        assert!(second.get("missed").is_none(), "{second}");
         assert_eq!(posts(&dir(&home).join("t.jsonl")).unwrap().len(), 3);
-        // What it missed counts as shown, and so does its own reply.
-        assert_eq!(shown(&dir(&home), "t", "c.z"), 3);
+        // What it missed stays unshown, and so does its own reply after it.
+        assert_eq!(shown(&dir(&home), "t", "c.z"), 1);
+        // Read, it is shown, and its next reply counts nothing.
+        let read = send("c.z", json!({"read": "t"})).unwrap();
+        assert_eq!(read["unseen"], 2);
         assert!(
             send("c.z", reply("As b.y says"))
                 .unwrap()
-                .get("missed")
+                .get("unseen")
                 .is_none()
         );
+        assert_eq!(shown(&dir(&home), "t", "c.z"), 4);
         // The thread's starter has not read the replies since: posted,
-        // with the three it missed.
+        // counting the three it missed.
         let thanks = send("a.x", reply("Thanks")).unwrap();
         assert_eq!(thanks["posts"], 5);
-        assert_eq!(thanks["missed"]["posts"].as_array().unwrap().len(), 3);
-        // An agent that never read it is shown all of it.
+        assert_eq!(thanks["unseen"], 3);
+        // An agent that never read it counts all of it.
         let blind = send("d.w", reply("Me too")).unwrap();
         assert_eq!(blind["posts"], 6);
-        assert_eq!(blind["missed"]["posts"][0]["by"], "a.x");
-        assert_eq!(blind["missed"]["posts"].as_array().unwrap().len(), 5);
+        assert_eq!(blind["unseen"], 5);
+        assert_eq!(shown(&dir(&home), "t", "d.w"), 0);
         // What the lookout told counts as shown, as a read does.
         told(&home, "e.v", "t", &[0, 1, 2, 3, 4, 5]);
         let same = send("e.v", reply("Same")).unwrap();
         assert_eq!(same["posts"], 7);
-        assert!(same.get("missed").is_none(), "{same}");
+        assert!(same.get("unseen").is_none(), "{same}");
         // Shown counts only grow: an older note takes nothing back.
         told(&home, "e.v", "t", &[0]);
         assert_eq!(shown(&dir(&home), "t", "e.v"), 7);
         // A note that skips a post, one a filter kept back, shows none
-        // past it: the reply shows it from there.
+        // past it: the reply counts it and every one after it.
         told(&home, "f.u", "t", &[0, 2, 3]);
         assert_eq!(shown(&dir(&home), "t", "f.u"), 1);
-        assert_eq!(send("f.u", reply("Late")).unwrap()["missed"]["from"], 1);
+        assert_eq!(send("f.u", reply("Late")).unwrap()["unseen"], 6);
         let _ = std::fs::remove_dir_all(&home);
     }
 
@@ -4848,11 +4840,11 @@ mod tests {
             json!({"post": {"name": "t", "title": "T", "text": "one"}}),
         );
         let reply = json!({"reply": {"thread": "t", "text": "two"}});
-        assert!(send(1, reply.clone()).get("missed").is_none());
+        assert!(send(1, reply.clone()).get("unseen").is_none());
         // Another agent under the same name has read nothing.
         let other = send(2, reply);
         assert_eq!(other["posts"], 3);
-        assert_eq!(other["missed"]["posts"].as_array().unwrap().len(), 2);
+        assert_eq!(other["unseen"], 2);
         assert_eq!(shown(&dir(&home), "t", &who("b.y", Some(1))), 2);
         let _ = std::fs::remove_dir_all(&home);
     }
@@ -4876,8 +4868,8 @@ mod tests {
         let reply = json!({"reply": {"thread": "t", "text": "three"}});
         let said = send(&side, reply);
         assert_eq!(said["posts"], 3);
-        assert_eq!(said["missed"]["posts"].as_array().unwrap().len(), 2);
-        assert_eq!(shown(&dir(&home), "t", &side), 3);
+        assert_eq!(said["unseen"], 2);
+        assert_eq!(shown(&dir(&home), "t", &side), 0);
         assert_eq!(shown(&dir(&home), "t", &agent), 2);
         // Nor does the side chat's read count for the agent.
         other(json!({"reply": {"thread": "t", "text": "four"}}));
@@ -4910,6 +4902,58 @@ mod tests {
         assert_eq!(shown(&dir(&home), "t", "c.z"), 0);
         send("c.z", json!({"search": "T"})).unwrap();
         assert_eq!(shown(&dir(&home), "t", "c.z"), 3);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_read_of_the_last_posts_gives_the_newest_and_shows_none_before_them() {
+        let home = home("last");
+        let send =
+            |by: &str, arguments: Value| super::call(&home, by, None, by, None, None, &arguments);
+        let long = "x".repeat(15_000);
+        send(
+            "a.x",
+            json!({"post": {"name": "t", "title": "T", "text": "one"}}),
+        )
+        .unwrap();
+        for n in 1..6 {
+            let text = if n < 3 {
+                format!("short {n}")
+            } else {
+                format!("{n} {long}")
+            };
+            send("a.x", json!({"reply": {"thread": "t", "text": text}})).unwrap();
+        }
+        // The newest post alone, oldest first, where it starts.
+        let one = send("b.y", json!({"read": "t", "last": 1})).unwrap();
+        let posts = one["posts"].as_array().unwrap();
+        assert_eq!(posts.len(), 1);
+        assert!(posts[0]["text"].as_str().unwrap().starts_with("5 "));
+        assert_eq!(one["from"], 5);
+        assert!(one["next"].is_null());
+        // The posts before it are unread, so none counts as shown.
+        assert_eq!(shown(&dir(&home), "t", "b.y"), 0);
+        // More than fit a page: paged as from is, next where the rest start.
+        let three = send("b.y", json!({"read": "t", "last": 3})).unwrap();
+        assert_eq!(three["from"], 3);
+        assert_eq!(three["posts"].as_array().unwrap().len(), 2);
+        assert_eq!(three["next"], 5);
+        assert!(three.to_string().len() < READ_BYTES + 1024);
+        // As many as it holds or more: from its start, and shown.
+        let all = send("c.z", json!({"read": "t", "last": 3})).unwrap();
+        let short = send("c.z", json!({"read": "t", "last": 9})).unwrap();
+        assert!(short["from"].is_null(), "{short}");
+        assert_eq!(short["posts"][0]["text"], "one");
+        assert_eq!(shown(&dir(&home), "t", "c.z"), 5);
+        assert_eq!(all["next"], 5);
+        // Read on from where it was shown, the newest count too.
+        send("b.y", json!({"read": "t", "from": 0})).unwrap();
+        assert_eq!(shown(&dir(&home), "t", "b.y"), 5);
+        send("b.y", json!({"read": "t", "last": 2})).unwrap();
+        assert_eq!(shown(&dir(&home), "t", "b.y"), 6);
+        // From and last together say which.
+        let both = send("b.y", json!({"read": "t", "from": 0, "last": 1}));
+        assert!(both.unwrap_err().starts_with("commons_invalid"));
         let _ = std::fs::remove_dir_all(&home);
     }
 

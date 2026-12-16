@@ -839,7 +839,8 @@ enum Command {
     },
     Interrupt {
         bot: String,
-        turn: i64,
+        /// Without one, the turn the bot runs, if any.
+        turn: Option<i64>,
     },
     Events {
         bot: String,
@@ -3074,6 +3075,9 @@ struct Active {
     /// Command rules a `configure` gave while the turn runs, which its next
     /// round takes.
     given_rules: Arc<std::sync::Mutex<Option<Arc<agent_runtime::rules::Rules>>>>,
+    /// The turn's [`turn::TurnTrace::progress`]: when the model last showed
+    /// progress on the call the turn waits on, 0 while none is in flight.
+    progress: Arc<std::sync::atomic::AtomicU64>,
 }
 impl Active {
     /// The running turn, unless it has committed or is committing its end;
@@ -5257,10 +5261,28 @@ impl Service {
             }
             // Each bot a selector names is checked as it is closed.
             Command::Close { by, .. } => *by = Some(me.bot_id),
+            // Any bot of its tree but the top, as it closes one.
+            Command::Interrupt { bot, .. } => {
+                let target = self.inspect_ordered(bot).await?;
+                if target.bot_id != me.bot_id && target.created_by_id != Some(me.bot_id) {
+                    let (by, id) = (me.bot_id, target.bot_id);
+                    let reached = (self.store)
+                        .op("in_tree_of", move |db| db.in_tree_of(by, id))
+                        .await?;
+                    if !reached {
+                        return fail_with(
+                            "not_permitted",
+                            format!(
+                                "{bot} is outside this bot's tree or at its top, so this bot \
+                                 may not interrupt it"
+                            ),
+                        );
+                    }
+                }
+            }
             Command::Delete { bot, .. }
             | Command::Prune { bot, .. }
             | Command::Compact { bot, .. }
-            | Command::Interrupt { bot, .. }
             | Command::StopProcess { bot, .. }
             | Command::ProcessOutput { bot, .. } => {
                 match self.inspect_ordered(bot).await {
@@ -6466,6 +6488,7 @@ impl Service {
             lift.arm(by);
         }
         let given_rules: Arc<std::sync::Mutex<_>> = Arc::default();
+        let trace = turn::TurnTrace::new(self.turn_timings.clone());
         let slot = (self.active)
             .start(bot.clone(), |slot| Active {
                 turn,
@@ -6476,6 +6499,7 @@ impl Service {
                 lift: lift.clone(),
                 slot,
                 given_rules: given_rules.clone(),
+                progress: trace.progress.clone(),
             })
             .slot
             .clone();
@@ -6516,7 +6540,7 @@ impl Service {
             tailing: Default::default(),
             failed: Default::default(),
             estimate: Default::default(),
-            trace: turn::TurnTrace::new(self.turn_timings.clone()),
+            trace,
         };
         let task = Arc::new(task);
         let tails = self.tails.sender.clone();
@@ -7371,6 +7395,19 @@ impl Service {
     /// Stop `bot`'s turn `turn`: a running one is cancelled, a message in
     /// line withdrawn, a parked turn ended here. Answers the turn's view,
     /// with whether the stop was asked for, or how it had already ended.
+    /// Interrupt the turn `bot` runs, whether a task runs it or it is
+    /// parked, as [`Service::interrupt`] interrupts a named one. With none,
+    /// nothing changes: the answer says so with `running_turn: null`.
+    async fn interrupt_running(&mut self, bot: String) -> Result<Value> {
+        let turn = match self.active.get(&bot) {
+            Some(active) => Some(active.turn),
+            None => self.inspect_ordered(&bot).await?.running_turn,
+        };
+        match turn {
+            Some(turn) => self.interrupt(bot, turn).await,
+            None => Ok(json!({"bot":bot,"running_turn":null,"interrupt_requested":false})),
+        }
+    }
     async fn interrupt(&mut self, bot: String, turn: i64) -> Result<Value> {
         let store = &self.store;
         // The reply is the turn view: as it stood when the interrupt
@@ -7917,8 +7954,8 @@ impl Service {
                 }
                 let mut answer = match (bot, names) {
                     (Some(name), None) if !pattern => {
-                        // One bot by name: one not there, or not the
-                        // caller's, is refused outright.
+                        // One bot by name: one not there, or outside the
+                        // caller's tree, is refused outright.
                         let answer = store
                             .op("close", move |db| {
                                 use agent_runtime::store::Closing;
@@ -9314,6 +9351,17 @@ impl Service {
                 names,
             } => {
                 let reader = store.reader();
+                // How long a listed bot's model call has gone without the
+                // model's output, looked up for the page's bots alone.
+                let progress = self.active.progress();
+                let silent = move |bot: &str| {
+                    let at = progress
+                        .lock()
+                        .unwrap()
+                        .get(bot)?
+                        .load(std::sync::atomic::Ordering::Relaxed);
+                    (at != 0).then(|| now_ms().saturating_sub(at))
+                };
                 self.observe(session, output, id, async move {
                     (reader.read("list", move |db| {
                         db.list_json(
@@ -9325,6 +9373,7 @@ impl Service {
                             open,
                             turn_since_ms,
                             names.as_deref(),
+                            &silent,
                         )
                     }))
                     .await
@@ -9775,7 +9824,11 @@ impl Service {
                 self.submit(command, None, session, output, id, bound, workspace_error)
                     .await
             }
-            Command::Interrupt { bot, turn } => self.interrupt(bot, turn).await,
+            Command::Interrupt {
+                bot,
+                turn: Some(turn),
+            } => self.interrupt(bot, turn).await,
+            Command::Interrupt { bot, turn: None } => self.interrupt_running(bot).await,
             Command::Shutdown { grace_ms } => {
                 if grace_ms > 86_400_000 {
                     return fail_with("invalid_timeout", "grace_ms may be up to 86400000");
@@ -10762,6 +10815,7 @@ mod tests {
             lift: Arc::default(),
             slot: Slot::alone(),
             given_rules: Default::default(),
+            progress: Default::default(),
         };
         assert!(active.cancel(turn::INTERRUPTED));
         assert!(active.cancel(turn::SHUTDOWN));
@@ -11141,6 +11195,7 @@ mod tests {
                 lift: Arc::default(),
                 slot,
                 given_rules: Default::default(),
+                progress: Default::default(),
             }),
             next_task: 1,
             jobs: JoinSet::new(),
@@ -11238,6 +11293,7 @@ mod tests {
             lift: Arc::default(),
             slot: Slot::alone(),
             given_rules: Default::default(),
+            progress: Default::default(),
         };
         // A pause only parks the turn: an interrupt after it ends it.
         let (cancel, cause) = watch::channel(None);
@@ -11373,6 +11429,7 @@ mod tests {
                 lift: Arc::default(),
                 slot,
                 given_rules: Default::default(),
+                progress: Default::default(),
             }),
             next_task: 1,
             jobs: JoinSet::new(),
@@ -11415,7 +11472,7 @@ mod tests {
             .dispatch(
                 Command::Interrupt {
                     bot: "Bob".into(),
-                    turn: turn + 1,
+                    turn: Some(turn + 1),
                 },
                 0,
                 &output,
@@ -11442,7 +11499,7 @@ mod tests {
             .dispatch(
                 Command::Interrupt {
                     bot: "Bob".into(),
-                    turn,
+                    turn: Some(turn),
                 },
                 0,
                 &output,
@@ -11702,6 +11759,7 @@ mod tests {
                     lift: Arc::default(),
                     slot,
                     given_rules: Default::default(),
+                    progress: Default::default(),
                 })
             }),
             next_task: 0,
@@ -12241,6 +12299,7 @@ mod tests {
             lift: Arc::default(),
             slot,
             given_rules: Default::default(),
+            progress: Default::default(),
         });
         let later = now_ms() + 60_000;
         for exit in [Reaped::Paced(later), Reaped::Parked] {
@@ -12285,6 +12344,7 @@ mod tests {
             lift: Arc::default(),
             slot,
             given_rules: Default::default(),
+            progress: Default::default(),
         });
         service.pool_wake("Bob".into(), bob);
         service
@@ -12701,7 +12761,7 @@ mod tests {
             .dispatch(
                 Command::Interrupt {
                     bot: "Bob".into(),
-                    turn: bob,
+                    turn: Some(bob),
                 },
                 0,
                 &output,
@@ -13167,7 +13227,7 @@ mod tests {
             service.must_settle(
                 Some(&Command::Interrupt {
                     bot: "A".into(),
-                    turn: 1
+                    turn: Some(1)
                 }),
                 0,
                 &output,
@@ -15036,7 +15096,7 @@ mod tests {
                 submit("A", "r1"),
                 Command::Interrupt {
                     bot: "A".into(),
-                    turn: 1,
+                    turn: Some(1),
                 },
             ],
             &output,

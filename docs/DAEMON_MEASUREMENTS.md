@@ -19408,3 +19408,57 @@ resuming) runs no changed code. A first build that read the store for every
 wait with no time, messages too, parked 5,000 in 10.9 to 18.3 s against
 main's 10.5 to 11.5 in four rounds; it now skips the read when a handle
 names a message.
+
+## A cold restart on Bedrock over two accounts, 2026-12-16
+
+A lab restart, synthetic data: 150 bots each take three turns at once
+after a restart that left every prompt cache cold, 42.2M tokens of context
+to write, over two accounts of 10M tokens a minute each. A mock serves
+Anthropic's Messages API with Runtime's quota rule (input, cache writes
+and `max_tokens` held from a call's start, the unused part refunded at its
+end, output burned down 5x, cache reads free), a cache per account, and a
+429 with no delay when a call does not fit. Every call sends the model's
+full 128,000. The quota alone needs about 92 seconds. Means of the runs:
+
+| Build | Runs | Cold writes done, s | All 450 turns done, s | Refusals | Moves to the other account | Bots that wrote their cache on both |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| main 94eeb22 | 3 | 164 | 292 | 98 | 100 | 1 bot in 3 runs |
+| main, bots pinned to one account | 3 | 134 | 265 | 94 | 0 | 0 |
+| moves only to an account that takes the call at once | 2 | 143 | 278 | 101 | 12 | 0 |
+
+- Moving cost time, not tokens: a bot refused at home moved to an account
+  whose ramp was full, parked 30 seconds there, and came home to wait again.
+- Turns 2 and 3 still take about 100 seconds after the burst, in every
+  build: the blind ramp grows one call a round after a refusal.
+
+## Retries of a silent model call are counted and told (protocol 141), 2026-12-16
+
+A stream's read loop now counts the events between pieces of the model's
+output and, on each piece, stores the time in one atomic the turn shares
+with its active entry; a `bots` page looks up the atomics of its own bots
+alone, in a map the live turns keep beside theirs. Matched
+screen as the Perf workflow runs it (Sonny's screen left out: this
+container has no ALSA to build Sonny), three rounds alternating main
+37514c9 and this change, release builds in one target folder, Linux
+x86_64; base / head, medians of the gate's runs:
+
+| Bench | Measure | Main | Change |
+| --- | --- | ---: | ---: |
+| admission | lone submit CPU, ms | 41.7 | 41.6 |
+| admission | burst submit p99, ms | 4.39 | 5.16 |
+| completion | release to terminal p99, ms | 14.4 | 12.0 |
+| footprint | idle RSS, MiB | 21.5 | 19.4 |
+| footprint | per idle bot, KiB | 2.15 | 2.50 |
+| footprint | RSS after a turn each, MiB | 39.2 | 37.8 |
+| footprint | CPU per turn, ms | 1.22 | 0.89 |
+| footprint | written to disk per turn, KiB | 50.1 | 44.3 |
+| lifecycle | CPU, s | 0.70 | 0.77 |
+| lifecycle | p95 turn, ms | 580 | 580 |
+| lifecycle | peak RSS, MiB | 32.0 | 31.2 |
+
+The store's work per turn is the same on both sides. The gate warns on
+per idle bot (2.1 to 2.3 KiB on main, 2.3 to 2.7 with the change), which
+is the difference of two RSS readings: the change's daemon starts 2 MiB
+smaller and holds its idle bots in 21.6 to 22.0 MiB against main's 22.1 to
+24.1, and an idle bot runs none of the changed code. Burst submit p99 and
+lifecycle CPU overlap between the sides in every round.

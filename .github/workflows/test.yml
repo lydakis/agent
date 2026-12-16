@@ -61,7 +61,7 @@ jobs:
           # through one, to an sshd of its own.
           # A mirror outage is retried rather than skipping the tests.
           for attempt in 1 2 3 4 5; do
-            sudo apt-get update && sudo apt-get install -y bubblewrap openssh-server openssh-client && break
+            { sudo apt-get update || true; } && sudo apt-get install -y bubblewrap openssh-server openssh-client && break
             [ "$attempt" = 5 ] && exit 1
             sleep $((attempt * 30))
           done
@@ -134,7 +134,7 @@ jobs:
         run: |
           # A mirror outage is retried rather than skipping the tests.
           for attempt in 1 2 3 4 5; do
-            sudo apt-get update && sudo apt-get install -y bubblewrap && break
+            { sudo apt-get update || true; } && sudo apt-get install -y bubblewrap && break
             [ "$attempt" = 5 ] && exit 1
             sleep $((attempt * 30))
           done

@@ -845,7 +845,8 @@ client when it lands:
    detached command listed and stopped past its call; the `tools` op's
    marks.
 9. **The agent tools as steps, built in protocol 108.** `send_message`,
-   `list_agents`, `pause_agents`, `spawn_agent` and `close_agent` run as
+   `list_agents`, `pause_agents`, `spawn_agent`, `close_agent` and
+   `interrupt_agent` run as
    steps, as Codex's run in its scripts with `multi_agent_tools_in_code_mode`
    (openai/codex #61854, 2026-11-16; its default still keeps them direct).
    Agents in code mode wanted to message other agents from a script and
