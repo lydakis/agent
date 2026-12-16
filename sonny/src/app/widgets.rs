@@ -26,10 +26,7 @@ pub(super) async fn render(client: &Client, agent: &Value) -> Result<(Vec<Value>
         return Ok((vec![], ready));
     }
     let mut tasks = vec![];
-    if notes
-        .iter()
-        .any(|n| matches!(&n.body,Body::Template(t) if t.contains("tasks")))
-    {
+    if notes.iter().any(|n| reads_tasks(&n.body)) {
         let project = agent["project"]
             .as_str()
             .ok_or("Missing project")?
@@ -80,6 +77,17 @@ pub(super) async fn render(client: &Client, agent: &Value) -> Result<(Vec<Value>
     }).await.map_err(|e|e.to_string())
 }
 
+/// Whether the note calls `tasks()` or `task()`, as the terminal reads it.
+fn reads_tasks(note: &Body) -> bool {
+    match note {
+        Body::Template(text) => template::named(text).1,
+        Body::From {
+            shown: Some(value), ..
+        } => reads_tasks(value),
+        _ => false,
+    }
+}
+
 fn body(note: &Body, data: &template::Data) -> Result<String, String> {
     match note {
         Body::Markdown(text) | Body::Read { text, .. } => Ok(text.clone()),
@@ -97,5 +105,17 @@ fn body(note: &Body, data: &template::Data) -> Result<String, String> {
             body(value, &source)
         }
         Body::From { .. } => Err("Waiting for the referenced note".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn task_and_tasks_both_read_the_task_list() {
+        for text in ["{{ tasks() | length }}", "{{ task('review').status }}"] {
+            assert!(reads_tasks(&Body::Template(text.into())), "{text}");
+        }
+        assert!(!reads_tasks(&Body::Template("my tasks: {{ 1 }}".into())));
     }
 }

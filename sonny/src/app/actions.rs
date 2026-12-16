@@ -20,6 +20,7 @@ pub(super) async fn approvals(client: &Client, bot: &str) -> Result<Vec<Value>, 
                 continue;
             }
             crate::whole_arguments(client, bot, call).await;
+            crate::approvals::offer(call);
             calls.push(call.take());
         }
         after = page["next_after"].take();

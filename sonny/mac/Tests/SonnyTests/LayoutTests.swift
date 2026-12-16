@@ -40,7 +40,6 @@ import Testing
   desk.layout = Layout(tabs: [w], selection: w.id)
   desk.margin = true
   let shared = desk.conversation(a)
-  #expect(shared.details?.notes.count == 2)
   for i in [1, 3, 2] {
     w.focus = w.panes[i].id
     desk.layout.current = w

@@ -66,7 +66,6 @@ enum Request {
     },
     Tasks {
         target: Target,
-        after: Option<String>,
     },
     Read {
         target: Target,
@@ -111,7 +110,9 @@ fn summary(row: &Value) -> Option<Value> {
         row["created_by"].as_str()?
     };
     Some(
-        json!({"name": name, "id": row["bot_id"].as_i64()?, "project": project::lead_project(owner)?,
+        // A task's own name carries its project when a task made it.
+        json!({"name": name, "id": row["bot_id"].as_i64()?,
+        "project": project::lead_project(owner).or_else(|| project::namespace(name))?,
         "lead": lead, "model": row["model"], "running": row["running_turn"].is_number(), "closed": !row["closed_ms"].is_null(),
         "status": row["last"]["status"], "profile":row["profile"],"folder":row["workspace"],
         "parent":row["created_by_id"], "owner":row["created_by"]}),
@@ -207,30 +208,46 @@ async fn handle(client: &Client, request: Request) -> Result<Value, String> {
             crate::pinned::change(&pins_file()?, crate::pinned::Change::Unpin(name))?;
             pins(client).await
         }
-        Request::Tasks { target, after } => {
+        Request::Tasks { target } => {
             if lookup(client, &target).await?["lead"] != true {
                 return Err("Choose a lead".into());
             }
-            let page = client
-                .request(
-                    "bots",
-                    json!({"created_by_id":target.id,"limit":128,"after":after}),
-                )
-                .await
-                .map_err(|e| e.to_string())?;
-            let mut rows: Vec<_> = page["bots"]
-                .as_array()
-                .into_iter()
-                .flatten()
+            // The whole project, so tasks its tasks made count under the
+            // lead as the terminal counts them.
+            let pattern = format!(
+                "{}.*",
+                project::lead_project(&target.name).ok_or("Not a lead")?
+            );
+            let (mut listed, mut after) = (Vec::new(), Value::Null);
+            loop {
+                let mut page = client
+                    .request("bots", json!({"name":pattern,"limit":256,"after":after}))
+                    .await
+                    .map_err(|e| e.to_string())?;
+                listed.extend(
+                    page["bots"]
+                        .as_array_mut()
+                        .map(std::mem::take)
+                        .unwrap_or_default(),
+                );
+                after = page["next_after"].take();
+                if after.is_null() {
+                    break;
+                }
+            }
+            let makers: std::collections::HashMap<_, _> = (listed.iter())
+                .filter_map(|r| Some((r["name"].as_str()?, r["created_by"].as_str().unwrap_or(""))))
+                .collect();
+            let mut rows: Vec<_> = (listed.iter())
+                .filter(|r| {
+                    let name = r["name"].as_str().unwrap_or_default();
+                    makers[name] != "" && crate::lead_of(name, &makers) == target.name
+                })
                 .filter_map(summary)
                 .collect();
             if !rows.is_empty() {
                 let names: std::collections::HashSet<_> =
                     rows.iter().filter_map(|r| r["name"].as_str()).collect();
-                let pattern = format!(
-                    "{}.*",
-                    project::lead_project(&target.name).ok_or("Not a lead")?
-                );
                 if let Some(mut batch) =
                     needs::scan_all(client, &pattern, |bot| names.contains(bot)).await
                 {
@@ -244,7 +261,7 @@ async fn handle(client: &Client, request: Request) -> Result<Value, String> {
                     }
                 }
             }
-            Ok(json!({"store":store,"agents":rows,"after":page["next_after"]}))
+            Ok(json!({"store":store,"agents":rows,"after":null}))
         }
         Request::Commons { thread, offset } => {
             let dir = commons::dir(&std::path::PathBuf::from(
@@ -558,6 +575,8 @@ mod tests {
         assert!(
             summary(&json!({"name":"demo.lead","created_by":"other.lead","bot_id":1})).is_none()
         );
+        let deeper = json!({"name":"demo.deeper","created_by":"demo.review","bot_id":9});
+        assert_eq!(summary(&deeper).unwrap()["project"], "demo");
     }
     #[test]
     fn transcript_keeps_notices_and_omits_tool_payloads() {
