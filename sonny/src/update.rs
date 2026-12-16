@@ -208,7 +208,11 @@ pub fn cli(args: &[String]) -> Result<(), String> {
         );
     }
     let updated = match &install {
-        Install::Brew { prefix } => brew(prefix)?,
+        Install::Brew { prefix } => {
+            let updated = brew(prefix)?;
+            upgrade_mac(prefix);
+            updated
+        }
         Install::Nightly { prefix } => nightly(prefix)?,
         Install::Tarball { prefix, os, arch } => match tarball(prefix, os, arch, download)? {
             Fetched::Downloaded(version) => {
@@ -268,12 +272,27 @@ fn run(program: &Path, args: &[&str]) -> Result<(), String> {
             .args(args)
             .current_dir("/")
             // `brew update` ran just before, when it is brew.
-            .env("HOMEBREW_NO_AUTO_UPDATE", "1"),
+            .env("HOMEBREW_NO_AUTO_UPDATE", "1")
+            // Homebrew would also upgrade the Mac app, which depends on
+            // Sonny, and a failed Swift build would fail Sonny's upgrade:
+            // the app is upgraded on its own after.
+            .env("HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK", "1"),
     )
     .map_err(|e| format!("`{shown}`: {e}"))?;
     match status.success() {
         true => Ok(()),
         false => Err(format!("`{shown}` failed with {status}")),
+    }
+}
+
+// The app ships separately. Retry its upgrade even when the terminal
+// packages are current. Never install it implicitly or prevent the daemon
+// handoff when the Swift toolchain is unavailable.
+fn upgrade_mac(prefix: &Path) {
+    if prefix.join("opt/sonny-mac/libexec/Sonny.app").is_dir()
+        && let Err(error) = run(&brew_at(prefix), &["upgrade", "lydakis/agent/sonny-mac"])
+    {
+        eprintln!("Optional Mac app update failed: {error}. Retry with sonny upgrade.");
     }
 }
 
@@ -1148,6 +1167,47 @@ mod tests {
         drop(held);
         assert!(waiter.join().unwrap().unwrap() >= let_go);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn optional_mac_upgrade_only_touches_an_installed_app_and_can_fail_independently() {
+        use std::os::unix::fs::PermissionsExt;
+        let prefix = std::env::temp_dir().join(format!("sonny-brew-mac-{}", std::process::id()));
+        let bin = prefix.join("bin");
+        let log = prefix.join("log");
+        std::fs::create_dir_all(&bin).unwrap();
+        let command = bin.join("brew");
+        std::fs::write(
+            &command,
+            format!("#!/bin/sh\necho \"$*\" > '{}'\nexit 1\n", log.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(command, std::fs::Permissions::from_mode(0o755)).unwrap();
+        upgrade_mac(&prefix);
+        assert!(!log.exists());
+        std::fs::create_dir_all(prefix.join("opt/sonny-mac/libexec/Sonny.app")).unwrap();
+        upgrade_mac(&prefix);
+        assert_eq!(
+            std::fs::read_to_string(log).unwrap().trim(),
+            "upgrade lydakis/agent/sonny-mac"
+        );
+        std::fs::remove_dir_all(prefix).unwrap();
+    }
+
+    #[test]
+    fn terminal_upgrade_leaves_the_mac_app_to_its_own_upgrade() {
+        use std::os::unix::fs::PermissionsExt;
+        let prefix = std::env::temp_dir().join(format!("sonny-brew-deps-{}", std::process::id()));
+        let (bin, log) = (prefix.join("bin"), prefix.join("log"));
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("brew"), format!(
+            "#!/bin/sh\ncase \"$1\" in\noutdated) echo '{{\"formulae\":[{{\"name\":\"sonny\"}}]}}';;\nupgrade) echo \"$HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK\" > '{}';;\nesac\n",
+            log.display()
+        )).unwrap();
+        std::fs::set_permissions(bin.join("brew"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(brew(&prefix).unwrap().is_some());
+        assert_eq!(std::fs::read_to_string(&log).unwrap().trim(), "1");
+        std::fs::remove_dir_all(prefix).unwrap();
     }
 
     #[test]

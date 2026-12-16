@@ -24,7 +24,7 @@ jobs:
       github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.event == 'release' &&
       !contains(github.event.workflow_run.head_branch, '-')
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 60
     permissions:
       contents: read
@@ -144,16 +144,65 @@ jobs:
           # they will on the person's machine.
           brew install --formula lydakis/agent/sonny
           brew test lydakis/agent/agent lydakis/agent/sonny
-          brew uninstall --formula lydakis/agent/sonny lydakis/agent/agent
       - name: Publish validated formulas
         if: steps.prepare.outputs.formula_changed == 'true'
         env:
           GH_TOKEN: ${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN }}
         run: |
-          # The daemon first: Sonny's formula depends on it.
+          # Publish dependencies before their clients.
           for name in agent sonny; do
             if [ -f "$RUNNER_TEMP/tap-$name.json" ]; then
               gh api --method PUT "repos/lydakis/homebrew-agent/contents/Formula/$name.rb" \
                 --input "$RUNNER_TEMP/tap-$name.json" --jq .commit.html_url
             fi
           done
+
+      # A missing asset, failed build or audit of the optional app must
+      # never prevent either terminal formula from reaching the tap.
+      - name: Verify optional Mac release
+        id: mac
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+          RELEASE_COMMIT: ${{ steps.release.outputs.commit }}
+        run: |
+          gh release download "$RELEASE_TAG" --repo lydakis/agent \
+            --pattern sonny-mac-formula.rb --dir "$RUNNER_TEMP/release"
+          (cd "$RUNNER_TEMP/release" && gh attestation verify sonny-mac-formula.rb \
+            --repo lydakis/agent --signer-workflow lydakis/agent/.github/workflows/release.yml \
+            --deny-self-hosted-runners)
+          python3 release/prepare_homebrew_update.py --kind sonny-mac "$RELEASE_TAG" \
+            "$RUNNER_TEMP/release.json" "$RUNNER_TEMP/release" \
+            tap/Formula/sonny-mac.rb "$RUNNER_TEMP/tap-sonny-mac.json" \
+            --commit "$RELEASE_COMMIT" --generator release-source/release/homebrew_formula.py
+          if [ -f "$RUNNER_TEMP/tap-sonny-mac.json" ]; then
+            echo 'changed=true' >> "$GITHUB_OUTPUT"
+          fi
+      - name: Validate optional Mac app
+        if: steps.mac.outputs.changed == 'true'
+        env:
+          HOMEBREW_GITHUB_API_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          swift test --package-path release-source/sonny/mac
+          # A retry may skip the already-published terminal formulas.
+          tap_parent="$(brew --repository)/Library/Taps/lydakis"
+          mkdir -p "$tap_parent"
+          ln -sfn "$GITHUB_WORKSPACE/tap" "$tap_parent/homebrew-agent"
+          for name in agent sonny sonny-mac; do
+            brew trust --formula "lydakis/agent/$name"
+          done
+          ruby -c tap/Formula/sonny-mac.rb
+          brew style --formula lydakis/agent/sonny-mac
+          brew audit --formula --strict --online lydakis/agent/sonny-mac
+          # Build as a Mac with only the Command Line Tools does: the
+          # formula needs no full Xcode.
+          sudo xcode-select --switch /Library/Developer/CommandLineTools
+          brew install --formula lydakis/agent/sonny-mac
+          brew test lydakis/agent/sonny-mac
+      - name: Publish optional Mac app
+        if: steps.mac.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN }}
+        run: |
+          gh api --method PUT repos/lydakis/homebrew-agent/contents/Formula/sonny-mac.rb \
+            --input "$RUNNER_TEMP/tap-sonny-mac.json" --jq .commit.html_url

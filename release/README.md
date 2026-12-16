@@ -23,7 +23,7 @@ for a release, and `sonny upgrade` sees every release as newer than it.
 
 2. Tag main's commit and push the tag: `git tag vX.Y.Z COMMIT && git push
    origin vX.Y.Z`. The Release workflow makes a draft release with the
-   source archive, both formulas, and the Linux and macOS builds (about 25
+   source archive, all three formulas, and the Linux and macOS builds (about 25
    minutes).
 3. Write the release notes on the draft, then publish it. Publishing runs
    Publish Homebrew, which updates the tap (about 20 minutes).
@@ -32,6 +32,16 @@ for a release, and `sonny upgrade` sees every release as newer than it.
    `tests/fixtures/store-vX.Y.Z.sql`) and add it in the next PR, keeping the
    last two releases' fixtures. `release/test_store_down.py` keeps its own
    store (`release/fixtures/store-v0.10.2.sql`), which does not move with them.
+
+## Optional macOS workspace
+
+The stable tap publishes `agent`, `sonny` and then `sonny-mac`. All three
+use the same stamped archive. Publication verifies checksums, attestation
+and the tagged generator for each formula. It installs and tests the
+terminal packages and publishes both before checking the [Mac app](../sonny/mac/README.md).
+Only the app formula builds Swift. It checks the helper version, signs
+the local bundle ad hoc and verifies it. No app binary or Apple signing
+credentials are needed in the release.
 
 ## Benches
 

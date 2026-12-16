@@ -181,18 +181,30 @@ class StampTest(unittest.TestCase):
 
 
 class SourceFormulaTest(unittest.TestCase):
-    def test_the_release_carries_its_source_and_both_formulas(self):
+    def test_the_release_carries_its_source_and_all_formulas(self):
         release = (WORKFLOWS / "release.yml").read_text()
         self.assertIn('git archive --format=tar.gz --prefix="agent-${version}/"', release)
-        for asset in ["dist/agent-*.tar.gz", "dist/agent-formula.rb", "dist/sonny-formula.rb"]:
+        for asset in ["dist/agent-*.tar.gz", "dist/agent-formula.rb", "dist/sonny-formula.rb",
+                      "dist/sonny-mac-formula.rb"]:
             # Attested and on the draft.
             self.assertEqual(release.count(asset), 2, asset)
         publish = (WORKFLOWS / "publish-homebrew.yml").read_text()
         self.assertIn("--pattern agent-formula.rb", publish)
         self.assertIn("--pattern sonny-formula.rb", publish)
+        self.assertIn("--pattern sonny-mac-formula.rb", publish)
+        self.assertIn("sonny-mac-formula.rb", release.split("shasum -a 256 ", 1)[1].split(">", 1)[0])
+        self.assertIn("for name in agent sonny sonny-mac; do", release)
+        self.assertIn("brew test lydakis/agent/sonny-mac", publish)
         self.assertIn('"tap/Formula/$name.rb"', publish)
         # The daemon's formula reaches the tap before Sonny's, which needs it.
-        self.assertIn("for name in agent sonny; do", publish)
+        terminal, app = publish.split("      - name: Verify optional Mac release")
+        self.assertEqual(terminal.count("for name in agent sonny; do"), 3)
+        self.assertNotIn("sonny-mac", terminal)
+        self.assertIn("gh api --method PUT", terminal)
+        self.assertIn("gh attestation verify sonny-mac-formula.rb", app)
+        self.assertIn("brew test lydakis/agent/sonny-mac", app)
+        self.assertIn("gh api --method PUT", app)
+        self.assertLess(app.index("brew test"), app.index("gh api --method PUT"))
         self.assertIn("brew install --formula lydakis/agent/sonny", publish)
 
 

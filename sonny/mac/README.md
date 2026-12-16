@@ -1,7 +1,48 @@
 # Sonny for macOS
 
 An experimental SwiftUI and AppKit client for existing Sonny leads and tasks.
-Requires macOS 15+, Swift 6.2 or newer, and the repository's Rust toolchain.
+Building from a checkout requires macOS 15+, Swift 6.2 or newer and the repository's Rust toolchain.
+
+## Install with Homebrew
+
+Starting with the first stable release that includes this formula, use
+macOS 15 or later with Swift 6.2 or newer. The Command Line Tools Homebrew
+already needs are enough: full Xcode is not required. With the tools alone
+the app builds against their macOS 26 SDK, since SwiftUI from the macOS 27
+SDK on needs a plugin only Xcode ships. Check with `swift --version`. Homebrew builds the app
+locally and installs the matching terminal Sonny and Agent dependencies.
+
+```sh
+brew install --formula lydakis/agent/sonny-mac
+sonny-mac
+```
+
+If Homebrew asks you to trust this tap, review it before running
+`brew trust lydakis/agent`. The app uses a local ad hoc signature.
+It needs no Apple signing identity and has no notarization.
+
+The launcher opens the app in Homebrew's managed installation.
+To reveal it in Finder, run
+`open -R "$(brew --prefix lydakis/agent/sonny-mac)/libexec/Sonny.app"`.
+You can keep it in the Dock. No copy to Applications is required.
+Use the terminal client first to set up a real project and start its
+daemon. The app opens existing conversations.
+
+Quit the app before upgrading. Update the terminal packages and app together.
+
+```sh
+sonny upgrade
+sonny-mac
+```
+
+The app embeds a copy of the matching Sonny helper and records Homebrew’s
+stable Agent path so starting a local task works from Finder. After upgrading the
+terminal packages, `sonny upgrade` separately upgrades an installed Mac app.
+A failed Swift build reports a warning and leaves the terminal upgrade in place.
+Run the command again to retry. Terminal-only installs and upgrades do not
+build the app or require Swift.
+
+## Build from a checkout
 
 From the repository root, run
 

@@ -28,6 +28,28 @@ class FormulaTest(unittest.TestCase):
                 self.assertNotIn("depends_on :macos", formula)
                 self.assertNotIn("releases/download/v0.3.0/sonny", formula)
 
+    def test_optional_app_builds_only_swift_and_embeds_the_matching_helper(self):
+        app = self.render("sonny-mac")
+        self.assertTrue(app.startswith("class SonnyMac < Formula"))
+        self.assertIn(f'  sha256 "{hashlib.sha256(b"source").hexdigest()}"', app)
+        self.assertIn("/releases/download/v0.3.0/agent-0.3.0.tar.gz", app)
+        self.assertIn('depends_on "lydakis/agent/sonny"', app)
+        self.assertIn('depends_on macos: :sequoia', app)
+        self.assertNotIn("depends_on xcode", app)
+        self.assertNotIn('depends_on "rust"', app)
+        self.assertNotIn('  head ', app)
+        self.assertIn('system "sonny/mac/package.sh", "--release", version.to_s', app)
+        self.assertIn('formula_opt_bin("sonny")/"sonny"', app)
+        self.assertIn('formula_opt_bin("agent")/"agent"', app)
+        self.assertIn('Contents/Resources/AgentPath', app)
+        self.assertIn('libexec.install ".local/Sonny.app"', app)
+        self.assertIn('exec /usr/bin/open "#{opt_libexec}/Sonny.app"', app)
+        self.assertIn('"/usr/bin/codesign", "--verify"', app)
+        self.assertIn('Contents/Helpers/sonny --version', app)
+        for terminal in ["agent", "sonny"]:
+            self.assertNotIn("sonny-mac", self.render(terminal))
+            self.assertNotIn("swift", self.render(terminal))
+
     def test_agent_gives_just_agent(self):
         formula = self.render("agent")
         self.assertIn('    system "cargo", "install", *std_cargo_args\n', formula)

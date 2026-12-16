@@ -6,6 +6,7 @@ Sonny is a terminal workspace built on [Agent](../README.md) for supervising **s
 
 Try the experimental [native macOS workspace](mac/README.md) for leads and tasks.
 Choose **Connect** to attach to a running Sonny host.
+Its optional Homebrew formula is `lydakis/agent/sonny-mac`.
 
 ## Why Sonny
 

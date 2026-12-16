@@ -1,6 +1,5 @@
-"""Generate the Homebrew formulas for the daemon (`agent`) and Sonny, the
-terminal client, from one release's source archive. Both build on the
-person's machine, so nothing needs signing or notarizing."""
+"""Generate source-built Homebrew formulas for Agent, terminal Sonny and
+the optional native macOS workspace from one release archive."""
 
 import argparse
 import hashlib
@@ -15,7 +14,7 @@ def archive_name(version: str) -> str:
     return f"agent-{version}.tar.gz"
 
 
-# Each formula's description, what it needs besides Rust, how it is built,
+# Each formula's description, what it needs, how it is built,
 # and its test.
 FORMULAS = {
     "agent": (
@@ -24,7 +23,7 @@ FORMULAS = {
         # confines nothing unless a client asks; Sonny's agents are
         # sandboxed by default), which it never looks up on PATH: the
         # build fixes where this one is.
-        '  on_linux do\n    depends_on "bubblewrap"\n  end\n',
+        '  depends_on "rust" => :build\n  on_linux do\n    depends_on "bubblewrap"\n  end\n',
         # The way back to an older release's store (release/store_down.py)
         # goes with each release, since only the release being left knows
         # its own steps.
@@ -41,12 +40,36 @@ FORMULAS = {
         # `rg`, as other harnesses' agents do. Sonny installs its own
         # agent-browser, at the version its tools list. Its voice helper
         # (/voice) goes beside it; on Linux it reaches the mic through ALSA.
-        '  depends_on "lydakis/agent/agent"\n  depends_on "ripgrep"\n\n'
+        '  depends_on "rust" => :build\n  depends_on "lydakis/agent/agent"\n  depends_on "ripgrep"\n\n'
         '  on_linux do\n    depends_on "pkgconf" => :build\n    depends_on "alsa-lib"\n  end\n',
         '    system "cargo", "install", *std_cargo_args(path: "sonny")\n'
         '    system "cargo", "install", *std_cargo_args(path: "voice")\n',
         '    assert_equal "sonny #{version}", shell_output("#{bin}/sonny --version").strip\n'
         '    assert_equal "sonny-voice #{version}", shell_output("#{bin}/sonny-voice --version").strip\n',
+    ),
+    # The terminal formula builds the matching Rust helper once. Keep a
+    # signed copy inside the app so a subsequent CLI upgrade cannot swap it.
+    # Swift comes from the Command Line Tools Homebrew already needs, so
+    # no full Xcode: package.sh builds against their macOS 26 SDK when
+    # Xcode's SwiftUI plugin isn't there.
+    "sonny-mac": (
+        "Native macOS workspace for Sonny leads and tasks",
+        '  depends_on "lydakis/agent/agent"\n  depends_on "lydakis/agent/sonny"\n  depends_on macos: :sequoia\n',
+        '''    system "sonny/mac/package.sh", "--release", version.to_s, formula_opt_bin("sonny")/"sonny",
+           formula_opt_bin("agent")/"agent", *std_swift_args
+    libexec.install ".local/Sonny.app"
+    (bin/"sonny-mac").write <<~SH
+      #!/bin/bash
+      exec /usr/bin/open "#{opt_libexec}/Sonny.app"
+    SH
+    (bin/"sonny-mac").chmod 0755
+''',
+        '''    app = libexec/"Sonny.app"
+    assert_path_exists app/"Contents/MacOS/Sonny"
+    assert_path_exists Pathname((app/"Contents/Resources/AgentPath").read)
+    assert_equal "sonny #{version}", shell_output("#{app}/Contents/Helpers/sonny --version").strip
+    system "/usr/bin/codesign", "--verify", "--deep", "--strict", app
+''',
     ),
 }
 
@@ -59,20 +82,21 @@ def render_formula(name: str, version: str, archive: Path) -> str:
     desc, depends, install, test = FORMULAS[name]
     sha256 = hashlib.sha256(archive.read_bytes()).hexdigest()
     # Homebrew reads the version from the archive's name.
-    return f'''class {name.capitalize()} < Formula
+    # Only a stamped release can match the app's installed helper.
+    head = '' if name == "sonny-mac" else '  head "https://github.com/lydakis/agent.git", branch: "main"\n'
+    class_name = "".join(part.capitalize() for part in name.split("-"))
+    return f'''class {class_name} < Formula
   desc "{desc}"
   homepage "https://github.com/lydakis/agent"
   url "https://github.com/lydakis/agent/releases/download/v{version}/{archive_name(version)}"
   sha256 "{sha256}"
   license any_of: ["MIT", "Apache-2.0"]
-  head "https://github.com/lydakis/agent.git", branch: "main"
-
+{head}
   livecheck do
     url :stable
     strategy :github_latest
   end
 
-  depends_on "rust" => :build
 {depends}
   def install
 {install}  end

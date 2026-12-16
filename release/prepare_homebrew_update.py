@@ -16,8 +16,8 @@ import homebrew_formula
 
 STABLE_VERSION = r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
 
-# What the tap gets from a release: the formulas for the daemon and Sonny,
-# both built from the source archive. Each with its archive, the file the
+# What the tap gets from a release: the daemon, terminal and app formulas,
+# all built from the source archive. Each with its archive, the file the
 # release carries, its renderer, what its generator is told before the
 # version, and where the tap's file says its version.
 KINDS = {
