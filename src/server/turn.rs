@@ -28,8 +28,8 @@ use agent_runtime::{
         Waiting, Window, listed_command, unserved,
     },
     tools::{
-        Agents, Cord, Files, HISTORY_PAGE_BYTES, Outcome, POLL_YIELD_MS, Place, Prepared,
-        ReadSource, Registry, Spill, Stopper,
+        Agents, Cord, Files, HISTORY_PAGE_BYTES, MAX_FOREGROUND_MS, Outcome, POLL_YIELD_MS, Place,
+        Prepared, ReadSource, Registry, Spill, Stopper,
     },
 };
 use bytes::Bytes;
@@ -482,12 +482,13 @@ enum Lifting {
     Taken,
 }
 
-/// A running foreground command's time to yield, when its call names one:
-/// it moves to the background then, as Codex's unified exec yields a
-/// command, and is never killed. With none it runs until it ends.
+/// A running foreground command's time to yield, when its call names one,
+/// at most [`MAX_FOREGROUND_MS`] however long it asked, as Codex clamps
+/// `exec_command`'s yield time: it moves to the background then and is
+/// never killed. With none it runs until it ends.
 async fn yields(yield_ms: Option<u64>) {
     match yield_ms {
-        Some(ms) => tokio::time::sleep(Duration::from_millis(ms)).await,
+        Some(ms) => tokio::time::sleep(Duration::from_millis(ms.min(MAX_FOREGROUND_MS))).await,
         None => std::future::pending().await,
     }
 }

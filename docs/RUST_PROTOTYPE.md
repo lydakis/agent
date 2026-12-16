@@ -3762,9 +3762,11 @@ bash is not installed) in the bot workspace, or in `workdir` when the call
 names one, read against the workspace unless absolute, as Codex's
 `workdir` is (a `workdir` that is not there fails the call with
 `path_not_found`), with
-`timeout_ms` (default 120 s, up to a day), how long a foreground command
-holds its turn, counted from when it starts running, not from any time
-spent in line for a process slot. No clock kills a foreground command: past
+`timeout_ms`, how long a foreground command holds its turn: 30 s at most
+and by default, however long the call asks, as Codex's unified exec clamps
+its yield time, so a message for the turn waits no longer behind it. It
+counts from when the command starts running, not from any time spent in
+line for a process slot. No clock kills a foreground command: past
 its `timeout_ms` it moves to the background and keeps running, as Codex's
 unified exec yields a command, and the call's result is its `proc:N` handle
 with `yielded: true` and its last 20 lines of output so far. A message
