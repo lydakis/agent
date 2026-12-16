@@ -6,9 +6,9 @@ Building from a checkout requires macOS 15+, Swift 6.2 or newer and the reposito
 ## Install with Homebrew
 
 Starting with the first stable release that includes this formula, use
-macOS 15 or later and Apple developer tools that supply Swift 6.2 or
-later, SwiftPM and the macOS SDK (for example Xcode 26). Check with
-`swift --version` and `xcrun --show-sdk-path`. Homebrew builds the app
+macOS 15 or later and Xcode 26 or later with Swift 6.2+. Homebrew checks
+for full Xcode before building. Check the selected version with
+`xcodebuild -version`. Homebrew builds the app
 locally and installs the matching terminal Sonny and Agent dependencies.
 
 ```sh
@@ -30,14 +30,15 @@ daemon. The app opens existing conversations.
 Quit the app before upgrading. Update the terminal packages and app together.
 
 ```sh
-brew update
-brew upgrade lydakis/agent/agent lydakis/agent/sonny lydakis/agent/sonny-mac
+sonny upgrade
 sonny-mac
 ```
 
-The app embeds a copy of the matching Sonny helper. Upgrading only the
-terminal packages leaves the app unchanged. Terminal-only installs and
-upgrades do not build the app or require Swift.
+The app embeds a copy of the matching Sonny helper. After upgrading the
+terminal packages, `sonny upgrade` separately upgrades an installed Mac app.
+A failed Swift build reports a warning and leaves the terminal upgrade in place.
+Run the command again to retry. Terminal-only installs and upgrades do not
+build the app or require Swift.
 
 ## Build from a checkout
 

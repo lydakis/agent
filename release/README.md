@@ -38,7 +38,7 @@ for a release, and `sonny upgrade` sees every release as newer than it.
 The stable tap publishes `agent`, `sonny` and then `sonny-mac`. All three
 use the same stamped archive. Publication verifies checksums, attestation
 and the tagged generator for each formula. It installs and tests the
-terminal packages first, then the [Mac app](../sonny/mac/README.md).
+terminal packages and publishes both before checking the [Mac app](../sonny/mac/README.md).
 Only the app formula builds Swift. It checks the helper version, signs
 the local bundle ad hoc and verifies it. No app binary or Apple signing
 credentials are needed in the release.

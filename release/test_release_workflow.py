@@ -193,12 +193,18 @@ class SourceFormulaTest(unittest.TestCase):
         self.assertIn("--pattern sonny-formula.rb", publish)
         self.assertIn("--pattern sonny-mac-formula.rb", publish)
         self.assertIn("sonny-mac-formula.rb", release.split("shasum -a 256 ", 1)[1].split(">", 1)[0])
-        self.assertIn("sonny-mac-formula.rb", publish.split("for asset in ", 1)[1].split("; do", 1)[0])
         self.assertIn("for name in agent sonny sonny-mac; do", release)
         self.assertIn("brew test lydakis/agent/sonny-mac", publish)
         self.assertIn('"tap/Formula/$name.rb"', publish)
         # The daemon's formula reaches the tap before Sonny's, which needs it.
-        self.assertEqual(publish.count("for name in agent sonny sonny-mac; do"), 3)
+        terminal, app = publish.split("      - name: Verify optional Mac release")
+        self.assertEqual(terminal.count("for name in agent sonny; do"), 3)
+        self.assertNotIn("sonny-mac", terminal)
+        self.assertIn("gh api --method PUT", terminal)
+        self.assertIn("gh attestation verify sonny-mac-formula.rb", app)
+        self.assertIn("brew test lydakis/agent/sonny-mac", app)
+        self.assertIn("gh api --method PUT", app)
+        self.assertLess(app.index("brew test"), app.index("gh api --method PUT"))
         self.assertIn("brew install --formula lydakis/agent/sonny", publish)
 
 

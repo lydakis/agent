@@ -51,7 +51,7 @@ FORMULAS = {
     # signed copy inside the app so a subsequent CLI upgrade cannot swap it.
     "sonny-mac": (
         "Native macOS workspace for Sonny leads and tasks",
-        '  depends_on "lydakis/agent/sonny"\n  depends_on macos: :sequoia\n',
+        '  depends_on xcode: ["26.0", :build]\n  depends_on "lydakis/agent/sonny"\n  depends_on macos: :sequoia\n',
         '''    system "sonny/mac/package.sh", "--release", version.to_s, formula_opt_bin("sonny")/"sonny", *std_swift_args
     libexec.install ".local/Sonny.app"
     (bin/"sonny-mac").write <<~SH
