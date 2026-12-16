@@ -19614,3 +19614,73 @@ the first):
 | new agent, first | 126-130 | 109-144 |
 | new agent, second | 246-265 | 217-261 |
 | finished agent, new task in a fresh worktree | none | 57-63 |
+
+## Release 0.12.16 against 0.12.15
+
+0.12.16 is a patch release, cut on 12-16. It holds every pull request merged since 0.12.15 up to #1995, the release commit 48241e67, including the native Mac app (#1986, #1988, #1994) and agent metadata (#1978, #1995). The protocol moves from 139 to 142 (#1976, #1989, #1978), and the schema from 131 to 134 (#1778, #1976, #1978).
+
+The full set measures v0.12.15 (d898f7d) against the release commit 48241e6. Ends and conversation opens were also run earlier in the day against 287d871 (main before #1982, #1989, #1986, #1978, #1988, #1994 and #1995). The setup is the same as "Release 0.12.15 against 0.12.14", on a 4-CPU Linux cloud container.
+
+### Low end
+
+`bench.ends --end low`, twelve rounds a side:
+
+| Measure | 0.12.15 median | 0.12.16 median | 0.12.15 range | 0.12.16 range |
+| --- | ---: | ---: | ---: | ---: |
+| window start, s | 0.05 | 0.05 | 0.038 to 0.068 | 0.04 to 0.065 |
+| key p99, ms | 1.61 | 1.88 | 1.26 to 3.29 | 1.24 to 4.16 |
+| turn p50, ms | 4.01 | 4.09 | 3.17 to 4.85 | 3.64 to 4.51 |
+| turn p99, ms | 16.36 | 19.3 | 11.96 to 20.34 | 13.51 to 22.12 |
+| idle daemon PSS, MiB | 21.8 | 22.4 | 21.6 to 23 | 21.8 to 23.5 |
+| idle window PSS, MiB | 16.45 | 16.7 | 16.1 to 16.8 | 16.5 to 17 |
+| idle window wakeups, /s | 5.6 | 5.5 | 5.5 to 5.7 | 5.5 to 5.7 |
+
+- Even. A turn's median is 4.0 against 4.1 ms; its p99 is 16 against 19 ms, inside the spread of single rounds (12 to 22 ms). Earlier in the day, on 287d871, the p99 was 19.3 against 20.1 ms over four rounds.
+
+### High end
+
+`bench.ends --end high --windows 32 --layout spread`, four rounds a side:
+
+| Measure | 0.12.15 median | 0.12.16 median | 0.12.15 range | 0.12.16 range |
+| --- | ---: | ---: | ---: | ---: |
+| turns finished | 8247.5 | 8150 | 8049 to 8372 | 8051 to 8368 |
+| scripts finished | 1455 | 1428 | 1405 to 1471 | 1396 to 1448 |
+| windows CPU, % | 5.78 | 6.01 | 5.69 to 6.09 | 5.77 to 6.05 |
+| windows PSS, MiB | 148.45 | 148.65 | 148.2 to 149.7 | 148.4 to 149.3 |
+| daemon CPU, % | 174.36 | 173.55 | 172.86 to 176.1 | 171.65 to 175.48 |
+| daemon PSS, MiB | 42.95 | 43.2 | 42.8 to 43.4 | 42.7 to 43.3 |
+| key p50, ms | 4.17 | 4.28 | 3.79 to 4.82 | 3.93 to 4.7 |
+| key p99, ms | 23.34 | 23.5 | 19.68 to 24.84 | 22.26 to 28.03 |
+| window start p50, ms | 12.98 | 13.07 | 12.31 to 16.47 | 12.6 to 17.93 |
+| window start p99, ms | 50.48 | 52.5 | 49.32 to 226.58 | 49.8 to 58.38 |
+
+- Even: turns finished, windows and daemon memory and CPU, and key latency are within run-to-run spread. One 0.12.15 round had a 227 ms window start p99; the medians are 50 and 52 ms.
+
+### Opening a busy lead's conversation
+
+`bench.conversation_open`, two rounds a side, milliseconds to the conversation's first frame (warm, then cold after setup):
+
+| Load | 0.12.15 | 0.12.16 | 0.12.15 (earlier) | 287d871 |
+| --- | ---: | ---: | ---: | ---: |
+| idle, warm | 28.95 | 31.75 | 33.05 | 36.9 |
+| idle, cold | 43.85 | 63.85 | 64.65 | 51.3 |
+| `--busy 4 --busy-people 4`, warm | 61.6 | 62.7 | 70.35 | 78.45 |
+| `--busy 4 --busy-people 4`, cold | 75.25 | 65.75 | 105.5 | 87.9 |
+| `--delay-ms 20`, warm | 113.65 | 111.6 | 116.65 | 116.95 |
+| `--delay-ms 20`, cold | 175.8 | 125.9 | 138.15 | 128.6 |
+
+The busy runs' history readers served 1,510 to 1,620 a second on 0.12.16 against 1,420 to 1,460 on 0.12.15 (p99 8.0 to 8.6 against 8.7 to 9.1 ms).
+
+- An idle warm open is about 3 ms later in both runs (32 against 29 ms, and 37 against 33 on 287d871), so it came in before #1978. The cause is not found yet. Cold opens move by 10 to 20 ms in both directions with two samples; busy and late opens are even.
+
+### Lead switch
+
+`bench.lead_switch`, two rounds at 50, 5,000 and 10,000 agents on the release commit. The median, in milliseconds, of every step until the conversation shows:
+
+| Agents | 0.12.15 | 0.12.16 |
+| ---: | ---: | ---: |
+| 50 | 20.55 | 20.3 |
+| 5,000 | 26.1 | 24.35 |
+| 10,000 | 28.25 | 28.5 |
+
+- Even at every size.
