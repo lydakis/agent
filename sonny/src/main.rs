@@ -28256,6 +28256,10 @@ impl App {
                 // A page open: the title's ‹ goes back from it.
                 pane.page = view.on_page();
                 pane.find = view.field();
+                // A thread reads its next page as its end nears the view.
+                if view.reading() {
+                    view.shown_back(pane.screen.back(), pane.screen.in_view().len());
+                }
                 if view.fresh(width) {
                     let card = view.card_rows(width);
                     let lines: Vec<Line<'static>> = (card.lines.into_iter())
