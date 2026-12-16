@@ -50,7 +50,8 @@ FORMULAS = {
     # The terminal formula builds the matching Rust helper once. Keep a
     # signed copy inside the app so a subsequent CLI upgrade cannot swap it.
     # Swift comes from the Command Line Tools Homebrew already needs, so
-    # no full Xcode: macOS 26's tools carry Swift 6.2.
+    # no full Xcode: package.sh builds against their macOS 26 SDK when
+    # Xcode's SwiftUI plugin isn't there.
     "sonny-mac": (
         "Native macOS workspace for Sonny leads and tasks",
         '  depends_on "lydakis/agent/agent"\n  depends_on "lydakis/agent/sonny"\n  depends_on macos: :sequoia\n',

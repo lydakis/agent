@@ -7,8 +7,9 @@ Building from a checkout requires macOS 15+, Swift 6.2 or newer and the reposito
 
 Starting with the first stable release that includes this formula, use
 macOS 15 or later with Swift 6.2 or newer. The Command Line Tools Homebrew
-already needs are enough: full Xcode is not required, and macOS 26's tools
-carry Swift 6.2. Check with `swift --version`. Homebrew builds the app
+already needs are enough: full Xcode is not required. With the tools alone
+the app builds against their macOS 26 SDK, since SwiftUI from the macOS 27
+SDK on needs a plugin only Xcode ships. Check with `swift --version`. Homebrew builds the app
 locally and installs the matching terminal Sonny and Agent dependencies.
 
 ```sh

@@ -32,6 +32,18 @@ fi
 helper="$(cd "$(dirname "$helper")" && pwd)/$(basename "$helper")"
 app="$PWD/.local/Sonny.app"
 cd sonny/mac
+# SwiftUI's macros (@State, from the macOS 27 SDK on) run as a plugin only
+# Xcode ships. With the Command Line Tools alone, build against their
+# macOS 26 SDK, whose SwiftUI needs none.
+developer=${DEVELOPER_DIR:-$(xcode-select -p)}
+if [[ ! -e $developer/Platforms/MacOSX.platform/Developer/usr/lib/swift/host/plugins/libSwiftUIMacros.dylib ]]; then
+  sdk=$(find "$developer/SDKs" -maxdepth 1 -name 'MacOSX26*.sdk' 2>/dev/null | sort -V | tail -n 1)
+  if [[ -z $sdk ]]; then
+    echo "Building Sonny for macOS needs Xcode 26 or later, or the Command Line Tools with the macOS 26 SDK." >&2
+    exit 1
+  fi
+  export SDKROOT=$sdk
+fi
 swift build "${swift_args[@]}"
 bin=$(swift build "${swift_args[@]}" --show-bin-path)
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Helpers"
