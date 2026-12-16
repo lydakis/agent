@@ -30321,8 +30321,16 @@ fn a_bot_keeps_its_metadata_and_every_change_of_it() {
         Some(json!({"app.title":"Fix the signup page"}))
     );
     assert_eq!(db.set_metadata(made.bot_id, &renamed).unwrap(), None);
-    // Too much is refused whole: the bot keeps what it had.
-    let big = metadata(json!({"app.note":"x".repeat(4096),"app.title":"New"}));
+    // More than the limit is refused as it is read, before it is written
+    // out whole.
+    let Value::Object(huge) = json!({"app.note":"x".repeat(1 << 20)}) else {
+        unreachable!()
+    };
+    let refused = agent_runtime::store::metadata::checked(huge).unwrap_err();
+    assert_eq!(refused.code, "metadata_limit");
+    // Too much beside what the bot holds is refused whole: it keeps what
+    // it had.
+    let big = metadata(json!({"app.note":"x".repeat(4060)}));
     let refused = db.set_metadata(made.bot_id, &big).unwrap_err();
     assert_eq!(refused.code, "metadata_limit");
     assert_eq!(
@@ -30453,7 +30461,7 @@ fn metadata_sent_with_a_message_lands_with_it_or_not_at_all() {
     // One over the limit refuses its message too.
     let big = TurnOptions {
         delivery: Delivery::Queue,
-        metadata: Some(metadata(json!({"app.note":"x".repeat(4096)}))),
+        metadata: Some(metadata(json!({"app.note":"x".repeat(4060)}))),
         ..TurnOptions::default()
     };
     let refused = db

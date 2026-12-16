@@ -24,8 +24,11 @@ pub const KEY_BYTES: usize = 64;
 pub const BYTES: usize = 4096;
 
 /// `given`, as a client sends it, checked: each key 1 to 64 of
-/// `A-Z a-z 0-9 . _ -`, and a `null` value removing its key.
+/// `A-Z a-z 0-9 . _ -`, and a `null` value removing its key. Keys and
+/// values set that come to more than [`BYTES`] are refused as they are
+/// written out, so a large payload costs no more than the limit.
 pub fn checked(given: Map<String, Value>) -> Result<Metadata> {
+    let mut room = BYTES;
     given
         .into_iter()
         .map(|(key, value)| {
@@ -40,10 +43,45 @@ pub fn checked(given: Map<String, Value>) -> Result<Metadata> {
                     format!("a metadata key is 1 to {KEY_BYTES} of A-Z a-z 0-9 . _ -"),
                 ));
             }
-            let value = (!value.is_null()).then(|| value.to_string());
-            Ok((key, value))
+            if value.is_null() {
+                return Ok((key, None));
+            }
+            room = room.saturating_sub(key.len());
+            let mut text = Vec::new();
+            serde_json::to_writer(Writer(&mut text, &mut room), &value)
+                .map_err(|_| too_large(None))?;
+            Ok((key, Some(String::from_utf8(text).expect("JSON is UTF-8"))))
         })
         .collect()
+}
+
+/// A writer that fails once its room, the bytes left, is spent.
+struct Writer<'a>(&'a mut Vec<u8>, &'a mut usize);
+
+impl std::io::Write for Writer<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        *self.1 = self
+            .1
+            .checked_sub(bytes.len())
+            .ok_or(std::io::ErrorKind::FileTooLarge)?;
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Metadata refused for holding more than [`BYTES`], `bytes` when known.
+fn too_large(bytes: Option<i64>) -> Error {
+    let error = Error::with(
+        "metadata_limit",
+        format!("a bot's metadata may hold up to {BYTES} bytes, its keys and values"),
+    );
+    match bytes {
+        Some(bytes) => error.facts(serde_json::json!({"bytes":bytes})),
+        None => error,
+    }
 }
 
 /// One key and its value, which `bots` finds bots by.
@@ -103,11 +141,7 @@ pub(super) fn set(
             )?
             .query_row([bot], |r| r.get(0))?;
         if bytes > BYTES as i64 {
-            return Err(Error::with(
-                "metadata_limit",
-                format!("a bot's metadata may hold up to {BYTES} bytes, its keys and values"),
-            )
-            .facts(serde_json::json!({"bytes":bytes})));
+            return Err(too_large(Some(bytes)));
         }
     }
     if changed || message.is_some() {
