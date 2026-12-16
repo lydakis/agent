@@ -6074,6 +6074,58 @@ async fn shell(
     peek: Option<&Peek>,
     slot: Slot,
 ) -> Result<(Captured, Captured, Exit, Duration)> {
+    let run = |sandbox, held, slot| {
+        run(
+            command,
+            workspace,
+            timeout,
+            registry,
+            environment,
+            sandbox,
+            held,
+            spill,
+            peek,
+            slot,
+        )
+    };
+    // A sandbox that could not start ran nothing: one of the folders it was
+    // to show went in the moment after its policy was built, as a
+    // repository's `worktrees` folder goes with its last linked worktree.
+    // It is built again from the folders as they are now and started once
+    // more; one that still can't start fails the call, in bubblewrap's words.
+    let (slot, fresh) = match run(sandbox, held, slot).await? {
+        Ok(done) => return Ok(done),
+        Err((slot, said)) => match sandbox.and_then(Policy::rebuilt) {
+            Some(fresh) => (slot, fresh?),
+            None => return Err(Error::with("sandbox_unavailable", said)),
+        },
+    };
+    let mut held = crate::sandbox::hold(&fresh).await;
+    run(Some(&fresh), Some(&mut held), slot)
+        .await?
+        .map_err(|(_, said)| Error::with("sandbox_unavailable", said))
+}
+
+/// One start of a command: done, or its sandbox never started it, with its
+/// slot given back and bubblewrap's words on why.
+#[cfg(unix)]
+type Ran = std::result::Result<(Captured, Captured, Exit, Duration), (Slot, String)>;
+
+/// [`shell`] once.
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+async fn run(
+    command: &str,
+    workspace: &Path,
+    timeout: Option<Duration>,
+    registry: &Registry,
+    environment: &[(String, String)],
+    sandbox: Option<&Policy>,
+    held: Option<&mut crate::sandbox::Hold>,
+    spill: Option<&Spill>,
+    peek: Option<&Peek>,
+    slot: Slot,
+) -> Result<Ran> {
     use std::process::Stdio;
     if let Some(peek) = peek {
         peek.runs_in(workspace);
@@ -6084,7 +6136,7 @@ async fn shell(
     if *stopping.borrow_and_update() {
         return Err(not_started_by_shutdown());
     }
-    let (mut process, ended, handed) = sh(
+    let (mut process, mut ended, handed) = sh(
         &["-c", command],
         workspace,
         registry,
@@ -6092,6 +6144,7 @@ async fn shell(
         sandbox,
         false,
     )?;
+    let begun = ended.started();
     process
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -6200,6 +6253,13 @@ async fn shell(
         }
         status
     };
+    if matches!(status, Ended::Exited(_))
+        && begun.never()
+        && let Some(slot) = owned.slot.take()
+    {
+        let said = String::from_utf8_lossy(&err.head).trim().to_owned();
+        return Ok(Err((slot, said)));
+    }
     let exit = match status {
         Ended::Exited(status) => Exit::Status(status),
         Ended::TimedOut => Exit::TimedOut,
@@ -6208,7 +6268,7 @@ async fn shell(
     let elapsed = started.elapsed();
     // A stream's file is finished by its caller, once the command's slot
     // is given back: see `Captured::settle`.
-    Ok((out, err, exit, elapsed))
+    Ok(Ok((out, err, exit, elapsed)))
 }
 
 #[cfg(not(unix))]
@@ -6494,6 +6554,70 @@ mod tests {
         assert_eq!(ended.code, "daemon_paused");
         assert!(registry.stops.lock().unwrap().running.is_empty());
         assert!(!registry.stop(7));
+    }
+
+    /// A folder its sandbox was to show that goes after the policy was
+    /// built, before the sandbox starts: bubblewrap can't start it, so the
+    /// command runs in one built again from the folders as they are now.
+    /// One that can't be built again fails the call in bubblewrap's words,
+    /// never as the command's own failure.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_sandbox_whose_folder_went_before_it_started_is_built_again() {
+        if crate::sandbox::available().is_err() {
+            return;
+        }
+        let base = std::env::temp_dir().join(format!("agent-gone-{}", std::process::id()));
+        std::fs::create_dir_all(base.join("work")).unwrap();
+        let base = std::fs::canonicalize(&base).unwrap();
+        let (workspace, gone) = (base.join("work"), base.join("gone"));
+        let daemon = crate::sandbox::Daemon::default();
+        let registry = Registry::new("shell").unwrap();
+        let built = || {
+            std::fs::create_dir_all(&gone).unwrap();
+            let writable = [gone.to_string_lossy().into_owned()];
+            let policy = Policy::new(
+                Some(crate::sandbox::Mode::WorkspaceWrite),
+                Some(&workspace),
+                &writable,
+                false,
+                &daemon,
+            )
+            .unwrap()
+            .unwrap();
+            std::fs::remove_dir(&gone).unwrap();
+            policy
+        };
+        let run = async |policy: &Policy| {
+            let slot = registry.slot().await.unwrap();
+            shell(
+                "echo ran",
+                &workspace,
+                None,
+                &registry,
+                &[],
+                Some(policy),
+                None,
+                None,
+                None,
+                slot,
+            )
+            .await
+        };
+        let (out, _, exit, _) = run(&built()).await.unwrap();
+        assert!(matches!(exit, Exit::Status(status) if status.success()));
+        assert_eq!(out.finish(false).0, b"ran\n");
+        let unbuilt = Policy {
+            rebuild: None,
+            ..built()
+        };
+        let refused = run(&unbuilt).await.err().unwrap();
+        assert_eq!(refused.code, "sandbox_unavailable");
+        assert!(
+            (refused.detail.as_deref()).is_some_and(|said| said.contains(&*gone.to_string_lossy())),
+            "{refused:?}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// A sandboxed command starts without copying the daemon's memory. A
