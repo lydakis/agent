@@ -633,6 +633,12 @@ pub fn give(
     else {
         return Err(format!("{bot} is no agent of this daemon"));
     };
+    // A lead keeps its project's folder.
+    if crate::project::is_lead_record(&record) {
+        return Err(format!(
+            "{bot} is a project's lead, which works in the project's folder: message it"
+        ));
+    }
     if let Some(turn) = record["running_turn"].as_i64() {
         return Err(format!(
             "{bot} is in turn {turn}: give it this work once it is idle, or message it"
@@ -1595,7 +1601,9 @@ pub async fn agents_of(client: &Client, name: &str) -> (Vec<(u64, Value)>, u64) 
             .parse()
             .ok()
     };
+    // A side chat carries its agent's metadata, and is no member.
     let mut agents: Vec<(u64, Value)> = (kept.into_iter().flatten())
+        .filter(|bot| bot["expire_ms"].is_null())
         .map(|bot| (number(&bot).unwrap_or(0), bot))
         .collect();
     // By name, only those started before metadata: one whose metadata
