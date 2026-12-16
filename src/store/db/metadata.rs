@@ -1,7 +1,8 @@
 //! Metadata: what a client keeps on a bot, under keys it names, such as
 //! a title it shows. The daemon never reads it on a turn: it keeps it,
 //! lists it with the bot, finds bots by one key and value, and copies it
-//! to forks.
+//! to forks. What a bot holds is also kept on its row, as one object, so
+//! a page of `bots` reads it with the rest of the row.
 //!
 //! Every change is kept too, in `metadata_changes`: one sent with a
 //! message rides on it, by the message's id; one made alone is a row of
@@ -148,6 +149,7 @@ pub(super) fn set(
         if bytes > BYTES as i64 {
             return Err(too_large(Some(bytes)));
         }
+        keep(conn, bot)?;
     }
     if changed || message.is_some() {
         conn.prepare_cached(
@@ -180,20 +182,23 @@ pub(super) fn of_message(conn: &Connection, message: i64) -> Result<Option<Metad
 /// `bot`'s metadata, or none when it holds none.
 pub(super) fn of(conn: &Connection, bot: i64) -> Result<Option<Value>> {
     let held: Option<String> = conn
-        .prepare_cached(CURRENT)?
+        .prepare_cached("SELECT metadata FROM bots WHERE id=?")?
         .query_row([bot], |r| r.get(0))
-        .optional()?;
+        .optional()?
+        .flatten();
     Ok(held.map(|text| serde_json::from_str(&text)).transpose()?)
 }
 
-/// A bot's metadata as one JSON object, NULL when it holds none, for the
-/// bot whose id is `?1`.
-const CURRENT: &str = "SELECT json_group_object(key,json(value)) FROM metadata WHERE bot_id=?1
-    HAVING count(*)";
-
-/// The same, as a column of a page of `bots`.
-pub(super) const COLUMN: &str = "(SELECT json_group_object(key,json(value)) FROM metadata
-    WHERE bot_id=bots.id HAVING count(*))";
+/// What `bot` holds, as one object kept on its row for a page of `bots`
+/// to read with it, `NULL` when it holds nothing.
+fn keep(conn: &Connection, bot: i64) -> Result<()> {
+    conn.prepare_cached(
+        "UPDATE bots SET metadata=(SELECT json_group_object(key,json(value)) FROM metadata
+            WHERE bot_id=?1 HAVING count(*)) WHERE id=?1",
+    )?
+    .execute([bot])?;
+    Ok(())
+}
 
 /// `source`'s metadata copied to `fork`, kept as `fork`'s first change.
 pub(super) fn forked(conn: &Connection, source: i64, fork: i64) -> Result<()> {
@@ -201,6 +206,7 @@ pub(super) fn forked(conn: &Connection, source: i64, fork: i64) -> Result<()> {
         "INSERT INTO metadata(bot_id,key,value) SELECT ?2,key,value FROM metadata WHERE bot_id=?1",
     )?
     .execute(params![source, fork])?;
+    keep(conn, fork)?;
     conn.prepare_cached(
         "INSERT INTO metadata_changes(bot_id,message,changes,written_ms)
          SELECT ?1,NULL,json_group_object(key,json(value)),?2 FROM metadata WHERE bot_id=?1

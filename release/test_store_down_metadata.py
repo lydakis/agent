@@ -18,6 +18,8 @@ class BackFromMetadata(unittest.TestCase):
         self.store = os.path.join(self.dir.name, "state.sqlite")
         conn = sqlite3.connect(self.store)
         conn.executescript(
+            "CREATE TABLE bots(name TEXT PRIMARY KEY, id INTEGER, metadata TEXT);"
+            "INSERT INTO bots VALUES ('Bob',1,'{\"app.title\":\"Fix the signup page\"}');"
             "CREATE TABLE metadata(bot_id INTEGER NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL,"
             " PRIMARY KEY(bot_id,key)) WITHOUT ROWID;"
             "CREATE INDEX metadata_value ON metadata(key,value);"
@@ -38,6 +40,7 @@ class BackFromMetadata(unittest.TestCase):
             self.assertEqual(conn.execute("PRAGMA user_version").fetchone(), (132,))
             self.assertEqual(conn.execute("SELECT name FROM sqlite_master WHERE name LIKE 'metadata%'")
                              .fetchall(), [])
+            self.assertEqual([row[1] for row in conn.execute("PRAGMA table_info(bots)")], ['name', 'id'])
         finally:
             conn.close()
         kept = self.store + ".metadata.jsonl"

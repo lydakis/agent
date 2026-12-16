@@ -2312,7 +2312,8 @@ up to 4,096 bytes in all, its keys and values as JSON text. More is
 refused whole with `metadata_limit`, never cut: changes that alone come to
 more are refused as they are read, and changes that would bring a bot past
 it with what it holds name the `bytes` it would hold. The daemon never reads it on a turn, and neither it nor its changes enter
-a bot's history: it keeps it in a table of its own, one row per key, indexed by key and value.
+a bot's history: it keeps it in a table of its own, one row per key, indexed by key and value,
+and the whole of it on the bot's row too, which a page of `bots` reads.
 `create` takes it, and the `created` event carries what the bot holds.
 `configure` changes it: each key given is set, and `null` removes it. The
 change is made at once, while a turn runs too, never kept for the turn's

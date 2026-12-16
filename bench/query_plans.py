@@ -29,7 +29,7 @@ from pathlib import Path
 
 # Clauses a listing formats in by name, each planned with every value it
 # takes: keep in step with `page`, `usage`, `turns` and `messages` in
-# src/store/db.rs, and `COLUMN` in src/store/db/metadata.rs.
+# src/store/db.rs.
 OPTIONAL = {'{glob}': ('', " AND t.bot GLOB :pattern AND t.bot >= :prefix AND t.bot < :prefix || CAST(x'ff' AS TEXT)",
                        " AND t.bot GLOB :pattern AND t.bot >= :prefix AND t.bot < :prefix || CAST(x'ff' AS TEXT)"
                        ' AND t.started_ms < :until',
@@ -42,7 +42,6 @@ OPTIONAL = {'{glob}': ('', " AND t.bot GLOB :pattern AND t.bot >= :prefix AND t.
             '{ran}': ('', ' AND (running_turn IS NOT NULL OR COALESCE(last_finished_ms,last_started_ms) >= ?7)'),
             '{by_bot}': ('', ' ORDER BY t.bot'),
             '{record}': ('', ',settings,fallback,compaction_model'),
-            '{held}': ('(SELECT json_group_object(key,json(value)) FROM metadata WHERE bot_id=bots.id HAVING count(*))',),
             '{bots}': ('bots WHERE', 'metadata CROSS JOIN bots ON bots.id=metadata.bot_id '
                                      'WHERE metadata.key=?8 AND metadata.value=?9 AND'),
             '{order}': ('ASC', 'DESC'),

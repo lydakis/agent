@@ -196,7 +196,7 @@ def back_133(conn):
             out.write((json.dumps(line) + "\n").encode())
         out.flush()
         os.fsync(out.fileno())
-    run(conn, "DROP TABLE metadata; DROP TABLE metadata_changes")
+    run(conn, "DROP TABLE metadata; DROP TABLE metadata_changes; ALTER TABLE bots DROP COLUMN metadata")
 
 
 def back_132(conn):

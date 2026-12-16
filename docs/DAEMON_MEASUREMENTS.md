@@ -19440,13 +19440,39 @@ round's median, ms unless named:
 | 80,000 | store, MiB | 60.5 | 60.5 | 98.2 |
 
 With metadata, "work sent" changes the bot's title in the same write.
-Without metadata, the change is even with main at every size. With it, a
-page costs about 5 µs more a bot listed, as measured by this Python client:
-on a page of 256 at 40,000 bots the daemon's CPU goes from 1.1 to 1.6 ms
-and the answer from 127 to 153 KB. About 0.75 µs of that is the per-bot
-read of its metadata rows, measured in SQLite alone; the rest is carrying
-the bytes. A team's bots are read from the index in 0.4 ms at any size.
-Throughput of sends with metadata is inside main's range at both sizes
-(1,360 to 1,970 accepted /s on main at 40,000; 1,190 to 1,820 with
-metadata). The store grows by about 470 bytes a bot holding three keys:
-their rows, the index entries, and the change that set them.
+Without metadata, the change is even with main at every size.
+
+### Kept on the bot's row
+
+The first build read each listed bot's metadata from its rows in
+`metadata` as the page was read: one seek a bot, into pages far apart for
+open bots spread over a big store, about 2.8 µs a bot in SQLite alone. What
+a bot holds is now also kept on its row (`bots.metadata`, one object,
+written with each change in the same transaction), so a page reads it with
+the row and writes it into the answer as it is kept, without parsing it.
+The rows in `metadata` stay the record the one-key filter reads.
+
+Six rounds alternating main, the change without metadata, the change with
+metadata, and the first build with metadata, ms:
+
+| Bots | Measure | Main | Change | Change, metadata | First build, metadata |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 40,000 | every open bot's page (4 pages) | 11.8 | 11.3 | 14.6 | 17.0 |
+| 40,000 | first page of all bots | 2.57 | 2.29 | 3.07 | 3.58 |
+| 40,000 | work sent to an idle bot | 3.06 | 3.11 | 3.02 | 3.09 |
+| 80,000 | every open bot's page (4 pages) | 11.6 | 11.8 | 13.7 | 15.3 |
+| 80,000 | first page of all bots | 2.29 | 2.62 | 2.73 | 3.07 |
+| 80,000 | work sent to an idle bot | 2.94 | 3.03 | 3.19 | 3.15 |
+
+The daemon's CPU for a page of 256 open bots at 40,000, two runs each: 1.30
+and 1.37 ms on stores without metadata, 1.27 and 1.33 ms with it now, 2.20
+and 2.10 ms in the first build. What remains of the listing's time is the
+client reading 22% more bytes (147 against 121 KB a page): the titles it
+asked for. A bot holding three keys now adds about 560 bytes to the store
+(53.5 against 31.1 MiB at 40,000).
+
+An idle daemon's PSS read 2.8 MiB higher on this build at first, all of it
+the binary's own pages: a fresh copy of the first build's binary, byte for
+byte the same, reads the same 2.7 MiB higher than the copy it was made
+from, so it is how a newly written file is mapped, not the daemon. Heap and
+anonymous memory are within 12 KiB.

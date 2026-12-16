@@ -5517,7 +5517,7 @@ impl Database {
                 last_started_ms INTEGER, last_finished_ms INTEGER, last_error TEXT,
                 configure_pending TEXT, refused_summary TEXT, closed_ms INTEGER, profile TEXT,
                 family_start INTEGER, packed_node INTEGER, tool_choice TEXT, ending INTEGER,
-                context_tokens INTEGER, context_window INTEGER);
+                context_tokens INTEGER, context_window INTEGER, metadata TEXT);
             CREATE UNIQUE INDEX IF NOT EXISTS bots_id ON bots(id);
             CREATE TABLE IF NOT EXISTS texts(id INTEGER PRIMARY KEY, digest TEXT NOT NULL UNIQUE,
                 text TEXT NOT NULL, events INTEGER NOT NULL DEFAULT 0);
@@ -8054,9 +8054,8 @@ impl Database {
                     input_tokens,cached_input_tokens,id,created_by,created_by_id,gates,allowed,expire_ms,expires_at,
                     work,budget_counts,depth,started_ms,waiting_on,last_turn,last_status,
                     last_started_ms,last_finished_ms,last_error,declared,closed_ms,profile,
-                    tool_choice,{held}{record}
+                    tool_choice,metadata{record}
              FROM {bots} {from}{maker}{activity}{ran} ORDER BY name LIMIT ?2",
-            held = metadata::COLUMN,
             record = if records { ",settings,fallback,compaction_model" } else { "" }
         ))?;
         let mut rows = statement.query(values.as_slice())?;
@@ -8153,8 +8152,11 @@ impl Database {
             if let Some(profile) = r.get::<_, Option<String>>(33)? {
                 bot["profile"] = json!(profile);
             }
-            if let Some(held) = raw_json(r, 35)? {
-                bot["metadata"] = json!(held);
+            // Its metadata as kept, written into the page as it is, and
+            // read only for a page sent as values.
+            let held = r.get::<_, Option<String>>(35)?;
+            if !written && let Some(held) = &held {
+                bot["metadata"] = serde_json::from_str(held)?;
             }
             if records {
                 let settings: Settings = match r.get::<_, Option<String>>(36)? {
@@ -8199,6 +8201,12 @@ impl Database {
                     json.push(b',');
                 }
                 serde_json::to_writer(&mut json, &bot)?;
+                if let Some(held) = &held {
+                    json.pop();
+                    json.extend_from_slice(br#","metadata":"#);
+                    json.extend_from_slice(held.as_bytes());
+                    json.push(b'}');
+                }
                 json.len() - mark + usize::from(taken == 0)
             } else {
                 crate::output::encoded_len(&bot)? + 1
@@ -27209,6 +27217,14 @@ fn migrate_context(conn: &Connection) -> Result<()> {
 /// 132 -> 133: see [`migrate_since_73`]. The metadata a way back kept
 /// beside the store, of bots it still holds, put back.
 fn migrate_metadata(conn: &Connection) -> Result<()> {
+    let has: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('bots') WHERE name='metadata')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has {
+        conn.execute_batch("ALTER TABLE bots ADD COLUMN metadata TEXT;")?;
+    }
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS metadata(bot_id INTEGER NOT NULL, key TEXT NOT NULL,
             value TEXT NOT NULL, PRIMARY KEY(bot_id,key)) WITHOUT ROWID;
@@ -27247,6 +27263,10 @@ fn migrate_metadata(conn: &Connection) -> Result<()> {
             ])?,
         };
     }
+    conn.execute_batch(
+        "UPDATE bots SET metadata=(SELECT json_group_object(key,json(value)) FROM metadata
+            WHERE bot_id=bots.id) WHERE id IN (SELECT bot_id FROM metadata)",
+    )?;
     Ok(())
 }
 
