@@ -1191,8 +1191,7 @@ class ServedToolTests(ServedFixture):
 
     def test_a_wait_on_a_background_command_given_no_time_waits_for_its_end(self):
         # Only a wait on calls that yielded alone takes Codex's 10 s: one on
-        # anything else keeps no time, as Codex's wait_agent waits for its
-        # agents.
+        # anything else keeps no time unless given one.
         def respond(request, user):
             outputs = [i for i in request['input'] if i.get('type') == 'function_call_output']
             if not outputs:
