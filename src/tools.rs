@@ -32,7 +32,7 @@ mod terminal;
 pub use patch::Patch;
 /// The daemon's tools a script may run as daemon steps (`run_step`): every
 /// one but those [`Tool::direct_only`] keeps for the model's own calls.
-pub const STEP_TOOLS: [&str; 15] = [
+pub const STEP_TOOLS: [&str; 16] = [
     "shell",
     "echo",
     "read",
@@ -46,6 +46,7 @@ pub const STEP_TOOLS: [&str; 15] = [
     "pause_agents",
     "spawn_agent",
     "close_agent",
+    "interrupt_agent",
     "history",
     "wait",
 ];
@@ -82,10 +83,14 @@ const KEPT_END: usize = (ARTIFACT_BYTES - 256) / 2;
 /// The most of one stream a file in a bot's outputs folder holds, written
 /// as the command runs: a sanity bound on one that writes without end.
 pub const SPILL_BYTES: u64 = 1 << 30;
-/// How long a foreground command holds its turn before it moves to the
-/// background and keeps running, as Codex's unified exec yields one: no
-/// clock kills a command its call did not bound.
+/// A foreground command's timeout_ms when its call names none.
 const DEFAULT_SHELL_TIMEOUT_MS: u64 = 120_000;
+/// The longest a foreground command holds its turn, whatever its
+/// timeout_ms, before it moves to the background and keeps running, as
+/// Codex's unified exec yields one within 30 s: a message for the turn
+/// waits no longer behind it. No clock kills a command its call did not
+/// bound.
+pub const MAX_FOREGROUND_MS: u64 = MAX_YIELD_MS;
 const MAX_WAIT_TIMEOUT_MS: u64 = 86_400_000;
 /// A command, foreground or background, may be bounded for as long as a
 /// `wait` on it may last.
@@ -139,6 +144,7 @@ enum Tool {
     PauseAgents,
     SpawnAgent,
     CloseAgent,
+    InterruptAgent,
 }
 impl Tool {
     /// Why the tool is a direct call only and never a step of a script:
@@ -154,6 +160,7 @@ impl Tool {
             | Tool::PauseAgents
             | Tool::SpawnAgent
             | Tool::CloseAgent
+            | Tool::InterruptAgent
             | Tool::History
             | Tool::Wait
             | Tool::Echo
@@ -184,6 +191,7 @@ impl Tool {
             "pause_agents" => Tool::PauseAgents,
             "spawn_agent" => Tool::SpawnAgent,
             "close_agent" => Tool::CloseAgent,
+            "interrupt_agent" => Tool::InterruptAgent,
             _ => return None,
         })
     }
@@ -205,6 +213,7 @@ impl Tool {
             Tool::PauseAgents => "pause_agents",
             Tool::SpawnAgent => "spawn_agent",
             Tool::CloseAgent => "close_agent",
+            Tool::InterruptAgent => "interrupt_agent",
         }
     }
     fn schema(self) -> ToolSchema {
@@ -215,7 +224,7 @@ impl Tool {
                 "properties":{"text":{"type":"string"}},"required":["text"],"additionalProperties":false}),
             ),
             Tool::Shell => (
-                "Run a noninteractive bash command (sh where bash is not installed) in the workspace, or in workdir when given (relative to the workspace unless absolute). stdout and stderr are returned separately; each is truncated to a head and tail beyond 64 KiB, and retained whole in a file the result names under files, up to 1 GiB, or, where there is no such file, up to 1 MiB: past that, its first and last 512 KiB. The command keeps running. Past timeout_ms (default 120 s, up to a day) a command moves to the background and keeps running: the result is its proc handle, yielded=true and its last lines. With background=true only timeout_ms ends it, killed with timed_out. Every result reports wall_time_ms. Commands run with no terminal: TERM=dumb, NO_COLOR=1, and cat as the pager; AI_AGENT=agent tells tools an agent runs them. When the command returns, every process it started is killed, so `cmd &` does not outlive it. With background=true the command is started and a proc handle is returned immediately; collect its result later with wait. If no wait collects it, its end comes as a message once no turn of yours runs: {\"finished\":{\"proc:N\":{how it ended}}}; wait on the handle reads the output. A message that arrives while a command runs is taken once it ends or yields. A background command runs until it exits, its timeout_ms passes, kill=true on its handle stops it, or the daemon stops; once the daemon's background commands fill its process bound, starting one more kills a command of the agent holding the most: the one it started or waited on least recently, never one of its 8 most recent (a smaller bound's number). With detach=true it starts in its own session and returns a proc handle and pid at once; it outlives the turn and the daemon until it exits, a pause or kill=true, its output discarded unless redirected, its end told as a background command's. With tty=true it runs in a terminal, for a REPL or a program that prompts: the result is what it wrote within yield_time_ms (default 1000) and, while it runs, a proc handle for write_stdin.",
+                "Run a noninteractive bash command (sh where bash is not installed) in the workspace, or in workdir when given (relative to the workspace unless absolute). stdout and stderr are returned separately; each is truncated to a head and tail beyond 64 KiB, and retained whole in a file the result names under files, up to 1 GiB, or, where there is no such file, up to 1 MiB: past that, its first and last 512 KiB. The command keeps running. Past timeout_ms (default and at most 30 s) a command moves to the background and keeps running: the result is its proc handle, yielded=true and its last lines. With background=true only timeout_ms ends it, killed with timed_out. Every result reports wall_time_ms. Commands run with no terminal: TERM=dumb, NO_COLOR=1, and cat as the pager; AI_AGENT=agent tells tools an agent runs them. When the command returns, every process it started is killed, so `cmd &` does not outlive it. With background=true the command is started and a proc handle is returned immediately; collect its result later with wait. If no wait collects it, its end comes as a message once no turn of yours runs: {\"finished\":{\"proc:N\":{how it ended}}}; wait on the handle reads the output. A message that arrives while a command runs is taken once it ends or yields. A background command runs until it exits, its timeout_ms passes, kill=true on its handle stops it, or the daemon stops; once the daemon's background commands fill its process bound, starting one more kills a command of the agent holding the most: the one it started or waited on least recently, never one of its 8 most recent (a smaller bound's number). With detach=true it starts in its own session and returns a proc handle and pid at once; it outlives the turn and the daemon until it exits, a pause or kill=true, its output discarded unless redirected, its end told as a background command's. With tty=true it runs in a terminal, for a REPL or a program that prompts: the result is what it wrote within yield_time_ms (default 1000) and, while it runs, a proc handle for write_stdin.",
                 json!({"type":"object","properties":{"command":{"type":"string"},
                 "workdir":{"type":"string"},
                 "timeout_ms":{"type":"integer","minimum":1,"maximum":MAX_SHELL_TIMEOUT_MS},
@@ -340,7 +349,7 @@ impl Tool {
                 "required":["name","message"],"additionalProperties":false}),
             ),
             Tool::CloseAgent => (
-                "Close an agent this one made by its whole name; several by names; or, with name a pattern where * is any run of characters and ? any one, such as shop.*, every open agent it names that this one made, with no_turn_since_ms (Unix ms) only those running no turn and with none since: a turn one is running stops. Close this agent itself by its own name alone: as the round's only call, that ends the turn; beside others, the turn runs on to its end. list_agents leaves a closed agent out unless asked for closed agents, and its history stays whole. A message sent to it later, or one already waiting in line for it, opens it again. Returns closed, each with its name (bot), whether it was open and the turn stopped, if any, and refused, each with why. A pattern closes a page of up to limit (default 64, at most 256) in name order; pass next_after as after for the next.",
+                "Close an agent by its whole name; several by names; or, with name a pattern where * is any run of characters and ? any one, such as shop.*, every open agent it names, with no_turn_since_ms (Unix ms) only those running no turn and with none since: a turn one is running stops. It may close any agent in its tree, every agent made from the same first agent, one making the next, except that first agent. Close this agent itself by its own name alone: as the round's only call, that ends the turn; beside others, the turn runs on to its end. list_agents leaves a closed agent out unless asked for closed agents, and its history stays whole. A message sent to it later, or one already waiting in line for it, opens it again. Returns closed, each with its name (bot), whether it was open and the turn stopped, if any, and refused, each with why. A pattern closes a page of up to limit (default 64, at most 256) in name order; pass next_after as after for the next.",
                 json!({"type":"object","properties":{
                 "name":{"type":"string","minLength":1,"maxLength":256},
                 "names":{"type":"array","items":{"type":"string","minLength":1,"maxLength":128},"minItems":1,"maxItems":256},
@@ -349,9 +358,15 @@ impl Tool {
                 "limit":{"type":"integer","minimum":1,"maximum":256}},
                 "additionalProperties":false}),
             ),
+            Tool::InterruptAgent => (
+                "Stop the turn another agent is running, if any. It may stop any agent in its tree, every agent made from the same first agent, one making the next, except that first agent. It stays open and keeps its history, and a message starts it again. Not this agent itself: to stop, end the turn. Returns its name, its status before (idle, running, waiting or paced), the turn it was running, if any, and whether that turn was stopped.",
+                json!({"type":"object","properties":{
+                "name":{"type":"string","minLength":1,"maxLength":128}},
+                "required":["name"],"additionalProperties":false}),
+            ),
             Tool::Wait => (
                 "Suspend until every handle resolves, without holding any execution capacity. Handles are 'BOT/N' (a message sent to a peer agent, numbered as run gives it) or 'proc:N' (a background or detached shell, a command or call that yielded, or a call a message moved to the background while it waited on its approval). Each result reports the outcome: for a message that opened a turn, that turn's status and final text, with before_steer, the last text it wrote before it was steered, when it ended on a reply to a steer; for one another turn took in, status taken and that turn's number, to wait on in turn; or a process's output and exit code.
- With timeout_ms, unresolved handles are reported as pending and stay valid for a later wait; 0 polls without waiting. With any: true, the first resolved handle ends the wait and the rest are reported pending. With terminate: true, every handle, each a proc:N, is stopped first, as write_stdin with kill=true stops it, and the wait returns how each ended. A steer ends the wait at once with steered=true (a wait only on calls that yielded ends so only for the person's message): unresolved handles are reported pending and stay valid, so wait again to keep waiting.",
+ With timeout_ms, unresolved handles are reported as pending and stay valid for a later wait; 0 polls without waiting. A wait only on calls that yielded returns after 10 s when given no timeout_ms. With any: true, the first resolved handle ends the wait and the rest are reported pending. With terminate: true, every handle, each a proc:N, is stopped first, as write_stdin with kill=true stops it, and the wait returns how each ended. A steer ends the wait at once with steered=true (a wait only on calls that yielded ends so only for the person's message): unresolved handles are reported pending and stay valid, so wait again to keep waiting.",
                 json!({"type":"object","properties":{"handles":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":64},
                 "timeout_ms":{"type":"integer","minimum":0,"maximum":MAX_WAIT_TIMEOUT_MS},"any":{"type":"boolean"},"terminate":{"type":"boolean"}},
                 "required":["handles"],"additionalProperties":false}),
@@ -1468,7 +1483,7 @@ pub enum Agents {
         schema: Option<serde_json::Value>,
         request_id: Option<String>,
     },
-    /// Close agents this one made: by name, by names, or a pattern's.
+    /// Close agents of this one's tree: by name, by names, or a pattern's.
     Close {
         name: Option<String>,
         names: Option<Vec<String>>,
@@ -1476,6 +1491,8 @@ pub enum Agents {
         after: Option<String>,
         limit: Option<usize>,
     },
+    /// Stop the turn another agent of this one's tree runs, if any.
+    Interrupt { name: String },
 }
 
 /// A quote's handle, `BOT/N` or `BOT/N:reply`, as `submit` takes it.
@@ -1796,9 +1813,9 @@ impl Registry {
     /// of them a bot may call is the bot's own, chosen at creation.
     pub fn all() -> Result<Self> {
         Self::new(if cfg!(unix) {
-            "echo,shell,read,write,edit,apply_patch,wait,history,web_search,web_fetch,write_stdin,send_message,list_agents,pause_agents,spawn_agent,close_agent"
+            "echo,shell,read,write,edit,apply_patch,wait,history,web_search,web_fetch,write_stdin,send_message,list_agents,pause_agents,spawn_agent,close_agent,interrupt_agent"
         } else {
-            "echo,read,write,edit,apply_patch,wait,history,web_search,web_fetch,send_message,list_agents,pause_agents,spawn_agent,close_agent"
+            "echo,read,write,edit,apply_patch,wait,history,web_search,web_fetch,send_message,list_agents,pause_agents,spawn_agent,close_agent,interrupt_agent"
         })
     }
     pub fn new(names: &str) -> Result<Self> {
@@ -2882,6 +2899,15 @@ impl Registry {
                     after: args.after,
                     limit: args.limit,
                 })
+            }
+            Tool::InterruptAgent => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Interrupt {
+                    name: String,
+                }
+                let args: Interrupt = serde_json::from_str(args).map_err(invalid)?;
+                Prepared::Agents(Agents::Interrupt { name: args.name })
             }
             Tool::Wait => {
                 let args: Wait = serde_json::from_str(args).map_err(invalid)?;
@@ -5195,12 +5221,17 @@ pub fn shell_environment<'a>(
         .map(String::from),
     );
     // No command has a terminal: plain output and no pager, as other
-    // harnesses run commands. AI_AGENT tells tools an agent runs them, as
-    // fx sets it. What the caller or bot sets still wins.
+    // harnesses run commands. Text is UTF-8 even when the daemon was
+    // started with no language set (launchd, systemd, a bare SSH session),
+    // as Codex sets it for every command. AI_AGENT tells tools an agent
+    // runs them, as fx sets it. What the caller or bot sets still wins.
     let set = [
         ("AI_AGENT", "agent"),
         ("TERM", "dumb"),
         ("NO_COLOR", "1"),
+        ("LANG", "C.UTF-8"),
+        ("LC_CTYPE", "C.UTF-8"),
+        ("LC_ALL", "C.UTF-8"),
         ("PAGER", "cat"),
         ("GIT_PAGER", "cat"),
         ("GH_PAGER", "cat"),
@@ -6074,6 +6105,66 @@ async fn shell(
     peek: Option<&Peek>,
     slot: Slot,
 ) -> Result<(Captured, Captured, Exit, Duration)> {
+    let run = |sandbox, held, slot| {
+        run(
+            command,
+            workspace,
+            timeout,
+            registry,
+            environment,
+            sandbox,
+            held,
+            spill,
+            peek,
+            slot,
+        )
+    };
+    // A sandbox that could not start ran nothing: one of the folders it was
+    // to show went in the moment after its policy was built, as a
+    // repository's `worktrees` folder goes with its last linked worktree.
+    // It is built again from the folders as they are now and started once
+    // more; one that still can't start fails the call, in bubblewrap's words.
+    let (slot, fresh) = match run(sandbox, held, slot).await? {
+        Ok(done) => return Ok(done),
+        Err((slot, said)) => {
+            // Building it reads the folders: off the runtime thread.
+            let built = sandbox.cloned();
+            let fresh =
+                tokio::task::spawn_blocking(move || built.and_then(|built| built.rebuilt()))
+                    .await
+                    .map_err(|_| Error::new("sandbox_unavailable"))?;
+            match fresh {
+                Some(fresh) => (slot, fresh?),
+                None => return Err(Error::with("sandbox_unavailable", said)),
+            }
+        }
+    };
+    let mut held = crate::sandbox::hold(&fresh).await;
+    run(Some(&fresh), Some(&mut held), slot)
+        .await?
+        .map_err(|(_, said)| Error::with("sandbox_unavailable", said))
+}
+
+/// One start of a command: done, or its sandbox never started it, with its
+/// slot given back and bubblewrap's words on why.
+#[cfg(unix)]
+type Ran = std::result::Result<(Captured, Captured, Exit, Duration), (Slot, String)>;
+
+/// [`shell`] once.
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+async fn run(
+    command: &str,
+    workspace: &Path,
+    timeout: Option<Duration>,
+    registry: &Registry,
+    environment: &[(String, String)],
+    sandbox: Option<&Policy>,
+    held: Option<&mut crate::sandbox::Hold>,
+    spill: Option<&Spill>,
+    peek: Option<&Peek>,
+    slot: Slot,
+) -> Result<Ran> {
     use std::process::Stdio;
     if let Some(peek) = peek {
         peek.runs_in(workspace);
@@ -6084,7 +6175,7 @@ async fn shell(
     if *stopping.borrow_and_update() {
         return Err(not_started_by_shutdown());
     }
-    let (mut process, ended, handed) = sh(
+    let (mut process, mut ended, handed) = sh(
         &["-c", command],
         workspace,
         registry,
@@ -6092,6 +6183,7 @@ async fn shell(
         sandbox,
         false,
     )?;
+    let begun = ended.started();
     process
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -6200,6 +6292,15 @@ async fn shell(
         }
         status
     };
+    // Bubblewrap exits 1 when it can't make the sandbox; any other end,
+    // a signal's above all, may have come after the command ran.
+    if matches!(status, Ended::Exited(status) if status.code() == Some(1))
+        && begun.never()
+        && let Some(slot) = owned.slot.take()
+    {
+        let said = String::from_utf8_lossy(&err.head).trim().to_owned();
+        return Ok(Err((slot, said)));
+    }
     let exit = match status {
         Ended::Exited(status) => Exit::Status(status),
         Ended::TimedOut => Exit::TimedOut,
@@ -6208,7 +6309,7 @@ async fn shell(
     let elapsed = started.elapsed();
     // A stream's file is finished by its caller, once the command's slot
     // is given back: see `Captured::settle`.
-    Ok((out, err, exit, elapsed))
+    Ok(Ok((out, err, exit, elapsed)))
 }
 
 #[cfg(not(unix))]
@@ -6360,6 +6461,7 @@ mod tests {
             Tool::PauseAgents,
             Tool::SpawnAgent,
             Tool::CloseAgent,
+            Tool::InterruptAgent,
         ] {
             assert!(STEP_TOOLS.contains(&agents.name()));
             assert!(!STAR_TOOLS.contains(&agents.name()));
@@ -6494,6 +6596,70 @@ mod tests {
         assert_eq!(ended.code, "daemon_paused");
         assert!(registry.stops.lock().unwrap().running.is_empty());
         assert!(!registry.stop(7));
+    }
+
+    /// A folder its sandbox was to show that goes after the policy was
+    /// built, before the sandbox starts: bubblewrap can't start it, so the
+    /// command runs in one built again from the folders as they are now.
+    /// One that can't be built again fails the call in bubblewrap's words,
+    /// never as the command's own failure.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_sandbox_whose_folder_went_before_it_started_is_built_again() {
+        if crate::sandbox::available().is_err() {
+            return;
+        }
+        let base = std::env::temp_dir().join(format!("agent-gone-{}", std::process::id()));
+        std::fs::create_dir_all(base.join("work")).unwrap();
+        let base = std::fs::canonicalize(&base).unwrap();
+        let (workspace, gone) = (base.join("work"), base.join("gone"));
+        let daemon = crate::sandbox::Daemon::default();
+        let registry = Registry::new("shell").unwrap();
+        let built = || {
+            std::fs::create_dir_all(&gone).unwrap();
+            let writable = [gone.to_string_lossy().into_owned()];
+            let policy = Policy::new(
+                Some(crate::sandbox::Mode::WorkspaceWrite),
+                Some(&workspace),
+                &writable,
+                false,
+                &daemon,
+            )
+            .unwrap()
+            .unwrap();
+            std::fs::remove_dir(&gone).unwrap();
+            policy
+        };
+        let run = async |policy: &Policy| {
+            let slot = registry.slot().await.unwrap();
+            shell(
+                "echo ran",
+                &workspace,
+                None,
+                &registry,
+                &[],
+                Some(policy),
+                None,
+                None,
+                None,
+                slot,
+            )
+            .await
+        };
+        let (out, _, exit, _) = run(&built()).await.unwrap();
+        assert!(matches!(exit, Exit::Status(status) if status.success()));
+        assert_eq!(out.finish(false).0, b"ran\n");
+        let unbuilt = Policy {
+            rebuild: None,
+            ..built()
+        };
+        let refused = run(&unbuilt).await.err().unwrap();
+        assert_eq!(refused.code, "sandbox_unavailable");
+        assert!(
+            (refused.detail.as_deref()).is_some_and(|said| said.contains(&*gone.to_string_lossy())),
+            "{refused:?}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// A sandboxed command starts without copying the daemon's memory. A

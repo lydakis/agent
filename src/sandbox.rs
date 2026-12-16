@@ -131,6 +131,27 @@ pub struct Policy {
     /// `domains`, as Codex's network proxy takes them.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub domains: BTreeMap<String, proxy::Access>,
+    /// What builds it again from the folders as they are now
+    /// ([`Policy::rebuilt`]); none for one `lend` sent or one made by hand.
+    #[serde(skip)]
+    pub rebuild: Option<Rebuild>,
+}
+
+/// What builds a policy's folders again from the folders as they are now,
+/// with what the daemon keeps as it was when the policy was first built.
+#[derive(Clone)]
+pub struct Rebuild(std::sync::Arc<dyn Fn() -> Result<Option<Policy>> + Send + Sync>);
+
+impl PartialEq for Rebuild {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+impl Eq for Rebuild {}
+impl std::fmt::Debug for Rebuild {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Rebuild")
+    }
 }
 
 use std::collections::BTreeMap;
@@ -241,6 +262,19 @@ impl Policy {
         for path in paths {
             roots.push(root(&path, daemon, &others, own.as_deref())?);
         }
+        let rebuild = {
+            let (workspace, writable) = (workspace.map(Path::to_owned), writable.to_vec());
+            let daemon = daemon.clone();
+            Rebuild(std::sync::Arc::new(move || {
+                Policy::new(
+                    Some(mode),
+                    workspace.as_deref(),
+                    &writable,
+                    network,
+                    &daemon,
+                )
+            }))
+        };
         Ok(Some(Policy {
             roots,
             network: network && mode == Mode::WorkspaceWrite,
@@ -283,6 +317,26 @@ impl Policy {
                     kept
                 }),
             domains: BTreeMap::new(),
+            rebuild: Some(rebuild),
+        }))
+    }
+
+    /// This policy built again from its folders as they are now, with what
+    /// it was given since kept: its bot's socket, its sockets and domains.
+    /// For a sandbox that could not start because a folder it was to show
+    /// went in the moment between this policy being built and the sandbox
+    /// starting, as a repository's `worktrees` folder goes with its last
+    /// linked worktree. `None` for one that can't be built again.
+    pub fn rebuilt(&self) -> Option<Result<Policy>> {
+        let fresh = (self.rebuild.as_ref()?.0)();
+        Some(fresh.and_then(|fresh| {
+            let fresh = fresh.ok_or(crate::Error::new("sandbox_unavailable"))?;
+            Ok(Policy {
+                roots: fresh.roots,
+                daemons: fresh.daemons,
+                owned: fresh.owned,
+                ..self.clone()
+            })
         }))
     }
 
@@ -307,6 +361,7 @@ impl Policy {
             owned: Vec::new(),
             unreadable: daemon.unreadable.clone(),
             domains: BTreeMap::new(),
+            rebuild: None,
         }
     }
 
@@ -1654,7 +1709,7 @@ pub fn command(
         let _ = detached;
         Ok((
             macos::command(policy, program, args)?,
-            Ended(None),
+            Ended::none(),
             Handed::none(),
         ))
     }
@@ -1915,14 +1970,18 @@ mod linux {
         let mut command = tokio::process::Command::new(checked()?);
         let filter = loaded(&filter(policy)?)?;
         let (ended, sync) = pipe()?;
+        let status = report()?;
+        let reported = status.try_clone()?;
         command
             .args(args(policy, detached))
             .args(super::lock_args(policy))
             .arg("--seccomp")
             .arg(filter.as_raw_fd().to_string())
             .arg("--sync-fd")
-            .arg(sync.as_raw_fd().to_string());
-        let mut kept = vec![filter, sync];
+            .arg(sync.as_raw_fd().to_string())
+            .arg("--json-status-fd")
+            .arg(reported.as_raw_fd().to_string());
+        let mut kept = vec![filter, sync, reported];
         if let Some(own) = &policy.capability {
             let own = own.clone();
             // A command run for a call is handed connections bound to it,
@@ -1984,7 +2043,11 @@ mod linux {
             command.arg(helper).arg(super::PROXY).arg("--");
         }
         command.arg(program).args(rest);
-        Ok((command, super::Ended(Some(ended)), super::Handed(kept)))
+        Ok((
+            command,
+            super::Ended(Some(ended), Some(status)),
+            super::Handed(kept),
+        ))
     }
 
     /// A pipe, both ends closed on exec: its read end and its write end.
@@ -2002,6 +2065,20 @@ mod linux {
                 std::os::fd::OwnedFd::from_raw_fd(ends[1]),
             )
         })
+    }
+
+    /// A file in memory for bubblewrap's status, closed on exec: unlike a
+    /// pipe, bubblewrap's write to it never fails for want of a reader,
+    /// so whoever holds it may drop it whenever.
+    fn report() -> Result<std::os::fd::OwnedFd> {
+        use std::os::fd::FromRawFd;
+        // SAFETY: memfd_create reads only the terminated name it is given.
+        let status = unsafe { libc::memfd_create(c"status".as_ptr(), libc::MFD_CLOEXEC) };
+        if status < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        // SAFETY: a new descriptor, owned only here.
+        Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(status) })
     }
 
     /// The seccomp filter bubblewrap loads, as Codex's Linux sandbox and
@@ -2687,8 +2764,33 @@ impl Held {
 /// Init's locks on the placeholders go before that: the kernel lets a
 /// process's record locks go as it closes each of its files, and only
 /// after it has closed them all finishes the pipe's close. `None` where
-/// nothing of the sandbox outlives its command.
-pub struct Ended(Option<std::os::fd::OwnedFd>);
+/// nothing of the sandbox outlives its command. Beside it, on Linux,
+/// where bubblewrap tells whether the command started ([`Started`]).
+pub struct Ended(Option<std::os::fd::OwnedFd>, Option<std::os::fd::OwnedFd>);
+
+/// Whether a sandbox's command started, told once it is done: on Linux,
+/// the file bubblewrap's `--json-status-fd` writes to. Bubblewrap writes
+/// the command's `exit-code` there only once the command has started
+/// (`report_child_exit_status`), and the sandbox's own processes close
+/// their copy before anything runs in it, so no command writes its own.
+pub struct Started(Option<std::os::fd::OwnedFd>);
+
+impl Started {
+    /// Whether the sandbox ended before its command started: bubblewrap
+    /// could not make it, and said why on stderr. Asked once the sandbox
+    /// has exited; never where nothing reports it.
+    pub fn never(self) -> bool {
+        use std::os::unix::fs::FileExt;
+        let Some(status) = self.0 else {
+            return false;
+        };
+        let (status, mut said) = (std::fs::File::from(status), vec![0; 4096]);
+        let read = status.read_at(&mut said, 0).unwrap_or(0);
+        !(said[..read].split(|byte| *byte == b'\n'))
+            .filter_map(|line| serde_json::from_slice::<serde_json::Value>(line).ok())
+            .any(|line| line.get("exit-code").is_some())
+    }
+}
 
 /// The descriptors a sandboxed command is handed by number: the seccomp
 /// filter, the sync pipe, a launched connection, a proxy. They stay closed
@@ -2735,7 +2837,13 @@ impl Handed {
 impl Ended {
     /// For a command run unconfined.
     pub fn none() -> Ended {
-        Ended(None)
+        Ended(None, None)
+    }
+
+    /// What tells whether its command started, taken out before the rest
+    /// goes to the sandbox's [`Hold`].
+    pub fn started(&mut self) -> Started {
+        Started(self.1.take())
     }
 }
 
@@ -4451,6 +4559,7 @@ mod tests {
             daemons: Vec::new(),
             unreadable: Vec::new(),
             domains: BTreeMap::new(),
+            rebuild: None,
         };
         let (profile, params) = seatbelt(&policy);
         let size = profile.len()
@@ -4580,11 +4689,11 @@ mod tests {
     fn a_hold_keeps_only_the_ends_of_sandboxes_still_running() {
         let mut held = Hold(Vec::new(), Vec::new(), None, Vec::new());
         let (running, _open) = std::io::pipe().unwrap();
-        held.waits_for(Ended(Some(running.into())));
+        held.waits_for(Ended(Some(running.into()), None));
         for _ in 0..100 {
             let (ended, closed) = std::io::pipe().unwrap();
             drop(closed);
-            held.waits_for(Ended(Some(ended.into())));
+            held.waits_for(Ended(Some(ended.into()), None));
         }
         assert_eq!(held.3.len(), 2, "the running one and the last one asked");
     }

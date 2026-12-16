@@ -91,12 +91,16 @@ impl Sub {
 
     /// What Sonny subscribes an agent that made another to: as a lead, all
     /// it or what it made made, so it hears its helpers as a lead hears its
-    /// tasks (George, 12-15). A lead's own is [`Sub::lead`].
+    /// tasks (George, 12-15). A lead's own is [`Sub::lead`]; anyone else's
+    /// ends when it closes, as every follow but a lead's does (George, 12-16).
     pub fn maker(maker: &str) -> Sub {
-        Sub::lead(
-            maker,
-            crate::project::lead_project(maker).unwrap_or_default(),
-        )
+        match crate::project::lead_project(maker) {
+            Some(project) => Sub::lead(maker, project),
+            None => Sub {
+                outlives_close: false,
+                ..Sub::lead(maker, "")
+            },
+        }
     }
 
     /// What posting in a commons thread subscribes an agent to: the

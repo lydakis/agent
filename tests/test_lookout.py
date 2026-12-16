@@ -539,7 +539,7 @@ class LookoutTests(ModelFixture):
         while not follows.exists() and time.monotonic() < deadline:
             time.sleep(.05)
         self.assertEqual(json.loads(follows.read_text())['subscriptions'],
-                         [{'name': 'tasks', 'tasks_of': ['calc.fix'], 'outlives_close': True}])
+                         [{'name': 'tasks', 'tasks_of': ['calc.fix']}])
         # The lead's own was kept as it was.
         lead_follows = json.loads((self.path / 'state.sqlite.lookout' / 'calc.lead.json').read_text())
         self.assertEqual(lead_follows['subscriptions'][0]['agents'], ['calc.*'])
@@ -564,31 +564,58 @@ class LookoutTests(ModelFixture):
         self.assertEqual(self.daemon.finished(theirs)['data']['status'], 'failed')
         self.assertIsNone(self.prompt_for('ops.lead', timeout=5, starting='[your message to calc.reader', origin=None))
         self.assertIsNone(self.prompt_for('calc.fix', timeout=1, starting='[your message to calc.reader', origin=None))
+        # Closed, the maker's follow ends, so its helper's news no longer
+        # opens it; the lead's lasts, and it still hears it.
+        self.daemon.request('close', bot='calc.fix')
+        deadline = time.monotonic() + 10
+        while follows.exists() and time.monotonic() < deadline:
+            time.sleep(.05)
+        self.assertFalse(follows.exists())
+        later = self.daemon.request('submit', bot='calc.reader', request_id='later', prompt='read it again')
+        self.assertEqual(self.daemon.finished(later['result']['message'])['data']['status'], 'completed')
+        self.assertIsNotNone(self.note_for('calc.lead', having='reply:read it again'), 'the lead was not told')
+        self.assertIsNone(self.note_for('calc.fix', timeout=2, having='read it again'))
+        self.assertIsNotNone(self.daemon.request('inspect', bot='calc.fix')['result']['closed_ms'])
 
     def test_an_agent_that_made_another_before_the_upgrade_follows_it_after(self):
         self.make('calc.lead')
         lead = self.daemon.request('inspect', bot='calc.lead')['result']['bot_id']
         common = dict(workspace=str(self.path), model='openai/synthetic-model', instructions='Test agent.',
                       tools=['echo'])
-        self.daemon.request('create', bot='calc.fix', created_by='calc.lead', created_by_id=lead, **common)
-        fix = self.daemon.request('inspect', bot='calc.fix')['result']['bot_id']
-        self.daemon.request('create', bot='calc.reader', created_by='calc.fix', created_by_id=fix, **common)
-        self.daemon.request('create', bot='calc.side', created_by='calc.fix', created_by_id=fix, expire_ms=60000,
-                            **common)
+        made = {}
+        for bot, maker in (('calc.fix', 'calc.lead'), ('calc.reader', 'calc.fix'), ('calc.docs', 'calc.lead'),
+                           ('calc.notes', 'calc.docs'), ('calc.old', 'calc.lead'), ('calc.old-help', 'calc.old')):
+            self.daemon.request('create', bot=bot, created_by=maker, created_by_id=made.get(maker, lead), **common)
+            made[bot] = self.daemon.request('inspect', bot=bot)['result']['bot_id']
+        self.daemon.request('create', bot='calc.side', created_by='calc.fix', created_by_id=made['calc.fix'],
+                            expire_ms=60000, **common)
+        # 0.12.15 had a maker's follow outlive its close: calc.docs's is
+        # written again to end at it, calc.old's, closed, ends; the step
+        # leaves calc.old's own follow, which its close would have ended.
+        folder = self.path / 'state.sqlite.lookout'
+        folder.mkdir(exist_ok=True)
+        old = lambda bot: {'name': 'tasks', 'tasks_of': [bot], 'outlives_close': True}
+        own = {'name': 'ci', 'sources': ['ci']}
+        (folder / 'calc.docs.json').write_text(json.dumps({'subscriptions': [old('calc.docs')]}))
+        (folder / 'calc.old.json').write_text(json.dumps({'subscriptions': [old('calc.old'), own]}))
+        self.assertTrue(self.daemon.request('close', bot='calc.old')['result']['closed'][0]['was_open'])
         # A host that already read past the agents being made, as one an
         # upgrade replaces: only the step it runs once a store can see them.
         (self.path / 'state.sqlite.tool-host.cursor').write_text(str(10 ** 12))
         self.host()
-        folder = self.path / 'state.sqlite.lookout'
         record = self.path / 'state.sqlite.sonny-migrated'
         deadline = time.monotonic() + 10
-        while 'maker-follows' not in (record.read_text() if record.exists() else '') and time.monotonic() < deadline:
+        while 'maker-follows-close' not in (record.read_text() if record.exists() else '') \
+                and time.monotonic() < deadline:
             time.sleep(.05)
-        self.assertIn('maker-follows', record.read_text().split())
-        self.assertEqual(json.loads((folder / 'calc.fix.json').read_text())['subscriptions'],
-                         [{'name': 'tasks', 'tasks_of': ['calc.fix'], 'outlives_close': True}])
-        self.assertEqual(json.loads((folder / 'calc.lead.json').read_text())['subscriptions'][0]['tasks_of'],
-                         ['calc.lead'])
+        self.assertIn('maker-follows-close', record.read_text().split())
+        subs = lambda bot: json.loads((folder / f'{bot}.json').read_text())['subscriptions']
+        self.assertEqual(subs('calc.fix'), [{'name': 'tasks', 'tasks_of': ['calc.fix']}])
+        self.assertEqual(subs('calc.docs'), [{'name': 'tasks', 'tasks_of': ['calc.docs']}])
+        self.assertEqual(subs('calc.old'), [own])
+        # A lead's lasts while it is closed, as before.
+        self.assertEqual(subs('calc.lead')[0]['tasks_of'], ['calc.lead'])
+        self.assertTrue(subs('calc.lead')[0]['outlives_close'])
         # Made nothing, or only a side chat: no follow.
         self.assertFalse((folder / 'calc.reader.json').exists())
         self.assertFalse((folder / 'calc.side.json').exists())

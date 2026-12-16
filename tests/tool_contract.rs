@@ -144,15 +144,19 @@ async fn shell_preserves_exit_status_and_separate_outputs() {
     assert_eq!(output["stderr"], "err");
     assert_eq!(output["exit_code"], 7);
     assert!(output["wall_time_ms"].is_u64());
-    // No command has a terminal, and what the caller sets still wins.
+    // No command has a terminal, text is UTF-8 (one character, not two
+    // bytes, to wc), and what the caller sets still wins.
     let prepared = tools
         .prepare(
             "shell",
-            &json!({"command":"printf '%s %s %s %s %s %s' \"$TERM\" \"$NO_COLOR\" \"$PAGER\" \"$GIT_PAGER\" \"$GH_PAGER\" \"$AI_AGENT\""})
+            &json!({"command":"printf '%s %s %s %s %s %s %s %s %s ' \"$TERM\" \"$NO_COLOR\" \"$PAGER\" \"$GIT_PAGER\" \"$GH_PAGER\" \"$AI_AGENT\" \"$LANG\" \"$LC_CTYPE\" \"$LC_ALL\"; printf '\\303\\251' | wc -m | tr -d ' '"})
                 .to_string(),
         )
         .unwrap();
-    let env = [("PAGER".to_owned(), "less".to_owned())];
+    let env = [
+        ("PAGER".to_owned(), "less".to_owned()),
+        ("LANG".to_owned(), "en_US.UTF-8".to_owned()),
+    ];
     let output: Value = serde_json::from_str(
         &tools
             .execute(prepared, &cwd, &env, None)
@@ -161,7 +165,10 @@ async fn shell_preserves_exit_status_and_separate_outputs() {
             .output,
     )
     .unwrap();
-    assert_eq!(output["stdout"], "dumb 1 less cat cat agent");
+    assert_eq!(
+        output["stdout"],
+        "dumb 1 less cat cat agent en_US.UTF-8 C.UTF-8 C.UTF-8 1\n"
+    );
     assert!(
         Registry::new("echo")
             .unwrap()
@@ -1838,6 +1845,7 @@ async fn a_terminal_takes_typed_input_and_reports_its_end() {
         daemons: Vec::new(),
         unreadable: Vec::new(),
         domains: Default::default(),
+        rebuild: None,
     });
     let error = tools
         .write_stdin(1, 3, "x\n", None, false, Some(confined))

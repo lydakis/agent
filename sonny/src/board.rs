@@ -1681,10 +1681,10 @@ mod tests {
             lead: false,
             folder: None,
         };
-        // Never shown the work's post: taken at once, with the post.
+        // Never shown the work's post: taken at once, counting the post.
         let taken = commons::call_as(&home, &caller, &act("store", "take"), &|_, _| false).unwrap();
         assert_eq!(taken["work"]["holder"], "shop.w1");
-        assert_eq!(taken["missed"]["posts"][0]["by"], "shop.lead");
+        assert_eq!(taken["unseen"], 1);
         let _ = std::fs::remove_dir_all(&home);
     }
 
@@ -1741,7 +1741,7 @@ mod tests {
     }
 
     #[test]
-    fn a_step_with_no_text_posts_at_once_and_shows_what_it_missed() {
+    fn a_step_with_no_text_posts_at_once_and_counts_what_it_missed() {
         let home = home("bare");
         let lead = |args| send(&home, "shop.lead", "shop", None, false, args);
         let w1 = |args| send(&home, "shop.w1", "shop", None, false, args);
@@ -1769,21 +1769,18 @@ mod tests {
         assert!(paused["posted"].is_null(), "{paused}");
         assert_eq!(paused["posts"], 3);
         assert_eq!(paused["work"]["state"], "paused");
-        assert_eq!(paused["missed"]["from"], 1);
-        assert_eq!(paused["missed"]["posts"][0]["by"], "shop.w1");
-        assert_eq!(
-            paused["missed"]["posts"][0]["text"],
-            "Is this before the api?"
-        );
+        assert_eq!(paused["unseen"], 1);
         let posts = commons::posts(&commons::dir(&home).join("store.jsonl")).unwrap();
         assert!(posts[2].get("text").is_none(), "{}", posts[2]);
-        // What it missed counts as shown, and so does its own step: words
-        // after it post at once too.
+        // What it missed stays unshown, and so does its own step after it:
+        // words post at once too, counting both.
         let said = unread(
             "shop.lead",
             json!({"reply": {"thread": "store", "text": "Wait."}}),
-        );
-        assert_eq!(said.unwrap()["posts"], 4);
+        )
+        .unwrap();
+        assert_eq!(said["posts"], 4);
+        assert_eq!(said["unseen"], 2);
         // A read shows the step with no text, opening at it, the first
         // post w1 was not shown; the lookout's line ends at the title.
         let read = w1(json!({"read": "store"})).unwrap();
@@ -1793,7 +1790,7 @@ mod tests {
         let news = commons::news(&home, &cursor);
         let line: Value = serde_json::from_str(&news.lines[2]).unwrap();
         assert_eq!(line["text"], "pause in store, \"Type the store errors\"");
-        // A step with words posts at once too, and shows what it missed.
+        // A step with words posts at once too, and counts what it missed.
         w1(json!({"reply": {"thread": "store", "text": "Sure."}})).unwrap();
         let worded = unread(
             "shop.lead",
@@ -1802,7 +1799,7 @@ mod tests {
         .unwrap();
         assert!(worded["posted"].is_null(), "{worded}");
         assert_eq!(worded["work"]["state"], "open", "{worded}");
-        assert_eq!(worded["missed"]["posts"][0]["text"], "Sure.", "{worded}");
+        assert_eq!(worded["unseen"], 4, "{worded}");
         // Fields alone are a step too.
         w1(json!({"reply": {"thread": "store", "text": "Taking it."}})).unwrap();
         let labeled = unread(
@@ -1811,7 +1808,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(labeled["work"]["labels"]["area"], "db", "{labeled}");
-        assert_eq!(labeled["missed"]["posts"][0]["text"], "Taking it.");
+        assert_eq!(labeled["unseen"], 6, "{labeled}");
         // The board's checks still guard a step its agent missed news of.
         w1(bare("store", "take")).unwrap();
         lead(json!({"reply": {"thread": "store", "text": "Thanks."}})).unwrap();
