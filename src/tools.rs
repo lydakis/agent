@@ -5195,12 +5195,17 @@ pub fn shell_environment<'a>(
         .map(String::from),
     );
     // No command has a terminal: plain output and no pager, as other
-    // harnesses run commands. AI_AGENT tells tools an agent runs them, as
-    // fx sets it. What the caller or bot sets still wins.
+    // harnesses run commands. Text is UTF-8 even when the daemon was
+    // started with no language set (launchd, systemd, a bare SSH session),
+    // as Codex sets it for every command. AI_AGENT tells tools an agent
+    // runs them, as fx sets it. What the caller or bot sets still wins.
     let set = [
         ("AI_AGENT", "agent"),
         ("TERM", "dumb"),
         ("NO_COLOR", "1"),
+        ("LANG", "C.UTF-8"),
+        ("LC_CTYPE", "C.UTF-8"),
+        ("LC_ALL", "C.UTF-8"),
         ("PAGER", "cat"),
         ("GIT_PAGER", "cat"),
         ("GH_PAGER", "cat"),
