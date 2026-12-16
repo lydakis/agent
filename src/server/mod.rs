@@ -7917,8 +7917,8 @@ impl Service {
                 }
                 let mut answer = match (bot, names) {
                     (Some(name), None) if !pattern => {
-                        // One bot by name: one not there, or not the
-                        // caller's, is refused outright.
+                        // One bot by name: one not there, or outside the
+                        // caller's tree, is refused outright.
                         let answer = store
                             .op("close", move |db| {
                                 use agent_runtime::store::Closing;

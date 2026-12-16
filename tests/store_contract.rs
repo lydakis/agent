@@ -27376,6 +27376,99 @@ fn close_all_closes_names_or_a_patterns_quiet_bots_the_asker_made() {
 }
 
 #[test]
+fn a_bot_closes_any_bot_of_its_tree_but_the_top_as_codex_does() {
+    use agent_runtime::store::Closing;
+    // shop.lead made shop.a and shop.b; shop.a made shop.a1, shop.b made
+    // shop.b1, and shop.a1 made shop.a2. web.lead, made by none, made
+    // web.fix: another tree.
+    let mut db = Database::initialize(Connection::open_in_memory().unwrap()).unwrap();
+    let made = |db: &mut Database, name: &str, maker: Option<(&'static str, i64)>| {
+        let binding = Binding {
+            created_by: maker.map(|(name, _)| name),
+            created_by_id: maker.map(|(_, id)| id),
+            ..binding()
+        };
+        db.create(name, Some("/synthetic"), binding)
+            .unwrap()
+            .0
+            .bot_id
+    };
+    let lead = made(&mut db, "shop.lead", None);
+    let a = made(&mut db, "shop.a", Some(("shop.lead", lead)));
+    let b = made(&mut db, "shop.b", Some(("shop.lead", lead)));
+    let a1 = made(&mut db, "shop.a1", Some(("shop.a", a)));
+    let b1 = made(&mut db, "shop.b1", Some(("shop.b", b)));
+    made(&mut db, "shop.a2", Some(("shop.a1", a1)));
+    let web = made(&mut db, "web.lead", None);
+    made(&mut db, "web.fix", Some(("web.lead", web)));
+    let close = |db: &Database, names: &[&str], by| {
+        let names: Vec<String> = names.iter().map(|name| (*name).to_owned()).collect();
+        db.close_all(&Closing::Names(&names), Some(by), 1_000)
+            .unwrap()
+    };
+    let closed = |answer: &Value| -> Vec<String> {
+        (answer["closed"].as_array().unwrap().iter())
+            .map(|b| b["bot"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    // A cousin, a sibling and a bot two below another: all in the tree.
+    assert_eq!(closed(&close(&db, &["shop.a1"], b1)), ["shop.a1"]);
+    assert_eq!(
+        closed(&close(&db, &["shop.b", "shop.a2"], a)),
+        ["shop.b", "shop.a2"]
+    );
+    // The top of its own tree, another tree, and itself among others: each
+    // refused with why, the rest closed.
+    let answer = close(&db, &["shop.lead", "web.fix", "shop.b1", "shop.a1"], a1);
+    assert_eq!(closed(&answer), ["shop.b1"]);
+    let refused: Vec<(&str, &str)> = (answer["refused"].as_array().unwrap().iter())
+        .map(|r| {
+            assert_eq!(r["error"], "not_permitted");
+            (r["bot"].as_str().unwrap(), r["message"].as_str().unwrap())
+        })
+        .collect();
+    assert_eq!(
+        refused,
+        [
+            (
+                "shop.lead",
+                "shop.lead is at the top of this bot's tree, so this bot may not close it"
+            ),
+            (
+                "web.fix",
+                "web.fix is outside this bot's tree, so this bot may not close it"
+            ),
+            (
+                "shop.a1",
+                "shop.a1 is this bot, which closes itself only by its own name alone"
+            ),
+        ]
+    );
+    // The top closes anything below it; its pattern leaves itself open and
+    // refuses what is outside its tree.
+    let page = Closing::Pattern {
+        pattern: "*",
+        no_turn_since_ms: None,
+        after: "",
+        limit: 64,
+    };
+    let answer = db.close_all(&page, Some(lead), 2_000).unwrap();
+    assert_eq!(closed(&answer), ["shop.a"]);
+    assert_eq!(
+        (answer["refused"].as_array().unwrap().iter())
+            .map(|r| r["bot"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["shop.lead", "web.fix", "web.lead"]
+    );
+    // A bot whose maker is gone tops a tree of its own: shop.a2's maker
+    // shop.a1 is deleted, so shop.b1 may no longer close it.
+    db.delete_bot("shop.a1").unwrap();
+    let answer = close(&db, &["shop.a2"], b1);
+    assert_eq!(answer["refused"][0]["bot"], "shop.a2");
+    assert!(closed(&answer).is_empty());
+}
+
+#[test]
 fn a_guarded_close_marks_only_the_idle_identity_after_its_latest_success() {
     use agent_runtime::store::Closing;
     let mut db = Database::initialize(Connection::open_in_memory().unwrap()).unwrap();

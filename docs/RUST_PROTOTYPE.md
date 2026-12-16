@@ -181,7 +181,8 @@ filesystem state; the caller is responsible for the workspace matching what the
 history assumes, exactly as with forks.
 
 The same CLI create, submit, resume, fork, inspect, and interrupt operations
-apply to all named bots. A bot can use `close_agent` on a peer it created.
+apply to all named bots. A bot can use `close_agent` on any other bot of its
+tree (made from the same first bot), except that first bot.
 Closing a bot preserves its history, and a later message reopens it.
 
 `agent run --detach` commits a submission and prints its bot, turn, request ID,
@@ -2284,7 +2285,7 @@ stale child-to-parent submissions after name reuse. The record, the `created` an
 carry both; the two events also carry the record's list fields (`id`,
 `provider`, `model`, `workspace`, `status`, `running_turn`), so a follower
 seats a new bot without a request per creation. Bots remain peers: the field is lineage for people and
-clients, never authority. Each record, both events and `bots` pages also carry `depth`, the
+clients, and authority only in that a bot closes only bots of its tree. Each record, both events and `bots` pages also carry `depth`, the
 generations below the bot that starts the bot's line, which `--max-depth` bounds; `starts_line:
 true` on `create` makes a bot with a creator start a line of its own, at 0, and is refused on a
 sandboxed bot's own socket (`not_permitted`), since a confined bot that could start lines could make
@@ -3737,15 +3738,25 @@ stops what it runs, where only the tool did (a stop that failed, leaving
 the turn parked, is `stop_failed` with the `turn`, `error` and why, and
 one name alone is refused with that error); each refused one with
 `error` (`bot_not_found`, `not_permitted`) and why. Each bot is checked by
-the rule a single name always met: a bot's own socket closes the bots it
-made, and itself only when named alone, whose own turn runs on; a person's
-connections close any. One name alone is refused outright, as before; a
+the rule a single name always met: a bot's own socket closes the bots of
+its tree, and itself only when named alone, whose own turn runs on; a
+person's connections close any. One name alone is refused outright, as before; a
 selector lists its refusals and closes the rest, in one store job. History
 is never touched. `agent close --bot NAME|GLOB [--no-turn-since DURATION]`
 or `agent close NAME...` pages through and prints `{closed, refused}`,
 exiting 1 when any was refused or its stop failed, and `close_agent` takes `name`, `names`,
-`no_turn_since_ms`, `after` and `limit` and answers the same; it closes
-what its agent made, as Codex's does, never the agent itself.
+`no_turn_since_ms`, `after` and `limit` and answers the same, never
+closing the agent itself unless it names only itself.
+
+A bot's tree is every bot reached from the same first bot by following
+`created_by_id`: its first bot is the one reached by walking makers up
+until one has none, or its maker is no longer stored, so a bot whose maker
+was deleted starts a tree of its own. A bot may close any bot of its tree
+except that first one, as Codex lets an agent close any agent of its
+session and never interrupt the session's root. The check reads one row
+by id per maker up from each, in the store job that marks the bots, and
+refuses one outside as `not_permitted`, saying it is outside this bot's
+tree or at its top.
 
 Protocol 136 lets a client close one agent only if it is still idle after
 the turn it waited for:

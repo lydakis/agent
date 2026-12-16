@@ -8211,9 +8211,35 @@ impl Database {
         }
         Ok((before, running))
     }
+    /// The bot at the top of bot `id`'s tree: the one reached by following
+    /// each bot's maker (`created_by_id`) up from it, until one has no maker
+    /// or its maker is no longer stored. Each step reads one row by id.
+    /// `None` when `id` names no bot.
+    fn tree_root(&self, id: i64) -> Result<Option<i64>> {
+        // UNION, not UNION ALL: a maker seen twice ends the walk.
+        Ok(self
+            .conn
+            .prepare_cached(
+                "WITH RECURSIVE up(id, maker) AS (
+                     SELECT id, created_by_id FROM bots WHERE id=?1
+                     UNION SELECT b.id, b.created_by_id FROM bots b JOIN up ON b.id=up.maker)
+                 SELECT id FROM up
+                 WHERE maker IS NULL OR NOT EXISTS(SELECT 1 FROM bots WHERE id=up.maker)",
+            )?
+            .query_row([id], |r| r.get(0))
+            .optional()?)
+    }
+    /// Whether a bot in the tree topped by `root` may act on bot `id`, as
+    /// Codex lets an agent act on any agent of its session: `id` is in the
+    /// same tree and is not its top.
+    fn in_tree_below(&self, root: Option<i64>, id: i64) -> Result<bool> {
+        Ok(root.is_some() && Some(id) != root && self.tree_root(id)? == root)
+    }
     /// Close what `closing` names at `at`, as [`Database::close`] closes
-    /// one (with its `closed` event for each bot it closes), in one job. With `by`, the bot asking, only the bots it made,
-    /// and itself when named alone: any other is refused. Answers
+    /// one (with its `closed` event for each bot it closes), in one job.
+    /// With `by`, the bot asking, only the bots in its tree below the top
+    /// (see [`Database::tree_root`]), and itself when named alone: any other
+    /// is refused. Answers
     /// `{closed, refused, next_after}`: each closed bot with whether it was
     /// open, when it was closed and the turn it was running as it was
     /// marked; each refused one with why (`bot_not_found`, `not_permitted`).
@@ -8311,6 +8337,9 @@ impl Database {
             .conn
             .prepare_cached("UPDATE bots SET closed_ms=? WHERE name=? AND closed_ms IS NULL")?;
         let (mut closed, mut refused) = (Vec::new(), Vec::new());
+        // The top of the asking bot's tree, read once, when a bot it did
+        // not make is named.
+        let mut root = None;
         for row in rows {
             let (name, id, maker, before, running) = match row {
                 Ok(row) => row,
@@ -8323,9 +8352,32 @@ impl Database {
             // today; a selector that happens to match it leaves it open.
             let alone = matches!(closing, Closing::Completed { .. })
                 || matches!(closing, Closing::Names(names) if names.len() == 1);
-            if by.is_some_and(|by| maker != Some(by) && (by != id || !alone)) {
-                refused.push(json!({"bot":name,"error":"not_permitted",
-                    "message":format!("{name} was not made by this bot, so this bot may not close it")}));
+            let why = match by {
+                None => None,
+                Some(by) if by == id => (!alone).then(|| {
+                    format!("{name} is this bot, which closes itself only by its own name alone")
+                }),
+                Some(by) if maker == Some(by) => None,
+                Some(by) => {
+                    let root = match root {
+                        Some(root) => root,
+                        None => *root.insert(self.tree_root(by)?),
+                    };
+                    if self.in_tree_below(root, id)? {
+                        None
+                    } else if Some(id) == root {
+                        Some(format!(
+                            "{name} is at the top of this bot's tree, so this bot may not close it"
+                        ))
+                    } else {
+                        Some(format!(
+                            "{name} is outside this bot's tree, so this bot may not close it"
+                        ))
+                    }
+                }
+            };
+            if let Some(message) = why {
+                refused.push(json!({"bot":name,"error":"not_permitted","message":message}));
                 continue;
             }
             // Check after permission and in the same writer job as the
