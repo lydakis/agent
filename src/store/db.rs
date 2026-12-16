@@ -21190,8 +21190,14 @@ impl Database {
                 "DELETE FROM flags WHERE bot_id=(SELECT id FROM bots WHERE name=?)",
                 [name],
             )?;
-            let id: i64 = tx.query_row("SELECT id FROM bots WHERE name=?", [name], |r| r.get(0))?;
-            metadata::deleted(&tx, id)?;
+            tx.execute(
+                "DELETE FROM metadata WHERE bot_id=(SELECT id FROM bots WHERE name=?)",
+                [name],
+            )?;
+            tx.execute(
+                "DELETE FROM metadata_changes WHERE bot_id=(SELECT id FROM bots WHERE name=?)",
+                [name],
+            )?;
         }
         // Operational records, a piece of turns at a time.
         let turns: Vec<i64> = tx

@@ -5,7 +5,7 @@
 //!
 //! Every change is kept too, in `metadata_changes`: one sent with a
 //! message rides on it, by the message's id; one made alone is a row of
-//! its own. A deleted bot's changes go with it.
+//! its own. A deleted bot's metadata and changes go with it.
 
 use super::epoch_ms;
 use crate::{Error, Result, fail_with};
@@ -168,14 +168,5 @@ pub(super) fn forked(conn: &Connection, source: i64, fork: i64) -> Result<()> {
          HAVING count(*)",
     )?
     .execute(params![fork, epoch_ms()])?;
-    Ok(())
-}
-
-/// A deleted bot's metadata and its changes go.
-pub(super) fn deleted(conn: &Connection, bot: i64) -> Result<()> {
-    conn.prepare_cached("DELETE FROM metadata WHERE bot_id=?")?
-        .execute([bot])?;
-    conn.prepare_cached("DELETE FROM metadata_changes WHERE bot_id=?")?
-        .execute([bot])?;
     Ok(())
 }

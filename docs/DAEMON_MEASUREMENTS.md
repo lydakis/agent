@@ -19360,3 +19360,93 @@ On the release commit, two rounds a side:
 | 10,000 | 25.85 | 25.75 |
 
 - Even at every size.
+
+## Metadata on bots, and bots found by one key (schema 133, protocol 140), 2026-12-16
+
+Schema 133 adds `metadata(bot_id, key, value)`, one row per key with an
+index on `(key, value)`, and `metadata_changes`, every change kept. A page
+of `bots` reads each listed bot's metadata by its id; `bots` with
+`metadata` reads the bots that hold one key's value from the index.
+
+### The screen against main
+
+`bench.perf_gate`, two rounds alternating main 94eeb22 and
+this change, release builds, 4-CPU Linux cloud container. No gate failed.
+
+| Bench | Measure | Main | Change |
+| --- | --- | ---: | ---: |
+| admission | lone submit CPU, ms | 37.18 | 36.70 |
+| admission | burst submit p99, ms | 4.79 | 5.01 |
+| completion | release to terminal p99, ms | 10.28 | 8.72 |
+| footprint | idle RSS, MiB | 23.6 | 24.9 |
+| footprint | per idle bot, KiB | 1.70 | 1.66 |
+| footprint | RSS after a turn each, MiB | 40.5 | 40.2 |
+| footprint | CPU per turn, ms | 0.872 | 0.856 |
+| footprint | written to disk per turn, KiB | 43.5 | 45.6 |
+| lifecycle | CPU, s | 0.62 | 0.665 |
+| lifecycle | p95 turn, ms | 577.5 | 590.3 |
+| lifecycle | peak RSS, MiB | 33.2 | 34.8 |
+| sonny | sky replay CPU per 1k lines, ms | 11.3 | 11.8 |
+
+Store jobs per turn are 6.01 on both. An idle daemon's PSS, read by mapping
+three times a side, is 0.4 to 0.7 MiB higher, nearly all of it the binary's
+own pages (12.2 to 12.4 MiB on main, 12.8 to 12.9 on the change); its heap
+differs by 12 KiB. Sonny's lookout CPU per 1k deltas at 10 windows reads
+31.25 against 37.5 ms: clock-tick steps on a Sonny that does not change here.
+
+### Fleets of 1 to 80,000 bots
+
+`bench/agent_metadata.py`, eight rounds alternating main, the change with
+no metadata, and the change with metadata on every bot (a title, a task, and
+a board on every other task, about 110 bytes), on stores made once per size
+and copied for each run. 1,000 bots are open at 40,000 and 80,000, every bot
+at 1 to 50; 170 (half at 1 to 50) hold a running turn. Medians of each
+round's median, ms unless named:
+
+| Bots | Measure | Main | Change | Change, metadata |
+| ---: | --- | ---: | ---: | ---: |
+| 1 | every open bot's page | 0.163 | 0.144 | 0.203 |
+| 1 | a new bot, made and sent work | 2.43 | 2.18 | 2.45 |
+| 1 | work sent to an idle bot, to its end | 2.75 | 2.61 | 2.79 |
+| 1 | daemon PSS, MiB | 20.6 | 21.4 | 21.6 |
+| 5 | every open bot's page | 0.211 | 0.220 | 0.273 |
+| 5 | a new bot | 2.35 | 2.19 | 2.49 |
+| 5 | work sent to an idle bot | 2.65 | 2.73 | 2.82 |
+| 50 | every open bot's page | 0.823 | 0.887 | 0.885 |
+| 50 | first page of all bots | 0.641 | 0.641 | 0.786 |
+| 50 | a team's bots, by `sonny.task` | | | 0.306 |
+| 50 | a new bot | 2.30 | 2.47 | 2.41 |
+| 50 | work sent to an idle bot | 2.66 | 2.79 | 2.73 |
+| 50 | daemon PSS, MiB | 26.0 | 26.8 | 26.9 |
+| 40,000 | every open bot's page (4 pages) | 11.2 | 10.9 | 16.8 |
+| 40,000 | first page of all bots | 2.22 | 2.32 | 3.48 |
+| 40,000 | a team's bots, by `sonny.task` | | | 0.369 |
+| 40,000 | bots of a value none holds | | | 0.175 |
+| 40,000 | a new bot | 2.52 | 2.54 | 2.63 |
+| 40,000 | work sent to an idle bot | 3.08 | 2.84 | 3.10 |
+| 40,000 | work to every idle open bot at once, accepted /s | 1530 | 1560 | 1440 |
+| 40,000 | the same, finished /s | 951 | 1040 | 988 |
+| 40,000 | daemon PSS, MiB | 53.1 | 50.5 | 49.2 |
+| 40,000 | store, MiB | 31.0 | 31.1 | 49.8 |
+| 80,000 | every open bot's page (4 pages) | 12.1 | 12.2 | 16.6 |
+| 80,000 | first page of all bots | 2.68 | 2.50 | 3.12 |
+| 80,000 | a team's bots, by `sonny.task` | | | 0.379 |
+| 80,000 | bots of a value none holds | | | 0.167 |
+| 80,000 | a new bot | 2.70 | 2.54 | 2.49 |
+| 80,000 | work sent to an idle bot | 2.97 | 3.07 | 3.10 |
+| 80,000 | work to every idle open bot at once, accepted /s | 1590 | 1510 | 1390 |
+| 80,000 | the same, finished /s | 962 | 1020 | 899 |
+| 80,000 | daemon PSS, MiB | 51.9 | 52.0 | 51.0 |
+| 80,000 | store, MiB | 60.5 | 60.5 | 98.2 |
+
+With metadata, "work sent" changes the bot's title in the same write.
+Without metadata, the change is even with main at every size. With it, a
+page costs about 5 µs more a bot listed, as measured by this Python client:
+on a page of 256 at 40,000 bots the daemon's CPU goes from 1.1 to 1.6 ms
+and the answer from 127 to 153 KB. About 0.75 µs of that is the per-bot
+read of its metadata rows, measured in SQLite alone; the rest is carrying
+the bytes. A team's bots are read from the index in 0.4 ms at any size.
+Throughput of sends with metadata is inside main's range at both sizes
+(1,360 to 1,970 accepted /s on main at 40,000; 1,190 to 1,820 with
+metadata). The store grows by about 470 bytes a bot holding three keys:
+their rows, the index entries, and the change that set them.
