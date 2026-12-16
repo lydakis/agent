@@ -37,8 +37,8 @@ cd sonny/mac
 # macOS 26 SDK, whose SwiftUI needs none.
 developer=${DEVELOPER_DIR:-$(xcode-select -p)}
 sdks=$(dirname "$(xcrun --sdk macosx --show-sdk-path)")
-version=$(xcrun --sdk macosx --show-sdk-version)
-if (( ${version%%.*} >= 27 )) &&
+sdk_version=$(xcrun --sdk macosx --show-sdk-version)
+if (( ${sdk_version%%.*} >= 27 )) &&
    [[ ! -e $developer/Platforms/MacOSX.platform/Developer/usr/lib/swift/host/plugins/libSwiftUIMacros.dylib ]]; then
   sdk=$(find "$sdks" -maxdepth 1 -name 'MacOSX26*.sdk' | sort -V | tail -n 1 || true)
   if [[ -z $sdk ]]; then
