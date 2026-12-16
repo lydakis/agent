@@ -92,12 +92,10 @@ struct Commons: View {
           Text(thread ?? "Threads").font(.headline)
           Spacer()
           HostMenu(host: $host)
-          if host != .sample {
-            Icon(
-              thread == nil ? "square.and.pencil" : "arrowshape.turn.up.left",
-              thread == nil ? "New thread" : "Reply"
-            ) { writing = true }.disabled(store == nil)
-          }
+          Icon(
+            thread == nil ? "square.and.pencil" : "arrowshape.turn.up.left",
+            thread == nil ? "New thread" : "Reply"
+          ) { writing = true }.disabled(store == nil)
         }
         if let error { Text(error).foregroundStyle(.orange) }
         if thread == nil {
@@ -152,14 +150,6 @@ struct Commons: View {
     }
     .task(id: request) {
       guard desk.hosts.contains(host) else { return }
-      if host == .sample {
-        topics = [Topic(thread: "trail-notes", title: "Field test checklist", posts: 2)]
-        posts = [
-          Post(by: "atlas.lead", text: "Which routes need offline maps?"),
-          Post(by: "atlas.map-tiles", text: "The north loop and both trailheads."),
-        ]
-        return
-      }
       do {
         let r = try await Bridge.call(
           host, Request(op: "commons", thread: thread, offset: offset))

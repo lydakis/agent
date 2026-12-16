@@ -90,32 +90,28 @@ struct DialogView: View {
         .onAppear { text = desk.layout.current.title }
       case .hosts:
         Text("Connect to Sonny").font(.title2.bold())
-        if desk.demo {
-          Text("Demo is offline. Launch normally to connect.")
-        } else {
-          Text("Choose an existing Sonny host. Connected hosts reconnect when you open the app.")
-            .foregroundStyle(.secondary)
-          ForEach(desk.hosts, id: \.self) { host in
-            HStack {
-              Text(host.label)
-              Spacer()
-              Button("Disconnect") { desk.disconnect(host) }
-            }
-            if let error = desk.errors[host] { Text(error).foregroundStyle(.orange) }
-          }
-          if !desk.hosts.contains(.local) { Button("This Mac") { connect(.local) } }
-          if let error = desk.settingsError { Text(error).foregroundStyle(.orange) }
-          ForEach(desk.destinations) { destination in
-            if !desk.hosts.contains(.ssh(destination.host)) {
-              Button(destination.name + " · " + destination.host) {
-                connect(.ssh(destination.host))
-              }
-            }
-          }
+        Text("Choose an existing Sonny host. Connected hosts reconnect when you open the app.")
+          .foregroundStyle(.secondary)
+        ForEach(desk.hosts, id: \.self) { host in
           HStack {
-            TextField("SSH config alias", text: $text)
-            Button("Connect") { connect(.ssh(text)) }.disabled(!Bridge.validAlias(text))
+            Text(host.label)
+            Spacer()
+            Button("Disconnect") { desk.disconnect(host) }
           }
+          if let error = desk.errors[host] { Text(error).foregroundStyle(.orange) }
+        }
+        if !desk.hosts.contains(.local) { Button("This Mac") { connect(.local) } }
+        if let error = desk.settingsError { Text(error).foregroundStyle(.orange) }
+        ForEach(desk.destinations) { destination in
+          if !desk.hosts.contains(.ssh(destination.host)) {
+            Button(destination.name + " · " + destination.host) {
+              connect(.ssh(destination.host))
+            }
+          }
+        }
+        HStack {
+          TextField("SSH config alias", text: $text)
+          Button("Connect") { connect(.ssh(text)) }.disabled(!Bridge.validAlias(text))
         }
       case .find:
         TextField("Find a tab or pane", text: $text)

@@ -189,7 +189,7 @@ struct Projects: View {
   var focus: FocusState<UUID?>.Binding
   @Environment(Desk.self) var desk
   @State var query = ""
-  @State var open: Set<Session> = [Demo.session(0)]
+  @State var open: Set<Session> = []
   @State var idle: Set<Host> = []
   @State var others: Set<Host> = []
   var body: some View {

@@ -13,7 +13,6 @@ final class Desk {
   var pendingTasks: Set<Session> = []
   var watching: [Session: Int] = [:]
   var prepared = false
-  let demo: Bool
   var leads: [Host: [Session]] = [:]
   var loading: Set<Host> = []
   var errors: [Host: String] = [:]
@@ -42,16 +41,11 @@ final class Desk {
     var id: String { rawValue }
   }
   let defaults: UserDefaults
-  init(defaults: UserDefaults = .standard, demo: Bool = CommandLine.arguments.contains("--demo")) {
+  init(defaults: UserDefaults = .standard) {
     self.defaults = defaults
-    self.demo = demo
     let first = Workspace([.picker])
     layout = Layout(tabs: [first], selection: first.id)
-    if demo {
-      layout = Demo.layout
-      hosts = [.sample]
-      leads = [.sample: Demo.leads]
-    } else if let data = defaults.data(forKey: "liveLayout"),
+    if let data = defaults.data(forKey: "liveLayout"),
       let saved = try? JSONDecoder().decode(Layout.self, from: data), saved.valid
     {
       layout = saved
@@ -59,7 +53,7 @@ final class Desk {
     }
   }
   func prepare() async {
-    guard !prepared, !demo else { return }
+    guard !prepared else { return }
     prepared = true
     Bridge.changed = { [weak self] host, frame in self?.receive(host, frame) }
     Bridge.disconnected = { [weak self] host, error in self?.lost(host, error) }
@@ -70,11 +64,11 @@ final class Desk {
     if let data = defaults.data(forKey: "liveHosts"),
       let saved = try? JSONDecoder().decode([Host].self, from: data)
     {
-      for host in saved where host != .sample { connect(host) }
+      for host in saved { connect(host) }
     }
   }
   var motion: Animation? { reduce ? nil : .spring(duration: 0.32, bounce: 0.035) }
-  func save() { if !demo { defaults.set(try? JSONEncoder().encode(layout), forKey: "liveLayout") } }
+  func save() { defaults.set(try? JSONEncoder().encode(layout), forKey: "liveLayout") }
   func edit(_ action: (inout Layout) -> Void) {
     withAnimation(motion) {
       action(&layout)

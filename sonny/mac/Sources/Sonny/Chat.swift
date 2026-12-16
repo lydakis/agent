@@ -27,7 +27,7 @@ struct Chat: View {
     }.frame(maxWidth: .infinity, maxHeight: .infinity)
       .background(Color(hex: 0x202b33))
       .id(s).task(id: desk.hosts.contains(s.host)) {
-        if desk.hosts.contains(s.host) && (!c.loaded || s.host != .sample) { await c.load() }
+        if desk.hosts.contains(s.host) { await c.load() }
       }
       .onAppear { c.appear() }.onDisappear { c.disappear() }
       .onExitCommand { if c.answering != nil { c.answering = nil } else { desk.margin = false } }

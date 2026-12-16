@@ -74,14 +74,9 @@ extension Desk {
   init(_ session: Session) {
     self.session = session
     agent = session.agent
-    if session.host == .sample {
-      messages = Demo.history(session)
-      if session.agent.id == 0 { details = .sample }
-      loaded = true
-    }
   }
   func load(earlier: Bool = false) async {
-    guard session.host != .sample, !loading else { return }
+    guard !loading else { return }
     loading = true
     defer {
       loading = false
@@ -127,13 +122,6 @@ extension Desk {
   }
   func submit(_ text: String, answer: String? = nil) {
     guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !sending else { return }
-    if session.host == .sample {
-      messages.append(Line("user", text))
-      if let answer { details?.questions.removeAll { $0.id == answer } }
-      clear(answer)
-      revision += 1
-      return
-    }
     guard loaded else { return }
     sending = true
     Task {
