@@ -106,30 +106,35 @@ extension Desk {
       conversations[s]?.details?.notes = notes
     }
     if frame.commons == true { commonsRevision[host, default: 0] += 1 }
-    if frame.pins == true { reload(host) }
+    if frame.pins == true { reload(host, only: []) }
     guard frame.event == "changed" else { return }
     let names = Set(frame.bots ?? [])
     let all = frame.all == true
-    reload(host)
+    reload(host, only: all ? nil : names)
     for (key, c) in conversations where key.host == host && (all || names.contains(key.agent.name))
     { c.changed() }
     for s in watching.keys
     where s.host == host && (all || names.contains(where: { $0.hasPrefix(s.agent.project + ".") }))
     { loadTasks(s) }
   }
-  func reload(_ host: Host) {
+  /// Read the host's leads again: whole, or after only the agents `only`
+  /// names, as one read at a time with what comes meanwhile after it.
+  func reload(_ host: Host, only names: Set<String>? = nil) {
     guard hosts.contains(host) else { return }
-    guard loading.insert(host).inserted else {
-      pendingHosts.insert(host)
-      return
-    }
+    if let names { changedAgents[host, default: []].formUnion(names) } else { wholeHosts.insert(host) }
+    guard loading.insert(host).inserted else { return }
+    let whole = wholeHosts.remove(host) != nil || leads[host] == nil || errors[host] != nil
+    let changed = changedAgents.removeValue(forKey: host) ?? []
     Task {
       defer {
         loading.remove(host)
-        if pendingHosts.remove(host) != nil && retry[host] == nil { reload(host) }
+        if (wholeHosts.contains(host) || changedAgents[host] != nil) && retry[host] == nil {
+          reload(host, only: [])
+        }
       }
       do {
-        let result = try await Bridge.call(host, Request(op: "leads"))
+        let result = try await Bridge.call(
+          host, Request(op: "leads", bots: whole ? nil : changed.sorted()))
         guard hosts.contains(host) else { return }
         let resuming = errors[host] != nil || leads[host] == nil
         errors[host] = nil

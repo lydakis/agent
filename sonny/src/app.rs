@@ -19,7 +19,10 @@ struct Target {
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
-    Leads,
+    /// Every project's leads; with `bots`, after reading only those again.
+    Leads {
+        bots: Option<Vec<String>>,
+    },
     Watch {
         target: Option<Target>,
     },
@@ -191,8 +194,8 @@ async fn handle(client: &Client, request: Request) -> Result<Value, String> {
             )
         }
         Request::Watch { .. } => unreachable!("handled by stream"),
-        Request::Leads => {
-            let agents = projects(client).await?;
+        Request::Leads { bots } => {
+            let agents = projects(client, bots).await?;
             let mut response = pins(client).await?;
             response["agents"] = Value::Array(agents);
             Ok(response)
@@ -406,78 +409,145 @@ async fn pins(client: &Client) -> Result<Value, String> {
     Ok(json!({"store":client.store(),"pins":names,"pinnedAgents":rows}))
 }
 
-// Reuse the TUI's live listing, ownership, folder labels and ask ledger.
-// Do not write the TUI's cached Projects page from this reader.
-async fn projects(client: &Client) -> Result<Vec<Value>, String> {
-    use std::collections::HashMap;
-    let listed = crate::standing::list_live(client, crate::EVERY_PROJECT)
-        .await
-        .map_err(|e| e.to_string())?;
-    let makers: HashMap<_, _> = listed
-        .iter()
-        .map(|a| (a.name.as_str(), a.maker()))
-        .collect();
-    let mut asks = needs::scan_all(client, crate::EVERY_PROJECT, |name| {
-        makers.contains_key(name)
-    })
-    .await;
-    let mut counts = HashMap::<String, (usize, usize, usize, u64)>::new();
-    let mut agents = Vec::new();
-    let mut labels = project::LeadLabels::default();
-    let titles = crate::title::Noted::read(crate::STORE.get().ok_or("Missing store path")?);
-    for bot in &listed {
-        if bot.expire_ms.is_some() || project::is_internal(&bot.name) {
-            continue;
+/// The host's agents as `leads` last read them, each with its open
+/// questions, so a change reads again only the agents it names.
+struct Fleet {
+    agents: Vec<crate::standing::Agent>,
+    questions: std::collections::HashMap<String, usize>,
+}
+
+static FLEET: tokio::sync::Mutex<Option<Fleet>> = tokio::sync::Mutex::const_new(None);
+
+/// Every project's leads, with what their agents are doing: the whole
+/// host read once, then only the agents `changed` names, as the terminal's
+/// standing reader keeps its fleet.
+async fn projects(client: &Client, changed: Option<Vec<String>>) -> Result<Vec<Value>, String> {
+    let mut fleet = FLEET.lock().await;
+    match (fleet.as_mut(), changed) {
+        (Some(fleet), Some(names)) => fleet.refresh(client, names).await?,
+        _ => *fleet = Some(Fleet::read(client).await?),
+    }
+    fleet.as_ref().ok_or("Missing fleet")?.leads()
+}
+
+impl Fleet {
+    // Reuse the TUI's live listing, ownership, folder labels and ask ledger.
+    // Do not write the TUI's cached Projects page from this reader.
+    async fn read(client: &Client) -> Result<Self, String> {
+        let agents = crate::standing::list_live(client, crate::EVERY_PROJECT)
+            .await
+            .map_err(|e| e.to_string())?;
+        let names: std::collections::HashSet<_> = agents.iter().map(|a| a.name.as_str()).collect();
+        let mut asks =
+            needs::scan_all(client, crate::EVERY_PROJECT, |name| names.contains(name)).await;
+        let questions = (agents.iter())
+            .filter_map(|bot| {
+                let read = asks.as_mut()?.take(&bot.name)?;
+                let open = read.open(bot.closed, bot.running_turn.is_some()).len();
+                Some((bot.name.clone(), open))
+            })
+            .collect();
+        Ok(Fleet { agents, questions })
+    }
+
+    async fn refresh(&mut self, client: &Client, names: Vec<String>) -> Result<(), String> {
+        let rows = crate::standing::rows(client, &names)
+            .await
+            .map_err(|e| e.to_string())?;
+        let gone: std::collections::HashSet<_> = names.iter().collect();
+        self.agents.retain(|a| !gone.contains(&a.name));
+        for name in &names {
+            self.questions.remove(name);
         }
-        let now = crate::now_ms();
-        let run = bot.running_turn.is_some();
-        let count = counts
-            .entry(crate::lead_of(&bot.name, &makers))
-            .or_default();
-        if let Some(read) = asks.as_mut().and_then(|a| a.take(&bot.name)) {
-            count.0 += read.open(bot.closed, run).len();
-        }
-        count.1 += usize::from(run);
-        count.2 += usize::from(
-            !bot.closed && !run && bot.last.as_ref().is_some_and(|l| l.status == "failed"),
-        );
-        count.3 = count.3.max(if run {
-            now
-        } else {
-            bot.last
+        let since = crate::now_ms().saturating_sub(crate::projects::IDLE_AFTER_MS);
+        for bot in rows {
+            // Kept as the live listing keeps it: open, a lead, or at work lately.
+            let recent = bot
+                .last
                 .as_ref()
-                .and_then(|l| l.finished_ms.or(l.started_ms))
-                .unwrap_or(0)
-        });
-        if !project::is_lead(&bot.name) || !bot.maker().is_empty() {
-            continue;
+                .and_then(|l| l.finished_ms.or(l.started_ms));
+            if bot.closed
+                && bot.running_turn.is_none()
+                && !project::is_lead(&bot.name)
+                && recent.is_none_or(|ms| ms < since)
+            {
+                continue;
+            }
+            // Its own asks only: the ledger's flags for this one agent.
+            let read = needs::scan_all(client, &bot.name, |_| true)
+                .await
+                .and_then(|mut asks| asks.take(&bot.name));
+            if let Some(read) = read {
+                let open = read.open(bot.closed, bot.running_turn.is_some()).len();
+                self.questions.insert(bot.name.clone(), open);
+            }
+            self.agents.push(bot);
         }
-        let Some(mut row) = summary(&json!(bot)) else {
-            continue;
-        };
-        let (title, role) = labels.folder(bot.workspace.as_deref().unwrap_or_default());
-        row["titleText"] = json!(if bot.name.ends_with(".lead") {
-            title.clone()
-        } else {
-            titles.of(&bot.name, bot.bot_id)
-        });
-        if bot.profile.is_none() {
-            row["profile"] = json!(role.special());
-        }
-        agents.push(row);
+        Ok(())
     }
-    for row in &mut agents {
-        if let Some(&(asking, running, failed, last)) =
-            counts.get(row["name"].as_str().unwrap_or_default())
-        {
-            row["questions"] = json!(asking);
-            row["working"] = json!(running);
-            row["failed"] = json!(failed);
-            row["idle"] =
-                json!(crate::now_ms().saturating_sub(last) >= crate::projects::IDLE_AFTER_MS);
+
+    fn leads(&self) -> Result<Vec<Value>, String> {
+        use std::collections::HashMap;
+        let makers: HashMap<_, _> = (self.agents.iter())
+            .map(|a| (a.name.as_str(), a.maker()))
+            .collect();
+        let mut counts = HashMap::<String, (usize, usize, usize, u64)>::new();
+        let mut agents = Vec::new();
+        let mut labels = project::LeadLabels::default();
+        let titles = crate::title::Noted::read(crate::STORE.get().ok_or("Missing store path")?);
+        let now = crate::now_ms();
+        let mut listed: Vec<_> = self.agents.iter().collect();
+        listed.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+        for bot in listed {
+            if bot.expire_ms.is_some() || project::is_internal(&bot.name) {
+                continue;
+            }
+            let run = bot.running_turn.is_some();
+            let count = counts
+                .entry(crate::lead_of(&bot.name, &makers))
+                .or_default();
+            count.0 += self.questions.get(&bot.name).copied().unwrap_or_default();
+            count.1 += usize::from(run);
+            count.2 += usize::from(
+                !bot.closed && !run && bot.last.as_ref().is_some_and(|l| l.status == "failed"),
+            );
+            count.3 = count.3.max(if run {
+                now
+            } else {
+                bot.last
+                    .as_ref()
+                    .and_then(|l| l.finished_ms.or(l.started_ms))
+                    .unwrap_or(0)
+            });
+            if !project::is_lead(&bot.name) || !bot.maker().is_empty() {
+                continue;
+            }
+            let Some(mut row) = summary(&json!(bot)) else {
+                continue;
+            };
+            let (title, role) = labels.folder(bot.workspace.as_deref().unwrap_or_default());
+            row["titleText"] = json!(if bot.name.ends_with(".lead") {
+                title.clone()
+            } else {
+                titles.of(&bot.name, bot.bot_id)
+            });
+            if bot.profile.is_none() {
+                row["profile"] = json!(role.special());
+            }
+            agents.push(row);
         }
+        for row in &mut agents {
+            if let Some(&(asking, running, failed, last)) =
+                counts.get(row["name"].as_str().unwrap_or_default())
+            {
+                row["questions"] = json!(asking);
+                row["working"] = json!(running);
+                row["failed"] = json!(failed);
+                row["idle"] = json!(now.saturating_sub(last) >= crate::projects::IDLE_AFTER_MS);
+            }
+        }
+        Ok(agents)
     }
-    Ok(agents)
 }
 
 async fn details(client: &Client, target: &Target) -> Result<Value, String> {

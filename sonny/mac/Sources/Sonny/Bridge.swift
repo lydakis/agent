@@ -31,6 +31,7 @@ struct Request: Encodable {
   var title: String?
   var node: Int64?
   var handle: String?
+  var bots: [String]?
 
   struct Target: Encodable {
     var store: String
