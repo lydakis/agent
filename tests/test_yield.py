@@ -74,17 +74,18 @@ class LiftedCalls(Calls):
         self.assertEqual((result['pending'], result['steered']), ([handle], True))
         self.assertLess(time.monotonic() - began, 1.0)
 
-    def test_a_lifted_call_s_end_is_told_and_its_pictures_reach_the_wait(self):
+    def test_a_yielded_call_s_end_is_not_told_and_its_pictures_reach_the_wait(self):
+        # As Codex keeps a yielded cell's result for its `wait`: no note
+        # says it ended, so no turn starts for it.
         client, turn, handle = self.lifted()
         answered = client.request('tool_result', bot='Lead', turn=turn, call_id='script-0',
                                   output=[{'type': 'text', 'text': 'started fix'}, dict(image(), type='image')])
         self.assertIn('result', answered, answered)
         client.receive(lambda m: m.get('event') == 'lifted_ended' and m['data']['handle'] == handle)
-        told = client.receive(lambda m: m.get('event') == 'queued'
-                              and m.get('data', {}).get('origin') == 'background', 10)
-        self.assertEqual(client.finished(told['message'])['data']['status'], 'completed')
-        prompts = client.request('prompts', bot='Lead', turn=told['message'], bytes=4096)['result']
-        self.assertIn(handle, json.loads(prompts['prompts'][0]['text'])['finished'])
+        time.sleep(1)
+        events = client.request('events', bot='Lead', after=0, limit=256)['result']['events']
+        self.assertEqual([e for e in events if e['data'].get('origin') == 'background'], [])
+        self.assertEqual([e['turn'] for e in events if e['event'] == 'accepted'], [turn])
         waited = self.call(client, 'w', 'wait', {'handles': [handle]}, delivery='queue')['message']
         self.assertEqual(client.finished(waited)['data']['status'], 'completed')
         output = self.output_of('wait-1')

@@ -19792,11 +19792,14 @@ impl Database {
                 (Some(_), None) => return fail("invalid_tool_state"),
                 (None, _) => None,
             };
+            // A call its client yielded is never told when it ends: its
+            // result waits for a `wait` on its handle, as Codex keeps a
+            // yielded cell's for its `wait`.
             self.conn
                 .prepare_cached(
-                    "INSERT INTO processes(turn,bot,call_id,status,call) VALUES (?,?,?,'running',?)",
+                    "INSERT INTO processes(turn,bot,call_id,status,call,told) VALUES (?,?,?,'running',?,?)",
                 )?
-                .execute(params![turn, bot.name, call_id, kept])?;
+                .execute(params![turn, bot.name, call_id, kept, yielded.map(|_| 0)])?;
             let process = self.conn.last_insert_rowid();
             if let Some(request) = &request {
                 let held: Vec<Verdict> = (self.live.get(&turn))

@@ -236,7 +236,8 @@ it ended (`exit_code`, `success`, `timed_out`, `signal`, `wall_time_ms`, or
 reads: `{"finished":{"proc:7":{"exit_code":0,"success":true,"wall_time_ms":5012}}}`.
 It is queued behind any work the bot has, so a turn that starts takes it at its
 first boundary. A command a wait delivered is never told, nor a terminal whose
-end a `write_stdin` (or the call that started it) returned. Each is told once:
+end a `write_stdin` (or the call that started it) returned, nor a call its
+client yielded (`yield_call`, below). Each is told once:
 `processes.told` holds the steer's turn (0 for one the bot saw end, and for
 every command that ended before schema 77). A bot that takes no work when
 its commands end (being deleted, out of budget, past the pending bounds) is
@@ -4562,7 +4563,11 @@ TEXT}`, with the output's pictures after it; `call_lifted` says
 live or parked. The daemon gains no timer: when to yield is the client's
 policy. A yielded call has no deadline (schema 106 marks its row `yielded`),
 so no `expires_ms` ends it: its answer, given later with `tool_result`,
-ends it and is told and collected as a lifted call's, pictures included;
+ends it and is collected as a lifted call's, pictures included, but never
+told: no `background` steer says it ended, so no turn starts for it, and a
+`wait` on its handle reads it, as Codex keeps a yielded cell's result until
+its `wait` (`code-mode-runtime/src/cell_actor/types.rs`
+`route_observation`, checked 2026-12-16);
 `wait` with `terminate`, or `write_stdin` with `kill`, stops it, and
 `lifted_ended` with `outcome: "stopped"` tells its client to stop the
 work. Its daemon steps run on, and what they kept stays readable until the
