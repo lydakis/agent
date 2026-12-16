@@ -1,4 +1,4 @@
-"""The way back from metadata (schema 133): what each bot holds, and every
+"""The way back from metadata (schema 134): what each bot holds, and every
 change of it, leave the store for a file beside it, which the daemon reads
 back when it brings the store forward again."""
 import json
@@ -29,15 +29,15 @@ class BackFromMetadata(unittest.TestCase):
             "INSERT INTO metadata VALUES (1,'app.title','\"Fix the signup page\"');"
             "INSERT INTO metadata_changes VALUES (1,1,NULL,'{\"app.title\":\"Fix the login page\"}',10);"
             "INSERT INTO metadata_changes VALUES (2,1,9,'{\"app.title\":\"Fix the signup page\"}',11);"
-            "PRAGMA user_version=133;")
+            "PRAGMA user_version=134;")
         conn.close()
         os.chmod(self.store, 0o640)
 
     def test_metadata_leaves_for_a_file_beside_the_store(self):
-        self.assertEqual(store_down.down(self.store, 132), 133)
+        self.assertEqual(store_down.down(self.store, 133), 134)
         conn = sqlite3.connect(self.store)
         try:
-            self.assertEqual(conn.execute("PRAGMA user_version").fetchone(), (132,))
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone(), (133,))
             self.assertEqual(conn.execute("SELECT name FROM sqlite_master WHERE name LIKE 'metadata%'")
                              .fetchall(), [])
             self.assertEqual([row[1] for row in conn.execute("PRAGMA table_info(bots)")], ['name', 'id'])
@@ -56,10 +56,10 @@ class BackFromMetadata(unittest.TestCase):
              "written_ms": 11}])
 
     def test_a_dry_run_keeps_the_store_and_writes_no_file(self):
-        self.assertEqual(store_down.down(self.store, 132, dry=True), 133)
+        self.assertEqual(store_down.down(self.store, 133, dry=True), 134)
         conn = sqlite3.connect(self.store)
         try:
-            self.assertEqual(conn.execute("PRAGMA user_version").fetchone(), (133,))
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone(), (134,))
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM metadata").fetchone(), (1,))
         finally:
             conn.close()

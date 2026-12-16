@@ -146,7 +146,8 @@ set the default. Cancel a queued message with
 Bots use `spawn_agent` to start a peer and `send_message` to give an existing
 peer work. They can keep working and collect a result with `wait`. The demo
 shows the equivalent shell command, `agent run --detach --new --bot NAME -- TASK`.
-A bot can close a peer it started with `close_agent`. You can talk to either bot
+A bot can close a peer it started, or any other made from the same first bot
+except that first one, with `close_agent`. You can talk to either bot
 directly, and sending a new message reopens a closed bot.
 
 A waiting bot holds no execution capacity: while it waits, it costs a row in

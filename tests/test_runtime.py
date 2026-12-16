@@ -330,14 +330,14 @@ class Model(http.server.BaseHTTPRequestHandler):
                           if count <= 205 else [{'type': 'message', 'role': 'assistant',
                                                  'content': [{'type': 'output_text', 'text': text}]}])
             elif (respond := getattr(self.server, 'respond', None)) and (said := respond(request, user)) is not None:
-                # A test's own model: calls as [[name, arguments], ...], or
-                # an answer in words.
+                # A test's own model: calls as [[name, arguments], ...], each
+                # with its call id after if not NAME-N, or an answer in words.
                 text = '' if isinstance(said, list) else said
                 # Text arguments make a custom tool's call.
-                output = ([{'type': 'custom_tool_call', 'name': name, 'call_id': f'{name}-{n + 1}',
+                output = ([{'type': 'custom_tool_call', 'name': name, 'call_id': (id or [f'{name}-{n + 1}'])[0],
                             'input': arguments} if isinstance(arguments, str) else
-                           {'type': 'function_call', 'name': name, 'call_id': f'{name}-{n + 1}',
-                            'arguments': json.dumps(arguments)} for n, (name, arguments) in enumerate(said)]
+                           {'type': 'function_call', 'name': name, 'call_id': (id or [f'{name}-{n + 1}'])[0],
+                            'arguments': json.dumps(arguments)} for n, (name, arguments, *id) in enumerate(said)]
                           if isinstance(said, list) else
                           [{'type': 'message', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': said}]}])
             elif getattr(self.server, 'task_script', None) is not None:

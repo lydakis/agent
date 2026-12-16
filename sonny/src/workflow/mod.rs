@@ -2647,14 +2647,17 @@ mod tests {
         let ended = |run: &Path| -> Option<Value> {
             serde_json::from_slice(&std::fs::read(run.join("result.json")).ok()?).ok()
         };
+        // Until each caller is told, the last write to its run's folder.
+        let told = |run: &Path| ended(run).is_some_and(|ended| ended["told"] == true);
         for _ in 0..500 {
-            if ended(&going).is_some() && ended(&unread).is_some() {
+            if told(&going) && told(&unread) {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert_eq!(ended(&going).unwrap()["status"], "completed");
         assert_eq!(ended(&unread).unwrap()["status"], "failed");
+        assert!(told(&going) && told(&unread));
         let closed: BTreeSet<String> = of(&asked, "close")
             .iter()
             .map(|ask| str_of(&ask["bot"]))

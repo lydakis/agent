@@ -5,7 +5,8 @@ once with the current binary to migrate a copy). Flags full scans on growing
 tables and temporary B-trees. Structural cases are listed, not counted:
 `SCAN CONSTANT ROW` from EXISTS subqueries, the recursive-CTE step scans that
 are bounded by a window or one turn, or by one bot's descendants (`kin`,
-each step found by the `bots_maker` index), the `held` turns (each half
+each step found by the `bots_maker` index), or by one bot's makers up to
+the top of its tree (`makers`, each step found by the `bots_id` index), the `held` turns (each half
 found by the `turns_ready` or `turns_paced` index), and per-turn sorts over a turn's tool
 rows, plus schema metadata (`sqlite_sequence` holds one row per
 autoincrement table), the tool sets, read whole once at open: a row for
@@ -54,7 +55,7 @@ OPTIONAL = {'{glob}': ('', " AND t.bot GLOB :pattern AND t.bot >= :prefix AND t.
             '{text_node}': ('',)}
 
 STRUCTURAL_SCANS = {'SCAN CONSTANT ROW', 'SCAN c', 'SCAN chain', 'SCAN held', 'SCAN keys', 'SCAN kin', 'SCAN sqlite_master',
-                    'SCAN forks', 'SCAN sqlite_sequence', 'SCAN tool_sets', 'SCAN turn_sets'}
+                    'SCAN forks', 'SCAN makers', 'SCAN sqlite_sequence', 'SCAN tool_sets', 'SCAN turn_sets'}
 
 
 def unpacked(name=''):

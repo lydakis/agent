@@ -32,7 +32,7 @@ mod terminal;
 pub use patch::Patch;
 /// The daemon's tools a script may run as daemon steps (`run_step`): every
 /// one but those [`Tool::direct_only`] keeps for the model's own calls.
-pub const STEP_TOOLS: [&str; 15] = [
+pub const STEP_TOOLS: [&str; 16] = [
     "shell",
     "echo",
     "read",
@@ -46,6 +46,7 @@ pub const STEP_TOOLS: [&str; 15] = [
     "pause_agents",
     "spawn_agent",
     "close_agent",
+    "interrupt_agent",
     "history",
     "wait",
 ];
@@ -139,6 +140,7 @@ enum Tool {
     PauseAgents,
     SpawnAgent,
     CloseAgent,
+    InterruptAgent,
 }
 impl Tool {
     /// Why the tool is a direct call only and never a step of a script:
@@ -154,6 +156,7 @@ impl Tool {
             | Tool::PauseAgents
             | Tool::SpawnAgent
             | Tool::CloseAgent
+            | Tool::InterruptAgent
             | Tool::History
             | Tool::Wait
             | Tool::Echo
@@ -184,6 +187,7 @@ impl Tool {
             "pause_agents" => Tool::PauseAgents,
             "spawn_agent" => Tool::SpawnAgent,
             "close_agent" => Tool::CloseAgent,
+            "interrupt_agent" => Tool::InterruptAgent,
             _ => return None,
         })
     }
@@ -205,6 +209,7 @@ impl Tool {
             Tool::PauseAgents => "pause_agents",
             Tool::SpawnAgent => "spawn_agent",
             Tool::CloseAgent => "close_agent",
+            Tool::InterruptAgent => "interrupt_agent",
         }
     }
     fn schema(self) -> ToolSchema {
@@ -342,7 +347,7 @@ impl Tool {
                 "required":["name","message"],"additionalProperties":false}),
             ),
             Tool::CloseAgent => (
-                "Close an agent this one made by its whole name; several by names; or, with name a pattern where * is any run of characters and ? any one, such as shop.*, every open agent it names that this one made, with no_turn_since_ms (Unix ms) only those running no turn and with none since: a turn one is running stops. Close this agent itself by its own name alone: as the round's only call, that ends the turn; beside others, the turn runs on to its end. list_agents leaves a closed agent out unless asked for closed agents, and its history stays whole. A message sent to it later, or one already waiting in line for it, opens it again. Returns closed, each with its name (bot), whether it was open and the turn stopped, if any, and refused, each with why. A pattern closes a page of up to limit (default 64, at most 256) in name order; pass next_after as after for the next.",
+                "Close an agent by its whole name; several by names; or, with name a pattern where * is any run of characters and ? any one, such as shop.*, every open agent it names, with no_turn_since_ms (Unix ms) only those running no turn and with none since: a turn one is running stops. It may close any agent in its tree, every agent made from the same first agent, one making the next, except that first agent. Close this agent itself by its own name alone: as the round's only call, that ends the turn; beside others, the turn runs on to its end. list_agents leaves a closed agent out unless asked for closed agents, and its history stays whole. A message sent to it later, or one already waiting in line for it, opens it again. Returns closed, each with its name (bot), whether it was open and the turn stopped, if any, and refused, each with why. A pattern closes a page of up to limit (default 64, at most 256) in name order; pass next_after as after for the next.",
                 json!({"type":"object","properties":{
                 "name":{"type":"string","minLength":1,"maxLength":256},
                 "names":{"type":"array","items":{"type":"string","minLength":1,"maxLength":128},"minItems":1,"maxItems":256},
@@ -351,9 +356,15 @@ impl Tool {
                 "limit":{"type":"integer","minimum":1,"maximum":256}},
                 "additionalProperties":false}),
             ),
+            Tool::InterruptAgent => (
+                "Stop the turn another agent is running, if any. It may stop any agent in its tree, every agent made from the same first agent, one making the next, except that first agent. It stays open and keeps its history, and a message starts it again. Not this agent itself: to stop, end the turn. Returns its name, its status before (idle, running, waiting or paced), the turn it was running, if any, and whether that turn was stopped.",
+                json!({"type":"object","properties":{
+                "name":{"type":"string","minLength":1,"maxLength":128}},
+                "required":["name"],"additionalProperties":false}),
+            ),
             Tool::Wait => (
                 "Suspend until every handle resolves, without holding any execution capacity. Handles are 'BOT/N' (a message sent to a peer agent, numbered as run gives it) or 'proc:N' (a background or detached shell, a command or call that yielded, or a call a message moved to the background while it waited on its approval). Each result reports the outcome: for a message that opened a turn, that turn's status and final text, with before_steer, the last text it wrote before it was steered, when it ended on a reply to a steer; for one another turn took in, status taken and that turn's number, to wait on in turn; or a process's output and exit code.
- With timeout_ms, unresolved handles are reported as pending and stay valid for a later wait; 0 polls without waiting. With any: true, the first resolved handle ends the wait and the rest are reported pending. With terminate: true, every handle, each a proc:N, is stopped first, as write_stdin with kill=true stops it, and the wait returns how each ended. A steer ends the wait at once with steered=true (a wait only on calls that yielded ends so only for the person's message): unresolved handles are reported pending and stay valid, so wait again to keep waiting.",
+ With timeout_ms, unresolved handles are reported as pending and stay valid for a later wait; 0 polls without waiting. A wait only on calls that yielded returns after 10 s when given no timeout_ms. With any: true, the first resolved handle ends the wait and the rest are reported pending. With terminate: true, every handle, each a proc:N, is stopped first, as write_stdin with kill=true stops it, and the wait returns how each ended. A steer ends the wait at once with steered=true (a wait only on calls that yielded ends so only for the person's message): unresolved handles are reported pending and stay valid, so wait again to keep waiting.",
                 json!({"type":"object","properties":{"handles":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":64},
                 "timeout_ms":{"type":"integer","minimum":0,"maximum":MAX_WAIT_TIMEOUT_MS},"any":{"type":"boolean"},"terminate":{"type":"boolean"}},
                 "required":["handles"],"additionalProperties":false}),
@@ -1472,7 +1483,7 @@ pub enum Agents {
         schema: Option<serde_json::Value>,
         request_id: Option<String>,
     },
-    /// Close agents this one made: by name, by names, or a pattern's.
+    /// Close agents of this one's tree: by name, by names, or a pattern's.
     Close {
         name: Option<String>,
         names: Option<Vec<String>>,
@@ -1480,6 +1491,8 @@ pub enum Agents {
         after: Option<String>,
         limit: Option<usize>,
     },
+    /// Stop the turn another agent of this one's tree runs, if any.
+    Interrupt { name: String },
 }
 
 /// A quote's handle, `BOT/N` or `BOT/N:reply`, as `submit` takes it.
@@ -1800,9 +1813,9 @@ impl Registry {
     /// of them a bot may call is the bot's own, chosen at creation.
     pub fn all() -> Result<Self> {
         Self::new(if cfg!(unix) {
-            "echo,shell,read,write,edit,apply_patch,wait,history,web_search,web_fetch,write_stdin,send_message,list_agents,pause_agents,spawn_agent,close_agent"
+            "echo,shell,read,write,edit,apply_patch,wait,history,web_search,web_fetch,write_stdin,send_message,list_agents,pause_agents,spawn_agent,close_agent,interrupt_agent"
         } else {
-            "echo,read,write,edit,apply_patch,wait,history,web_search,web_fetch,send_message,list_agents,pause_agents,spawn_agent,close_agent"
+            "echo,read,write,edit,apply_patch,wait,history,web_search,web_fetch,send_message,list_agents,pause_agents,spawn_agent,close_agent,interrupt_agent"
         })
     }
     pub fn new(names: &str) -> Result<Self> {
@@ -2897,6 +2910,15 @@ impl Registry {
                     after: args.after,
                     limit: args.limit,
                 })
+            }
+            Tool::InterruptAgent => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Interrupt {
+                    name: String,
+                }
+                let args: Interrupt = serde_json::from_str(args).map_err(invalid)?;
+                Prepared::Agents(Agents::Interrupt { name: args.name })
             }
             Tool::Wait => {
                 let args: Wait = serde_json::from_str(args).map_err(invalid)?;
@@ -5210,12 +5232,17 @@ pub fn shell_environment<'a>(
         .map(String::from),
     );
     // No command has a terminal: plain output and no pager, as other
-    // harnesses run commands. AI_AGENT tells tools an agent runs them, as
-    // fx sets it. What the caller or bot sets still wins.
+    // harnesses run commands. Text is UTF-8 even when the daemon was
+    // started with no language set (launchd, systemd, a bare SSH session),
+    // as Codex sets it for every command. AI_AGENT tells tools an agent
+    // runs them, as fx sets it. What the caller or bot sets still wins.
     let set = [
         ("AI_AGENT", "agent"),
         ("TERM", "dumb"),
         ("NO_COLOR", "1"),
+        ("LANG", "C.UTF-8"),
+        ("LC_CTYPE", "C.UTF-8"),
+        ("LC_ALL", "C.UTF-8"),
         ("PAGER", "cat"),
         ("GIT_PAGER", "cat"),
         ("GH_PAGER", "cat"),
@@ -6375,6 +6402,7 @@ mod tests {
             Tool::PauseAgents,
             Tool::SpawnAgent,
             Tool::CloseAgent,
+            Tool::InterruptAgent,
         ] {
             assert!(STEP_TOOLS.contains(&agents.name()));
             assert!(!STAR_TOOLS.contains(&agents.name()));

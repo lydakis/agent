@@ -77,6 +77,11 @@ const CATCH_UP_PIECE_NODES: i64 = 1024;
 /// A window budget no view reaches, for reading one whole from its saved
 /// start.
 const UNBOUNDED: i64 = i64::MAX / 4;
+/// How long a `wait` only on calls that yielded waits when given no
+/// `timeout_ms`, as Codex's `wait` on a running cell takes
+/// `DEFAULT_WAIT_YIELD_TIME_MS` (`code-mode-protocol/src/runtime.rs`): the
+/// model then sees what queued meanwhile, and waits again to keep waiting.
+const SCRIPT_WAIT_MS: u64 = 10_000;
 /// Read-ahead while a body streams: a batch stops at either bound, so the
 /// memory held per in-flight request is a number, not a function of item
 /// sizes. An item larger than the byte bound travels alone.
@@ -7580,6 +7585,20 @@ impl AgentCall<'_> {
                     .any(|closed| closed["bot_id"].as_i64() == Some(bot_id));
                 answer
             }
+            Agents::Interrupt { name } => {
+                // As Codex's interrupt_agent: never the caller, whose turn
+                // ends by its own reply, and the status it had before.
+                if name == self.bot {
+                    return agent_runtime::fail_with(
+                        "not_permitted",
+                        "an agent cannot interrupt itself; end the turn instead",
+                    );
+                }
+                let before = request(json!({"op":"inspect","bot":name})).await?;
+                let stopped = request(json!({"op":"interrupt","bot":name})).await?;
+                json!({"name":name,"previous_status":before["status"],
+                    "turn":stopped["message"],"interrupted":stopped["interrupt_requested"]})
+            }
         };
         let mut outcome = Outcome::text(answer.to_string());
         outcome.ends_turn = closed_itself;
@@ -8090,15 +8109,30 @@ impl Turn {
         }
         // A steer waiting for the next boundary makes the wait a poll: it
         // reports what resolved, and the rest pending. On scripts that
-        // yielded, and nothing else, only a person's does.
-        let polls = self.lift.is_armed(Steerer::Person)
-            || self.lift.is_armed(Steerer::Anyone) && {
+        // yielded, and nothing else, only a person's does, and with no
+        // time given the wait returns after Codex's 10 s.
+        let (person, anyone) = (
+            self.lift.is_armed(Steerer::Person),
+            self.lift.is_armed(Steerer::Anyone),
+        );
+        // A call that yielded has a proc:N handle, so a wait that names a
+        // message needs no read.
+        let yielded = !person
+            && (timeout_ms.is_none() || anyone)
+            && handles.iter().all(|handle| handle.starts_with("proc:"))
+            && {
                 let handles = handles.clone();
-                !(self.store)
+                (self.store)
                     .read("yielded_calls", move |db| db.yielded_calls(&handles))
                     .await?
             };
-        let timeout_ms = if polls { Some(0) } else { timeout_ms };
+        let timeout_ms = if person || anyone && !yielded {
+            Some(0)
+        } else if yielded {
+            timeout_ms.or(Some(SCRIPT_WAIT_MS))
+        } else {
+            timeout_ms
+        };
         // Only move the remaining calls once this wait can actually park.
         let pending: Vec<ToolCall> = calls.collect();
         let deadline_ms = timeout_ms.map(|t| now_ms() + t);

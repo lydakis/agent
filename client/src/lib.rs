@@ -130,6 +130,7 @@ pub fn default_tools(
         "pause_agents",
         "spawn_agent",
         "close_agent",
+        "interrupt_agent",
     ];
     if search == config::WebSearch::Live {
         // Search is the provider's to offer; the daemon fetches a page
@@ -146,7 +147,7 @@ pub fn default_tools(
 
 /// The socket protocol's version in `ready`. The daemon and its clients ship
 /// together, so a client refuses a daemon of any other version.
-pub const PROTOCOL: u64 = 140;
+pub const PROTOCOL: u64 = 141;
 /// The most bytes a prompt's words may have in one `submit`: 1 MiB, as
 /// Codex bounds a person's input (`MAX_USER_INPUT_TEXT_CHARS`), so a
 /// reviewer's prompt can hold a large change whole (protocol 99).
@@ -1198,6 +1199,7 @@ mod tests {
                 "pause_agents",
                 "spawn_agent",
                 "close_agent",
+                "interrupt_agent",
                 "web_fetch"
             ]
         );
@@ -1218,6 +1220,7 @@ mod tests {
                 "pause_agents",
                 "spawn_agent",
                 "close_agent",
+                "interrupt_agent",
                 "web_search",
                 "web_fetch"
             ]
