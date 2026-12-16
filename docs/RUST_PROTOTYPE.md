@@ -4624,6 +4624,14 @@ for a `wait` whose handles are all calls that yielded, as Codex's `wait`
 on a running cell yields only to the person's input: anyone else's steer
 leaves it parked. A `wait` on anything else still ends on any steer, as
 Codex's `wait_agent` and `sleep` end on any new input, mail included.
+Given no `timeout_ms`, such a `wait` returns after 10 s, what is still
+running reported pending, as Codex's `wait` on a running cell takes
+`DEFAULT_WAIT_YIELD_TIME_MS` (10,000) when the model gives no
+`yield_time_ms` (`code-mode-protocol/src/runtime.rs`, checked
+2026-12-16): the model sees what queued meanwhile, others' messages
+among them, and waits again to keep waiting. Before, it waited up to a
+day, and the agent's lead's messages queued behind it. A `wait` on
+anything else keeps no time unless given one.
 
 Protocol version 85 also gives `wait` `terminate: true`: each handle,
 every one a `proc:N` (a `BOT/N` is `invalid_handle`), is stopped first as

@@ -19361,6 +19361,54 @@ On the release commit, two rounds a side:
 
 - Even at every size.
 
+## A wait only on scripts that yielded returns after 10 s, 2026-12-16
+
+A model's `wait` with no `timeout_ms`, on `proc:N` handles alone, now
+reads whether they are all calls that yielded (one indexed read, as a
+steered wait already made); a wait that names a message reads nothing more
+than on main. Matched screen as the Perf workflow runs it, two rounds
+alternating main 434fe86 and this change, release builds of `--bin agent`
+in one target folder, Linux x86_64, 4 CPUs; base / head, medians of the
+gate's runs:
+
+| Bench | Measure | Main | Change |
+| --- | --- | ---: | ---: |
+| admission | lone submit CPU, ms | 38.1 | 38.9 |
+| admission | burst submit p99, ms | 4.90 | 5.04 |
+| completion | release to terminal p99, ms | 10.2 | 10.7 |
+| footprint | idle RSS, MiB | 25.1 | 20.5 |
+| footprint | per idle bot, KiB | 1.75 | 2.28 |
+| footprint | RSS after a turn each, MiB | 41.0 | 39.2 |
+| footprint | CPU per turn, ms | 0.82 | 0.84 |
+| footprint | written to disk per turn, KiB | 48.5 | 44.8 |
+| lifecycle | CPU, s | 0.57 | 0.62 |
+| lifecycle | p95 turn, ms | 574 | 577 |
+
+The store's work per turn is the same on both sides (6.01 jobs). Per idle
+bot moved in the gate's two rounds and not in a third (1.69 and 1.68 KiB on
+main, 1.76 and 1.62 with the change); no state per bot changed.
+
+At the high end, `bench.fleet_screen --bots 10000 --max-active 1024
+--parked 5000 --no-restart`, seven rounds a side, alternating which went
+first, 5,000 turns each parking on a `wait` with no time on one anchor's
+message:
+
+| Measure | Main | Change |
+| --- | ---: | ---: |
+| park 5,000, s (median) | 11.2 | 12.0 |
+| park 5,000, s (range) | 9.5 to 13.6 | 9.3 to 13.2 |
+| drain after release, s (median) | 3.3 | 3.5 |
+| drain after release, s (range) | 2.8 to 3.7 | 3.3 to 4.1 |
+| RSS parked, MiB (median) | 64.7 | 64.9 |
+| burst turns a second (median) | 675 | 686 |
+
+The ranges overlap throughout. A wait on a message runs the same code as on
+main but for one check of its handles' text, and the drain (a parked wait
+resuming) runs no changed code. A first build that read the store for every
+wait with no time, messages too, parked 5,000 in 10.9 to 18.3 s against
+main's 10.5 to 11.5 in four rounds; it now skips the read when a handle
+names a message.
+
 ## A cold restart on Bedrock over two accounts, 2026-12-16
 
 A lab restart, synthetic data: 150 bots each take three turns at once
