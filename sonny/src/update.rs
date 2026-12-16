@@ -272,7 +272,11 @@ fn run(program: &Path, args: &[&str]) -> Result<(), String> {
             .args(args)
             .current_dir("/")
             // `brew update` ran just before, when it is brew.
-            .env("HOMEBREW_NO_AUTO_UPDATE", "1"),
+            .env("HOMEBREW_NO_AUTO_UPDATE", "1")
+            // Homebrew would also upgrade the Mac app, which depends on
+            // Sonny, and a failed Swift build would fail Sonny's upgrade:
+            // the app is upgraded on its own after.
+            .env("HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK", "1"),
     )
     .map_err(|e| format!("`{shown}`: {e}"))?;
     match status.success() {
@@ -1187,6 +1191,22 @@ mod tests {
             std::fs::read_to_string(log).unwrap().trim(),
             "upgrade lydakis/agent/sonny-mac"
         );
+        std::fs::remove_dir_all(prefix).unwrap();
+    }
+
+    #[test]
+    fn terminal_upgrade_leaves_the_mac_app_to_its_own_upgrade() {
+        use std::os::unix::fs::PermissionsExt;
+        let prefix = std::env::temp_dir().join(format!("sonny-brew-deps-{}", std::process::id()));
+        let (bin, log) = (prefix.join("bin"), prefix.join("log"));
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("brew"), format!(
+            "#!/bin/sh\ncase \"$1\" in\noutdated) echo '{{\"formulae\":[{{\"name\":\"sonny\"}}]}}';;\nupgrade) echo \"$HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK\" > '{}';;\nesac\n",
+            log.display()
+        )).unwrap();
+        std::fs::set_permissions(bin.join("brew"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(brew(&prefix).unwrap().is_some());
+        assert_eq!(std::fs::read_to_string(&log).unwrap().trim(), "1");
         std::fs::remove_dir_all(prefix).unwrap();
     }
 
