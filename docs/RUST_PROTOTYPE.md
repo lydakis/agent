@@ -4071,6 +4071,16 @@ unconfined for want of one. A `writable` folder that doesn't exist yet is
 kept as named; one that can't be known without making it (a missing folder
 followed by `..`) is `path_not_found`.
 
+On Linux a `shell` command's sandbox lists the folders it shows when the
+call starts, and bubblewrap makes it a moment later. A folder that goes in
+between, as a repository's `worktrees` folder goes with its last linked
+worktree, leaves bubblewrap unable to start it: nothing ran, which
+bubblewrap's `--json-status-fd` tells by writing no `exit-code`. The
+sandbox is then built again from the folders as they are now and the
+command started once more; one that still can't start fails the call with
+`sandbox_unavailable` and bubblewrap's own words, never as the command's
+own failure.
+
 A confined command that touches what it may not fails as it would on a
 read-only filesystem, and the model sees that result. A confined `write` or
 `edit` is checked against the same folders by the target's real path and
