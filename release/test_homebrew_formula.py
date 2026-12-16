@@ -35,7 +35,7 @@ class FormulaTest(unittest.TestCase):
         self.assertIn("/releases/download/v0.3.0/agent-0.3.0.tar.gz", app)
         self.assertIn('depends_on "lydakis/agent/sonny"', app)
         self.assertIn('depends_on macos: :sequoia', app)
-        self.assertIn('depends_on xcode: ["26.0", :build]', app)
+        self.assertNotIn("depends_on xcode", app)
         self.assertNotIn('depends_on "rust"', app)
         self.assertNotIn('  head ', app)
         self.assertIn('system "sonny/mac/package.sh", "--release", version.to_s', app)

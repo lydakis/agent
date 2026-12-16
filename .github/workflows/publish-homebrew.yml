@@ -194,6 +194,9 @@ jobs:
           ruby -c tap/Formula/sonny-mac.rb
           brew style --formula lydakis/agent/sonny-mac
           brew audit --formula --strict --online lydakis/agent/sonny-mac
+          # Build as a Mac with only the Command Line Tools does: the
+          # formula needs no full Xcode.
+          sudo xcode-select --switch /Library/Developer/CommandLineTools
           brew install --formula lydakis/agent/sonny-mac
           brew test lydakis/agent/sonny-mac
       - name: Publish optional Mac app

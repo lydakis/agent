@@ -6,9 +6,9 @@ Building from a checkout requires macOS 15+, Swift 6.2 or newer and the reposito
 ## Install with Homebrew
 
 Starting with the first stable release that includes this formula, use
-macOS 15 or later and Xcode 26 or later with Swift 6.2+. Homebrew checks
-for full Xcode before building. Check the selected version with
-`xcodebuild -version`. Homebrew builds the app
+macOS 15 or later with Swift 6.2 or newer. The Command Line Tools Homebrew
+already needs are enough: full Xcode is not required, and macOS 26's tools
+carry Swift 6.2. Check with `swift --version`. Homebrew builds the app
 locally and installs the matching terminal Sonny and Agent dependencies.
 
 ```sh
