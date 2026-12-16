@@ -47,8 +47,12 @@ if (( ${sdk_version%%.*} >= 27 )) &&
   fi
   export SDKROOT=$sdk
 fi
-swift build "${swift_args[@]}"
-bin=$(swift build "${swift_args[@]}" --show-bin-path)
+# SwiftPM links with --sysroot, which leaves the SDK version out of the
+# binary, and AppKit then gives the window its pre-Tahoe look. -isysroot
+# records it.
+sysroot=(-Xswiftc -Xclang-linker -Xswiftc -isysroot -Xswiftc -Xclang-linker -Xswiftc "${SDKROOT:-$(xcrun --sdk macosx --show-sdk-path)}")
+swift build "${swift_args[@]}" "${sysroot[@]}"
+bin=$(swift build "${swift_args[@]}" "${sysroot[@]}" --show-bin-path)
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Helpers"
 mkdir -p "$app/Contents/Resources"
 swift -swift-version 6 Portrait.swift .build
