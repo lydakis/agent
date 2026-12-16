@@ -1190,6 +1190,7 @@ async fn called(reach: &Reach, invocation: &Invocation, name: &str, arguments: &
                 &line.folder,
                 &task,
                 arguments["discard"] == true,
+                true,
                 (&store, &socket),
             )
             .map_err(|e| ("task_not_removed", e))

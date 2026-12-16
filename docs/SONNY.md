@@ -864,7 +864,10 @@ or a step on work needs of the whole thread (its opening post, count,
 last post, where its work stands, when its holder last wrote, its takes),
 so none of them reads the thread. Either one missing or behind the log
 (posts an older Sonny wrote, a write cut short) is made good from the log,
-in memory by whoever reads it and on disk by the next post. Sonny signs each post
+in memory by whoever reads it and on disk by the next post. `/commons`
+opens a thread on one page of its posts read through the index, reads
+the next as it is scrolled toward its end, and on a new post reads only
+what was added. Sonny signs each post
 with the calling agent's name and id, the model and the Sonny version
 (`sonny`) that wrote it, and marks it `external` when the turn that
 wrote it had read a web page, a search or an MCP server, as memory does.

@@ -217,7 +217,7 @@ pub const SETTINGS: &[Setting] = &[
         group: "Agents",
         name: "task worktrees",
         label: "task folders kept; past it a new task removes the least active",
-        about: "task folders kept in ~/.agent/worktrees, as Codex's app keeps its newest worktrees: past it, a new task's start removes the least recently active, as remove_task does (closed, branch kept while it has commits not merged, agent and history kept), never one working, needing you, with uncommitted changes or submodules, of its own, or another daemon's; at least 1",
+        about: "task folders kept in ~/.agent/worktrees, as Codex's app keeps its newest worktrees: past it, a new task's start removes the folders of the least recently active (branch kept while it has commits not merged), which stay open with their follows and get their folder back from the branch when work reaches them, never one working, needing you, with uncommitted changes or submodules, of its own, or another daemon's; at least 1",
         values: &[],
         default: "15",
     },

@@ -600,7 +600,8 @@ pub fn start(here: &Path, project: &str, starter: &str, start: &Start) -> Result
     if !removed.is_empty() {
         said.push(format!(
             "Past [sonny] task_worktrees ({keep}), removed the worktrees of the least recently \
-             active tasks, as remove_task does: {}.",
+             active tasks, which stay open, each made again from its branch when work reaches \
+             it: {}.",
             removed.join(", ")
         ));
     }
@@ -2227,11 +2228,15 @@ fn shell_quote(path: &Path) -> String {
 /// agent and its history stay: only the person deletes those, by hand. A
 /// task still working is left as it is. For a task no longer there, removes
 /// the folder it left. Says what was done and what was kept; it is closed
-/// first, so it is done, on the daemon at `store` and `socket`.
+/// first, so it is done, on the daemon at `store` and `socket`. Without
+/// `close`, only its folder goes, with the same checks: the task stays
+/// open with its follows, its worktree made again from its branch when
+/// work reaches it (`restore`).
 pub fn remove(
     here: &Path,
     name: &str,
     discard: bool,
+    close: bool,
     (store, socket): (&Path, &Path),
 ) -> Result<String, String> {
     let agent = crate::agent_bin_or_missing()?;
@@ -2306,12 +2311,12 @@ pub fn remove(
     // Done first, so a removal cut short leaves a task done, which a call
     // again tidies: closed, by its identity, so one made again under the
     // name is left open.
-    if let Some(bot) = &bot {
-        close(&agent, (store, socket), name, bot["bot_id"].as_i64())?;
+    if close && let Some(bot) = &bot {
+        self::close(&agent, (store, socket), name, bot["bot_id"].as_i64())?;
     }
-    let did = |what: &str| match turns {
-        Some(_) => format!("Closed {name} and {what} its"),
-        None => format!("{} {name}'s", capitalized(what)),
+    let did = |what: &str| match (close, &turns) {
+        (true, Some(_)) => format!("Closed {name} and {what} its"),
+        _ => format!("{} {name}'s", capitalized(what)),
     };
     if let Some((repo, path)) = &worktree {
         // Checked for changes and submodules above, in the sandbox: git's own check would
@@ -2361,9 +2366,10 @@ pub fn remove(
         }
         return Ok(format!("{} folder.", did("deleted")));
     }
-    match turns {
-        Some(_) => Ok(format!("Closed {name}.")),
-        None => Err(format!("no task or folder of a task is named {name}")),
+    match (close, turns) {
+        (true, Some(_)) => Ok(format!("Closed {name}.")),
+        (false, Some(_)) => Err(format!("{name} has no folder to remove")),
+        (_, None) => Err(format!("no task or folder of a task is named {name}")),
     }
 }
 
@@ -2510,9 +2516,9 @@ fn prune(
 
 /// Room for the folder Sonny just made the task `new`, as Codex's app
 /// keeps its newest worktrees: past `keep` task folders on the daemon at
-/// `store` and `socket`, the least recently active are removed as
-/// `remove_task` removes them, until `keep` are
-/// left with `new`'s. Never one working, with a call waiting on its
+/// `store` and `socket`, the folders of the least recently active are
+/// removed as `remove_task` removes them, but their tasks stay open with
+/// their follows, until `keep` are left with `new`'s. Never one working, with a call waiting on its
 /// verdict or a question open, with uncommitted
 /// changes or submodules, of its own, or another daemon's: the next is
 /// taken instead, and with none, nothing is. The names removed.
@@ -2602,7 +2608,7 @@ fn make_room(new: &str, (store, socket): (&Path, &Path), keep: u64) -> Vec<Strin
                     let here = (source_of(&task.name))
                         .or_else(|| repository_of_worktree(&path))
                         .ok_or_else(|| format!("{}: no repository", task.name))?;
-                    remove(&here, &task.name, false, (store, socket)).map(drop)
+                    remove(&here, &task.name, false, false, (store, socket)).map(drop)
                 };
                 let removed = prune(found, room, &mut asks, &mut take);
                 runtime.block_on(client.close());
