@@ -9,7 +9,10 @@ final class Desk {
   var commonsRevision: [Host: Int] = [:]
   var retry: [Host: Task<Void, Never>] = [:]
   var delays: [Host: Int] = [:]
-  var pendingHosts: Set<Host> = []
+  /// Hosts whose leads are read whole next, and the agents each host
+  /// named changed since its last read: a change reads only those again.
+  var wholeHosts: Set<Host> = []
+  var changedAgents: [Host: Set<String>] = [:]
   var pendingTasks: Set<Session> = []
   var watching: [Session: Int] = [:]
   var prepared = false

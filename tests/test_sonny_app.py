@@ -218,3 +218,31 @@ class AppTests(ModelFixture):
         self.app('unpin', store=page['store'], name='atlas.missing')
         self.assertEqual(file.read_text(), 'atlas.done\n')
         self.assertEqual(self.app('leads')['pins'], ['atlas.done'])
+
+    def test_a_change_reads_only_the_agents_it_names(self):
+        c = self.client
+        c.request('create', bot='atlas.lead', workspace=str(self.path))
+        p = subprocess.Popen([self.sonny, 'app'], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             text=True, env=self.env)
+        # Cleanups run last first: kill, wait, then close the pipes.
+        self.addCleanup(p.stdout.close)
+        self.addCleanup(p.stdin.close)
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+
+        def leads(id, **fields):
+            p.stdin.write(json.dumps(dict(id=id, request=dict(op='leads', **fields))) + '\n')
+            p.stdin.flush()
+            for line in p.stdout:
+                frame = json.loads(line)
+                if frame.get('id') == id:
+                    self.assertIn('reply', frame, frame.get('error'))
+                    return [a['name'] for a in frame['reply']['agents']]
+            self.fail('no reply')
+
+        self.assertEqual(leads(1), ['atlas.lead'])
+        c.request('create', bot='borealis.lead', workspace=str(self.path))
+        c.request('create', bot='comet.lead', workspace=str(self.path))
+        # Only what a change names is read again; the rest stays as read.
+        self.assertEqual(leads(2, bots=['borealis.lead']), ['atlas.lead', 'borealis.lead'])
+        self.assertEqual(leads(3), ['atlas.lead', 'borealis.lead', 'comet.lead'])
