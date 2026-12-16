@@ -712,6 +712,65 @@ class AgentToolsTests(ModelFixture):
             self.assertIn('one at a time', self.output(client, 'shop.lead', call))
 
 
+    def test_an_agent_interrupts_one_of_its_tree_mid_model_call_on_every_route(self):
+        # Every provider route, as usage reads them: each target's model call
+        # hangs before it answers, and a sibling made by the same lead stops
+        # its turn with interrupt_agent, as Codex's interrupt_agent does.
+        claude = provider(AnthropicModel)
+        claude.more_models = ('anthropic.claude-opus-5-5', 'us.anthropic.claude-opus-5-5-v1:0')
+        claude.hold_delay = 5
+        self.model.models = ('synthetic-model', 'openai.gpt-oss-120b', 'openai.gpt-6-2-v1:0')
+        self.addCleanup(claude.server_close)
+        self.addCleanup(claude.shutdown)
+        messages = f'http://127.0.0.1:{claude.server_port}/v1'
+        routes = {
+            'shop.openai': ('openai/synthetic-model', 'wait', self.model),
+            'shop.anthropic': ('anthropic/synthetic-claude', 'hold', claude),
+            'shop.mantle-claude': ('mantle-claude/anthropic.claude-opus-5-5', 'hold', claude),
+            'shop.mantle-gpt': ('mantle-gpt/openai.gpt-oss-120b', 'wait', self.model),
+            'shop.runtime-claude': ('runtime-claude/us.anthropic.claude-opus-5-5-v1:0', 'hold', claude),
+            'shop.runtime-gpt': ('runtime-gpt/openai.gpt-6-2-v1:0', 'wait', self.model),
+        }
+        extra = ('--provider', f'anthropic=anthropic,{messages},ANTHROPIC_TEST_KEY',
+                 '--provider', f'mantle-claude=anthropic,{messages},ANTHROPIC_TEST_KEY',
+                 '--provider', f'mantle-gpt=responses,{self.url}',
+                 '--provider', f'runtime-claude=anthropic,{messages},ANTHROPIC_TEST_KEY',
+                 '--provider', f'runtime-gpt=responses,{self.url}', *PROTECTING)
+        tools = TOOLS + ',interrupt_agent'
+        client = Client(self.binary, self.path / 'state.sqlite', self.url, tools, extra=extra,
+                        env={**clean_env(), 'ANTHROPIC_TEST_KEY': 'synthetic-anthropic-key'})
+        self.addCleanup(client.close)
+        made = lambda name, by, **fields: client.request(
+            'create', bot=name, workspace=str(self.path), settings=grouped(name),
+            **({'created_by': by['name'], 'created_by_id': by['bot_id']} if by else {}), **fields)['result']
+        lead = {**made('shop.lead', None), 'name': 'shop.lead'}
+        made('shop.a', lead)
+        made('shop.idle', lead)
+        made('web.lead', None)
+        turns = {}
+        for n, (bot, (model, prompt, server)) in enumerate(routes.items()):
+            made(bot, lead, model=model, tools=['echo', 'shell'])
+            turns[bot] = client.request('submit', bot=bot, request_id=f'r{n}', prompt=prompt)['result']['message']
+            server.requests.get(timeout=5)
+        called = [('interrupt_agent', {'name': bot}) for bot in routes]
+        called += [('interrupt_agent', {'name': name}) for name in ('shop.idle', 'shop.a', 'shop.lead', 'web.lead')]
+        self.run_calls(client, 'shop.a', 'go', *called)
+        for n, bot in enumerate(routes, 1):
+            said = json.loads(self.output(client, 'shop.a', f'interrupt_agent-{n}'))
+            self.assertEqual(said, {'name': bot, 'previous_status': 'running', 'turn': turns[bot],
+                                    'interrupted': True}, bot)
+            self.assertEqual(client.finished(turns[bot])['data']['status'], 'interrupted', bot)
+        # An idle one: nothing to stop, and no error.
+        idle = json.loads(self.output(client, 'shop.a', f'interrupt_agent-{len(routes) + 1}'))
+        self.assertEqual(idle, {'name': 'shop.idle', 'previous_status': 'idle', 'turn': None,
+                                'interrupted': False})
+        # Never itself, the tree's top, or one of another tree.
+        refused = [self.output(client, 'shop.a', f'interrupt_agent-{len(routes) + n}') for n in (2, 3, 4)]
+        self.assertIn('cannot interrupt itself', refused[0])
+        for output in refused[1:]:
+            self.assertIn('not_permitted', output)
+        self.assertEqual(client.request('inspect', bot='shop.lead')['result']['status'], 'idle')
+
     def test_usage_sums_each_routes_tokens_by_bot_and_model_and_nothing_else(self):
         # Every provider route: OpenAI and Anthropic direct, and Bedrock
         # Mantle and Runtime for Claude and GPT, each a wire family the

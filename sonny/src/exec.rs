@@ -157,7 +157,7 @@ Use `await tools.tool_search({query: "...", limit: 8})` for BM25-ranked discover
 /// would be.
 const DAEMON_TOOLS: &str = r#"# This agent's own tools
 Your shell and file tools are on `tools` too, and only there: `tools.shell`, `tools.write_stdin`, `tools.read`, `tools.write`, `tools.edit`, `tools.apply_patch` and `tools.web_fetch`, as far as you have them. Each runs as its own call would, in your folder, under the same rules, sandbox and approvals, and resolves to a `CallToolResult` whose text is what the tool returns (`tools.shell`'s is JSON with `stdout`, `stderr` and `exit_code`, each stream whole: one too large for the reply is `null`, and `stdout_file` or `stderr_file` names the file that holds it, or `stdout_artifact` or `stderr_artifact` its copy for `tools.read`'s `artifact`, with `stdout_dropped` or `stderr_dropped` counting the bytes none holds); one that fails resolves with `isError: true`. A command runs until it exits, unless its `timeout_ms` ends it, and the script's time stops meanwhile; one runs at a time. With `background: true` it starts apart and resolves at once to its `proc:N` handle, which you `wait` on as a direct call's: hand the handle back with `text()`. With `detach: true` it resolves at once to its handle and `pid`, and outlives your turn. With `tty: true` it runs in a terminal and resolves to what it wrote within `yield_time_ms`, with its handle while it runs, which `tools.write_stdin` types into, reads or kills. `ALL_TOOLS` has their full declarations and descriptions.
-Your agent tools are on `tools` too: `tools.send_message`, `tools.list_agents`, `tools.pause_agents`, `tools.spawn_agent` and `tools.close_agent`, as far as you have them. Each is the same call as its direct one, which you still have.
+Your agent tools are on `tools` too: `tools.send_message`, `tools.list_agents`, `tools.pause_agents`, `tools.spawn_agent`, `tools.close_agent` and `tools.interrupt_agent`, as far as you have them. Each is the same call as its direct one, which you still have.
 ```ts
 declare const tools: {
   {SHELL}
@@ -172,6 +172,7 @@ declare const tools: {
   pause_agents(args: { reason: string }): Promise<CallToolResult>;
   spawn_agent(args: { name: string; message: string; instructions?: string; agents?: boolean; profile?: string; model?: string; effort?: string; fork?: boolean; checkpoint?: number; expire_ms?: number; workspace?: string; settings?: { [key: string]: unknown }; budget_tokens?: number; budget_counts?: "tokens" | "work"; turn_budget_tokens?: number; compaction_instructions?: string; compaction_model?: string; fallback?: string; approve?: string[]; approver?: string; approve_expire_ms?: number; quote?: string[]; schema?: { [key: string]: unknown }; request_id?: string }): Promise<CallToolResult>;
   close_agent(args: { name?: string; names?: string[]; no_turn_since_ms?: number; after?: string; limit?: number }): Promise<CallToolResult>;
+  interrupt_agent(args: { name: string }): Promise<CallToolResult>;
 };
 ```"#;
 
