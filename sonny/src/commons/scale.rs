@@ -80,7 +80,7 @@ fn ms(d: Duration) -> String {
 #[ignore]
 fn calls_as_a_thread_grows() {
     println!(
-        "posts\tpost_bytes\tfirst_call\treply\tboard_set\ttake\tread_from_mid\tread_unseen\tnews\tlist\t(ms, median)"
+        "posts\tpost_bytes\tfirst_call\treply\treply_behind\tboard_set\ttake\tread_from_mid\tread_unseen\tread_last\tnews\tlist\t(ms, median)"
     );
     for count in sizes() {
         let home = home(&format!("calls-{count}"));
@@ -110,6 +110,15 @@ fn calls_as_a_thread_grows() {
                 &home,
                 "a.r",
                 json!({"reply": {"thread": "big", "text": format!("reply {run}")}}),
+            );
+            said.unwrap();
+        });
+        // A writer shown none of it: its reply counts what it missed.
+        let behind = median(15, |run| {
+            let said = call(
+                &home,
+                &format!("a.b{run}"),
+                json!({"reply": {"thread": "big", "text": format!("behind {run}")}}),
             );
             said.unwrap();
         });
@@ -146,6 +155,9 @@ fn calls_as_a_thread_grows() {
         let unseen = median(15, |run| {
             call(&home, &format!("a.u{run}"), json!({"read": "big"})).unwrap();
         });
+        let last = median(15, |_| {
+            call(&home, "a.k", json!({"read": "big", "last": 1})).unwrap();
+        });
         let mut polls = Vec::new();
         for run in 0..15 {
             call(
@@ -166,14 +178,16 @@ fn calls_as_a_thread_grows() {
             call(&home, "a.l", json!({})).unwrap();
         });
         println!(
-            "{count}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{count}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             text_bytes(),
             ms(first),
             ms(reply),
+            ms(behind),
             ms(set),
             ms(take),
             ms(mid),
             ms(unseen),
+            ms(last),
             ms(news_took),
             ms(list)
         );
