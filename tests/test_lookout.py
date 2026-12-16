@@ -539,7 +539,7 @@ class LookoutTests(ModelFixture):
         while not follows.exists() and time.monotonic() < deadline:
             time.sleep(.05)
         self.assertEqual(json.loads(follows.read_text())['subscriptions'],
-                         [{'name': 'tasks', 'tasks_of': ['calc.fix'], 'outlives_close': True}])
+                         [{'name': 'tasks', 'tasks_of': ['calc.fix']}])
         # The lead's own was kept as it was.
         lead_follows = json.loads((self.path / 'state.sqlite.lookout' / 'calc.lead.json').read_text())
         self.assertEqual(lead_follows['subscriptions'][0]['agents'], ['calc.*'])
@@ -564,6 +564,18 @@ class LookoutTests(ModelFixture):
         self.assertEqual(self.daemon.finished(theirs)['data']['status'], 'failed')
         self.assertIsNone(self.prompt_for('ops.lead', timeout=5, starting='[your message to calc.reader', origin=None))
         self.assertIsNone(self.prompt_for('calc.fix', timeout=1, starting='[your message to calc.reader', origin=None))
+        # Closed, the maker's follow ends, so its helper's news no longer
+        # opens it; the lead's lasts, and it still hears it.
+        self.daemon.request('close', bot='calc.fix')
+        deadline = time.monotonic() + 10
+        while follows.exists() and time.monotonic() < deadline:
+            time.sleep(.05)
+        self.assertFalse(follows.exists())
+        later = self.daemon.request('submit', bot='calc.reader', request_id='later', prompt='read it again')
+        self.assertEqual(self.daemon.finished(later['result']['message'])['data']['status'], 'completed')
+        self.assertIsNotNone(self.note_for('calc.lead', having='reply:read it again'), 'the lead was not told')
+        self.assertIsNone(self.note_for('calc.fix', timeout=2, having='read it again'))
+        self.assertIsNotNone(self.daemon.request('inspect', bot='calc.fix')['result']['closed_ms'])
 
     def test_an_agent_that_made_another_before_the_upgrade_follows_it_after(self):
         self.make('calc.lead')
