@@ -1146,6 +1146,69 @@ class ServedToolTests(ServedFixture):
         self.assertEqual(len(results), 1, results)
         self.assertTrue(results[0].startswith('Script completed\n') and results[0].endswith('quick'), results)
 
+    def test_a_wait_on_a_yielded_script_given_no_time_returns_after_10_s(self):
+        # As Codex's `wait` on a running cell takes DEFAULT_WAIT_YIELD_TIME_MS
+        # (10,000) when given no yield_time_ms, and the time it is given
+        # otherwise, 0 among them (code-mode-protocol/src/runtime.rs:16,
+        # core/src/tools/code_mode/wait_handler.rs:32).
+        script = json.loads(subprocess.run([str(self.sonny), 'mcp', 'tool'], env={**clean_env(), 'HOME': str(self.path)},
+                                           check=True, capture_output=True, text=True).stdout)
+        code = ('// @exec: {"yield_time_ms": 300}\ntext("started");\n'
+                'const r = await tools.shell({command: "sleep 13; echo ran"});\n'
+                'text(JSON.parse(r.content[0].text).stdout.trim());')
+        waits = [{'timeout_ms': 0}, {}, {'timeout_ms': 20000}]
+        asked = []
+
+        def respond(request, user):
+            outputs = [i for i in request['input'] if i.get('type') in ('function_call_output', 'custom_tool_call_output')]
+            asked.append(time.monotonic())
+            if not outputs:
+                return [['exec', code]]
+            if len(outputs) > len(waits):
+                return 'done'
+            handle = json.loads(outputs[0]['output'])['handle']
+            return [['wait', {'handles': [handle], **waits[len(outputs) - 1]}, f'wait-{len(outputs)}']]
+        self.model.respond = respond
+        made = dict(tools=['echo', 'shell', 'wait'], declare=[script], settings={'steps_only': ['*']})
+        self.daemon.request('create', bot='calc.lead', workspace=str(self.path), model='openai/synthetic-model',
+                            instructions='Lead.', **made)
+        self.keeps_its_tools(self.host(), 'calc.lead', **made)
+        turn = self.daemon.request('submit', bot='calc.lead', request_id='go', prompt='go')['result']['message']
+        self.assertEqual(self.daemon.finished(turn, 40)['data']['status'], 'completed')
+        events = self.daemon.request('events', bot='calc.lead', after=0, limit=256)['result']['events']
+        polled, timed, collected = [json.loads(node_item(self.daemon, 'calc.lead', e['data']['node'])['result']['output'])
+                                    for e in events if e['turn'] == turn and e['event'] == 'tool_completed'][1:]
+        # A poll answers at once; with no time, the wait returns after 10 s,
+        # the script still running and its handle pending, valid to wait on
+        # again; a time given holds past 10 s, to the script's end.
+        self.assertTrue(polled['pending'] and timed['pending'], (polled, timed))
+        self.assertFalse(timed.get('steered'), timed)
+        self.assertLess(asked[2] - asked[1], 2)
+        self.assertTrue(9.5 < asked[3] - asked[2] < 12, asked)
+        self.assertFalse(collected.get('pending'), collected)
+        whole = next(iter(collected['results'].values()))['answer']
+        self.assertTrue(whole.endswith('Output:\nstarted\nran'), whole)
+
+    def test_a_wait_on_a_background_command_given_no_time_waits_for_its_end(self):
+        # Only a wait on calls that yielded alone takes Codex's 10 s: one on
+        # anything else keeps no time, as Codex's wait_agent waits for its
+        # agents.
+        def respond(request, user):
+            outputs = [i for i in request['input'] if i.get('type') == 'function_call_output']
+            if not outputs:
+                return [['shell', {'command': 'sleep 12; echo ran', 'background': True}]]
+            if len(outputs) == 1:
+                return [['wait', {'handles': [json.loads(outputs[0]['output'])['handle']]}]]
+            return 'done'
+        self.model.respond = respond
+        self.daemon.request('create', bot='calc.lead', workspace=str(self.path), model='openai/synthetic-model',
+                            instructions='Lead.', tools=['shell', 'wait'])
+        turn = self.daemon.request('submit', bot='calc.lead', request_id='go', prompt='go')['result']['message']
+        self.assertEqual(self.daemon.finished(turn, 40)['data']['status'], 'completed')
+        waited = json.loads(self.output('calc.lead', turn))
+        self.assertFalse(waited.get('pending'), waited)
+        self.assertEqual(next(iter(waited['results'].values()))['stdout'].strip(), 'ran')
+
     def test_a_script_the_host_was_running_when_it_gave_way_runs_on_in_the_next(self):
         script = json.loads(subprocess.run([str(self.sonny), 'mcp', 'tool'], env={**clean_env(), 'HOME': str(self.path)},
                                            check=True, capture_output=True, text=True).stdout)
