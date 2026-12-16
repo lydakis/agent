@@ -1403,7 +1403,8 @@ fn an_agent_given_other_work_moves_to_a_fresh_worktree_and_leaves_its_folder() {
     );
     assert_eq!(
         after(&ran, "--metadata"),
-        serde_json::json!({"sonny.title": "Write the docs", "sonny.task": "demo.docs"})
+        // No board on this task: a board it worked from before goes.
+        serde_json::json!({"sonny.title": "Write the docs", "sonny.task": "demo.docs", "sonny.board": null})
     );
     assert_eq!(ran[ran.len() - 2..], ["--", "write the docs"]);
     // A fresh worktree from the last commit, on a branch of its own.

@@ -259,46 +259,7 @@ pub fn start(here: &Path, project: &str, starter: &str, start: &Start) -> Result
             worktree(&at, name, base.as_deref().unwrap_or("HEAD"), confine)?
         }
     };
-    // A worktree's files come from commits a task can write, which may
-    // make the lead's subfolder a link out of it: the task would then work
-    // wherever it leads, with the sandbox's leave to write there. So each
-    // folder down to the task's is opened without following a link, and
-    // made when the commit has none, as when its last file was removed.
-    if let Undo::Worktree { path, .. } = &place.undo {
-        let below = place.dir.strip_prefix(path).ok().and_then(|below| {
-            (below.components())
-                .map(|part| match part {
-                    std::path::Component::Normal(part) => Some(part),
-                    _ => None,
-                })
-                .collect::<Option<Vec<_>>>()
-        });
-        let made = match below {
-            Some(parts) => crate::git::folders(path, &parts, true).map_err(|e| e.to_string()),
-            None => Err("not a folder inside it".to_owned()),
-        };
-        if let Err(e) = made {
-            undo(&place.undo);
-            return Err(format!(
-                "{}: the task's folder in its worktree {}, leading out of it or no folder: {e}",
-                place.dir.display(),
-                path.display()
-            ));
-        }
-    }
-    // The task's folder in its worktree is the worktree's own, not one a
-    // link committed in its place leads out of it to.
-    if let Some((_, path)) = &place.copy {
-        let tree = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
-        if !std::fs::canonicalize(&place.dir).is_ok_and(|dir| dir.starts_with(&tree)) {
-            undo(&place.undo);
-            return Err(format!(
-                "{} is a link in the repository's last commit, leading out of it; start the \
-                 task from a folder that is not",
-                at.display()
-            ));
-        }
-    }
+    in_worktree(&place, &at)?;
     // A task given a folder writes the git folder of the repository its
     // worktree was made of, which must be inside the lead's, as the
     // lead's own is: not a repository elsewhere that a link or a `.git`
@@ -718,6 +679,9 @@ pub fn give(
         true => None,
         false => Some(worktree(here, &key, "HEAD", confine)?),
     };
+    if let Some(place) = &place {
+        in_worktree(place, here)?;
+    }
     let store = started_on(start);
     // Its store noted first, so a folder whose agent moved in is never
     // another daemon's to take, even if Sonny stops before it hears back.
@@ -740,7 +704,12 @@ pub fn give(
     if let Some(place) = &place {
         command.arg("--workspace").arg(&place.dir);
     }
-    command.args(["--metadata", &metadata(task, start).to_string(), "--", "-"]);
+    // A board it worked from before goes, unless this task has one.
+    let mut kept = metadata(task, start);
+    if start.board.is_none() {
+        kept[BOARD] = Value::Null;
+    }
+    command.args(["--metadata", &kept.to_string(), "--", "-"]);
     let ran = agent_client::process::spawn(
         command
             .stdin(Stdio::piped())
@@ -751,7 +720,12 @@ pub fn give(
     let output = match ran {
         Ok(output) if output.status.success() => output,
         failed => {
-            if let Some(place) = &place {
+            // Undone only when the daemon says the agent is not in it: an
+            // answer lost after the move leaves the agent there.
+            if let Some(place) = &place
+                && bot_record(&agent, &start.env, bot)
+                    .is_some_and(|now| now["workspace"].as_str() != place.dir.to_str())
+            {
                 undo(&place.undo);
             }
             return Err(match failed {
@@ -798,6 +772,53 @@ pub fn give(
         ));
     }
     Ok(said.join("\n"))
+}
+
+/// The task's folder in its worktree, made where the commit has none, and
+/// checked to be the worktree's own; the worktree undone when it is not.
+/// `at` is the lead's folder the task works from.
+fn in_worktree(place: &Place, at: &Path) -> Result<(), String> {
+    // A worktree's files come from commits a task can write, which may
+    // make the lead's subfolder a link out of it: the task would then work
+    // wherever it leads, with the sandbox's leave to write there. So each
+    // folder down to the task's is opened without following a link, and
+    // made when the commit has none, as when its last file was removed.
+    if let Undo::Worktree { path, .. } = &place.undo {
+        let below = place.dir.strip_prefix(path).ok().and_then(|below| {
+            (below.components())
+                .map(|part| match part {
+                    std::path::Component::Normal(part) => Some(part),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()
+        });
+        let made = match below {
+            Some(parts) => crate::git::folders(path, &parts, true).map_err(|e| e.to_string()),
+            None => Err("not a folder inside it".to_owned()),
+        };
+        if let Err(e) = made {
+            undo(&place.undo);
+            return Err(format!(
+                "{}: the task's folder in its worktree {}, leading out of it or no folder: {e}",
+                place.dir.display(),
+                path.display()
+            ));
+        }
+    }
+    // The task's folder in its worktree is the worktree's own, not one a
+    // link committed in its place leads out of it to.
+    if let Some((_, path)) = &place.copy {
+        let tree = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+        if !std::fs::canonicalize(&place.dir).is_ok_and(|dir| dir.starts_with(&tree)) {
+            undo(&place.undo);
+            return Err(format!(
+                "{} is a link in the repository's last commit, leading out of it; start the \
+                 task from a folder that is not",
+                at.display()
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Whether two paths name one folder, links followed.
@@ -1563,8 +1584,11 @@ pub async fn agents_of(client: &Client, name: &str) -> Vec<(u64, Value)> {
     let mut agents: Vec<(u64, Value)> = (kept.into_iter().flatten())
         .map(|bot| (number(&bot).unwrap_or(0), bot))
         .collect();
+    // By name, only those started before metadata: one whose metadata
+    // names a task is that task's.
     for bot in named.into_iter().flatten() {
         if let Some(n) = number(&bot)
+            && bot["metadata"][TASK].is_null()
             && !agents.iter().any(|(_, kept)| kept["name"] == bot["name"])
         {
             agents.push((n, bot));
