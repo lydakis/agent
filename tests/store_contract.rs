@@ -30328,6 +30328,12 @@ fn a_bot_keeps_its_metadata_and_every_change_of_it() {
     };
     let refused = agent_runtime::store::metadata::checked(huge).unwrap_err();
     assert_eq!(refused.code, "metadata_limit");
+    // So are more keys removed than a bot could hold.
+    let removed = (0..1000)
+        .map(|n| (format!("app.k{n}"), Value::Null))
+        .collect();
+    let refused = agent_runtime::store::metadata::checked(removed).unwrap_err();
+    assert_eq!(refused.code, "metadata_limit");
     // Too much beside what the bot holds is refused whole: it keeps what
     // it had.
     let big = metadata(json!({"app.note":"x".repeat(4060)}));

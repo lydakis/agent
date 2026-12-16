@@ -25,10 +25,12 @@ pub const BYTES: usize = 4096;
 
 /// `given`, as a client sends it, checked: each key 1 to 64 of
 /// `A-Z a-z 0-9 . _ -`, and a `null` value removing its key. Keys and
-/// values set that come to more than [`BYTES`] are refused as they are
-/// written out, so a large payload costs no more than the limit.
+/// values set that come to more than [`BYTES`], or keys removed that do,
+/// are refused as they are read, so a large payload costs no more than
+/// the limit.
 pub fn checked(given: Map<String, Value>) -> Result<Metadata> {
-    let mut room = BYTES;
+    // Keys removed have room of their own: a bot holds no more of them.
+    let (mut room, mut removing) = (BYTES, BYTES);
     given
         .into_iter()
         .map(|(key, value)| {
@@ -44,6 +46,9 @@ pub fn checked(given: Map<String, Value>) -> Result<Metadata> {
                 ));
             }
             if value.is_null() {
+                removing = removing
+                    .checked_sub(key.len())
+                    .ok_or_else(|| too_large(None))?;
                 return Ok((key, None));
             }
             room = room.saturating_sub(key.len());
