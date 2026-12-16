@@ -240,9 +240,14 @@ fn the_thread_screen_as_a_thread_grows() {
         let home = home(&format!("screen-{count}"));
         let dir = dir(&home);
         seed(&dir, "big", count, false);
+        // The first post after an upgrade reads the thread whole once.
+        call(
+            &home,
+            "a.r",
+            json!({"reply": {"thread": "big", "text": "first"}}),
+        )
+        .unwrap();
         let mut view = View::open(&home, "a".into());
-        // The first open after an upgrade may read the thread whole.
-        view.open_thread_page("big".into());
         let open = median(5, |_| {
             view.pages.clear();
             view.open_thread_page("big".into());
