@@ -5542,7 +5542,7 @@ says what every agent is doing and a client asks no agent for its turns.
 | `running_turn` | The turn running or parked, `null` when none |
 | `started_ms` | When the running turn started, `null` when none runs |
 | `waiting_on` | For `waiting`, `paced` and `held`: what that turn's own `waiting_on` says (its call, approval with its `holder` and `since_ms`, answer, load, `resume_at_ms`, `blocked`, `retrying`); `null` otherwise |
-| `silent_ms` | While the running turn's model call is in flight: how long since the model last sent any of its output, or since the call was sent if none yet; absent otherwise. Status and keepalives do not count (protocol 140). Only `bots` pages carry it |
+| `silent_ms` | While the running turn's model call is in flight: how long since the model last sent any of its output, or since the call was sent if none yet; absent otherwise. Status and keepalives do not count (protocol 141). Only `bots` pages carry it |
 | `last` | `{turn, status, started_ms, finished_ms, error}` for the bot's newest turn that ran, or that failed before it started (`started_ms` null, `error` its code); `null` before any |
 
 A message steered into a running turn, one riding the next call, and one

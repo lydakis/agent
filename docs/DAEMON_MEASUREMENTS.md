@@ -19409,7 +19409,7 @@ wait with no time, messages too, parked 5,000 in 10.9 to 18.3 s against
 main's 10.5 to 11.5 in four rounds; it now skips the read when a handle
 names a message.
 
-## Retries of a silent model call are counted and told (protocol 140), 2026-12-16
+## Retries of a silent model call are counted and told (protocol 141), 2026-12-16
 
 A stream's read loop now counts the events between pieces of the model's
 output and, on each piece, stores the time in one atomic the turn shares
