@@ -184,13 +184,15 @@ fn admission_bound(command: &Command, id: &Value, deliveries: usize, held: usize
                 compaction_model,
                 fallback,
                 profile,
-                metadata,
                 sets,
                 select,
             ))
             .map(|bytes| {
                 bytes
                     + held
+                    // Its metadata as held, at most the limit's: a larger
+                    // one is refused, and is not measured here.
+                    + metadata_json(metadata)
                     // The sets it names that no set holds, again; one made
                     // by another takes its creator's choice, at most a
                     // declared list's bytes, and those names again.
@@ -206,7 +208,8 @@ fn admission_bound(command: &Command, id: &Value, deliveries: usize, held: usize
                         }
                     }
             }),
-            output::encoded_len(&(bot, created_by, profile, metadata)),
+            output::encoded_len(&(bot, created_by, profile))
+                .map(|bytes| bytes + metadata_json(metadata)),
             // The workspace, the writable folders, the Unix sockets,
             // canonical, the command rules and the variables, which the
             // reply's settings repeat; a bot another makes takes its
@@ -6790,7 +6793,11 @@ impl Service {
         self.find_declared(&mut change.declare).await?;
         // The tools go into what is kept only if it is kept, and then off
         // this thread: a fleet configured to the list it has pays nothing.
+        // Metadata is checked first, as it is read, and is not kept raw.
         let declaring = change.declare.take();
+        let metadata = (change.metadata.take())
+            .map(agent_runtime::store::metadata::checked)
+            .transpose()?;
         let raw = serde_json::to_value(&change)?;
         change.declare = declaring;
         let Configure {
@@ -6809,11 +6816,8 @@ impl Service {
             compaction_instructions,
             compaction_model,
             profile,
-            metadata,
+            metadata: _,
         } = change;
-        let metadata = metadata
-            .map(agent_runtime::store::metadata::checked)
-            .transpose()?;
         // Names, checked as names: a set or tool not held yet is kept, and
         // gives the bot nothing until it is.
         Choice {
@@ -10753,6 +10757,15 @@ fn agent_bin() -> std::io::Result<std::path::PathBuf> {
             None => exe,
         },
     )
+}
+
+/// The bytes `metadata` may take in a reply as a bot holds it, without
+/// reading it: none, or at most the limit's.
+fn metadata_json(metadata: &Option<serde_json::Map<String, Value>>) -> usize {
+    match metadata {
+        Some(_) => agent_runtime::store::metadata::JSON_BYTES,
+        None => 0,
+    }
 }
 
 #[cfg(test)]

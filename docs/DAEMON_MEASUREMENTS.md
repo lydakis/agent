@@ -19409,7 +19409,7 @@ wait with no time, messages too, parked 5,000 in 10.9 to 18.3 s against
 main's 10.5 to 11.5 in four rounds; it now skips the read when a handle
 names a message.
 
-## Metadata on bots, and bots found by one key (schema 134, protocol 141), 2026-12-16
+## Metadata on bots, and bots found by one key (schema 134, protocol 142), 2026-12-16
 
 Schema 134 adds `metadata(bot_id, key, value)`, one row per key with an
 index on `(key, value)`, and `metadata_changes`, every change kept. A page

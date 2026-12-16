@@ -2307,7 +2307,7 @@ roles it noted beside the store for the agents it started onto them once,
 with `configure`.
 
 `metadata` is what a client keeps on a bot under keys it names, such as a
-title it shows (protocol 141, schema 134). It is an object of keys of 1 to
+title it shows (protocol 142, schema 134). It is an object of keys of 1 to
 64 of `A-Z a-z 0-9 . _ -` (else `invalid_metadata`) and any JSON values,
 up to 4,096 bytes in all, its keys and values as JSON text. More is
 refused whole with `metadata_limit`, never cut: changes that alone come to
