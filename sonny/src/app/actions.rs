@@ -122,7 +122,9 @@ pub(super) async fn start(
             name: name.clone(),
             title: None,
             brief,
-            profile: None,
+            // Named, as the terminal names it, so the default task
+            // profile's model, tools and sandbox apply.
+            profile: Some(project::task_profile(&project::read(&dir)?)?),
             permissions: None,
             setup: false,
             model: None,
