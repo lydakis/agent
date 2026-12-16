@@ -19408,3 +19408,34 @@ resuming) runs no changed code. A first build that read the store for every
 wait with no time, messages too, parked 5,000 in 10.9 to 18.3 s against
 main's 10.5 to 11.5 in four rounds; it now skips the read when a handle
 names a message.
+
+## Retries of a silent model call are counted and told (protocol 140), 2026-12-16
+
+A stream's read loop now counts the events between pieces of the model's
+output and, on each piece, stores the time in one atomic the turn shares
+with its active entry; a `bots` page reads those atomics once. Matched
+screen as the Perf workflow runs it (Sonny's screen left out: this
+container has no ALSA to build Sonny), three rounds alternating main
+37514c9 and this change, release builds in one target folder, Linux
+x86_64; base / head, medians of the gate's runs:
+
+| Bench | Measure | Main | Change |
+| --- | --- | ---: | ---: |
+| admission | lone submit CPU, ms | 41.7 | 41.6 |
+| admission | burst submit p99, ms | 4.39 | 5.16 |
+| completion | release to terminal p99, ms | 14.4 | 12.0 |
+| footprint | idle RSS, MiB | 21.5 | 19.4 |
+| footprint | per idle bot, KiB | 2.15 | 2.50 |
+| footprint | RSS after a turn each, MiB | 39.2 | 37.8 |
+| footprint | CPU per turn, ms | 1.22 | 0.89 |
+| footprint | written to disk per turn, KiB | 50.1 | 44.3 |
+| lifecycle | CPU, s | 0.70 | 0.77 |
+| lifecycle | p95 turn, ms | 580 | 580 |
+| lifecycle | peak RSS, MiB | 32.0 | 31.2 |
+
+The store's work per turn is the same on both sides. The gate warns on
+per idle bot (2.1 to 2.3 KiB on main, 2.3 to 2.7 with the change), which
+is the difference of two RSS readings: the change's daemon starts 2 MiB
+smaller and holds its idle bots in 21.6 to 22.0 MiB against main's 22.1 to
+24.1, and an idle bot runs none of the changed code. Burst submit p99 and
+lifecycle CPU overlap between the sides in every round.
