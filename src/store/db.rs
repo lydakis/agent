@@ -17442,6 +17442,22 @@ impl Database {
             person,
             quotes,
         } = words;
+        // The metadata changes it was sent with, as `history_items` lists
+        // them: counted before its words, whole or left out, so cutting
+        // the words keeps it within the budget.
+        let mut metadata_cut = false;
+        let metadata = match metadata::of_message(&self.conn, turn)? {
+            Some(changes) => {
+                let changes = metadata::echoed(&changes)?;
+                let size = crate::output::encoded_len(&changes)?;
+                metadata_cut = size > *left;
+                (!metadata_cut).then(|| {
+                    *left -= size;
+                    changes
+                })
+            }
+            None => None,
+        };
         let mut text = text.unwrap_or_default();
         let truncated = cut(&mut text, left);
         let mut entry = json!({"message":turn,"text":text});
@@ -17475,12 +17491,10 @@ impl Database {
         if !quotes.is_empty() {
             entry["quotes"] = json!(quotes);
         }
-        // The metadata changes it was sent with, as `history_items` lists
-        // them, counted against the budget as its words are.
-        if let Some(changes) = metadata::of_message(&self.conn, turn)? {
-            let changes = metadata::echoed(&changes)?;
-            *left = left.saturating_sub(crate::output::encoded_len(&changes)?);
+        if let Some(changes) = metadata {
             entry["metadata"] = changes;
+        } else if metadata_cut {
+            entry["truncated"] = json!(true);
         }
         Ok(entry)
     }

@@ -17419,6 +17419,10 @@ impl App {
                 };
                 if !drawn {
                     let agent = woke.as_ref().is_some_and(|item| item["agent"] == true);
+                    // A message that waited its turn is accepted without the
+                    // metadata it was queued with, which its item keeps.
+                    let started =
+                        started_title(data).or_else(|| woke.as_ref().and_then(started_title));
                     let woke = woke
                         .as_ref()
                         .map(|item| (text(item), item["from"].as_str()));
@@ -17426,7 +17430,7 @@ impl App {
                         woke.as_ref().map(|(said, from)| (said.as_str(), *from)),
                         agent,
                     );
-                    self.turn_hints.started = started_title(data);
+                    self.turn_hints.started = started;
                     self.turn_hints.turn = turn;
                 }
                 if let Some(node) = data["node"].as_i64()
@@ -37240,7 +37244,8 @@ mod tests {
     }
 
     /// Live, a hand-off's turn says the task it started as its brief's
-    /// event carried the title; the next turn, a message, says no task.
+    /// event carried the title; the next turn, a message, says no task;
+    /// a brief that waited its turn says it from its item.
     #[tokio::test]
     async fn a_live_hand_off_says_which_task_started() {
         let client = daemon_answering(|asked| match asked["nodes"][0].as_i64() {
@@ -37248,6 +37253,14 @@ mod tests {
                 json!({"items": [{"node": node, "from": {"bot": "calc.lead", "turn": 4},
                 "item": {"type": "message", "role": "user",
                 "content": [{"type": "input_text", "text": "Run every README example."}]}}]})
+            }
+            // A brief that waited its turn: its item keeps the metadata the
+            // event that accepted it left out.
+            Some(13) => {
+                json!({"items": [{"node": 13, "from": {"bot": "calc.lead", "turn": 6},
+                "metadata": {"sonny.title": "Stop the flake"},
+                "item": {"type": "message", "role": "user",
+                "content": [{"type": "input_text", "text": "Find why it flakes."}]}}]})
             }
             _ => json!({}),
         })
@@ -37272,6 +37285,7 @@ mod tests {
                 "Two examples differ.",
             ),
             (2, 11, Value::Null, "Fixed both."),
+            (3, 13, Value::Null, "It races the clock."),
         ] {
             let mut accepted = json!({"node": node});
             if !metadata.is_null() {
@@ -37295,7 +37309,11 @@ mod tests {
             .collect();
         assert_eq!(
             came,
-            ["↳ lead · started Check the README examples", "↳ lead"]
+            [
+                "↳ lead · started Check the README examples",
+                "↳ lead",
+                "↳ lead · started Stop the flake"
+            ]
         );
     }
 

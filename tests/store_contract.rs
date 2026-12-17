@@ -30687,6 +30687,17 @@ fn the_history_lists_a_message_with_the_metadata_it_was_sent_with() {
         prompts["prompts"][0]["metadata"],
         json!({"app.title":"Fix the login page","app.board":null})
     );
+    // Counted before the words: a budget that holds it cuts the words,
+    // and one that cannot leaves it out and says the entry was cut.
+    let prompts = db.prompts("Bob", started.turn, 60).unwrap();
+    let prompt = &prompts["prompts"][0];
+    assert_eq!(prompt["metadata"]["app.title"], json!("Fix the login page"));
+    assert_eq!(prompt["truncated"], json!(true), "{prompts}");
+    assert!(prompt["text"].as_str().unwrap().len() < "fix the login page".len());
+    let prompts = db.prompts("Bob", started.turn, 20).unwrap();
+    let prompt = &prompts["prompts"][0];
+    assert!(prompt.get("metadata").is_none(), "{prompts}");
+    assert_eq!(prompt["truncated"], json!(true), "{prompts}");
     db.finish(started.turn, None).unwrap();
     let plain = db
         .begin(
