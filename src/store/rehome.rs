@@ -15,9 +15,10 @@ pub struct Rehomed {
     pub companions: usize,
 }
 
-/// Point every path the store at `store` keeps that is `from`, or inside
-/// it, at the same place under `to`, for a client that moved a folder its
-/// agents use, such as the home it keeps them in. It rewrites where things
+/// For each `(from, to)` of `moves`, point every path the store at `store`
+/// keeps that is `from`, or inside it, at the same place under `to`, for a
+/// client that moved folders its agents use, such as the home it keeps
+/// them in. A path inside more than one `from` follows the innermost. It rewrites where things
 /// are: the folder of each bot, turn and message, the file a tool's output
 /// was kept in, the folders a bot's settings name (`writable`, `outputs`,
 /// `unix_sockets`, in a `configure` still waiting too) and a companion's
@@ -28,14 +29,32 @@ pub struct Rehomed {
 /// daemon that has it refuses it (`store_already_owned`), and one that
 /// starts meanwhile waits; a store with a second hard link is refused as a
 /// daemon refuses it. An older store is migrated first, as a daemon's
-/// start would. A second run changes nothing. `from` and `to` are absolute,
-/// as the store keeps them (real paths), and neither is inside the other,
-/// so a run can be undone by swapping them.
-pub fn rehome(store: &Path, from: &Path, to: &Path) -> Result<Rehomed> {
-    let (from, to) = (folder(from)?, folder(to)?);
-    if Path::new(&from).starts_with(&to) || Path::new(&to).starts_with(&from) {
-        return fail_with("usage", "--from and --to must not be or hold each other");
+/// start would. Every path is absolute, as the store keeps them (real
+/// paths), each `from` is given once, and no `from` and `to` is or holds
+/// the other, so a second run changes nothing, and a run of one move is
+/// undone by swapping its paths.
+pub fn rehome(store: &Path, moves: &[(PathBuf, PathBuf)]) -> Result<Rehomed> {
+    let mut moves = moves
+        .iter()
+        .map(|(from, to)| Ok((folder(from)?, folder(to)?)))
+        .collect::<Result<Vec<_>>>()?;
+    for (from, _) in &moves {
+        for (_, to) in &moves {
+            if Path::new(from).starts_with(to) || Path::new(to).starts_with(from) {
+                return fail_with("usage", "no --from and --to may be or hold each other");
+            }
+        }
     }
+    // Innermost first, as a folder is longer than any that holds it, and
+    // the same folder given twice side by side.
+    moves.sort_by(|(a, _), (b, _)| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    if moves.is_empty() || moves.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+        return fail_with(
+            "usage",
+            "store rehome needs each --from once, with its --to",
+        );
+    }
+    let moves = Moves(moves);
     let store = std::fs::canonicalize(store).map_err(|error| match error.kind() {
         std::io::ErrorKind::NotFound => Error::with(
             "store_not_found",
@@ -70,32 +89,33 @@ pub fn rehome(store: &Path, from: &Path, to: &Path) -> Result<Rehomed> {
         ("messages", "workspace", &mut rehomed.messages),
         ("artifacts", "file", &mut rehomed.artifacts),
     ] {
-        // As `Move::path`, in one pass over the table, a row at a time: one
-        // statement that changes many rows keeps the old copy of every
-        // page it changes until it ends (SQLite's statement journal),
-        // gigabytes of memory on a large store. Each row keeps its rowid,
-        // so the scan goes on past it.
-        let mut found = tx.prepare(&format!(
-            "SELECT rowid FROM {table} WHERE {column}=?1 OR substr({column},1,length(?1)+1)=?1||'/'"
-        ))?;
-        let mut update = tx.prepare(&format!(
-            "UPDATE {table} SET {column}=?2||substr({column},length(?1)+1) WHERE rowid=?3"
-        ))?;
-        let mut rows = found.query([&from])?;
+        // In one pass over the table, a row at a time: one statement that
+        // changes many rows keeps the old copy of every page it changes
+        // until it ends (SQLite's statement journal), gigabytes of memory
+        // on a large store. Each row keeps its rowid, so the scan goes on
+        // past it.
+        let held = (1..=moves.0.len())
+            .map(|i| format!("{column}=?{i} OR substr({column},1,length(?{i})+1)=?{i}||'/'"))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        let mut found = tx.prepare(&format!("SELECT rowid,{column} FROM {table} WHERE {held}"))?;
+        let mut update = tx.prepare(&format!("UPDATE {table} SET {column}=?1 WHERE rowid=?2"))?;
+        let mut rows = found.query(rusqlite::params_from_iter(moves.0.iter().map(|m| &m.0)))?;
         while let Some(row) = rows.next()? {
-            *count += update.execute((&from, &to, row.get::<_, i64>(0)?))?;
+            if let Some(path) = moves.path(&row.get::<_, String>(1)?) {
+                *count += update.execute((path, row.get::<_, i64>(0)?))?;
+            }
         }
     }
-    let moving = Move { from, to };
     let settings = |json: Option<String>, at| match json {
-        Some(json) => moving.json(&json, at, &["outputs"], SETTINGS_LISTS),
+        Some(json) => moves.json(&json, at, &["outputs"], SETTINGS_LISTS),
         None => Ok(None),
     };
     {
         let mut bots = tx.prepare("SELECT id,workspace,settings,configure_pending FROM bots")?;
         let mut rows = bots.query([])?;
         while let Some(row) = rows.next()? {
-            let workspace = (row.get::<_, Option<String>>(1)?).and_then(|path| moving.path(&path));
+            let workspace = (row.get::<_, Option<String>>(1)?).and_then(|path| moves.path(&path));
             let own = settings(row.get(2)?, None)?;
             let pending = settings(row.get(3)?, Some("settings"))?;
             if workspace.is_some() || own.is_some() || pending.is_some() {
@@ -113,7 +133,7 @@ pub fn rehome(store: &Path, from: &Path, to: &Path) -> Result<Rehomed> {
         let mut rows = companions.query([])?;
         while let Some(row) = rows.next()? {
             if let Some(spec) =
-                moving.json(&row.get::<_, String>(1)?, None, &["cwd", "command"], &[])?
+                moves.json(&row.get::<_, String>(1)?, None, &["cwd", "command"], &[])?
             {
                 tx.execute(
                     "UPDATE companions SET spec=?2 WHERE name=?1",
@@ -143,17 +163,16 @@ fn folder(path: &Path) -> Result<String> {
     }
 }
 
-/// A folder's move, from one path to the other.
-struct Move {
-    from: String,
-    to: String,
-}
+/// Folders' moves, each `(from, to)`, the innermost `from` first.
+struct Moves(Vec<(String, String)>);
 
-impl Move {
-    /// `path` under `to` if it is `from` or inside it.
+impl Moves {
+    /// `path` under the `to` of the first `from` that is it or holds it.
     fn path(&self, path: &str) -> Option<String> {
-        let rest = path.strip_prefix(&self.from)?;
-        (rest.is_empty() || rest.starts_with('/')).then(|| format!("{}{rest}", self.to))
+        self.0.iter().find_map(|(from, to)| {
+            let rest = path.strip_prefix(from.as_str())?;
+            (rest.is_empty() || rest.starts_with('/')).then(|| format!("{to}{rest}"))
+        })
     }
 
     /// The JSON object `json`, or the one under its key `at`, with the
@@ -260,7 +279,7 @@ mod tests {
     }
 
     fn run(path: &Path, from: &str, to: &str) -> Result<Rehomed> {
-        rehome(path, Path::new(from), Path::new(to))
+        rehome(path, &[(from.into(), to.into())])
     }
 
     #[test]
@@ -319,6 +338,46 @@ mod tests {
             column(&path, "SELECT workspace FROM turns ORDER BY id"),
             ["/h/.agent/worktrees/a", "/h/.agentx/b", "/src/c"]
         );
+    }
+
+    #[test]
+    fn moves_several_folders_in_one_run_each_path_by_its_innermost() {
+        let path = store("several");
+        let moves = |pairs: &[(&str, &str)]| {
+            let pairs: Vec<(PathBuf, PathBuf)> = pairs
+                .iter()
+                .map(|(from, to)| (from.into(), to.into()))
+                .collect();
+            rehome(&path, &pairs)
+        };
+        let all = [
+            ("/h/.agent", "/h/.sonny"),
+            ("/h/.agentx", "/x"),
+            ("/h/.agent/worktrees", "/w"),
+        ];
+        assert_eq!(moves(&all).unwrap().turns, 2);
+        assert_eq!(
+            column(&path, "SELECT workspace FROM turns ORDER BY id"),
+            ["/w/a", "/x/b", "/src/c"]
+        );
+        let settings: Value =
+            serde_json::from_str(&column(&path, "SELECT settings FROM bots WHERE id=2")[0])
+                .unwrap();
+        assert_eq!(settings["writable"], json!(["/x/b", "/h/.sonny"]));
+        assert_eq!(moves(&all).unwrap(), Rehomed::default());
+        for refused in [
+            &[("/h/.agent", "/a"), ("/h/.agent/", "/b")][..],
+            &[
+                ("/h/.agent", "/a"),
+                ("/h/.agenx", "/b"),
+                ("/h/.agent", "/c"),
+            ],
+            &[("/h/.agent", "/h/.sonny"), ("/src", "/h/.agent/src")],
+            &[("/h/.agent", "/h/.sonny"), ("/h/.sonny/x", "/y")],
+            &[],
+        ] {
+            assert_eq!(moves(refused).unwrap_err().code, "usage", "{refused:?}");
+        }
     }
 
     #[tokio::test]
