@@ -124,6 +124,35 @@ pub fn carried(args: &[String]) -> Option<Vec<String>> {
     carried_in(Path::new(&std::env::var_os("HOME")?), args)
 }
 
+/// The daemon `AGENT_STORE` and `AGENT_SOCKET` name, as [`carried`] has
+/// a `--store` and `--socket`: what an automation gives its command.
+pub fn carried_environment() -> Vec<(&'static str, String)> {
+    let given = |name| std::env::var(name).ok().filter(|value| !value.is_empty());
+    match (std::env::var_os("HOME"), given("AGENT_STORE")) {
+        (Some(home), Some(store)) => environment_in(Path::new(&home), store, given("AGENT_SOCKET")),
+        _ => Vec::new(),
+    }
+}
+
+/// [`carried_environment`], for `home`.
+fn environment_in(
+    home: &Path,
+    store: String,
+    socket: Option<String>,
+) -> Vec<(&'static str, String)> {
+    let mut args = vec![String::new(), "--store".into(), store];
+    args.extend(
+        socket
+            .into_iter()
+            .flat_map(|socket| ["--socket".into(), socket]),
+    );
+    let moved = carried_in(home, &args).unwrap_or_default();
+    ["AGENT_STORE", "AGENT_SOCKET"]
+        .into_iter()
+        .zip(moved.into_iter().skip(2).step_by(2))
+        .collect()
+}
+
 /// [`carried`], for `home`.
 fn carried_in(home: &Path, args: &[String]) -> Option<Vec<String>> {
     let pairs = Homes::of(home).pairs;
@@ -1725,6 +1754,17 @@ mod tests {
             carried_in(&home.0, &given(&old, mine)),
             Some(given(&new, theirs))
         );
+        // An automation's daemon, given in its environment.
+        let path = |path: &Path| path.to_string_lossy().into_owned();
+        assert_eq!(
+            environment_in(&home.0, path(&old), Some(socket(&old))),
+            [("AGENT_STORE", path(&new)), ("AGENT_SOCKET", socket(&new))]
+        );
+        assert_eq!(
+            environment_in(&home.0, path(&old), None),
+            [("AGENT_STORE", path(&new))]
+        );
+        assert!(environment_in(&home.0, path(&new), Some(socket(&new))).is_empty());
         // A fire's folder too.
         let fire = |dir: &Path| -> Vec<String> {
             let dir = dir.to_string_lossy().into_owned();

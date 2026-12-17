@@ -4192,6 +4192,13 @@ fn main() -> std::process::ExitCode {
         }
         None => args,
     };
+    // SAFETY: one thread again: the move's runtime, if it ran one, has
+    // ended with its threads.
+    unsafe {
+        for (name, value) in home_move::carried_environment() {
+            std::env::set_var(name, value);
+        }
+    }
     let result = match args.split_first() {
         // The tool host runs this for each call of a tool Sonny answers.
         Some((tool, rest)) if tool == "tool" => {
