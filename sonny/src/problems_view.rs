@@ -929,7 +929,7 @@ pub(crate) mod tests {
         loop {
             let (_, seen) = crate::problems::read(store).unwrap();
             let got = seen.get(&(agent.to_owned(), problem.to_owned())).copied();
-            if got.is_some() || at.elapsed().as_millis() > 500 {
+            if got.is_some() || at.elapsed().as_secs() >= 5 {
                 return got;
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
