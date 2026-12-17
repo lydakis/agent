@@ -5273,6 +5273,15 @@ impl Turn {
                         };
                         let item = after + index as u64 + 1;
                         async move {
+                            if !self.hub.wants_live(&self.bot, kind) {
+                                let count = if text.len() <= DELTA_PIECE {
+                                    1
+                                } else {
+                                    pieces(&text, DELTA_PIECE).count() as u64
+                                };
+                                self.hub.note_live(count);
+                                return Ok(());
+                            }
                             for text in pieces(&text, DELTA_PIECE) {
                                 self.hub
                                     .live(

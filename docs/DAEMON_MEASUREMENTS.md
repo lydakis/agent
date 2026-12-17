@@ -19684,3 +19684,78 @@ The busy runs' history readers served 1,510 to 1,620 a second on 0.12.16 against
 | 10,000 | 28.25 | 28.5 |
 
 - Even at every size.
+
+## Hub fan-out and live delta gating
+
+2026-12-17, matched ABBA screens comparing base `e27bc58` against `perf/daemon-hub-fanout-and-deltas` on a 2-CPU Linux container (both `agent` binaries built in `--release` with `CARGO_BUILD_JOBS=1`; matched `sonny` from `e27bc58`).
+
+Changes: atomic empty checks for `Hub::firehose()` and `Hub::fan_out()`, immutable `kinds` stored beside each subscriber entry with exact `KindInterest` sets for `*` and patterns so unwanted events skip `Sub` cloning, `Sub` mutex locks, and `glob` scans, zero-`Vec` collection for 0 or 1 matching followers, zero-`Value`-clone pattern frame encoding (`encode_followed`), and `Hub::wants_live()` gating `turn.rs` delta `json!({...})` construction while preserving `stats()["hub"]["live"]` counts.
+
+### Perf gate
+
+3 ABBA rounds for `admission_burst`, `completion_burst`, `footprint`, and `lifecycle`; 2 ABBA rounds for `sonny_screen` (`bench.perf_gate`: 0 failures, 0 warnings, 0 store-job rises):
+
+| Bench | Measure | Base | Head | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 84.777 | 75.253 | -11.2% |
+| admission | burst submit p99, ms | 27.248 | 30.667 | +12.5% |
+| completion | release to terminal p99, ms | 45.86 | 44.159 | -3.7% |
+| footprint | idle RSS, MiB | 22.072 | 22.213 | +0.6% |
+| footprint | per idle bot, KiB | 1.924 | 1.966 | +2.2% |
+| footprint | RSS after a turn each, MiB | 32.271 | 32.152 | -0.4% |
+| footprint | CPU per turn, ms | 1.401 | 1.404 | +0.2% |
+| footprint | written to disk per turn, KiB | 29.486 | 30.048 | +1.9% |
+| lifecycle | CPU, s | 1.27 | 1.25 | -1.6% |
+| lifecycle | p95 turn, ms | 695.928 | 690.012 | -0.8% |
+| lifecycle | peak RSS, MiB | 31.57 | 30.125 | -4.6% |
+| sonny | lookout CPU per 1k deltas at 10x1, ms | 68.75 | 56.25 | -18.2% |
+| sonny | lookout CPU per 1k deltas at 10x10, ms | 13.125 | 12.5 | -4.8% |
+| sonny | lookout CPU per 1k deltas at 10x100, ms | 9.375 | 9.065 | -3.3% |
+| sonny | lookout CPU per 1k deltas at 100x10, ms | 15.25 | 15.38 | +0.9% |
+| sonny | lookout seated at 100x10, s | 0.11 | 0.105 | -4.5% |
+| sonny | lookout note p95 at 100x10, ms | 3093.0 | 2923.0 | -5.5% |
+| sonny | quiet window CPU, ms/s | 3.98 | 3.965 | -0.4% |
+| sonny | sky replay RSS, MiB | 55.6 | 52.5 | -5.6% |
+
+### Long history
+
+`bench.long_history --items 2000`, 3 ABBA rounds a side (`history_read_ok=true` on every run):
+
+| Measure | Base median | Head median | Change | Base range | Head range |
+| --- | ---: | ---: | ---: | --- | --- |
+| seed, s | 68.45 | 67.67 | -1.1% | 68.29 to 68.47 | 67.45 to 68.23 |
+| startup, ms | 44.01 | 36.92 | -16.1% | 35.70 to 44.51 | 34.31 to 44.76 |
+| resume op, ms | 7.87 | 4.23 | -46.3% | 1.29 to 8.11 | 1.68 to 8.17 |
+| turn, ms | 49.04 | 53.62 | +9.3% | 37.23 to 65.94 | 42.64 to 55.93 |
+| history read turn, ms | 147.79 | 148.40 | +0.4% | 145.98 to 157.40 | 147.91 to 156.61 |
+| daemon end RSS, MiB | 25.78 | 25.32 | -1.8% | 25.07 to 25.96 | 25.31 to 26.22 |
+
+### High end (32 Sonny windows, spread)
+
+`bench.ends --end high --windows 32 --layout spread` against a shared 10,000-agent seed, 4 ABBA rounds a side:
+
+| Measure | Base median | Head median | Change | Base range | Head range |
+| --- | ---: | ---: | ---: | --- | --- |
+| turns finished | 4733.00 | 4851.00 | +2.5% | 4713.00 to 4799.00 | 4817.00 to 4881.00 |
+| scripts finished | 466.50 | 480.00 | +2.9% | 444.00 to 472.00 | 469.00 to 494.00 |
+| daemon CPU, % | 80.56 | 81.50 | +1.2% | 78.98 to 82.64 | 79.44 to 82.83 |
+| daemon PSS, MiB | 39.10 | 39.20 | +0.3% | 38.90 to 39.40 | 39.00 to 39.30 |
+| windows CPU, % | 6.21 | 6.08 | -2.1% | 6.11 to 6.41 | 5.92 to 6.36 |
+| key p50, ms | 1.77 | 1.73 | -2.0% | 1.63 to 2.07 | 1.59 to 2.02 |
+| key p99, ms | 16.36 | 14.47 | -11.5% | 12.26 to 20.05 | 13.01 to 16.77 |
+| window start p99, ms | 556.27 | 519.25 | -6.7% | 548.12 to 568.45 | 502.86 to 567.80 |
+
+### Streaming deltas with zero or kind-filtered followers
+
+Synthetic streaming model (`bench/streaming_model.py`, 200 single-token deltas per turn, 3 ABBA rounds a side), with either 0 followers or 32 filtered `*` plus 32 filtered pattern (`p0.*`..`p31.*`) followers subscribing only to lifecycle kinds (`accepted`, `turn_started`, `turn_finished`, `state_changed`, `deleted`):
+
+| Case | Measure | Base median | Head median | Change | Base range | Head range |
+| --- | --- | ---: | ---: | ---: | --- | --- |
+| 0 followers | run-loop us / published | 31.59 | 26.37 | -16.5% | 28.90 to 32.81 | 25.06 to 27.00 |
+| 0 followers | daemon us / published | 58.10 | 50.04 | -13.9% | 52.51 to 58.17 | 49.43 to 51.86 |
+| 0 followers | run-loop CPU, % | 17.39 | 15.20 | -12.6% | 16.40 to 17.60 | 14.40 to 15.60 |
+| 0 followers | turns / s | 26.99 | 28.19 | +4.5% | 26.39 to 27.79 | 27.59 to 28.79 |
+| 32 `*` + 32 pattern (filtered) | run-loop us / published | 34.60 | 31.62 | -8.6% | 34.24 to 36.44 | 30.05 to 31.72 |
+| 32 `*` + 32 pattern (filtered) | daemon us / published | 58.71 | 55.42 | -5.6% | 58.03 to 60.98 | 53.31 to 55.87 |
+| 32 `*` + 32 pattern (filtered) | run-loop CPU, % | 19.59 | 17.60 | -10.2% | 19.00 to 19.80 | 16.79 to 17.80 |
+

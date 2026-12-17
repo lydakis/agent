@@ -85,20 +85,156 @@ fn followed(mut event: Value, pattern: Option<&Arc<str>>) -> Value {
     }
     event
 }
+/// Serialize an object event with `"following": pattern` without cloning its
+/// `Value` tree. When the untagged frame is already encoded, splices the field
+/// directly onto those bytes instead of re-traversing the JSON tree.
+fn encode_followed(event: &Encoding, pattern: &str) -> Result<Frame> {
+    struct Followed<'a>(&'a serde_json::Map<String, Value>, &'a str);
+    impl serde::Serialize for Followed<'_> {
+        fn serialize<S: serde::Serializer>(
+            &self,
+            serializer: S,
+        ) -> std::result::Result<S::Ok, S::Error> {
+            use serde::ser::SerializeMap;
+            let has = self.0.contains_key("following");
+            let mut map = serializer.serialize_map(Some(self.0.len() + usize::from(!has)))?;
+            for (key, value) in self.0 {
+                if key != "following" {
+                    map.serialize_entry(key, value)?;
+                }
+            }
+            map.serialize_entry("following", self.1)?;
+            map.end()
+        }
+    }
+    let Some(map) = event.event.as_object() else {
+        return Frame::encode(event.event);
+    };
+    if let Some(Ok(base)) = &event.frame
+        && !map.contains_key("following")
+        && !map.is_empty()
+    {
+        let raw = base.bytes();
+        let mut bytes = Vec::with_capacity(raw.len() + pattern.len() + 16);
+        bytes.extend_from_slice(&raw[..raw.len() - 2]);
+        bytes.extend_from_slice(b",\"following\":");
+        serde_json::to_writer(&mut bytes, pattern)?;
+        bytes.extend_from_slice(b"}\n");
+        return Frame::line(bytes);
+    }
+    let mut bytes = serde_json::to_vec(&Followed(map, pattern))?;
+    bytes.push(b'\n');
+    Frame::line(bytes)
+}
 /// Whether `bot` names bots by a GLOB pattern other than every bot's: no
 /// name holds `*`, `?` or `[`.
 pub fn is_pattern(bot: &str) -> bool {
     bot != ALL && bot.contains(['*', '?', '['])
 }
-/// Keep `subs` other than `session`'s, cancelling that session's. The
-/// session is read without locking another follower's subscription.
-fn retain_other_session(subs: &mut Vec<(u64, Sub)>, session: u64) {
-    subs.retain(|(id, sub)| {
-        if *id == session {
-            sub.lock().unwrap().cancel();
+/// One subscription stored in `HubInner::subs`, carrying its immutable `kinds`
+/// filter so `fan_out` and `wants_live` skip unwanted events without cloning
+/// `Sub` or locking its mutex.
+struct Entry {
+    session: u64,
+    sub: Sub,
+    kinds: Option<Arc<HashSet<String>>>,
+}
+impl Entry {
+    fn wants(&self, kind: Option<&str>) -> bool {
+        self.kinds
+            .as_ref()
+            .is_none_or(|kinds| kind.is_some_and(|k| kinds.contains(k)))
+    }
+}
+/// Exact union of event kinds wanted across a group of subscriptions (`*` or
+/// all patterns), so `fan_out` and `wants_live` skip scanning subscribers and
+/// running `glob` when none of them want an event's kind.
+#[derive(Default)]
+struct KindInterest {
+    any: usize,
+    named: HashMap<String, usize>,
+}
+impl KindInterest {
+    fn add(&mut self, kinds: Option<&HashSet<String>>) {
+        match kinds {
+            None => self.any += 1,
+            Some(set) => {
+                for kind in set {
+                    *self.named.entry(kind.clone()).or_insert(0) += 1;
+                }
+            }
         }
-        *id != session
-    });
+    }
+    fn remove(&mut self, kinds: Option<&HashSet<String>>) {
+        match kinds {
+            None => self.any -= 1,
+            Some(set) => {
+                for kind in set {
+                    if let Some(count) = self.named.get_mut(kind) {
+                        *count -= 1;
+                        if *count == 0 {
+                            self.named.remove(kind);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    fn wants(&self, kind: Option<&str>) -> bool {
+        self.any > 0 || kind.is_some_and(|k| self.named.contains_key(k))
+    }
+}
+/// Subscribers matched for one event, avoiding a heap `Vec` for 0 or 1 matches.
+enum Matched {
+    None,
+    One(Sub),
+    Many(Vec<Sub>),
+}
+impl Matched {
+    fn push(&mut self, sub: Sub, remaining: usize) {
+        match self {
+            Self::None => *self = Self::One(sub),
+            Self::One(_) => {
+                let Self::One(first) = std::mem::replace(self, Self::None) else {
+                    unreachable!();
+                };
+                let mut subs = Vec::with_capacity(1 + remaining);
+                subs.push(first);
+                subs.push(sub);
+                *self = Self::Many(subs);
+            }
+            Self::Many(subs) => subs.push(sub),
+        }
+    }
+    fn is_empty(&self) -> bool {
+        matches!(self, Self::None)
+    }
+}
+enum MatchedIter {
+    None,
+    One(Option<Sub>),
+    Many(std::vec::IntoIter<Sub>),
+}
+impl Iterator for MatchedIter {
+    type Item = Sub;
+    fn next(&mut self) -> Option<Sub> {
+        match self {
+            Self::None => None,
+            Self::One(sub) => sub.take(),
+            Self::Many(iter) => iter.next(),
+        }
+    }
+}
+impl IntoIterator for Matched {
+    type Item = Sub;
+    type IntoIter = MatchedIter;
+    fn into_iter(self) -> MatchedIter {
+        match self {
+            Self::None => MatchedIter::None,
+            Self::One(sub) => MatchedIter::One(Some(sub)),
+            Self::Many(subs) => MatchedIter::Many(subs.into_iter()),
+        }
+    }
 }
 /// The subscription name that means every bot.
 pub const ALL: &str = "*";
@@ -266,6 +402,9 @@ struct Counts {
     /// Delivered, by the program of the session it went to.
     delivered_to: [AtomicU64; agent_runtime::output::PROGRAMS],
     fan_out: Histogram,
+    /// Exact counts mirroring `HubInner::{firehose, subs}` for zero-lock empty checks.
+    firehose: AtomicUsize,
+    subs: AtomicUsize,
 }
 impl Counts {
     fn delivered(&self, output: &Output) {
@@ -301,13 +440,16 @@ impl Default for Hub {
 #[derive(Default)]
 struct HubInner {
     firehose: Vec<(u64, Output)>,
-    subs: HashMap<String, Vec<(u64, Sub)>>,
+    subs: HashMap<String, Vec<Entry>>,
     /// The bots each session follows by name, so a session closing visits
     /// only their followers, however many bots others follow.
     follows: HashMap<u64, HashSet<String>>,
     /// The GLOB patterns some session follows, each a key of `subs`: an
     /// event goes to those it matches besides its bot's and `*`'s.
     patterns: HashSet<String>,
+    /// Union of kinds wanted by `*` followers and by all pattern followers.
+    all_kinds: KindInterest,
+    pattern_kinds: KindInterest,
     approvers: HashMap<String, Serving>,
     /// Every entry of `approvers` once, by lease and a deadline no later
     /// than its own, so leases that ran out are found without visiting the
@@ -317,6 +459,37 @@ struct HubInner {
     next_lease: u64,
 }
 impl HubInner {
+    /// Keep `bot`'s subscriptions other than `session`'s, cancelling that
+    /// session's and updating kind interest. The session is read without
+    /// locking another follower's subscription.
+    fn retain_other_session(&mut self, bot: &str, session: u64) {
+        let Some(subs) = self.subs.get_mut(bot) else {
+            return;
+        };
+        let interest = if bot == ALL {
+            Some(&mut self.all_kinds)
+        } else if is_pattern(bot) {
+            Some(&mut self.pattern_kinds)
+        } else {
+            None
+        };
+        if let Some(interest) = interest {
+            subs.retain(|entry| {
+                if entry.session == session {
+                    entry.sub.lock().unwrap().cancel();
+                    interest.remove(entry.kinds.as_deref());
+                }
+                entry.session != session
+            });
+        } else {
+            subs.retain(|entry| {
+                if entry.session == session {
+                    entry.sub.lock().unwrap().cancel();
+                }
+                entry.session != session
+            });
+        }
+    }
     fn insert(&mut self, tag: &str, serving: Serving) {
         let key = {
             let mut held = serving.lock().unwrap();
@@ -573,7 +746,11 @@ impl Hub {
         }
     }
     pub fn add_firehose(&self, session: u64, output: Output) {
-        self.inner.lock().unwrap().firehose.push((session, output));
+        let mut inner = self.inner.lock().unwrap();
+        inner.firehose.push((session, output));
+        self.counts
+            .firehose
+            .store(inner.firehose.len(), Ordering::Release);
     }
     pub fn subscribe(
         &self,
@@ -589,22 +766,30 @@ impl Hub {
             .entry(session)
             .or_default()
             .insert(bot.to_owned());
-        if is_pattern(bot) {
+        inner.retain_other_session(bot, session);
+        let kinds = kinds.map(Arc::new);
+        if bot == ALL {
+            inner.all_kinds.add(kinds.as_deref());
+        } else if is_pattern(bot) {
             inner.patterns.insert(bot.to_owned());
+            inner.pattern_kinds.add(kinds.as_deref());
         }
-        let subs = inner.subs.entry(bot.to_owned()).or_default();
-        retain_other_session(subs, session);
         let sub = Arc::new(Mutex::new(Subscription {
             session,
             output,
-            kinds: kinds.map(Arc::new),
+            kinds: kinds.clone(),
             pattern: is_pattern(bot).then(|| Arc::from(bot)),
             live: false,
             cancelled: false,
             replay: None,
             last_cursor: after,
         }));
-        subs.push((session, sub.clone()));
+        inner.subs.entry(bot.to_owned()).or_default().push(Entry {
+            session,
+            sub: sub.clone(),
+            kinds,
+        });
+        self.counts.subs.store(inner.subs.len(), Ordering::Release);
         sub
     }
     pub fn unsubscribe(&self, bot: &str, session: u64) {
@@ -616,23 +801,26 @@ impl Hub {
                 inner.follows.remove(&session);
             }
         }
+        self.counts.subs.store(inner.subs.len(), Ordering::Release);
     }
     /// End `session`'s follow of `bot`.
     fn unfollow(inner: &mut HubInner, bot: &str, session: u64) {
-        if let Some(subs) = inner.subs.get_mut(bot) {
-            retain_other_session(subs, session);
-            if subs.is_empty() {
-                inner.subs.remove(bot);
-                inner.patterns.remove(bot);
-            }
+        inner.retain_other_session(bot, session);
+        if inner.subs.get(bot).is_some_and(Vec::is_empty) {
+            inner.subs.remove(bot);
+            inner.patterns.remove(bot);
         }
     }
     pub fn close_session(&self, session: u64) {
         let mut inner = self.inner.lock().unwrap();
         inner.firehose.retain(|(id, _)| *id != session);
+        self.counts
+            .firehose
+            .store(inner.firehose.len(), Ordering::Release);
         for bot in inner.follows.remove(&session).unwrap_or_default() {
             Self::unfollow(&mut inner, &bot, session);
         }
+        self.counts.subs.store(inner.subs.len(), Ordering::Release);
         // A closed session's tags are free at once; nobody is left to tell.
         let HubInner {
             approvers,
@@ -654,7 +842,7 @@ impl Hub {
         let inner = self.inner.lock().unwrap();
         let follows = |name: &str| {
             inner.subs.get(name).map_or(0, |subs| {
-                subs.iter().filter(|(id, _)| *id == session).count()
+                subs.iter().filter(|e| e.session == session).count()
             })
         };
         let firehose = inner
@@ -676,8 +864,9 @@ impl Hub {
         let inner = self.inner.lock().unwrap();
         let replaying = |name: &str| {
             inner.subs.get(name).is_some_and(|subs| {
-                subs.iter().any(|(id, sub)| {
-                    *id == session && sub.try_lock().map_or(true, |s| !s.live && !s.cancelled)
+                subs.iter().any(|e| {
+                    e.session == session
+                        && e.sub.try_lock().map_or(true, |s| !s.live && !s.cancelled)
                 })
             })
         };
@@ -688,6 +877,9 @@ impl Hub {
                         .any(|pattern| glob(pattern, bot) && replaying(pattern))))
     }
     fn firehose(&self) -> Vec<Output> {
+        if self.counts.firehose.load(Ordering::Acquire) == 0 {
+            return Vec::new();
+        }
         self.inner
             .lock()
             .unwrap()
@@ -696,30 +888,83 @@ impl Hub {
             .map(|(_, o)| o.clone())
             .collect()
     }
+    /// Whether any firehose or follower would receive a live `kind` event for
+    /// `bot`, so hot live emitters can skip building JSON nobody hears.
+    pub fn wants_live(&self, bot: &str, kind: &str) -> bool {
+        if self.counts.firehose.load(Ordering::Acquire) > 0 {
+            return true;
+        }
+        if self.counts.subs.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        let inner = self.inner.lock().unwrap();
+        if !inner.firehose.is_empty() || inner.all_kinds.wants(Some(kind)) {
+            return true;
+        }
+        if inner
+            .subs
+            .get(bot)
+            .is_some_and(|subs| subs.iter().any(|e| e.wants(Some(kind))))
+        {
+            return true;
+        }
+        if inner.pattern_kinds.wants(Some(kind)) {
+            for pattern in &inner.patterns {
+                if glob(pattern, bot)
+                    && inner
+                        .subs
+                        .get(pattern)
+                        .is_some_and(|subs| subs.iter().any(|e| e.wants(Some(kind))))
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+    /// Count `n` live events skipped after `wants_live` returned `false`, so
+    /// `stats` still counts every live event produced.
+    pub fn note_live(&self, n: u64) {
+        self.counts.live.fetch_add(n, Ordering::Relaxed);
+    }
     /// Deliver to followers; `cursor` orders durable entries after replay.
     /// The event is encoded on its first delivery, and every follower
     /// after queues the same bytes: an event nobody follows is never
     /// encoded, and one many follow is encoded once.
     fn fan_out(&self, bot: &str, event: &mut Encoding, cursor: Option<i64>, through: i64) {
+        if self.counts.subs.load(Ordering::Acquire) == 0 {
+            return;
+        }
         let started = Instant::now();
-        let subs: Vec<Sub> = {
+        let kind = event.event["event"].as_str();
+        let mut subs = Matched::None;
+        {
             let inner = self.inner.lock().unwrap();
-            let followers = |name: &str| {
-                inner
-                    .subs
-                    .get(name)
-                    .into_iter()
-                    .flatten()
-                    .map(|(_, sub)| sub.clone())
+            let mut collect = |name: &str| {
+                if let Some(entries) = inner.subs.get(name) {
+                    for (idx, entry) in entries.iter().enumerate() {
+                        if entry.wants(kind) {
+                            subs.push(entry.sub.clone(), entries.len() - idx);
+                        }
+                    }
+                }
             };
-            let matching = (inner.patterns.iter())
-                .filter(|pattern| glob(pattern, bot))
-                .flat_map(|pattern| followers(pattern));
-            followers(bot)
-                .chain(followers(ALL))
-                .chain(matching)
-                .collect::<Vec<Sub>>()
-        };
+            collect(bot);
+            if bot != ALL && inner.all_kinds.wants(kind) {
+                collect(ALL);
+            }
+            if !inner.patterns.is_empty() && inner.pattern_kinds.wants(kind) {
+                for pattern in &inner.patterns {
+                    if glob(pattern, bot) {
+                        collect(pattern);
+                    }
+                }
+            }
+        }
+        if subs.is_empty() {
+            self.counts.fan_out.record(started.elapsed());
+            return;
+        }
         let mut tagged: Vec<(Arc<str>, Result<Frame>)> = Vec::new();
         for sub in subs {
             let (session, output, pattern) = {
@@ -734,9 +979,6 @@ impl Hub {
                 if let Some(c) = cursor {
                     s.last_cursor = c;
                 }
-                if !wanted(s.kinds.as_ref(), None, event.event) {
-                    continue;
-                }
                 (s.session, s.output.clone(), s.pattern.clone())
             };
             let sent = match &pattern {
@@ -747,7 +989,7 @@ impl Hub {
                     let at = match tagged.iter().position(|(was, _)| was == pattern) {
                         Some(at) => at,
                         None => {
-                            let line = Frame::encode(&followed(event.event.clone(), Some(pattern)));
+                            let line = encode_followed(event, pattern);
                             tagged.push((pattern.clone(), line));
                             tagged.len() - 1
                         }
@@ -1592,7 +1834,120 @@ mod tests {
         let inner = hub.inner.lock().unwrap();
         assert!(!inner.subs.contains_key("Ann"));
         assert_eq!(inner.subs["Bob"].len(), 1);
-        assert_eq!(inner.subs["Bob"][0].0, 2);
+        assert_eq!(inner.subs["Bob"][0].session, 2);
         assert_eq!(inner.follows.keys().collect::<Vec<_>>(), [&2]);
+    }
+
+    #[tokio::test]
+    async fn wants_live_tracks_firehose_exact_wildcard_pattern_and_kinds() {
+        let hub = Hub::default();
+        let output = || Output::writer(tokio::io::sink());
+
+        // Zero subscribers and no firehose.
+        assert!(!hub.wants_live("shop.a", "text_delta"));
+        assert!(!hub.wants_live("shop.a", "thinking_delta"));
+
+        // Filtered `*` subscriber: wants only listed kinds.
+        let fleet: HashSet<String> = ["turn_finished".to_owned()].into();
+        hub.subscribe(ALL, 1, output(), 0, Some(fleet));
+        assert!(!hub.wants_live("shop.a", "text_delta"));
+        assert!(hub.wants_live("shop.a", "turn_finished"));
+
+        // Exact bot subscriber with no `kinds` filter wants deltas only for its bot.
+        hub.subscribe("shop.lead", 2, output(), 0, None);
+        assert!(hub.wants_live("shop.lead", "text_delta"));
+        assert!(hub.wants_live("shop.lead", "thinking_delta"));
+        assert!(!hub.wants_live("shop.a", "text_delta"));
+
+        // Pattern subscriber filtered to `turn_finished` does not want deltas.
+        let standing: HashSet<String> = ["turn_finished".to_owned()].into();
+        hub.subscribe("shop.*", 3, output(), 0, Some(standing));
+        assert!(!hub.wants_live("shop.a", "text_delta"));
+
+        // Replacing session 3's pattern follow with `text_delta` updates pattern interest.
+        let deltas: HashSet<String> = ["text_delta".to_owned()].into();
+        hub.subscribe("shop.*", 3, output(), 0, Some(deltas));
+        assert!(hub.wants_live("shop.a", "text_delta"));
+        assert!(!hub.wants_live("shop.a", "thinking_delta"));
+        assert!(!hub.wants_live("web.a", "text_delta"));
+
+        // Unsubscribing session 3 clears pattern delta interest.
+        hub.unsubscribe("shop.*", 3);
+        assert!(!hub.wants_live("shop.a", "text_delta"));
+
+        // Unfiltered `*` subscriber wants every live kind for every bot.
+        hub.subscribe(ALL, 4, output(), 0, None);
+        assert!(hub.wants_live("shop.a", "text_delta"));
+        assert!(hub.wants_live("web.a", "thinking_delta"));
+        hub.close_session(4);
+        assert!(!hub.wants_live("shop.a", "text_delta"));
+
+        // Firehose wants every live kind until its session closes.
+        hub.add_firehose(5, output());
+        assert!(hub.wants_live("web.a", "text_delta"));
+        hub.close_session(5);
+        assert!(!hub.wants_live("web.a", "text_delta"));
+        assert!(hub.wants_live("shop.lead", "text_delta"));
+
+        hub.close_session(1);
+        hub.close_session(2);
+        assert!(!hub.wants_live("shop.lead", "text_delta"));
+        assert_eq!(hub.counts.subs.load(Ordering::Relaxed), 0);
+        assert_eq!(hub.counts.firehose.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn fan_out_skips_unwanted_kinds_without_locking_their_subscriptions() {
+        let hub = Hub::default();
+        let (output, _lines) = Output::in_process();
+        let kinds: HashSet<String> = ["turn_finished".to_owned()].into();
+        let sub = hub.subscribe(ALL, 1, output, 0, Some(kinds));
+        sub.lock().unwrap().live = true;
+        // Hold the unwanted subscriber's lock across `fan_out`; if `fan_out`
+        // tried to lock it for `text_delta`, this would deadlock.
+        let _held = sub.lock().unwrap();
+        let entry = json!({"bot": "B", "event": "text_delta", "text": "hi"});
+        let mut event = Encoding::of(&entry);
+        hub.fan_out("B", &mut event, None, i64::MAX);
+        assert_eq!(hub.stats()["delivered"], 0);
+    }
+
+    #[tokio::test]
+    async fn pattern_followers_share_one_encoded_frame_with_or_without_untagged_base() {
+        let hub = Hub::default();
+        let (all_out, mut all_lines) = Output::in_process();
+        let (pat_a_out, mut pat_a_lines) = Output::in_process();
+        let (pat_b_out, mut pat_b_lines) = Output::in_process();
+        hub.subscribe("shop.*", 2, pat_a_out, 0, None)
+            .lock()
+            .unwrap()
+            .live = true;
+        hub.subscribe("shop.*", 3, pat_b_out, 0, None)
+            .lock()
+            .unwrap()
+            .live = true;
+
+        // Pattern-only path (base frame not yet encoded).
+        let first = json!({"bot": "shop.1", "event": "text_delta", "text": "one"});
+        hub.live("shop.1", first.clone()).await.unwrap();
+        let a1 = pat_a_lines.next().await.unwrap();
+        let b1 = pat_b_lines.next().await.unwrap();
+        assert_eq!(a1.as_ptr(), b1.as_ptr());
+        let mut expected = first;
+        expected["following"] = json!("shop.*");
+        assert_eq!(serde_json::from_slice::<Value>(&a1).unwrap(), expected);
+
+        // Base-already-encoded path (`*` follower encodes base frame before pattern followers).
+        hub.subscribe(ALL, 1, all_out, 0, None).lock().unwrap().live = true;
+        let second = json!({"bot": "shop.1", "event": "text_delta", "text": "two"});
+        hub.live("shop.1", second.clone()).await.unwrap();
+        let raw = all_lines.next().await.unwrap();
+        let a2 = pat_a_lines.next().await.unwrap();
+        let b2 = pat_b_lines.next().await.unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&raw).unwrap(), second);
+        assert_eq!(a2.as_ptr(), b2.as_ptr());
+        let mut expected2 = second;
+        expected2["following"] = json!("shop.*");
+        assert_eq!(serde_json::from_slice::<Value>(&a2).unwrap(), expected2);
     }
 }
