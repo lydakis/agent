@@ -189,13 +189,13 @@ pub fn task_profile(info: &Value) -> Result<String, String> {
 fn named(
     info: &Value,
     key: &str,
-    config: fn(agent_client::config::Sonny) -> Option<String>,
+    config: fn(crate::config_file::Sonny) -> Option<String>,
     default: &str,
 ) -> Result<String, String> {
     if let Some(name) = info[key].as_str() {
         return Ok(name.to_owned());
     }
-    Ok(config(agent_client::config::load()?.sonny).unwrap_or_else(|| default.to_owned()))
+    Ok(config(crate::config_file::load()?.sonny).unwrap_or_else(|| default.to_owned()))
 }
 
 /// `text`, an agent's composed instructions, with what every agent but a
@@ -381,13 +381,13 @@ pub enum Pick {
 /// Where Sonny notes which lead of a folder the person last wrote to, in
 /// the store of that lineage: two stores under one home have their own.
 fn last_path(store: Option<&str>, dir: &Path) -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
+    let folder = agent_client::config::home()?;
     let dir = dir.to_string_lossy();
     let key = match store {
         Some(store) => fingerprint(&format!("{store}\n{dir}")),
         None => fingerprint(&dir),
     };
-    Some(PathBuf::from(home).join(".agent/sonny/last-lead").join(key))
+    Some(folder.join("last-lead").join(key))
 }
 
 /// Note that the person wrote to `bot`, a lead working in `dir`, in the
@@ -1233,7 +1233,7 @@ async fn open_in(
 /// its main checkout's; anywhere else `dir` itself, so every folder can
 /// have a lead, whatever project holds the folder above it. Either way,
 /// one with no project file of its own is the project's above it when
-/// that project keeps its subfolders. A task's folder under `~/.agent` is
+/// that project keeps its subfolders. A task's folder under `~/.sonny` is
 /// never a project's.
 fn folder_of(dir: &Path) -> Result<PathBuf, String> {
     folder_in(dir, std::env::var_os("HOME").as_deref().map(Path::new))
@@ -1250,7 +1250,7 @@ fn folder_in(dir: &Path, home: Option<&Path>) -> Result<PathBuf, String> {
     let folder = claimed(&folder, home.as_deref())?.unwrap_or(folder);
     if let Some(home) = home
         && let Some(task) = folder
-            .strip_prefix(home.join(".agent/worktrees"))
+            .strip_prefix(agent_client::config::home_in(&home).join("worktrees"))
             .ok()
             .and_then(|rest| rest.components().next())
     {
@@ -1374,7 +1374,7 @@ async fn create(
     let (mut effort, mut speed, model) = (None, None, model.map(str::to_owned));
     // A config that does not read is said as the window opens; until it
     // reads, a lead is made with the defaults.
-    let config = agent_client::config::load().unwrap_or_default();
+    let config = crate::config_file::load().unwrap_or_default();
     let model = match model
         .or_else(|| info["model"].as_str().map(str::to_owned))
         .or_else(|| role.model.clone())
@@ -1391,7 +1391,7 @@ async fn create(
                 None => match newest(client).await? {
                     Some(model) => model,
                     None if crate::setup::interactive() => crate::setup::model(client, first.is_some()).await?,
-                    None => return Err("model_required: no default model yet; set model in ~/.agent/config.toml or pass --model PROVIDER/MODEL once".into()),
+                    None => return Err("model_required: no default model yet; set model in ~/.sonny/config.toml or pass --model PROVIDER/MODEL once".into()),
                 },
             },
         },
@@ -1401,7 +1401,7 @@ async fn create(
         effort: (config.sonny.lead_effort.clone()).or(effort.filter(|e| !e.is_empty())),
         speed: (config.sonny.lead_speed.clone()).or(speed.filter(|s| !s.is_empty())),
         web_search: config.web_search,
-        web_search_off: config.web_search_off,
+        web_search_off: config.agent.web_search_off,
         ..Default::default()
     };
     if let Some(first) = first {
@@ -1431,7 +1431,7 @@ async fn make(
     let state = lead.as_deref().and_then(crate::state::folder);
     // As in `create`: a config that does not read is said where the lead
     // opens, and the defaults stand until it reads.
-    let config = agent_client::config::load().unwrap_or_default();
+    let config = crate::config_file::load().unwrap_or_default();
     let given = Given {
         config: &config,
         rules: crate::rules::given(),
@@ -1453,7 +1453,7 @@ async fn make(
 /// What a lead is made with that is the person's: their config, their
 /// command rules, the row a new lead's mode is, and the providers' tools.
 struct Given<'a> {
-    config: &'a agent_client::config::Config,
+    config: &'a crate::config_file::Config,
     rules: Option<agent_client::rules::Policy>,
     mode: &'static str,
     providers: &'a Value,
@@ -1531,15 +1531,15 @@ pub async fn add(
             dir.display()
         ));
     }
-    let config = agent_client::config::load()?;
+    let config = crate::config_file::load()?;
     if picks.effort.is_none() {
         picks.effort = config.sonny.lead_effort;
     }
     if picks.speed.is_none() {
         picks.speed = config.sonny.lead_speed;
     }
-    picks.web_search = config.web_search;
-    picks.web_search_off = config.web_search_off;
+    picks.web_search = config.agent.web_search;
+    picks.web_search_off = config.agent.web_search_off;
     let socket = std::env::var_os("AGENT_SOCKET")
         .map(PathBuf::from)
         .ok_or("AGENT_SOCKET is not set")?;
@@ -1629,9 +1629,7 @@ fn picks(
     // Never Agent's own folder or one in it: its store, keys, rules and
     // settings, which every sandbox keeps read-only, would be the new
     // lead's folder to write.
-    let own = std::env::var_os("HOME")
-        .map(|home| PathBuf::from(home).join(".agent"))
-        .and_then(|own| own.canonicalize().ok());
+    let own = agent_client::config::home().and_then(|own| own.canonicalize().ok());
     if let Some(own) = own.filter(|own| dir.starts_with(own)) {
         return Err(format!(
             "project_invalid: {} is in {}, Agent's own folder",
@@ -1652,7 +1650,7 @@ mod tests {
     /// next reads a changed config (#404).
     #[test]
     fn a_new_lead_starts_with_the_person_s_rules_and_model_tables() {
-        let mut config = agent_client::config::Config::default();
+        let mut config = crate::config_file::Config::default();
         config
             .speeds
             .insert("openai/gpt-6.2-*".into(), vec!["fast".into()]);
@@ -2168,7 +2166,7 @@ mod tests {
         assert_eq!(at(&repo.join("src/deep")), real(&repo));
         assert_eq!(at(&bare.join("src")), real(&bare));
         assert_eq!(above(&real(&bare)).as_deref(), Some("ws.lead"));
-        // A task's folder under ~/.agent is no project's.
+        // A task's folder under ~/.sonny is no project's.
         let task = home.join(".agent/worktrees/ws.fix/sub");
         std::fs::create_dir_all(&task).unwrap();
         let error = folder_in(&task.canonicalize().unwrap(), Some(&home)).unwrap_err();

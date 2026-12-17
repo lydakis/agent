@@ -2365,6 +2365,39 @@ class CliTests(ModelFixture):
         self.assertEqual((ready['event'], ready['protocol'], ready['pid']), ('ready', PROTOCOL, waiting.pid))
         self.assertTrue(path.is_socket())
 
+    def test_agent_home_holds_what_the_agent_keeps_and_its_bots_shells_reach_it(self):
+        # AGENT_HOME, as CODEX_HOME: the store, keys, settings, rules and
+        # run folder are there, ~/.agent is never made, and a bot's shell
+        # is handed the home and client table whatever the policy leaves out.
+        home = self.path/'home'
+        own = home/'apps'/'.sonny'
+        (own/'keys').mkdir(parents=True)
+        (own/'keys'/'env').write_text('EXTRA_SETTING=from-file\nKEPT_SETTING=from-file\n')
+        (own/'keys'/'env').chmod(0o600)
+        (own/'config.toml').write_text('[shell_environment_policy]\nexclude = ["KEPT_*", "AGENT_*"]\n')
+        env = {**clean_env(), 'HOME': str(home), 'AGENT_HOME': '~/apps/.sonny',
+               'AGENT_CLIENT_TABLE': 'sonny'}
+        run = lambda *args: subprocess.run([str(self.binary), *args], env=env, capture_output=True,
+                                           text=True, timeout=30, cwd=self.path)
+        self.addCleanup(run, 'shutdown')
+        said = 'shell:printf "%s|%s|%s|%s" "$AGENT_HOME" "$AGENT_CLIENT_TABLE" "$EXTRA_SETTING" "$KEPT_SETTING" > seen'
+        ran = run('run', '--provider', f'openai=responses,{self.url}', '--model', 'openai/synthetic-model',
+                  '--tools', 'shell', '--new', '--bot', 'homed', said)
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+        self.assertEqual((self.path/'seen').read_text(), f'{own}|sonny|from-file|')
+        self.assertTrue((own/'state.sqlite').is_file())
+        self.assertFalse((home/'.agent').exists())
+        # And the daemon walls and keeps that home, not ~/.agent.
+        pid = json.loads(run('start').stdout)['pid']
+        cmdline = Path(f'/proc/{pid}/cmdline')
+        if cmdline.exists():
+            args = cmdline.read_text().split('\0')
+            given = lambda flag: [args[i + 1] for i, arg in enumerate(args) if arg == flag]
+            self.assertEqual(given('--store'), [str(own/'state.sqlite')])
+            self.assertEqual(given('--protect-path'), [str(own/'rules'), str(own)])
+            self.assertEqual(given('--wall'), [str(own/'run')])
+            self.assertIn(str(own/'keys'), given('--unreadable'))
+
     def test_a_daemon_the_cli_starts_gets_the_env_file_s_keys_but_not_agent_s_own_names(self):
         # Every starter of a daemon goes through the CLI, so the keys there
         # reach it however it is started: their providers count, an empty
@@ -2430,7 +2463,7 @@ class CliTests(ModelFixture):
         if cmdline.exists():
             args = cmdline.read_text().split('\0')
             self.assertEqual([args[i + 1] for i, arg in enumerate(args) if arg == '--unreadable'],
-                             [str(home/'.agent'/'keys'), str(home/'.agent'/'sonny'/'programs'),
+                             [str(home/'.agent'/'keys'), str(home/'.agent'/'programs'),
                               str(home/'cookies'), str(home/'later'/'keys')])
         # A folder named from neither / nor ~/ is refused by name.
         config.write_text('[sandbox]\nunreadable = ["cookies"]\n')
@@ -2443,7 +2476,7 @@ class CliTests(ModelFixture):
         # The programs Sonny's tool host runs as the person: a command given
         # their folder, or Sonny's above it, neither reads nor replaces one.
         home = self.path/'home'
-        programs = home/'.agent'/'sonny'/'programs'
+        programs = home/'.agent'/'programs'
         program = programs/'agent-browser'/'bin'/'agent-browser-linux-x64'
         program.parent.mkdir(parents=True)
         program.write_text('#!/bin/sh\necho pinned\n')
@@ -2599,7 +2632,7 @@ class CliTests(ModelFixture):
         # from every sandbox: a sandboxed bot's write runs Agent by the
         # path its starter named, not by that name.
         home = self.path/'named-home'
-        names = home/'.agent'/'sonny'/'programs'/'names'
+        names = home/'.agent'/'programs'/'names'
         names.mkdir(parents=True)
         daemon = names/'sonny-daemon'
         try:
@@ -2801,8 +2834,8 @@ class ModelListTests(ModelFixture):
                           '--provider', f'paged=anthropic,{self.url.removesuffix("/v1")}/paged/v1']
         self.addCleanup(lambda: self.agent('shutdown', *self.store, check=False))
 
-    def agent(self, *args, check=True):
-        result = subprocess.run([str(self.binary), *args], env=dict(clean_env(), HOME=str(self.home)),
+    def agent(self, *args, check=True, env=None):
+        result = subprocess.run([str(self.binary), *args], env=dict(clean_env(), HOME=str(self.home), **(env or {})),
                                 capture_output=True, text=True, timeout=30, cwd=self.path)
         if check:
             self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
@@ -2929,6 +2962,42 @@ class ModelListTests(ModelFixture):
         self.assertNotIn('unresolved', ready['providers']['fixture'])
         # The other provider serves.
         self.agent('run', *self.store, '--model', 'fixture/synthetic-model', '--new', '--bot', 'Bob', 'hello')
+
+    def test_the_client_s_table_is_left_to_it_and_the_rest_still_checked(self):
+        config = self.home / '.agent' / 'config.toml'
+        config.parent.mkdir(exist_ok=True)
+        # Values only Sonny reads, one of them a mistake to Sonny.
+        sonny_part = '[sonny]\nchime = "loud"\n[sonny.projects.calc]\ncolor = "blue"\n'
+        config.write_text(f'provider = "openai=responses,{self.url}"\n{sonny_part}')
+        # With no client named, [sonny] is a table agent does not know.
+        refused = self.agent('ls', *self.store, '--no-spawn', check=False)
+        self.assertEqual(refused.returncode, 1, refused.stderr)
+        self.assertIn('unknown table [sonny]', refused.stderr)
+        client = {'AGENT_CLIENT_TABLE': 'sonny'}
+        self.agent('stats', *self.store, env=client)
+        self.agent('ls', *self.store, '--no-spawn', env=client)
+
+        def providers():
+            with socket.socket(socket.AF_UNIX) as s:
+                s.connect(str(self.state) + '.sock')
+                lines = s.makefile('rw')
+                lines.readline()
+                lines.write(json.dumps({'id': 1, 'op': 'stats'}) + '\n')
+                lines.flush()
+                return next(m for m in map(json.loads, lines) if m.get('id') == 1)['result']['providers']
+
+        # The daemon, started with the client named, reloads an edit beside
+        # the client's table.
+        config.write_text(f'provider = "openai=responses,{self.url} second=responses,{self.url}"\n{sonny_part}')
+        deadline = time.monotonic() + 20
+        while 'second' not in providers():
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.05)
+        # A mistake in agent's own part is still refused by name.
+        config.write_text(f'{sonny_part}[sandbx]\nunreadable = []\n')
+        refused = self.agent('ls', *self.store, '--no-spawn', check=False, env=client)
+        self.assertEqual(refused.returncode, 1, refused.stderr)
+        self.assertIn('unknown table [sandbx]', refused.stderr)
 
     def test_an_edit_to_the_config_s_providers_applies_without_a_restart(self):
         config = self.home / '.agent' / 'config.toml'

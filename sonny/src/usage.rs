@@ -12,7 +12,7 @@
 //! calls they decided in `audit`, this period and the one before, and each
 //! task's first message once (it never changes, so it is kept beside the
 //! store for every window). They read every matching turn, so they are not
-//! asked for often. With the person's price sheet (`~/.agent/prices.toml`,
+//! asked for often. With the person's price sheet (`~/.sonny/prices.toml`,
 //! or the file config's `prices` names), each model's cost and their sum,
 //! priced here from the sheet as it stands at each read; the daemon counts
 //! tokens only.

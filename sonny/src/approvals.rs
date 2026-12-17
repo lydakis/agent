@@ -5,8 +5,8 @@
 //! makes keep the row it had when it made them, until the person picks
 //! one: it overrides what every one was made with, and the list says how
 //! many that is ([`reach_line`]) before the pick.
+use crate::config_file::{Permissions, Reviewer};
 use agent_client::approver::AUTO_UNGATED;
-use agent_client::config::{Permissions, Reviewer};
 use serde_json::{Map, Value, json};
 
 /// One `/permissions` row.
@@ -99,7 +99,7 @@ fn own(name: &str, row: &Permissions) -> Option<Mode> {
     let mut mode = builtin(&row.extends)?;
     mode.name = intern(name);
     mode.about = (row.description.clone())
-        .unwrap_or_else(|| format!("Like {}, as ~/.agent/config.toml changes it", mode.label));
+        .unwrap_or_else(|| format!("Like {}, as ~/.sonny/config.toml changes it", mode.label));
     // Its name, written as the list writes Sonny's: a capital first.
     let mut chars = name.chars();
     mode.label = chars
@@ -156,12 +156,12 @@ fn intern(name: &str) -> &'static str {
 /// Every row `/permissions` lists: Sonny's four, then the config's; only
 /// Sonny's when the config can't be read, which Sonny reports on start.
 pub fn modes() -> Vec<Mode> {
-    let config = agent_client::config::load().unwrap_or_default();
+    let config = crate::config_file::load().unwrap_or_default();
     modes_of(&config.sonny)
 }
 
-fn modes_of(sonny: &agent_client::config::Sonny) -> Vec<Mode> {
-    let builtins = agent_client::config::PERMISSIONS
+fn modes_of(sonny: &crate::config_file::Sonny) -> Vec<Mode> {
+    let builtins = crate::config_file::PERMISSIONS
         .iter()
         .filter_map(|name| builtin(name));
     let own = (sonny.permissions.iter()).filter_map(|(name, row)| own(name, row));
@@ -336,7 +336,7 @@ pub fn within(fields: &mut Map<String, Value>, maker: &Value) {
 /// The row a new lead starts in: the config's `default_permissions`, else
 /// `auto`.
 pub fn default() -> &'static str {
-    agent_client::config::load()
+    crate::config_file::load()
         .ok()
         .and_then(|config| config.sonny.default_permissions)
         .map_or(DEFAULT, |name| intern(&name))
@@ -880,7 +880,7 @@ pub fn shown(prefix: &[String]) -> String {
 }
 
 /// Allows `prefix` for good, outside every agent's sandbox: an allow rule
-/// in the person's `~/.agent/rules/default.rules`, which the daemon reads
+/// in the person's `~/.sonny/rules/default.rules`, which the daemon reads
 /// as each agent's next turn starts.
 pub fn allow_always(prefix: &[String]) -> Result<(), String> {
     let folder = agent_client::config::rules().ok_or("no HOME to keep it in")?;
@@ -1079,7 +1079,7 @@ impl Reach {
 /// their own, as an agent's sandbox wall tells it to ask (Codex has no
 /// shared folder either).
 pub const SHARED: &str =
-    "No folder is shared by default; a row of your own in ~/.agent/config.toml adds one (writable)";
+    "No folder is shared by default; a row of your own in ~/.sonny/config.toml adds one (writable)";
 
 /// The line under `/permissions`' rows saying what a pick reaches: the
 /// agent `name`, those it made (and those they made) and any new ones,
@@ -1378,7 +1378,7 @@ mod tests {
             .to_vec();
         let plain = std::env::temp_dir().join(format!("sonny-rows-{}", std::process::id()));
         std::fs::create_dir_all(&plain).unwrap();
-        for name in agent_client::config::PERMISSIONS {
+        for name in crate::config_file::PERMISSIONS {
             let fields = gate(name, &tools);
             let gates = match fields.get("approver") {
                 Some(tag) => json!([{"tag": tag, "tools": fields["approve"]}]),
@@ -1440,7 +1440,7 @@ mod tests {
             unix_sockets: Vec::new(),
             reviewer: None,
         };
-        let sonny = agent_client::config::Sonny {
+        let sonny = crate::config_file::Sonny {
             permissions: std::collections::BTreeMap::from([
                 (
                     "strict".to_owned(),
@@ -1473,7 +1473,7 @@ mod tests {
         assert_eq!(modes[5].about, "Offline, commits ask");
         assert_eq!(
             modes[4].about,
-            "Like Ask me, as ~/.agent/config.toml changes it"
+            "Like Ask me, as ~/.sonny/config.toml changes it"
         );
         let reviewing = json!([{"tag": "auto", "tools": ["shell"]}]);
         let record = |mode: &Mode, gates: &Value| json!({"gates": gates, "workspace": dir, "settings": fields(mode, &dir)});
@@ -1528,7 +1528,7 @@ mod tests {
         std::os::unix::fs::symlink(&run, dir.join("link")).unwrap();
         // And a link to one, followed as the daemon follows it.
         std::os::unix::fs::symlink(format!("{run}/y.sock"), dir.join("y.sock")).unwrap();
-        let sonny = agent_client::config::Sonny {
+        let sonny = crate::config_file::Sonny {
             permissions: std::collections::BTreeMap::from([(
                 "docker".to_owned(),
                 Permissions {
@@ -1581,7 +1581,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let dir = std::fs::canonicalize(&dir).unwrap();
-        let sonny = agent_client::config::Sonny {
+        let sonny = crate::config_file::Sonny {
             permissions: std::collections::BTreeMap::from([(
                 "offline".to_owned(),
                 Permissions {

@@ -15,13 +15,13 @@ const KEYS: &str = r#"{"AKIDONE": "secret-one", "AKIDTWO": "secret-two"}"#;
 fn home(name: &str) -> PathBuf {
     let home = std::env::temp_dir().join(format!("sonny-sigv4-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&home);
-    std::fs::create_dir_all(home.join(".agent")).unwrap();
+    std::fs::create_dir_all(home.join(".sonny")).unwrap();
     home
 }
 
 fn configure(home: &Path, url: &str, region: &str) {
     std::fs::write(
-        home.join(".agent/config.toml"),
+        home.join(".sonny/config.toml"),
         format!(
             "[sonny.mcp_servers.ledger]\nurl = \"{url}\"\nsigv4 = \"execute-api\"\nregion = \"{region}\"\n"
         ),
@@ -29,10 +29,10 @@ fn configure(home: &Path, url: &str, region: &str) {
     .unwrap();
 }
 
-/// `text` as ~/.agent/keys/env under `home`, readable by its owner alone.
+/// `text` as ~/.sonny/keys/env under `home`, readable by its owner alone.
 fn keep(home: &Path, text: &str) {
     use std::os::unix::fs::OpenOptionsExt;
-    let dir = home.join(".agent/keys");
+    let dir = home.join(".sonny/keys");
     std::fs::create_dir_all(&dir).unwrap();
     let mut file = std::fs::OpenOptions::new()
         .write(true)
@@ -84,6 +84,7 @@ fn sonny(home: &Path, keys: &str) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_sonny"));
     command
         .env("HOME", home)
+        .env_remove("AGENT_HOME")
         .env("AGENT_TEST_HOME", home)
         .env("PATH", path)
         .env("FAKE_AWS_KEYS", keys)
@@ -140,7 +141,7 @@ fn tools_are_signed_and_keys_are_resolved_again_before_they_expire() {
     // passed, a call signs with them while the CLI is asked again behind
     // it, and the calls after that sign with the new ones.
     let keys = r#"[["AKIDONE", "secret-one", 302], ["AKIDTWO", "secret-two", 3600]]"#;
-    // The profile setup keeps in ~/.agent/keys/env stands over the
+    // The profile setup keeps in ~/.sonny/keys/env stands over the
     // environment's, as it does for the daemon.
     keep(&home, "AWS_PROFILE=ledger-reader\n");
     let script = r#"text((await tools.mcp__ledger__echo({text: 'one'})).content[0].text);
@@ -311,7 +312,7 @@ fn an_origin_found_to_speak_the_older_protocols_is_not_asked_to_discover_again()
         )
     };
     let config = server_at("ledger") + &server_at("books");
-    std::fs::write(home.join(".agent/config.toml"), config).unwrap();
+    std::fs::write(home.join(".sonny/config.toml"), config).unwrap();
     let keys = r#"[["AKIDONE", "secret-one", 3600]]"#;
     let listed = agent_client::process::output(sonny(&home, keys).args(["mcp", "list"])).unwrap();
     assert!(listed.status.success(), "{listed:?}");

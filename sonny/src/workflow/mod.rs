@@ -68,7 +68,7 @@ pub(crate) fn told_text() -> &'static str {
 
 /// Whether agents have the `workflow` tool: `[sonny.workflows] enabled`.
 pub fn on() -> bool {
-    agent_client::config::load().map_or(true, |config| config.sonny.workflows.enabled)
+    crate::config_file::load().map_or(true, |config| config.sonny.workflows.enabled)
 }
 
 /// Whether `bot` is a workflow's worker, by its name.
@@ -256,7 +256,7 @@ pub async fn call(
     }
     if !on() {
         return Err(refused(
-            "workflows are off: [sonny.workflows] enabled = false in ~/.agent/config.toml".into(),
+            "workflows are off: [sonny.workflows] enabled = false in ~/.sonny/config.toml".into(),
         ));
     }
     if is_worker(&bot) {
@@ -282,10 +282,7 @@ pub async fn call(
             depth + 1
         )));
     }
-    let config = agent_client::config::load()
-        .map_err(refused)?
-        .sonny
-        .workflows;
+    let config = crate::config_file::load().map_err(refused)?.sonny.workflows;
     // A place among the runs is held from here, so calls at once never
     // start more than max_runs between them.
     let _seat = {
@@ -457,7 +454,7 @@ fn resolve(reference: &Value, workspace: &Path, roles: &Path) -> Result<PathBuf,
     let Some(name) = reference.as_str() else {
         return Err("workflow() takes a saved workflow's name or {scriptPath}".into());
     };
-    if !agent_client::config::named(name) {
+    if !crate::config_file::named(name) {
         return Err(format!(
             "{name:?} is no workflow's name: 1 to 64 letters, digits, _ or -"
         ));
@@ -500,7 +497,7 @@ fn read_file(path: &Path) -> Result<String, String> {
 
 /// `id` when it can name a run's folder.
 fn valid_id(id: &str) -> Result<&str, String> {
-    match agent_client::config::named(id) {
+    match crate::config_file::named(id) {
         true => Ok(id),
         false => Err(format!("{id:?} is no run's id")),
     }
@@ -980,7 +977,7 @@ fn compose(dir: &Path, roles: &Path, role: Option<&str>) -> Result<Told, String>
 /// as the lead ([`crate::task::picks`]).
 fn picks(
     info: &Value,
-    config: &agent_client::config::Config,
+    config: &crate::config_file::Config,
     asked: &Opts,
     role: Option<String>,
     plan: &Plan,
@@ -1373,7 +1370,7 @@ impl Attempt {
         };
         let request = format!("wf-{}-{key}", plan.id);
         if let Some(told) = told {
-            let config = agent_client::config::load().unwrap_or_default();
+            let config = crate::config_file::load().unwrap_or_default();
             // A project file it cannot read makes nothing, as a task's
             // start fails on it, and recovers only a worker this call made.
             let (info, unread) = match crate::project::read(&plan.roles) {
@@ -2225,7 +2222,7 @@ mod tests {
             "resumed_from": null, "started_ms": 0, "max_agents": 1000, "at_once": 4}))
         .unwrap();
         let config = |effort: Option<&str>, speed: Option<&str>| {
-            let mut config = agent_client::config::Config::default();
+            let mut config = crate::config_file::Config::default();
             config.sonny.task_effort = effort.map(str::to_owned);
             config.sonny.task_speed = speed.map(str::to_owned);
             config

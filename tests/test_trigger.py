@@ -34,7 +34,7 @@ def home_tag(home):
 
 def job(home, name):
     """Where a trigger's definition is under `home`: one file Sonny's scheduler reads."""
-    return home / '.agent/automations/jobs' / f'{name}.json'
+    return home / '.sonny/automations/jobs' / f'{name}.json'
 
 
 def definition(args):
@@ -107,7 +107,7 @@ class TriggerFireTests(ModelFixture):
             return subprocess.Popen(args, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         result = subprocess.run(args, env=env, capture_output=True, text=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr)
-        last = self.home / '.agent/automations' / f'{name}.json'
+        last = self.home / '.sonny/automations' / f'{name}.json'
         return json.loads(last.read_text()) if last.exists() else None
 
     def write_trigger(self, name, message, target=None, when='every 30m', extra=(), at=None, app=SONNY, socket=None,
@@ -271,7 +271,7 @@ class TriggerFireTests(ModelFixture):
         self.assertEqual(sent['last']['outcome'], 'sent', sent)
         # A process list names it as it names the file it runs from:
         # Sonny's name for its daemon, the same program as Agent's.
-        name = self.home / '.agent/sonny/programs/names/sonny-daemon'
+        name = self.home / '.sonny/programs/names/sonny-daemon'
         self.assertTrue(filecmp.cmp(name, self.binary, shallow=False))
         pid = json.loads(self.agent('start', '--store', str(self.store), '--socket', str(socket)).stdout)['pid']
         shown = subprocess.run(['ps', '-o', 'comm=', '-p', str(pid)], capture_output=True, text=True).stdout.strip()
@@ -331,7 +331,7 @@ class TriggerFireTests(ModelFixture):
         path = job(self.home, 'p.task')
         args = program(path.read_text())
         path.write_text(definition(['g2' if a == 'g1' else a for a in args]))
-        last = self.home / '.agent/automations/p.task.json'
+        last = self.home / '.sonny/automations/p.task.json'
         last.unlink()
         result = subprocess.run(args, env={**clean_env(), 'HOME': str(self.home)}, capture_output=True, text=True,
                                 timeout=60)
@@ -341,7 +341,7 @@ class TriggerFireTests(ModelFixture):
 
     def test_an_ask_sends_the_request_it_sent_before_also_for_the_trigger_that_replaced_it(self):
         self.agent('run', *self.common, '--new', '--bot', 'p.task', 'hello')
-        taking = self.home / '.agent/automations/p.task.taking'
+        taking = self.home / '.sonny/automations/p.task.taking'
         taking.mkdir(parents=True)
         (taking / '100.1.1').write_text('')
         sent = self.fire('p.task', 'first', generation='g1')
@@ -362,7 +362,7 @@ class TriggerFireTests(ModelFixture):
         kept = {'store_id': self.store_identity(), 'generation': 'g1', 'submit': submit}
         (taking / '100.1.1').write_text(json.dumps(kept))
         # Cut short before it settled: the row has no result of it.
-        row = self.home / '.agent/automations/p.task.json'
+        row = self.home / '.sonny/automations/p.task.json'
         row.write_text(json.dumps({**json.loads(row.read_text()), 'last': None, 'sent': 0}))
         # Its `--if` said go once already: one that would say no now is not asked.
         again = self.fire('p.task', 'second', generation='g2', extra=['--if', 'exit 1', '--dir', str(self.path)])
@@ -515,7 +515,7 @@ class TriggerFireTests(ModelFixture):
             self.assertEqual(result.returncode, 0, result.stderr)
             return json.loads(result.stdout)
 
-        doorbell = self.home / '.agent/automations/.ring'
+        doorbell = self.home / '.sonny/automations/.ring'
         self.assertTrue(self.until(doorbell.exists, 30), 'the scheduler did not open its doorbell')
         automation('add', '--agent', 'p.task', '--name', 'gated', '--every', '30m', '--if', 'true', '--', 'look')
         written = json.loads(job(self.home, 'gated').read_text())
@@ -581,8 +581,8 @@ class TriggerFireTests(ModelFixture):
         # Run now while the repository is away sends, and keeps the commit last seen.
         moved = self.path / 'away'
         repo.rename(moved)
-        (self.home / '.agent/automations/p.task.asks').mkdir(parents=True, exist_ok=True)
-        (self.home / '.agent/automations/p.task.asks/1').write_text('')
+        (self.home / '.sonny/automations/p.task.asks').mkdir(parents=True, exist_ok=True)
+        (self.home / '.sonny/automations/p.task.asks/1').write_text('')
         asked = self.fire('p.task', 'Look at it.', when=when, extra=extra, generation='g')
         self.assertEqual(asked['last']['outcome'], 'sent', asked)
         self.assertEqual(asked['head'], news['head'])
@@ -616,7 +616,7 @@ class TriggerFireTests(ModelFixture):
 
     def test_a_file_trigger_whose_path_became_its_own_state_ends_saying_why(self):
         self.agent('run', *self.common, '--new', '--bot', 'p.task', 'hello')
-        state = self.home / '.agent/automations'
+        state = self.home / '.sonny/automations'
         state.mkdir(parents=True)
         # Made for a folder a link pointed elsewhere; the link now points at the triggers' own.
         link = self.path / 'watched'
@@ -735,7 +735,7 @@ class TriggerFireTests(ModelFixture):
         def listening():
             # The add rings the scheduler's doorbell, and sets one up through systemd when nobody reads it.
             try:
-                os.close(os.open(gone / '.agent/automations/.ring', os.O_WRONLY | os.O_NONBLOCK))
+                os.close(os.open(gone / '.sonny/automations/.ring', os.O_WRONLY | os.O_NONBLOCK))
                 return True
             except OSError:
                 return False
@@ -747,7 +747,7 @@ class TriggerFireTests(ModelFixture):
         turns = len(self.turns('p.task'))
         # The scheduler keeps a job it has not seen before as it first reads it; HOME goes once it has, so
         # the delete does not race that write.
-        looked = gone / '.agent/automations/.scheduler/looked'
+        looked = gone / '.sonny/automations/.scheduler/looked'
         self.assertTrue(self.until(lambda: looked.exists() and 'ztest-gone' in looked.read_text(), 30),
                         'the scheduler did not read its new job')
         shutil.rmtree(gone)

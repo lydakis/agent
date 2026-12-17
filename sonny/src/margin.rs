@@ -70,8 +70,8 @@ fn kind(arguments: &Value) -> Option<Kind> {
 /// `margin_note_lines` does: a call past either is refused, and says why.
 #[cfg(not(test))]
 static MOST: [std::sync::atomic::AtomicUsize; 2] = [
-    std::sync::atomic::AtomicUsize::new(agent_client::config::MARGIN_NOTES as usize),
-    std::sync::atomic::AtomicUsize::new(agent_client::config::MARGIN_NOTE_LINES as usize),
+    std::sync::atomic::AtomicUsize::new(crate::config_file::MARGIN_NOTES as usize),
+    std::sync::atomic::AtomicUsize::new(crate::config_file::MARGIN_NOTE_LINES as usize),
 ];
 
 // Each test's own, so one that sets them changes no other running beside it.
@@ -79,8 +79,8 @@ static MOST: [std::sync::atomic::AtomicUsize; 2] = [
 thread_local! {
     static MOST: [std::cell::Cell<usize>; 2] = const {
         [
-            std::cell::Cell::new(agent_client::config::MARGIN_NOTES as usize),
-            std::cell::Cell::new(agent_client::config::MARGIN_NOTE_LINES as usize),
+            std::cell::Cell::new(crate::config_file::MARGIN_NOTES as usize),
+            std::cell::Cell::new(crate::config_file::MARGIN_NOTE_LINES as usize),
         ]
     };
 }
@@ -207,7 +207,7 @@ pub async fn answer(
 ) -> Result<String, (&'static str, String)> {
     let unread = |why: String| ("margin_unread", why);
     // As the person's config says now; one that does not read, the defaults.
-    let sonny = agent_client::config::load()
+    let sonny = crate::config_file::load()
         .map(|config| config.sonny)
         .unwrap_or_default();
     set_limits(sonny.margin_notes, sonny.margin_note_lines);
@@ -1447,10 +1447,8 @@ impl Margin {
     /// The margin kept under `key`, the bot's [`crate::reactions::key`];
     /// none kept, or no key, is an empty one.
     pub fn load(key: Option<&str>) -> Self {
-        let file = key.and_then(|key| {
-            let home = std::env::var_os("HOME")?;
-            Some(PathBuf::from(home).join(format!(".agent/sonny/margin/{key}.json")))
-        });
+        let file = key
+            .and_then(|key| Some(agent_client::config::home()?.join(format!("margin/{key}.json"))));
         let kept = (file.as_ref())
             .and_then(|file| std::fs::read(file).ok())
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
@@ -3444,7 +3442,7 @@ mod tests {
     #[test]
     fn every_note_stays_drawn_however_long_they_all_are() {
         // As long as the person lets them be, or kept from before a limit.
-        set_limits(agent_client::config::MARGIN_NOTES, 10_000);
+        set_limits(crate::config_file::MARGIN_NOTES, 10_000);
         let mut margin = margin();
         let long = "a line\n\n".repeat(700);
         for n in 0..most_notes() {

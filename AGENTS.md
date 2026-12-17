@@ -49,7 +49,7 @@ with earlier Agent revisions. Releases must install and upgrade cleanly.
   are the ones that fail; [release/README.md](release/README.md) checks
   before the tag), and the work is deleted then. A mechanical rewrite is a migration in
   code, run by `upgrade::once`: of files Sonny writes, and of a key renamed
-  or retyped in the person's `~/.agent/config.toml`, kept only when the
+  or retyped in the person's `~/.sonny/config.toml`, kept only when the
   rewritten file reads as the same settings and left alone otherwise, so an
   upgrade never stops the whole config loading over one key. What needs
   judgment or reaches the rest of the person's own things (what they wrote

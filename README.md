@@ -65,6 +65,8 @@ The first command starts the daemon in the background. Conversations live in
 `~/.agent/state.sqlite` and survive daemon and machine restarts. `--new`
 creates the named bot; leave it out to continue that conversation.
 `--pretty` renders events for people; omit it for JSON Lines.
+Everything the agent keeps lives in `~/.agent`; set `AGENT_HOME` to keep it
+elsewhere, as `CODEX_HOME` does for Codex.
 
 The CLI runs tools with your permissions unless you select a
 [sandbox](docs/RUST_PROTOTYPE.md#sandbox). Sonny sandboxes agents by default.
@@ -196,6 +198,8 @@ tools of its own that its bots call.
 Start with one **Superlead** for a workspace, or open each project's **lead**
 in its own folder. Leads start tasks, hear their updates, and bring you decisions.
 Tasks can work in separate worktrees and open in Rex, Herdr, or cmux.
+Sonny keeps everything in its own `~/.sonny`, apart from a plain `agent`'s
+`~/.agent`.
 
 ```sh
 brew install lydakis/agent/sonny

@@ -18,7 +18,7 @@ use std::path::Path;
 
 /// Something an upgrade asks the folder's lead to do for the person.
 pub struct Step {
-    /// Its name, as `sonny/upgrades/ID.md` and `~/.agent/sonny/tried` have it.
+    /// Its name, as `sonny/upgrades/ID.md` and `~/.sonny/tried` have it.
     pub id: &'static str,
     /// Its file: a first line `Feature: ROW`, naming the row of the feature
     /// register it belongs to by the row's first words, then what to do,
@@ -180,7 +180,7 @@ pub(crate) fn done(record: &Path, id: &str) -> bool {
 }
 
 /// `run` once for each `record`: a file of the ids done, a line each,
-/// beside the state they changed (`~/.agent/sonny/migrated`, or one
+/// beside the state they changed (`~/.sonny/migrated`, or one
 /// beside a store for what is the store's). What fails, `run` answering
 /// false, runs again next time. Whether `id` is done now.
 pub fn once(record: &Path, id: &str, run: impl FnOnce() -> bool) -> bool {

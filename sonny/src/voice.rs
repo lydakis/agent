@@ -136,7 +136,7 @@ const PROFILE_MOST: u64 = 64 * 1024;
 /// The profile at `path`, read as agents' instructions files are: a
 /// regular file, opened without waiting, judged by the file opened and
 /// not the path, so no link reaches a folder kept from agents (`hidden`,
-/// `~/.agent/keys` among them), and at most [`PROFILE_MOST`] bytes. What
+/// `~/.sonny/keys` among them), and at most [`PROFILE_MOST`] bytes. What
 /// it says goes to the voice model, outside any sandbox. While checking
 /// a file the installer may replace, even the final link is left alone.
 fn read_profile(path: &Path, hidden: &[PathBuf], follow: bool) -> std::io::Result<String> {
@@ -173,7 +173,9 @@ pub fn install() {
 
 fn install_in(home: &Path, name: &str, text: &str) -> Option<()> {
     let path = home.join(".agents").join(FOLDER).join(format!("{name}.md"));
-    let record = home.join(".agent/sonny/voice-profiles").join(name);
+    let record = agent_client::config::home_in(home)
+        .join("voice-profiles")
+        .join(name);
     let now = match read_profile(&path, &[], false) {
         Ok(now) => Some(now),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -202,7 +204,7 @@ fn install_in(home: &Path, name: &str, text: &str) -> Option<()> {
 /// instead, as Codex runs it. `send` takes the request, as Codex's
 /// `prompt`; the agent gets it with the talk that led to it. There is no
 /// stop: Esc still stops a turn.
-pub fn tools(config: &agent_client::config::Voice) -> Value {
+pub fn tools(config: &crate::config_file::Voice) -> Value {
     if config.live() {
         return json!([]);
     }
@@ -663,7 +665,7 @@ fn cut_middle(text: &str, tokens: usize) -> String {
 /// `instructions`, in a window that shows the agent `name`, hearing and
 /// speaking through `audio` ([`crate::link::voice::audio`]).
 pub fn start_frame(
-    config: &agent_client::config::Voice,
+    config: &crate::config_file::Voice,
     instructions: &str,
     audio: &Value,
     name: &str,
@@ -776,7 +778,7 @@ impl Voice {
     /// The helper started, told how to start: refused when it can't be
     /// found or run.
     pub fn start(
-        config: &agent_client::config::Voice,
+        config: &crate::config_file::Voice,
         instructions: &str,
         audio: &Value,
         name: &str,
@@ -1120,7 +1122,7 @@ pub fn error_notice(code: &str, detail: &str, host: &str, live: bool) -> String 
     let why = match code {
         "skipped" => return format!("✗ voice passed over {detail}"),
         "no_mic" => return format!("✗ no microphone here: run sonny link {host} on the machine you type from"),
-        "no_credentials" if live => "no OPENAI_API_KEY here; put it in ~/.agent/keys/env".into(),
+        "no_credentials" if live => "no OPENAI_API_KEY here; put it in ~/.sonny/keys/env".into(),
         "access_denied" if live => "OpenAI refused the key for GPT-Live".into(),
         "model_unavailable" if live => "OpenAI doesn't offer that GPT-Live model".into(),
         "no_credentials" => "no AWS credentials here; it signs in as Bedrock does".into(),
@@ -1402,7 +1404,7 @@ mod tests {
 
     #[test]
     fn the_start_frame_carries_the_config_the_profile_and_the_tools() {
-        let config = agent_client::config::Voice::default();
+        let config = crate::config_file::Voice::default();
         let lines = instructions_in(&temp("start"), None, config.profile()).unwrap();
         let start = start_frame(&config, &lines, &json!("local"), "shop.lead");
         assert_eq!(start["type"], "start");
@@ -1425,7 +1427,7 @@ mod tests {
             (&start["microphone"], &start["speaker"]),
             (&Value::Null, &Value::Null)
         );
-        let named = agent_client::config::Voice {
+        let named = crate::config_file::Voice {
             microphone: Some("USB Mic".into()),
             speaker: Some("Desk Speakers".into()),
             ..config
@@ -1438,9 +1440,9 @@ mod tests {
         // GPT-Live takes no tools and speaks in its own voice; its own
         // profile says the same as Nova Sonic's, as Codex tells both its
         // voice models the same.
-        let live = agent_client::config::Voice {
+        let live = crate::config_file::Voice {
             model: "openai/gpt-live-1.1".into(),
-            ..agent_client::config::Voice::default()
+            ..crate::config_file::Voice::default()
         };
         let lines = instructions_in(&temp("live"), None, live.profile()).unwrap();
         let start = start_frame(&live, &lines, &json!("local"), "shop.lead");
@@ -1592,7 +1594,7 @@ mod tests {
         // GPT-Live's say OpenAI's words for the same codes.
         assert_eq!(
             error_notice("no_credentials", "no OPENAI_API_KEY here", "box", true),
-            "✗ voice stopped: no OPENAI_API_KEY here; put it in ~/.agent/keys/env"
+            "✗ voice stopped: no OPENAI_API_KEY here; put it in ~/.sonny/keys/env"
         );
         assert_eq!(
             error_notice("access_denied", "HTTP 401", "box", true),
@@ -1633,7 +1635,7 @@ mod tests {
     fn installing_leaves_oversized_profiles_and_records_alone() {
         let home = temp("large-install");
         let path = home.join(".agents/voice/voice.md");
-        let record = home.join(".agent/sonny/voice-profiles/voice");
+        let record = agent_client::config::home_in(&home).join("voice-profiles/voice");
         install_in(&home, "voice", "original").unwrap();
         let oversized = " ".repeat(PROFILE_MOST as usize + 1);
         let original_key = std::fs::read_to_string(&record).unwrap();

@@ -31,7 +31,7 @@ def platform():
 def sonny_program(home, name, origin=None):
     """Where Sonny runs its own `name` from in `home`, with `origin`'s
     native program linked there when given."""
-    path = home / '.agent/sonny/programs' / name / 'bin' / f'{name}-{platform()}'
+    path = home / '.agent/programs' / name / 'bin' / f'{name}-{platform()}'
     if origin:
         path.parent.mkdir(parents=True, exist_ok=True)
         launcher = Path(origin).resolve()
@@ -294,7 +294,7 @@ class ServedToolTests(ServedFixture):
         state = self.path / '.local/state/sonny/agents/calc.lead'
         self.assertEqual(state.stat().st_mode & 0o777, 0o700)
         self.assertEqual(sorted(record['settings']['writable']),
-                         sorted([str((repo / '.git').resolve()), str((self.path / '.agent/sonny/zen').resolve()),
+                         sorted([str((repo / '.git').resolve()), str((self.path / '.agent/zen').resolve()),
                                  str(state.resolve())]))
         self.assertTrue(record['settings']['network'])
         # The brief names the task's copy, not the lead's folder.
@@ -2189,14 +2189,14 @@ for (let i = 0; ; i++) await agent(`say ${i}`)
         saved = re.search(r'the whole output is in (\S+?)…', cut)
         self.assertTrue(saved, cut)
         whole = Path(saved.group(1))
-        self.assertTrue(whole.is_relative_to(self.path / '.agent/sonny/exec/output'), whole)
+        self.assertTrue(whole.is_relative_to(self.path / '.agent/exec/output'), whole)
         self.assertIn('line 25', whole.read_text())
-        self.assertFalse((laptop / '.agent/sonny/exec/output').exists())
+        self.assertFalse((laptop / '.agent/exec/output').exists())
         # What it stores there is its own, apart from the laptop's agents.
         self.call('calc.lead', 'exec', '// @exec: {"machine": "laptop"}\nstore("k", 1);', wait=30)
-        kept = list((laptop / '.agent/sonny/exec/linked/box').glob('*/store/box.calc.lead.json'))
-        self.assertEqual(len(kept), 1, list((laptop / '.agent/sonny/exec').rglob('*')))
-        self.assertFalse((laptop / '.agent/sonny/exec/store').exists())
+        kept = list((laptop / '.agent/exec/linked/box').glob('*/store/box.calc.lead.json'))
+        self.assertEqual(len(kept), 1, list((laptop / '.agent/exec').rglob('*')))
+        self.assertFalse((laptop / '.agent/exec/store').exists())
         unknown = json.loads(self.call('calc.lead', 'exec', '// @exec: {"machine": "pc"}\ntext(1);'))
         self.assertEqual(unknown['error'], 'no_machine')
         self.assertIn('only laptop', unknown['detail'])
@@ -2498,7 +2498,7 @@ os.execvpe('sh', ['sh', '-c', args[-1]], env)
         config.write_text(config.read_text() + 'no_such_key = 1\n')
         time.sleep(8)
         self.assertEqual(sock.stat().st_ino, first)
-        self.assertTrue(json.loads((laptop / '.agent/sonny/links/box.json').read_text())['connected'])
+        self.assertTrue(json.loads((laptop / '.agent/linked/box.json').read_text())['connected'])
         env = {**clean_env(), 'HOME': str(laptop)}
         said = subprocess.run([str(self.sonny), 'link'], env=env, capture_output=True, text=True, timeout=30)
         self.assertIn('config does not load', said.stdout)

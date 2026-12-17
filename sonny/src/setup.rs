@@ -5,7 +5,7 @@
 //! provider anywhere it asks for one before it starts the daemon, as
 //! Codex and Claude Code ask for a sign-in before their first turn.
 //! The answers are kept as Codex keeps them: settings in a commented
-//! `~/.agent/config.toml`, and keys in `~/.agent/keys/env`, which Sonny applies
+//! `~/.sonny/config.toml`, and keys in `~/.sonny/keys/env`, which Sonny applies
 //! to the daemon and everything else it starts, so no shell profile needs
 //! them.
 pub mod first;
@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 /// A step of setup that an upgrade brings, offered once by the first bot
 /// Sonny opens after it, unless the person has done it.
 pub struct Step {
-    /// Its name, kept in `~/.agent/sonny/offered` once offered.
+    /// Its name, kept in `~/.sonny/offered` once offered.
     pub id: &'static str,
     /// What it sets up, for the bot to offer.
     pub what: &'static str,
@@ -82,7 +82,7 @@ fn browser_profile_set() -> bool {
 /// What setup knows of the browser's profile, for `--json`: agent-browser's
 /// settings file, the profile it names (null for none), and the links whose
 /// own `browser_profile` differs from the one a session here starts from.
-fn browser_profile(config: &agent_client::config::Config) -> Value {
+fn browser_profile(config: &crate::config_file::Config) -> Value {
     let file = crate::browser::settings_file();
     let named = match file.as_deref().map(crate::browser::profile_in) {
         Some(crate::browser::Profile::Named(name)) => Some(name),
@@ -139,7 +139,7 @@ struct Found {
     /// Codex is signed in with ChatGPT here, so the person has a plan.
     codex_chatgpt: bool,
     aws: Vec<Profile>,
-    /// The key variables set, in the shell or `~/.agent/keys/env`.
+    /// The key variables set, in the shell or `~/.sonny/keys/env`.
     keys: Vec<&'static str>,
     /// The config's `provider`, which setup offers to keep.
     current: Option<String>,
@@ -173,7 +173,7 @@ fn detect(home: &Path, var: &dyn Fn(&str) -> Option<String>) -> Found {
         Some(path) => PathBuf::from(path).is_file(),
         None => ["keys/chatgpt.json", "chatgpt.json"]
             .iter()
-            .any(|at| home.join(".agent").join(at).is_file()),
+            .any(|at| agent_client::config::home_in(home).join(at).is_file()),
     };
     let config = var("AWS_CONFIG_FILE").map_or_else(|| home.join(".aws/config"), PathBuf::from);
     let credentials = var("AWS_SHARED_CREDENTIALS_FILE")
@@ -368,7 +368,7 @@ pub fn provider(bin: &Path, again: bool) -> Result<(), String> {
     let config = agent_client::config::path().ok_or("set HOME")?;
     let home = PathBuf::from(std::env::var_os("HOME").ok_or("set HOME")?);
     let mut found = detect(&home, &|name| agent_client::env_file::var(name));
-    found.current = agent_client::config::load()?.provider;
+    found.current = crate::config_file::load()?.agent.provider;
     found.agents = (AGENTS.iter())
         .filter(|(_, command, _)| on_path(command))
         .map(|(name, ..)| *name)
@@ -492,7 +492,7 @@ fn hand_off(index: usize) -> Result<bool, String> {
     let status =
         agent_client::process::status(std::process::Command::new(command).args(args).arg(&prompt))
             .map_err(|e| format!("{command}: {e}"))?;
-    let set = agent_client::config::load()?.provider.is_some();
+    let set = crate::config_file::load()?.provider.is_some();
     if !set {
         println!(
             "\n{name} {} and no provider is set yet. Choose one here.\n",
@@ -512,7 +512,7 @@ usage: sonny setup [--provider chatgpt|anthropic|openai|openrouter|bedrock]
                    [--browser-signed-in] [--json]
 With no flags, asks in a terminal. With flags, sets what they name and asks
 nothing, for scripts and agents: --key-stdin reads the provider's key from
-stdin into ~/.agent/keys/env; --opens names what a bare sonny opens, the
+stdin into ~/.sonny/keys/env; --opens names what a bare sonny opens, the
 folder's lead or an agent by its whole name; --import-mcp brings the MCP servers of those agents
 (all, when it names none) but those from files in this folder;
 --browser-signed-in names the Default Chrome profile in agent-browser's own
@@ -618,7 +618,7 @@ pub async fn flags(args: &[String], socket: &Path) -> Result<(), String> {
                     kept.push((var, key.to_owned()));
                 } else if !found.keys.contains(var) {
                     return Err(format!(
-                        "{var} is not set: set it in ~/.agent/keys/env, or pass the key on stdin with --key-stdin"
+                        "{var} is not set: set it in ~/.sonny/keys/env, or pass the key on stdin with --key-stdin"
                     ));
                 }
             }
@@ -633,10 +633,10 @@ pub async fn flags(args: &[String], socket: &Path) -> Result<(), String> {
         save(&config, Some(("provider", provider)))?;
         // Another provider's model would not start; without `--model`,
         // the next new project asks for one.
-        let other = (agent_client::config::read(&config)?.model)
+        let other = (crate::config_file::read(&config)?.agent.model)
             .is_some_and(|set| set.split_once('/').map(|(p, _)| p) != Some(provider.as_str()));
         if model.is_none() && other {
-            agent_client::config::write(&config, &[("model", None)])?;
+            crate::config_file::write(&config, &[("model", None)])?;
         }
     } else if profile.is_some() || key_stdin {
         return Err(format!(
@@ -654,7 +654,7 @@ pub async fn flags(args: &[String], socket: &Path) -> Result<(), String> {
     if let Some(opens) = &opens {
         let value = (opens != "folder").then(|| toml::Value::String(opens.clone()));
         // One every reader would refuse is refused, the file kept.
-        agent_client::config::write(&config, &[("sonny.opens", value)])?;
+        crate::config_file::write(&config, &[("sonny.opens", value)])?;
     }
     // A setup by flags installs the browser and desktop programs as the
     // one that asks does, so agents can use them after either.
@@ -743,7 +743,7 @@ pub async fn flags(args: &[String], socket: &Path) -> Result<(), String> {
 /// model, what is set, and what setup has left.
 fn state(home: &Path) -> Result<Value, String> {
     let found = detect(home, &|name| agent_client::env_file::var(name));
-    let config = agent_client::config::load()?;
+    let config = crate::config_file::load()?;
     let mut ways = vec![
         json!({"provider": "chatgpt", "signed_in": found.chatgpt, "codex_signed_in": found.codex_chatgpt}),
         json!({"provider": "bedrock", "profiles": found.aws.iter()
@@ -759,8 +759,8 @@ fn state(home: &Path) -> Result<Value, String> {
         "provider": config.provider,
         "model": config.model,
         "opens": match &config.sonny.opens {
-            agent_client::config::Opens::Agent(name) => name.as_str(),
-            agent_client::config::Opens::Folder => "folder",
+            crate::config_file::Opens::Agent(name) => name.as_str(),
+            crate::config_file::Opens::Folder => "folder",
         },
         "ways": ways,
         "agents": AGENTS.iter().map(|(name, command, _)| {
@@ -828,7 +828,7 @@ pub async fn model(client: &Client, destination_chosen: bool) -> Result<String, 
                 println!("  {hint}");
             }
         }
-        let current = agent_client::config::read(&file)?.model;
+        let current = crate::config_file::read(&file)?.agent.model;
         if let Some(model) = pick_model(models, current.as_deref(), picker::ask)? {
             break model;
         }
@@ -890,10 +890,10 @@ async fn opens(client: &Client, file: &Path) -> Result<(), String> {
             None => break,
         }
     }
-    let current = agent_client::config::read(file)?.sonny.opens;
+    let current = crate::config_file::read(file)?.sonny.opens;
     let set = match &current {
-        agent_client::config::Opens::Agent(name) => Some(name.as_str()),
-        agent_client::config::Opens::Folder => None,
+        crate::config_file::Opens::Agent(name) => Some(name.as_str()),
+        crate::config_file::Opens::Folder => None,
     };
     // One set that is no lead listed, a task or gone, is listed too.
     if let Some(set) = set.filter(|set| !leads.iter().any(|(name, _)| name == set)) {
@@ -925,7 +925,7 @@ async fn opens(client: &Client, file: &Path) -> Result<(), String> {
         }
     };
     let value = chosen.map(toml::Value::String);
-    agent_client::config::write(file, &[("sonny.opens", value)])
+    crate::config_file::write(file, &[("sonny.opens", value)])
 }
 
 /// What the first row of what `sonny` opens says.
@@ -939,21 +939,21 @@ fn backup() -> Result<bool, String> {
     }
     crate::skills::note_offered("backup");
     println!(
-        "\nBack up memory, skills, profiles and config.toml to a private git repository,\nso a new machine starts where this one left off. Keys in ~/.agent/keys/env, logins\nand chat history stay on this machine."
+        "\nBack up memory, skills, profiles and config.toml to a private git repository,\nso a new machine starts where this one left off. Keys in ~/.sonny/keys/env, logins\nand chat history stay on this machine."
     );
     let url = line("Repository URL, or Enter to skip (`sonny setup backup` later): ")?;
     if url.is_empty() {
         return Ok(false);
     }
     let file = agent_client::config::path().ok_or("set HOME")?;
-    let chosen = agent_client::config::read(&file)?;
+    let chosen = crate::config_file::read(&file)?;
     let done = crate::home::set_up(&places, Some(&url));
     // A backup restored over this config brings its MCP servers and
     // efforts; the provider and model just chosen, whose keys are here, stay.
-    let now = agent_client::config::read(&file)?;
+    let now = crate::config_file::read(&file)?;
     for (key, was, is) in [
-        ("provider", chosen.provider, now.provider),
-        ("model", chosen.model, now.model),
+        ("provider", chosen.agent.provider, now.agent.provider),
+        ("model", chosen.agent.model, now.agent.model),
     ] {
         if let Some(was) = was.filter(|was| Some(was) != is.as_ref()) {
             save(&file, Some((key, &was)))?;
@@ -1037,12 +1037,12 @@ fn hint(provider: &str, error: &str) -> Option<String> {
         let profile = agent_client::env_file::var("AWS_PROFILE");
         return Some(match profile {
             Some(profile) => format!("Sign in with `aws sso login --profile {profile}`."),
-            None => "Sign in with `aws sso login`, or set AWS_PROFILE in ~/.agent/keys/env.".into(),
+            None => "Sign in with `aws sso login`, or set AWS_PROFILE in ~/.sonny/keys/env.".into(),
         });
     }
     match error {
         "provider_http_401" | "provider_http_403" => Some(format!(
-            "The {provider} key was refused; set a new one in ~/.agent/keys/env or run `sonny setup`."
+            "The {provider} key was refused; set a new one in ~/.sonny/keys/env or run `sonny setup`."
         )),
         _ if error.starts_with("provider_login") => {
             Some("Sign in again with `sonny agent login chatgpt`.".into())
@@ -1060,10 +1060,10 @@ fn whole(text: &str) -> bool {
 
 /// What setup chose, and where to change it.
 fn summary(model: &str, file: &Path, brought: &[String], backed: bool, destination_chosen: bool) {
-    let sonny = agent_client::config::read(file).map(|c| c.sonny).ok();
+    let sonny = crate::config_file::read(file).map(|c| c.sonny).ok();
     let effort = |effort: Option<String>| effort.unwrap_or_else(|| "the model's own".into());
     let opens = match sonny.as_ref().map(|s| &s.opens) {
-        Some(agent_client::config::Opens::Agent(name)) => name.clone(),
+        Some(crate::config_file::Opens::Agent(name)) => name.clone(),
         _ => FOLDER.to_owned(),
     };
     let (lead, task) = sonny.map_or((None, None), |s| (s.lead_effort, s.task_effort));
@@ -1197,7 +1197,7 @@ pub async fn again(store: &Path, socket: &Path) -> Result<(), String> {
         let then = match after.provider != before.provider {
             true => {
                 let file = agent_client::config::path().ok_or("set HOME")?;
-                agent_client::config::write(&file, &[("model", None)])?;
+                crate::config_file::write(&file, &[("model", None)])?;
                 "Then run `sonny setup` again, or open a new project, to choose the model."
             }
             false => "It uses what you chose from then on.",
@@ -1222,7 +1222,7 @@ pub async fn again(store: &Path, socket: &Path) -> Result<(), String> {
 #[derive(PartialEq)]
 struct Reached {
     provider: Option<String>,
-    /// `~/.agent/keys/env`, whole.
+    /// `~/.sonny/keys/env`, whole.
     env: Vec<u8>,
     /// The ChatGPT sign-in, whole.
     login: Vec<u8>,
@@ -1234,16 +1234,16 @@ fn reached() -> Result<Reached, String> {
         .map(PathBuf::from)
         .or_else(agent_client::env_file::chatgpt_login);
     Ok(Reached {
-        provider: agent_client::config::load()?.provider,
+        provider: crate::config_file::load()?.agent.provider,
         env: read(agent_client::env_file::path()),
         login: read(login),
     })
 }
 
-/// The first lines of a new `~/.agent/config.toml`, saying what each
+/// The first lines of a new `~/.sonny/config.toml`, saying what each
 /// setting does; setup writes its own values below them.
 const TEMPLATE: &str = "\
-# Sonny's and the agent daemon's settings. Keys go in ~/.agent/keys/env.
+# Sonny's and the agent daemon's settings. Keys go in ~/.sonny/keys/env.
 # `sonny setup` asks for the provider and model again.
 #
 # model = \"PROVIDER/MODEL\"  the model a new agent runs; /model changes a lead's
@@ -1265,7 +1265,7 @@ const TEMPLATE: &str = "\
 # effort = \"low\"
 #
 # [sandbox]
-# unreadable = [\"~/.aws\"]  folders no sandboxed command reads; ~/.agent/keys always
+# unreadable = [\"~/.aws\"]  folders no sandboxed command reads; ~/.sonny/keys always
 #
 # [sonny.mcp_servers.NAME]   an MCP server; `sonny mcp add` writes one
 ";
@@ -1312,7 +1312,7 @@ fn save_quietly(
         }
         std::fs::write(file, TEMPLATE).map_err(|e| format!("{}: {e}", file.display()))?;
     }
-    let sonny = agent_client::config::read(file)?.sonny;
+    let sonny = crate::config_file::read(file)?.sonny;
     let suggested = [
         ("sonny.lead_effort", "medium", sonny.lead_effort),
         ("sonny.task_effort", "high", sonny.task_effort),
@@ -1325,7 +1325,7 @@ fn save_quietly(
         .chain(suggested.iter().copied())
         .collect();
     if !pairs.is_empty() {
-        agent_client::config::set(file, &pairs)?;
+        crate::config_file::set(file, &pairs)?;
     }
     Ok(suggested)
 }
@@ -1674,14 +1674,14 @@ mod tests {
         let before = "# keep\nprovider = 'lab'\nmodel = 'lab/gone'\n";
         std::fs::write(&file, before).unwrap();
         save(&file, None).unwrap();
-        let current = agent_client::config::read(&file).unwrap().model;
+        let current = crate::config_file::read(&file).unwrap().agent.model;
         let cancel = pick_model(models(&["lab/ridge"]), current.as_deref(), |_, _| {
             Err("setup cancelled".into())
         });
         assert_eq!(cancel.unwrap_err(), "setup cancelled");
         assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
         save(&file, Some(("model", "lab/ridge"))).unwrap();
-        let config = agent_client::config::read(&file).unwrap();
+        let config = crate::config_file::read(&file).unwrap();
         assert_eq!(config.sonny.lead_effort.as_deref(), Some("medium"));
         assert_eq!(config.sonny.task_effort.as_deref(), Some("high"));
         assert_eq!(config.provider.as_deref(), Some("lab"));
@@ -1812,7 +1812,7 @@ mod tests {
         assert_eq!(wrote_defaults(&file, &again), None);
         let text = std::fs::read_to_string(&file).unwrap();
         assert!(text.starts_with("# Sonny's and the agent daemon's settings."));
-        let config = agent_client::config::read(&file).unwrap();
+        let config = crate::config_file::read(&file).unwrap();
         assert_eq!(config.model.as_deref(), Some("openai/gpt-y"));
         assert_eq!(config.sonny.lead_effort.as_deref(), Some("medium"));
         assert_eq!(config.sonny.task_effort.as_deref(), Some("high"));

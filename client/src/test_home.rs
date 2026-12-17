@@ -172,11 +172,14 @@ pub fn enter() {
         std::process::exit(1);
     }
     let home = made().expect("installed above");
+    // The agent's home and its client's table go with the person's.
     // SAFETY: this runs before `main`, while the process has one thread,
     // so nothing reads the environment as it changes.
     unsafe {
         std::env::set_var("HOME", home);
         std::env::set_var(MARK, home);
+        std::env::remove_var("AGENT_HOME");
+        std::env::remove_var("AGENT_CLIENT_TABLE");
     }
 }
 

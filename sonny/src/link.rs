@@ -5,11 +5,11 @@
 //! forwarding and no setting of its sshd, and nothing of the link is left
 //! there when the machine sleeps.
 //!
-//! There, `sonny link serve` listens on `~/.agent/links/MACHINE.sock` for
+//! There, `sonny link serve` listens on `~/.sonny/links/MACHINE.sock` for
 //! that machine's tool host and window. An agent's sandbox reaches Unix
 //! sockets once it reaches the network, so the socket alone proves
 //! nothing: each connection first writes a file the server names into
-//! `~/.agent/links/.proof`, which no sandboxed command writes, so only
+//! `~/.sonny/links/.proof`, which no sandboxed command writes, so only
 //! the person's own programs send calls, and every call goes through its
 //! agent's gate there. What a call asks to confirm comes back up the link
 //! to that gate.
@@ -116,18 +116,14 @@ const CODES: [&str; 15] = [
 
 type Failed = (&'static str, String);
 
-fn home() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(PathBuf::from)
-}
-
 /// Where the machines linked here keep their sockets and what they lend.
 pub(crate) fn here() -> Option<PathBuf> {
-    Some(home()?.join(".agent/links"))
+    Some(agent_client::config::home()?.join("links"))
 }
 
 /// Where this machine's own links say how they stand.
 fn mine() -> Option<PathBuf> {
-    Some(home()?.join(".agent/sonny/links"))
+    Some(agent_client::config::home()?.join("linked"))
 }
 
 /// `dir`, made if need be, that only the person reads.
@@ -263,7 +259,7 @@ fn machines_in(dir: &Path) -> Vec<Machine> {
                 .to_str()?
                 .strip_suffix(".json")?
                 .to_owned();
-            agent_client::config::named(&name).then_some(())?;
+            crate::config_file::named(&name).then_some(())?;
             let said: Value = serde_json::from_slice(&std::fs::read(entry.path()).ok()?).ok()?;
             Some(Machine::of(&name, &said))
         })
@@ -1330,7 +1326,7 @@ async fn connect(
     ),
     Failed,
 > {
-    if !agent_client::config::named(machine) || !dir.join(format!("{machine}.json")).exists() {
+    if !crate::config_file::named(machine) || !dir.join(format!("{machine}.json")).exists() {
         let linked: Vec<String> = machines_in(dir).into_iter().map(|m| m.name).collect();
         return Err((
             "no_machine",
@@ -1497,7 +1493,7 @@ type Waiting = Arc<Mutex<HashMap<u64, mpsc::UnboundedSender<Received>>>>;
 /// `sonny link serve MACHINE`, run by the lender's SSH session: listen for
 /// this machine's calls to `machine` until the session ends or goes quiet.
 async fn serve(machine: String) -> Result<(), String> {
-    if !agent_client::config::named(&machine) {
+    if !crate::config_file::named(&machine) {
         return Err(format!(
             "{machine}: a machine is 1 to 64 letters, digits, _ or -"
         ));
@@ -1984,12 +1980,12 @@ impl Asker {
 /// again as it drops, and the links the config adds or takes away dialed
 /// or let go within seconds.
 pub async fn keep(hub: crate::mcp::Hub) {
-    let mut running: HashMap<String, (agent_client::config::Link, tokio::task::JoinHandle<()>)> =
+    let mut running: HashMap<String, (crate::config_file::Link, tokio::task::JoinHandle<()>)> =
         HashMap::new();
     loop {
         // A config that does not load, say while it is being edited, keeps
         // the links as they are; `sonny link` says what is wrong with it.
-        let Ok(config) = agent_client::config::load() else {
+        let Ok(config) = crate::config_file::load() else {
             tokio::time::sleep(Duration::from_secs(5)).await;
             continue;
         };
@@ -2016,7 +2012,7 @@ pub async fn keep(hub: crate::mcp::Hub) {
 /// once this is the one tool host of this home that holds it, since the
 /// host keeps one session of each machine, and a second would put the
 /// first out.
-async fn redial(key: String, link: agent_client::config::Link, hub: crate::mcp::Hub) {
+async fn redial(key: String, link: crate::config_file::Link, hub: crate::mcp::Hub) {
     let _held = loop {
         let lock = format!("{key}.lock");
         let held = tokio::task::spawn_blocking(move || {
@@ -2049,12 +2045,7 @@ async fn redial(key: String, link: agent_client::config::Link, hub: crate::mcp::
 /// Say how `key` stands, for `sonny link`: connected, or `away` since
 /// when and why; with the build the host last said it runs, `there`, or
 /// the one said before.
-fn stood(
-    key: &str,
-    link: &agent_client::config::Link,
-    away: Option<&Value>,
-    there: Option<&Value>,
-) {
+fn stood(key: &str, link: &crate::config_file::Link, away: Option<&Value>, there: Option<&Value>) {
     let Some(dir) = mine() else {
         return;
     };
@@ -2165,7 +2156,7 @@ static UPGRADING: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// upgraded, unless the link says not to, its last try says to wait, or
 /// one runs already. What it does is kept in `KEY.upgrade.json` and its
 /// output in `KEY.upgrade.log`, which `sonny link` names.
-fn upgrade_behind(key: &str, link: &agent_client::config::Link, there: &Value) {
+fn upgrade_behind(key: &str, link: &crate::config_file::Link, there: &Value) {
     if !link.upgrade {
         return;
     }
@@ -2222,7 +2213,7 @@ fn upgrade_behind(key: &str, link: &agent_client::config::Link, there: &Value) {
 /// the daemon and its tool host, which this runs in, and must outlive
 /// them.
 async fn upgrading(
-    link: &agent_client::config::Link,
+    link: &crate::config_file::Link,
     which: Behind,
     log: &Path,
 ) -> Result<(), String> {
@@ -2296,7 +2287,7 @@ pub(crate) fn upgraded() -> Vec<String> {
     if let Some(dir) = here() {
         said.extend(reconnected_in(&dir, &build()));
     }
-    let links = agent_client::config::load()
+    let links = crate::config_file::load()
         .map(|c| c.sonny.links)
         .unwrap_or_default();
     for (key, link) in links {
@@ -2346,7 +2337,7 @@ fn reconnected_in(dir: &Path, mine: &Value) -> Vec<String> {
 
 /// What the agents over `link` call this machine: its own `machine`, else
 /// [`this_machine`].
-pub fn machine_of(link: &agent_client::config::Link) -> String {
+pub fn machine_of(link: &crate::config_file::Link) -> String {
     match link.machine.is_empty() {
         true => this_machine(),
         false => link.machine.clone(),
@@ -2401,7 +2392,7 @@ fn quoted(word: &str) -> String {
 
 /// The SSH session of one dial: options that keep it to itself and notice a
 /// network gone within a minute.
-fn ssh(link: &agent_client::config::Link) -> tokio::process::Command {
+fn ssh(link: &crate::config_file::Link) -> tokio::process::Command {
     let program = std::env::var_os("SONNY_LINK_SSH").unwrap_or_else(|| "ssh".into());
     let mut command = tokio::process::Command::new(program);
     command.args([
@@ -2430,7 +2421,7 @@ fn ssh(link: &agent_client::config::Link) -> tokio::process::Command {
 /// The host is told how long this machine was `away`, which is then over.
 async fn dial(
     key: &str,
-    link: &agent_client::config::Link,
+    link: &crate::config_file::Link,
     hub: &crate::mcp::Hub,
     away: &mut Option<Value>,
 ) -> Result<(), String> {
@@ -2659,8 +2650,8 @@ impl<T> Drop for AbortOnDrop<T> {
 /// What this machine lends over `link`: its browser, while agent-browser
 /// is here, its desktop, while agents here can use it, its MCP servers as
 /// last listed, and opens; and how many calls it takes at once.
-async fn lends(link: &agent_client::config::Link, hub: &crate::mcp::Hub, calls: usize) -> Value {
-    let config = agent_client::config::load().unwrap_or_default();
+async fn lends(link: &crate::config_file::Link, hub: &crate::mcp::Hub, calls: usize) -> Value {
+    let config = crate::config_file::load().unwrap_or_default();
     hub.configure(&config.sonny.mcp_servers).await;
     let mut servers = serde_json::Map::new();
     for (name, server) in config.sonny.mcp_servers.iter().filter(|(_, s)| s.enabled) {
@@ -2703,7 +2694,7 @@ async fn lends(link: &agent_client::config::Link, hub: &crate::mcp::Hub, calls: 
 
 /// The folders `link`'s agents write here, each by its full path, and the
 /// one their relative paths start from: the first, else the home folder.
-fn lent_folders(link: &agent_client::config::Link) -> (Vec<String>, String) {
+fn lent_folders(link: &crate::config_file::Link) -> (Vec<String>, String) {
     let home = std::env::var("HOME").unwrap_or_else(|_| "/".to_owned());
     let writable: Vec<String> = (link.writable.iter())
         .map(|folder| match folder.strip_prefix("~/") {
@@ -2729,7 +2720,7 @@ pub const LENT_TOOLS: [&str; 5] = ["shell", "read", "write", "edit", "apply_patc
 /// gives it: `{"output", "failed", "parts"?}`.
 async fn lent_tool(
     agent: &Path,
-    link: &agent_client::config::Link,
+    link: &crate::config_file::Link,
     payload: &Value,
     left: Duration,
 ) -> Result<Value, Failed> {
@@ -2787,7 +2778,7 @@ async fn lent_tool(
 /// to their gate what it asks to confirm.
 async fn lend(
     key: &str,
-    link: &agent_client::config::Link,
+    link: &crate::config_file::Link,
     hub: &crate::mcp::Hub,
     mut called: Value,
     bin: Vec<u8>,
@@ -3077,7 +3068,7 @@ pub fn copy(path: &str, to: &Path) -> Result<(), String> {
 }
 
 /// Where a file dropped from another machine is kept here, by its name
-/// there: `~/.agent/sonny/dropped`, each under a name of its own.
+/// there: `~/.sonny/dropped`, each under a name of its own.
 pub fn kept_as(path: &str) -> Option<PathBuf> {
     let name = Path::new(path).file_name()?.to_str()?;
     let name: String = (name.chars())
@@ -3209,8 +3200,8 @@ pub fn cli(args: &[String]) -> Result<(), String> {
 
 /// Whether the link's agents' browser takes the person's sign-ins as it
 /// starts: copied from a profile of theirs, as `browser_signins` says.
-fn copies_signins(link: &agent_client::config::Link) -> bool {
-    link.browser_signins == agent_client::config::BrowserSignins::Copied
+fn copies_signins(link: &crate::config_file::Link) -> bool {
+    link.browser_signins == crate::config_file::BrowserSignins::Copied
         && !link.browser_profile.is_empty()
         && !crate::browser::is_folder(&link.browser_profile)
 }
@@ -3220,7 +3211,7 @@ fn copies_signins(link: &agent_client::config::Link) -> bool {
 /// here at `URL`, for the person to sign in there for them.
 async fn show_browser(args: &[String]) -> Result<(), String> {
     let path = agent_client::config::path().ok_or("HOME is not set")?;
-    let config = agent_client::config::read(&path)?;
+    let config = crate::config_file::read(&path)?;
     let links = &config.sonny.links;
     let named =
         |word: &String| (links.iter()).find(|(key, link)| *key == word || link.host == *word);
@@ -3247,8 +3238,8 @@ async fn show_browser(args: &[String]) -> Result<(), String> {
 
 /// The one link of `links`, when there is one.
 fn only(
-    links: &BTreeMap<String, agent_client::config::Link>,
-) -> Result<(&String, &agent_client::config::Link), String> {
+    links: &BTreeMap<String, crate::config_file::Link>,
+) -> Result<(&String, &crate::config_file::Link), String> {
     let mut all = links.iter();
     match (all.next(), all.next()) {
         (Some(only), None) => Ok(only),
@@ -3308,7 +3299,7 @@ fn setup(host: &str, rest: &[String]) -> Result<(), String> {
     let machine = machine
         .or_else(|| Some(kept.as_ref()?.get("machine")?.as_str()?.to_owned()))
         .unwrap_or_else(this_machine);
-    if !agent_client::config::named(&name) || !agent_client::config::named(&machine) {
+    if !crate::config_file::named(&name) || !crate::config_file::named(&machine) {
         return Err("a name is 1 to 64 letters, digits, _ or -".into());
     }
     if host.starts_with('-') || host.contains(char::is_whitespace) {
@@ -3378,7 +3369,7 @@ fn setup(host: &str, rest: &[String]) -> Result<(), String> {
         .or_insert(toml::Value::Boolean(true))
         .as_bool()
         .unwrap_or(true);
-    agent_client::config::set_table(&path, &format!("sonny.links.{name}"), Some(&table))?;
+    crate::config_file::set_table(&path, &format!("sonny.links.{name}"), Some(&table))?;
     println!("{host} runs {there}");
     println!(
         "Linked. While this machine's daemon runs, {host}'s agents can use its browser, its MCP servers and opens, as the machine `{machine}`."
@@ -3389,7 +3380,7 @@ fn setup(host: &str, rest: &[String]) -> Result<(), String> {
         );
     }
     if !crate::boot::on() {
-        agent_client::config::write(
+        crate::config_file::write(
             &path,
             &[("sonny.start_at_boot", Some(toml::Value::Boolean(true)))],
         )?;
@@ -3405,7 +3396,7 @@ fn setup(host: &str, rest: &[String]) -> Result<(), String> {
 /// to forget this one.
 fn off_link(name: &str) -> Result<(), String> {
     let path = agent_client::config::path().ok_or("HOME is not set")?;
-    let config = agent_client::config::read(&path)?;
+    let config = crate::config_file::read(&path)?;
     let Some((key, link)) =
         (config.sonny.links.iter()).find(|(key, link)| *key == name || link.host == name)
     else {
@@ -3420,7 +3411,7 @@ fn off_link(name: &str) -> Result<(), String> {
             },
         );
     };
-    agent_client::config::set_table(&path, &format!("sonny.links.{key}"), None)?;
+    crate::config_file::set_table(&path, &format!("sonny.links.{key}"), None)?;
     let sonny = link.command.as_deref().unwrap_or("sonny");
     let machine = machine_of(link);
     let forget = format!("{} link forget {}", quoted(sonny), quoted(&machine));
@@ -3462,7 +3453,7 @@ fn forget_machine(machine: &str) -> Result<(), String> {
 /// [`forget_machine`], with the machines linked here kept in `dir`: what
 /// it did.
 fn forget_in(dir: &Path, machine: &str) -> String {
-    if !agent_client::config::named(machine) || !dir.join(format!("{machine}.json")).exists() {
+    if !crate::config_file::named(machine) || !dir.join(format!("{machine}.json")).exists() {
         let linked: Vec<String> = machines_in(dir).into_iter().map(|m| m.name).collect();
         return match linked.is_empty() {
             true => format!("No machine {machine} is linked here."),
@@ -3481,7 +3472,7 @@ fn forget_in(dir: &Path, machine: &str) -> String {
 /// What `sonny link` says of the releases at the ends of `link`, `key`,
 /// whose host last said it runs `there`: nothing while they match, else
 /// both, and how the upgrade that brings them together went.
-fn releases(key: &str, link: &agent_client::config::Link, there: &Value) -> String {
+fn releases(key: &str, link: &crate::config_file::Link, there: &Value) -> String {
     let here = build();
     if there.is_null() || behind(&here, there) == Behind::Neither {
         return String::new();
@@ -3522,11 +3513,11 @@ fn releases(key: &str, link: &agent_client::config::Link, there: &Value) -> Stri
 
 /// `sonny link`: this machine's links, and the machines linked here.
 fn list() {
-    let (config, loaded) = match agent_client::config::load() {
+    let (config, loaded) = match crate::config_file::load() {
         Ok(config) => (config, true),
         Err(error) => {
             println!("This machine's links are unknown while its config does not load: {error}");
-            (agent_client::config::Config::default(), false)
+            (crate::config_file::Config::default(), false)
         }
     };
     for (key, link) in &config.sonny.links {
@@ -3622,7 +3613,7 @@ mod tests {
 
     #[test]
     fn a_host_s_link_is_named_by_its_first_word() {
-        assert!(agent_client::config::named(&this_machine()));
+        assert!(crate::config_file::named(&this_machine()));
         assert_eq!(name_of("box"), "box");
         assert_eq!(name_of("me@devbox.example.com"), "devbox");
         assert_eq!(name_of("me@10.0.0.2"), "10");
@@ -4068,7 +4059,7 @@ mod tests {
         let kept = kept_as("/Users/someone/Downloads/report (1).pdf").unwrap();
         let name = kept.file_name().unwrap().to_str().unwrap();
         assert!(name.ends_with("-report (1).pdf"), "{name}");
-        assert!(kept.parent().unwrap().ends_with(".agent/sonny/dropped"));
+        assert!(kept.parent().unwrap().ends_with("dropped"));
         let hidden = kept_as("/tmp/.env").unwrap();
         assert!(
             hidden
@@ -5106,7 +5097,7 @@ mod tests {
         );
         assert_eq!(Machine::of("mac", &json!({})).shell, None);
         let home = std::env::var("HOME").unwrap_or_else(|_| "/".to_owned());
-        let link = agent_client::config::Link {
+        let link = crate::config_file::Link {
             writable: vec!["~/code".into(), "/srv".into()],
             ..Default::default()
         };
@@ -5155,7 +5146,7 @@ mod tests {
         let (lent, kept) = (dir.join("lent"), dir.join("kept"));
         std::fs::create_dir_all(&lent).unwrap();
         std::fs::create_dir_all(&kept).unwrap();
-        let link = agent_client::config::Link {
+        let link = crate::config_file::Link {
             writable: vec![lent.display().to_string()],
             ..Default::default()
         };

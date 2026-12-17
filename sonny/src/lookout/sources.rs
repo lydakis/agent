@@ -1,5 +1,5 @@
 //! Sources: news from outside the daemon. The person sets each up under
-//! `[sonny.sources.NAME]` in `~/.agent/config.toml`, a command the lookout
+//! `[sonny.sources.NAME]` in `~/.sonny/config.toml`, a command the lookout
 //! runs with `sh -c`; every line it prints is one event, plain text or a
 //! JSON object with `text` and maybe `id`, `topic`, `from`, `url` and
 //! `steer`, true for one that cuts into a subscriber's turn instead of
@@ -25,7 +25,7 @@
 //! What a source says is no one's words here: its note goes with an
 //! origin, so the approver never reads it as the person's.
 use super::say;
-use agent_client::config::{COMMONS_SOURCE, Source};
+use crate::config_file::{COMMONS_SOURCE, Source};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -138,7 +138,7 @@ pub fn configured() -> Result<Vec<Source>, String> {
     sources.extend(crate::mcp::sources(&config.mcp_servers));
     let own = (config.own_sources.into_iter())
         .chain([disk])
-        .filter(|source| commons || source.name != agent_client::config::COMMONS_SOURCE)
+        .filter(|source| commons || source.name != crate::config_file::COMMONS_SOURCE)
         .map(|source| Source {
             every: Some(OWN_EVERY.into()),
             ..source
@@ -154,7 +154,7 @@ pub fn every(source: &Source) -> Result<Duration, String> {
         return Ok(EVERY);
     };
     let key = format!("sonny.sources.{}.every", source.name);
-    match agent_client::config::span(&key, every)? {
+    match crate::config_file::span(&key, every)? {
         0 => Err(format!("{key} is more than none, not {every:?}")),
         secs => Ok(Duration::from_secs(secs)),
     }
@@ -164,7 +164,7 @@ pub fn every(source: &Source) -> Result<Duration, String> {
 /// as events come.
 pub fn digest(source: &Source) -> Option<Duration> {
     let key = format!("sonny.sources.{}.digest", source.name);
-    let secs = agent_client::config::span(&key, source.digest.as_deref()?).ok()?;
+    let secs = crate::config_file::span(&key, source.digest.as_deref()?).ok()?;
     (secs > 0).then(|| Duration::from_secs(secs))
 }
 
@@ -1051,9 +1051,9 @@ impl News {
 /// machines that came or went.
 fn own_news(source: &str, home: &Path, cursor: &Path) -> News {
     match source {
-        agent_client::config::COMMONS_SOURCE => crate::commons::news(home, cursor),
-        agent_client::config::MEMORY_SOURCE => super::memory::news(home, cursor),
-        agent_client::config::LINKS_SOURCE => crate::link::news(cursor),
+        crate::config_file::COMMONS_SOURCE => crate::commons::news(home, cursor),
+        crate::config_file::MEMORY_SOURCE => super::memory::news(home, cursor),
+        crate::config_file::LINKS_SOURCE => crate::link::news(cursor),
         crate::disk::SOURCE => crate::disk::news(cursor),
         _ => News::default(),
     }

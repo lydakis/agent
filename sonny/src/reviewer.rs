@@ -105,7 +105,7 @@ fn epoch_ms() -> i64 {
 const USAGE: &str = "usage: sonny reviewer [--tag TAG] [--model PROVIDER/MODEL] [--effort LEVEL] [--speed SPEED] [--note FILE] [--store PATH] [--socket PATH]";
 
 /// `sonny reviewer`: the flags over the person's `[reviewer]` in
-/// ~/.agent/config.toml, then `AGENT_MODEL` for the model, and
+/// ~/.sonny/config.toml, then `AGENT_MODEL` for the model, and
 /// `AGENT_REVIEWER_NOTE` for the note.
 pub fn run(args: &[String]) -> std::result::Result<(), String> {
     let env = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
@@ -131,18 +131,18 @@ pub fn run(args: &[String]) -> std::result::Result<(), String> {
         }
     }
     let (_, socket) = crate::daemon_paths(store, socket)?;
-    let config = agent_client::config::load()?;
+    let config = crate::config_file::load()?;
     let note = note.as_deref().map(read_note).transpose()?;
     let settings = Settings {
         socket,
         tag: tag.unwrap_or_else(|| "auto".into()),
-        model: model.or(config.reviewer.model),
+        model: model.or(config.agent.reviewer.model),
         caller: env("AGENT_MODEL"),
-        effort: effort.or(config.reviewer.effort),
-        speed: speed.or(config.reviewer.speed),
+        effort: effort.or(config.agent.reviewer.effort),
+        speed: speed.or(config.agent.reviewer.speed),
         note,
-        timeout_ms: config.reviewer.timeout_ms,
-        windows: config.context_windows,
+        timeout_ms: config.agent.reviewer.timeout_ms,
+        windows: config.agent.context_windows,
     };
     main(settings).map(drop).map_err(|error| {
         serde_json::json!({"error": error.code, "detail": error.detail}).to_string()
@@ -276,7 +276,7 @@ async fn serve(settings: Settings) -> Result<i32> {
         judge::pick(settings.model.as_deref(), settings.caller.as_deref()).ok_or_else(|| {
             Error::with(
                 "model_required",
-                "auto needs a reviewer model: pass --model PROVIDER/MODEL, or set [reviewer] model in ~/.agent/config.toml or AGENT_MODEL",
+                "auto needs a reviewer model: pass --model PROVIDER/MODEL, or set [reviewer] model in ~/.sonny/config.toml or AGENT_MODEL",
             )
         })?;
     // An approver the daemon refuses the tag never replaces the base of
@@ -927,7 +927,10 @@ fn own_home_in(home: PathBuf, given: &[String]) -> policy::Home {
     // differs.
     let places: Vec<(PathBuf, Option<PathBuf>, policy::Kept)> = (policy::KEPT.iter())
         .map(|(name, kept)| {
-            let place = home.join(name);
+            let place = match kept {
+                policy::Kept::Agent => agent_client::config::home_in(&home),
+                policy::Kept::Agents => home.join(name),
+            };
             let real = agent_client::files::real(&place).filter(|real| *real != place);
             (place, real, *kept)
         })

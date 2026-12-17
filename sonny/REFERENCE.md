@@ -87,7 +87,7 @@ sonny --agent NAME                 # Open any specific agent directly
 - **Git repositories:** Sonny resolves the nearest `.agents/project.toml` in the repo (or creates one at the repo root), so running inside `src/` or a task worktree reaches the main checkout's lead. Subfolders become separate projects once they have their own `.agents/project.toml` (created by `new_project`).
 - **Outside git:** The current directory is its own project.
 - **Umbrella folders:** Setting `subfolders = "project"` in `.agents/project.toml` routes subfolders without their own project file (including nested git repos) to that parent lead.
-- Sonny refuses to create a lead inside `~/.agent` task folders, or in your home folder itself (`home_folder:`); a lead made there before still opens, and the folders below are folders like any other.
+- Sonny refuses to create a lead inside `~/.sonny` task folders, or in your home folder itself (`home_folder:`); a lead made there before still opens, and the folders below are folders like any other.
 - `[sonny] opens = "work.lead"` (or picked in `sonny setup` or `/config`) makes a bare `sonny` open that agent from any folder, making nothing; one that is not there is said in one line and nothing opens. `"folder"`, the default, is this folder's lead.
 
 <details>
@@ -114,7 +114,7 @@ them that has no project file of its own, a repository among them, opens
 that project's lead (the nearest project above decides; the home folder's
 file never does). A lead made below another project's folder says which
 lead holds the folder above. Sonny refuses to make a lead in a task's own
-folder under `~/.agent`, and in the home folder itself, whose `.agents` is
+folder under `~/.sonny`, and in the home folder itself, whose `.agents` is
 your own (skills, profiles, memory), as git makes no repository outside
 one: `home_folder: ~ is your home folder, not a project`. A lead made there
 before still opens, and the folders below it are folders like any other;
@@ -414,10 +414,11 @@ skills and memory of the folder are the same for all of them.
 
 ## Provider setup
 
-- **Credentials:** `~/.agent/keys/env` (`KEY=VALUE`, mode `0600`), applied whenever `agent` starts a daemon (`AGENT_*` variables are ignored here—put `provider` in `~/.agent/config.toml`).
-- **Settings:** `~/.agent/config.toml` holds `provider`, `model`, and `[sonny]` / `[reviewer]` settings.
+- **Sonny's home:** `~/.sonny` holds everything Sonny keeps (settings, keys, the store, task folders, automations and Sonny's own files). Sonny runs every `agent` it starts with `AGENT_HOME=~/.sonny`. A plain `agent` in a shell uses its own `~/.agent`; `sonny agent ARGS...` runs agent on Sonny's home.
+- **Credentials:** `~/.sonny/keys/env` (`KEY=VALUE`, mode `0600`), applied whenever `agent` starts a daemon (`AGENT_*` variables are ignored here—put `provider` in `~/.sonny/config.toml`).
+- **Settings:** `~/.sonny/config.toml` holds `provider`, `model`, and `[sonny]` / `[reviewer]` settings. `[sonny]` is Sonny's alone: Sonny checks it and tells every `agent` process it starts to leave it alone (`AGENT_CLIENT_TABLE=sonny`), so a mistake there stops Sonny, never `agent` or the daemon.
 - **Model resolution for a new project:** `--model` → `.agents/project.toml` or profile → `AGENT_MODEL` → `config.toml` `model` → newest agent's model → interactive ranked picker.
-- **Model catalog:** Daemon startup refreshes `~/.agent/models.discovered`. Add/prioritize models or hide them (`-PROVIDER/MODEL`) in `~/.agent/models`.
+- **Model catalog:** Daemon startup refreshes `~/.sonny/models.discovered`. Add/prioritize models or hide them (`-PROVIDER/MODEL`) in `~/.sonny/models`.
 
 **First launch:** A bare `sonny` in a terminal offers a starting place before
 provider setup, including when launched from home. This is for new installations
@@ -469,15 +470,15 @@ sonny setup --provider chatgpt|anthropic|openai|openrouter|bedrock \
 <details>
 <summary><strong>Full details: provider setup</strong></summary>
 
-`~/.agent/keys/env` (`KEY=VALUE` lines, readable only by you) holds the provider
+`~/.sonny/keys/env` (`KEY=VALUE` lines, readable only by you) holds the provider
 keys, and `AWS_PROFILE` for Bedrock, which `agent` applies over your shell's
 to every daemon it starts, whoever starts it; it does not set Agent's own
 names, so an `AGENT_` name there (`AGENT_PROVIDER` among them) is passed
 over and Sonny says so, and to move a provider to `provider` in
-`~/.agent/config.toml`; the reviewer and the lookout run as that daemon's
+`~/.sonny/config.toml`; the reviewer and the lookout run as that daemon's
 companions, with its environment, so they live as long as it does whether
 or not a window is open. Settings go in
-`~/.agent/config.toml`, as Codex keeps them: `provider` (the daemon's
+`~/.sonny/config.toml`, as Codex keeps them: `provider` (the daemon's
 `--provider` specs, after the shell's `AGENT_PROVIDER`), `model` (a new
 agent's when none is named) and the efforts below. When no provider is named
 and no key is set, the first `sonny` in a terminal asks for one, as Codex and
@@ -535,22 +536,22 @@ has, what is set, the MCP servers to bring, missing tools and setup steps. Eithe
 "medium"` and `task_effort = "high"`, unless the config already sets them,
 and says on stderr which it wrote.
 Outside a terminal both fail, naming what to set. Every daemon start rewrites
-`~/.agent/models.discovered` from the providers' listings, as `agent models
+`~/.sonny/models.discovered` from the providers' listings, as `agent models
 --discover` does; agents read it with `agent models`, under the person's own
-`~/.agent/models` (additions, and `-PROVIDER/MODEL` to hide one).
+`~/.sonny/models` (additions, and `-PROVIDER/MODEL` to hide one).
 
 </details>
 
 ### Backup
 
-Keep `~/.agents` (memory, skills, profiles, commons) and a secret-free `~/.agent/config.toml` backed up to a private git repository (cloned to `~/agent-home`) every 10 minutes via Sonny's scheduler (`sonny backup sync`):
+Keep `~/.agents` (memory, skills, profiles, commons) and a secret-free `~/.sonny/config.toml` backed up to a private git repository (cloned to `~/agent-home`) every 10 minutes via Sonny's scheduler (`sonny backup sync`):
 
 ```sh
 sonny setup backup git@host:user/agent-home.git   # Restores first on a fresh machine
 sonny backup status
 ```
 
-- Excludes `~/.agent/keys/env`, logins, the daemon store, memory's local `.git` history, and any `config.toml` containing inline secrets (like literal `http_headers` tokens).
+- Excludes `~/.sonny/keys/env`, logins, the daemon store, memory's local `.git` history, and any `config.toml` containing inline secrets (like literal `http_headers` tokens).
 - Restoring on a new machine saves any existing `config.toml` to `config.toml.before-restore`.
 
 <details>
@@ -558,11 +559,11 @@ sonny backup status
 
 `sonny setup backup URL` keeps the person's home off the machine, for one
 that may be rebuilt or lost: memory, skills and profiles (`~/.agents`) and
-`~/.agent/config.toml` are copied into a clone of URL, a private git
+`~/.sonny/config.toml` are copied into a clone of URL, a private git
 repository, at `~/agent-home`, committed and pushed every ten minutes by
 Sonny's scheduler, the one background job Sonny keeps
 ([docs/SONNY.md](../docs/SONNY.md#the-scheduler)), which runs `sonny backup
-sync`. Keys in `~/.agent/keys/env`, logins and the daemon's store
+sync`. Keys in `~/.sonny/keys/env`, logins and the daemon's store
 stay out, and so does a `config.toml` that holds a secret itself (an MCP
 server's `http_headers`, or a key named like a token), which the sync names
 and leaves behind while memory still goes. Memory's own git history stays
@@ -623,11 +624,11 @@ is told after its instructions and any role (`--profile`) it starts in:
 tasks, an automation's agents and `sonny --new` bots. Sonny writes both at
 each start, as it writes its skills: it rewrites a file when its text
 changes, and writes it again once it is deleted, but never over an edit,
-since it notes a fingerprint of what it wrote in `~/.agent/sonny/agents`,
+since it notes a fingerprint of what it wrote in `~/.sonny/agents`,
 and a file that no longer matches, or one Sonny never wrote, is the
 person's. When a new Sonny brings new text for a role or skill you
-edited, it sets that text beside yours in `~/.agent/sonny/upgrades`, with
-what you started from in `~/.agent/sonny/shipped` when it kept it, and
+edited, it sets that text beside yours in `~/.sonny/upgrades`, with
+what you started from in `~/.sonny/shipped` when it kept it, and
 the first lead you open after the upgrade tells you and offers to bring
 Sonny's changes into your copy. A copy left the same as Sonny's new text
 is Sonny's again from the next start. That lead also tells you what is new
@@ -657,7 +658,7 @@ skills: [triage]
 Review each task's diff before marking work ready to land.
 ```
 
-| Role | `~/.agent/config.toml` | `.agents/project.toml` |
+| Role | `~/.sonny/config.toml` | `.agents/project.toml` |
 | --- | --- | --- |
 | Lead profile | `[sonny] lead_profile` | `profile` (e.g., `"superlead"`) |
 | Task profile (appended to every non-lead) | `[sonny] task_profile` | `task_profile` |
@@ -709,7 +710,7 @@ Review each change a task makes before it lands.
 
 and a project file names it for its lead:
 
-| What | `~/.agent/config.toml` | `.agents/project.toml` |
+| What | `~/.sonny/config.toml` | `.agents/project.toml` |
 | --- | --- | --- |
 | The profile a lead runs as | `[sonny] lead_profile` | `profile` |
 | The profile every other agent is told | `[sonny] task_profile` | `task_profile` |
@@ -746,9 +747,9 @@ row's; a profile that extends
 
 ### Effort for leads and tasks
 
-Settings live in `~/.agent/config.toml` (editable via `/config`) and can be overridden per project in `.agents/project.toml`:
+Settings live in `~/.sonny/config.toml` (editable via `/config`) and can be overridden per project in `.agents/project.toml`:
 
-| Setting | `~/.agent/config.toml` | `.agents/project.toml` | Default / values |
+| Setting | `~/.sonny/config.toml` | `.agents/project.toml` | Default / values |
 | --- | --- | --- | --- |
 | Lead effort | `[sonny] lead_effort` | `effort` | Model default (`low`, `medium`, `high`, `xhigh`, `max`) |
 | Lead speed tier | `[sonny] lead_speed` | `speed` | `standard` (`fast`, `ultrafast`) |
@@ -784,10 +785,10 @@ Each agent's effort is the daemon's to keep; Sonny only picks what a new
 one starts with, and imposes nothing. With nothing set, a new lead starts
 at its model's own effort (`AGENT_EFFORT` when its model is
 `AGENT_MODEL`'s), and each task at its lead's. Defaults go in
-`~/.agent/config.toml` (`agent_client::config`), and a project's
+`~/.sonny/config.toml` (`agent_client::config`), and a project's
 `.agents/project.toml` overrides them for that project:
 
-| What | `~/.agent/config.toml` | `.agents/project.toml` |
+| What | `~/.sonny/config.toml` | `.agents/project.toml` |
 | --- | --- | --- |
 | A new lead's effort | `[sonny] lead_effort` | `effort` |
 | A new lead's speed (`standard`, `fast` or `ultrafast`) | `[sonny] lead_speed` | `speed` |
@@ -810,7 +811,7 @@ at its model's own effort (`AGENT_EFFORT` when its model is
 | Where a click on an agent's name goes | `[sonny] agent_opens` (`tab`, the default, or `beside`) | |
 | Which tasks open in a tab | `[sonny] task_tabs` (`asked`, the default, or `every`) | |
 | Task tabs a lead keeps open | `[sonny] most_task_tabs` (32 by default, 0 for no limit) | |
-| Task folders kept in `~/.agent/worktrees` | `[sonny] task_worktrees` (15 by default, as Codex's app keeps worktrees; at least 1) | |
+| Task folders kept in `~/.sonny/worktrees` | `[sonny] task_worktrees` (15 by default, as Codex's app keeps worktrees; at least 1) | |
 | The daemon started with the machine | `[sonny] start_at_boot` (true or false, the default) | |
 | New releases downloaded in the background and opened at the next window (release install), or said in the footer (Homebrew) | `[sonny] auto_update` (true, the default, or false) | |
 | News from outside for the lookout | `[sonny.sources.NAME] command`, `every` | |
@@ -831,8 +832,8 @@ lead's effort and speed after it is made, and keeps both in its project file.
 When opened inside **Rex**, **Herdr**, or **cmux**, Sonny gives each project one session/workspace and can manage task tabs automatically:
 
 - **Tab policy:** By default (`task_tabs = "asked"`), tasks run quietly without cluttering tabs; tabs open when you click a task, open it from `/status`, or ask an agent to `show_agent`. With `task_tabs = "every"`, each task opens a tab automatically and closes it once its result is collected (unless failed, interrupted, or waiting on you).
-- **Tab cap (`most_task_tabs = 32`):** Past the limit, Sonny closes the least-recently-used tab—never closing unread, failed, or needs-you tabs (`~/.agent/sonny/used/`, `held/`, `aside/`).
-- **Active terminal tracking:** Agents act in whichever terminal window you last interacted with (`~/.agent/sonny/places`; agents query this via `sonny where`). Use `--rex-host HOST` for remote Rex or `--no-layout` to disable multiplexer integration.
+- **Tab cap (`most_task_tabs = 32`):** Past the limit, Sonny closes the least-recently-used tab—never closing unread, failed, or needs-you tabs (`~/.sonny/used/`, `held/`, `aside/`).
+- **Active terminal tracking:** Agents act in whichever terminal window you last interacted with (`~/.sonny/places`; agents query this via `sonny where`). Use `--rex-host HOST` for remote Rex or `--no-layout` to disable multiplexer integration.
 - **Window title (other terminals):** once the agent's state is known, the title (OSC 2) is the same mark and full name as Rex's.
 - **Multiplexer details:**
   - **Rex:** An automatic tab title is the agent's state mark, then its full name (`? calc.halves`, `● calc.halves`, `○ calc.halves`), with no state word; the mark comes first so a tab cut short still shows it. It follows the agent after Projects or `/switch`, and is written only when it changes. It says **Sonny Sky** for `sonny sky` or while `/sky` is showing, then returns to the agent. Rex chooses which program titles and icons to display. A custom tab name can take precedence; clear it in Rex to return to automatic titles. Sonny sends [program status](https://www.superlogical.com/rex/docs/build/program-status#keys) (OSC 7501, `app=sonny`) separately from the title (OSC 2) and the resume command (OSC 7577). The app identifier can help Rex choose an icon, but does not supply artwork.
@@ -915,7 +916,7 @@ commands in tabs and read them. The tool host, the daemon's companion, reaches i
 either way when the daemon started from a cmux tab; otherwise it needs
 Automation mode too.
 Each of a
-project's Sonny windows notes where it is in `~/.agent/sonny/places`, the
+project's Sonny windows notes where it is in `~/.sonny/places`, the
 agent it shows, and when the person last used it (a key, a click, a paste,
 or the window coming to the front). An agent acts in the terminal it is
 spoken to in: its `show_agent` calls go where the open
@@ -939,19 +940,19 @@ run `sonny --agent NAME`. A lead keeps `[sonny] most_task_tabs` of its tasks'
 tabs open, 32 by default (0 for no limit), as VS Code's editor limit
 keeps editors: past it, a new one closes the tab you used least
 recently, as each tab's own Sonny saw you focus, type or click there
-(marked in `~/.agent/sonny/used/`). Only the lead's own tasks' tabs
+(marked in `~/.sonny/used/`). Only the lead's own tasks' tabs
 count and close, as another lead of the folder keeps its own; tasks shown
 together in one tab count once and close together. One that
 needs you (an approval, or a question open in it) or failed is never
 closed for room, as the
 lead heard or as that tab's own Sonny last said (kept in
-`~/.agent/sonny/held/`, so it holds across either one starting again);
+`~/.sonny/held/`, so it holds across either one starting again);
 with no other, the limit is passed. A tab you have not looked at yet is
 not one you used least recently, so it is not closed for room either: while
 only such tabs could make room, a new task's tab does not open (the
 status row says so) and waits for you, as one closed for room does. A tab closed for room stays closed while its
 task works on, and `/status` (or its name) opens it again, also after the
-lead starts again (kept in `~/.agent/sonny/aside/`); its `/status` row
+lead starts again (kept in `~/.sonny/aside/`); its `/status` row
 says `tab set aside for room`. `--rex-host HOST` puts the session on another Rex
 server; `--no-layout` turns the layout off. Sonny writes a skill for each
 multiplexer the machine has to `~/.agents/skills` (`rex-windows`,
@@ -999,7 +1000,7 @@ left open closes with its window.
 - Each new thread creates a peer lead in the folder (named after your first prompt), or binds/creates explicitly if your first message is `/switch NAME` or `/new [NAME]`.
 - Approvals appear inline (Allow / Deny); `ask` questions render as interactive forms; autonomous lookout turns appear between your turns.
 - Tasks started during your turn open as nested child threads (`delegate_task`); tasks started during autonomous lookout turns launch as top-level threads (`t3_thread_launch`) in their worktree.
-- T3 Code's model, effort and speed pickers list models within the bot's provider family, its efforts, and the tiers its model serves. Thread-to-bot identity mappings live in `~/.agent/sonny/t3` and refuse recycled names or mismatched stores.
+- T3 Code's model, effort and speed pickers list models within the bot's provider family, its efforts, and the tiers its model serves. Thread-to-bot identity mappings live in `~/.sonny/t3` and refuse recycled names or mismatched stores.
 
 <details>
 <summary><strong>Full details: T3 Code</strong></summary>
@@ -1043,7 +1044,7 @@ project's). Sonny calls these tools by the credential T3 Code scopes to the
 lead's thread, which no program Sonny starts inherits. Sonny takes the person's words out of the instructions T3 Code
 wraps a prompt in, which name tools Sonny's agents do not have, so T3 Code's
 Plan mode does not reach them; plan with the lead instead. What thread is
-which bot, by its identity and its store, is kept in `~/.agent/sonny/t3`, so
+which bot, by its identity and its store, is kept in `~/.sonny/t3`, so
 a thread T3 Code resumes is the same bot or none: one removed and made again
 under its name, or a bot of another store, is refused, and each prompt names
 the bot's identity, so one sent after such a swap reaches neither. T3 Code's model picker lists what the providers list, as `/model`
@@ -1208,7 +1209,7 @@ what is sent is the text as typed.
 
 ### Prompt history
 
-`Up` / `Down` at the top/bottom row of the composer steps through prior prompts (persisted in `~/.agent/sonny/history.jsonl`, mode `0600`). `Ctrl+R` opens an incremental fuzzy search over the composer while preserving your current draft.
+`Up` / `Down` at the top/bottom row of the composer steps through prior prompts (persisted in `~/.sonny/history.jsonl`, mode `0600`). `Ctrl+R` opens an incremental fuzzy search over the composer while preserving your current draft.
 
 ![Ctrl+R lists the prompts sent before over the composer, the draft still in it; fix, typed under the composer, narrows the list to two with the letters bold](../docs/sonny/prompt-search.png)
 
@@ -1221,7 +1222,7 @@ a prompt, Down on its last row comes forward, and past the newest what you
 were writing comes back. A prompt of several rows opens at its top going
 back and at its end coming forward, so the next press keeps going; in
 between, the arrows move through its rows. Every window keeps its prompts in
-`~/.agent/sonny/history.jsonl` (only you can read it), and recalls its own
+`~/.sonny/history.jsonl` (only you can read it), and recalls its own
 first, newest first, then those any window sent before it opened. Edit a
 prompt brought back and it is yours to send, or Up starts again from it.
 Ctrl+R finds one by typing, as a shell's reverse search and Claude Code's
@@ -1478,7 +1479,7 @@ has something on it, or is off the screen, no time shows.
 
 ## Commands
 
-Type `/` to open the fuzzy command menu (ranked by frequency and recency in `~/.agent/sonny/picks.json`). Typos like `/stauts` stay in the composer instead of sending; paths like `/etc/hosts is wrong` send normally.
+Type `/` to open the fuzzy command menu (ranked by frequency and recency in `~/.sonny/picks.json`). Typos like `/stauts` stay in the composer instead of sending; paths like `/etc/hosts is wrong` send normally.
 
 **Quick commands:** `/copy` (copy last reply) · `/parts` (open a file or copy one block) · `/verbose` (toggle all tool calls in this window) · `/compact` (confirm & summarize conversation now; daemon also auto-compacts at `compact_tokens` and between turns at 70% context) · `/retry` (inspect and allow one retry of a reviewer-denied call) · `/margin` (reopen margin) · `/mcp` (list MCP servers & tools) · `/audit` (view tool audit trail: `a` all agents, `t` kind, `w` where it ran, `b` who allowed it, `Ctrl+F` finds) · `/problems` (read what agents reported as broken with `report_problem`, every project's: New and Earlier, `enter` opens a report's turn, `y` copies it as Markdown, `Ctrl+F` finds; the first new one says `NAME reported a problem · /problems` on the status row) · `/pause REASON` & `/resume` (fleet-wide andon cord) · `/pin` (pin this agent at the top of Projects, `←` then its number opens it; again unpins) · `/voice` (talk with this agent out loud; below) · `/quit` (exit window, leaving daemon and turns running).
 
@@ -1506,10 +1507,10 @@ Type `/` to open the fuzzy command menu (ranked by frequency and recency in `~/.
 - **Where it runs:** the `sonny-voice` helper, beside `sonny` or on `PATH`, holds the microphone, speaker, echo cancellation and the model's stream; the window trades only small messages with it. Nothing runs while voice is off.
 - **Which mic and speaker:** the system's own, unless `[sonny.voice] microphone` or `speaker` names one, as the system names it (/config's Voice group takes either typed). Over SSH they are the names on the machine you type from. A name that isn't there stops `/voice` with the names that are: `✗ voice stopped: no microphone named "USB Mic" here; found "MacBook Pro Microphone", "AirPods"`.
 - **When it fails** the window says why in a red line, one kind of failure to each: the voice model refused what it was sent, in its own words (`✗ voice stopped: Nova Sonic refused: ...`), or failed on its side (`✗ voice stopped: Nova Sonic failed: ...`); its answer couldn't be read; the link lending the mic failed, by the machine's name; `sonny-voice` and `sonny` from different releases, only when the helper's checks at the start find it. A message passed over while voice goes on says so without `voice stopped` (`✗ voice passed over ...`).
-- **A log for each `/voice`** in `~/.agent/sonny/voice/`, readable by you alone: what it was asked to start (model, region, audio, the sizes of what the voice model is told, never the words), each connection and how long it held or why not, every failure the window was told with its detail, how it ended, and what the audio half wrote. A lending machine keeps one there for its audio half.
+- **A log for each `/voice`** in `~/.sonny/voice/`, readable by you alone: what it was asked to start (model, region, audio, the sizes of what the voice model is told, never the words), each connection and how long it held or why not, every failure the window was told with its detail, how it ended, and what the audio half wrote. A lending machine keeps one there for its audio half.
 - **Riding out a dropped link:** while the mic sends nothing, silence goes in its place, so Nova Sonic doesn't end the talk for want of audio (it does after 55 seconds); and a link lending the mic that drops after it carried it is opened again, five times over about a minute, before voice stops naming the link.
 - **The model:** Amazon Nova Sonic on Bedrock Runtime by default, with the AWS credentials Bedrock uses. It runs in us-east-1, us-west-2, eu-north-1 and ap-northeast-1; another region is refused with those named.
-- **Or GPT-Live** (experimental): `model = "openai/gpt-live-1.1"` puts OpenAI's GPT-Live in front instead, over OpenAI's WebSocket with `OPENAI_API_KEY` from `~/.agent/keys/env`. It is on OpenAI only, not on Bedrock. As in Codex, it takes no tools: it decides itself when to hand what you said to the agent, which is `send`. It has no `answer`, so you answer an open question in your own words, which reach the agent as a message, or on screen; and no `stay_silent`, as it only hands off what is meant for the agent. `silence` and `region` are Nova Sonic's only. OpenAI bills it by the minute while voice is on.
+- **Or GPT-Live** (experimental): `model = "openai/gpt-live-1.1"` puts OpenAI's GPT-Live in front instead, over OpenAI's WebSocket with `OPENAI_API_KEY` from `~/.sonny/keys/env`. It is on OpenAI only, not on Bedrock. As in Codex, it takes no tools: it decides itself when to hand what you said to the agent, which is `send`. It has no `answer`, so you answer an open question in your own words, which reach the agent as a message, or on screen; and no `stay_silent`, as it only hands off what is meant for the agent. `silence` and `region` are Nova Sonic's only. OpenAI bills it by the minute while voice is on.
 
 ```toml
 [sonny.voice]
@@ -1526,7 +1527,7 @@ profile = "voice"                 # ~/.agents/voice/NAME.md; unset, the model's 
 
 Lists settings in eight groups (**Models**, **Agents**, **View**, **Margin**, **Tabs**, **Commons and sky**, **This machine**, **Voice**), highlighting non-default values. Type to filter, `←`/`→` to cycle options, `Enter` to edit values, `Backspace`/`Delete` to reset to default.
 
-Changes write immediately to `~/.agent/config.toml` preserving comments. Updates to `trailer`, `hold`, `[speeds]`, and `[context_windows]` reach existing Sonny agents within seconds (once idle) without restarting the daemon.
+Changes write immediately to `~/.sonny/config.toml` preserving comments. Updates to `trailer`, `hold`, `[speeds]`, and `[context_windows]` reach existing Sonny agents within seconds (once idle) without restarting the daemon.
 
 ![/config: the Models group under its bold name, a model set in ink and the defaults muted](../docs/sonny/config-groups.png)
 
@@ -1547,7 +1548,7 @@ Controls both the OS sandbox and who reviews calls that leave it. Switching mode
 | **Read only** | `⊘ read only` | Read-only, no network | You approve |
 | **Full access** | `⏵⏵ full access` | None | Run without asking |
 
-Define custom rows in `~/.agent/config.toml`:
+Define custom rows in `~/.sonny/config.toml`:
 
 ```toml
 [sonny]
@@ -1563,11 +1564,11 @@ unix_sockets = ["~/.colima/default/docker.sock"]
 reviewer = "model"      # model, you, or none (refuse without asking)
 ```
 
-**Command rules (`~/.agent/rules/*.rules`):** Starlark files (Codex-compatible) defining `prefix_rule(pattern = ["mcpx"], decision = "allow"|"prompt"|"forbidden", justification = "...")` and `host_executable(...)`. Test rules with `sonny rules check -- git push`. On a pending approval prompt, pressing `a` adds an `allow` prefix rule for safe proposed prefixes. Agents cannot write `~/.agent/rules`.
+**Command rules (`~/.sonny/rules/*.rules`):** Starlark files (Codex-compatible) defining `prefix_rule(pattern = ["mcpx"], decision = "allow"|"prompt"|"forbidden", justification = "...")` and `host_executable(...)`. Test rules with `sonny rules check -- git push`. On a pending approval prompt, pressing `a` adds an `allow` prefix rule for safe proposed prefixes. Agents cannot write `~/.sonny/rules`.
 
 #### What the sandbox closes
 
-- **Blocked in every sandboxed mode:** Writes outside the agent's workspace, `/tmp`, `$SONNY_STATE` (`~/.local/state/sonny/agents/LEAD`), zen folder, and `writable` list; modifying `.git` hooks/config, `~/.agents`, or `~/.agent/rules`; writing any daemon SQLite store; connecting to daemon/agent sockets or Sonny's walled `~/.agent/run` sockets; reading `~/.agent/keys`, Sonny's pinned programs (`~/.agent/sonny/programs`), or folders listed in `[sandbox] unreadable`.
+- **Blocked in every sandboxed mode:** Writes outside the agent's workspace, `/tmp`, `$SONNY_STATE` (`~/.local/state/sonny/agents/LEAD`), zen folder, and `writable` list; modifying `.git` hooks/config, `~/.agents`, or `~/.sonny/rules`; writing any daemon SQLite store; connecting to daemon/agent sockets or Sonny's walled `~/.sonny/run` sockets; reading `~/.sonny/keys`, Sonny's pinned programs (`~/.sonny/programs`), or folders listed in `[sandbox] unreadable`.
 - **Left open by default:** Reading other files your user can read (including SSH keys or cloud credentials unless listed in `[sandbox] unreadable`), outbound network (in Auto / Ask me), and—while network is on—other local Unix sockets (Docker, ssh-agent, MCPX).
 - **Hardening untrusted-content agents:** Use a custom row with `network = false` (which also disables `web_fetch` and `web_search`), list only required `unix_sockets` (note: Linux seccomp cannot distinguish individual Unix sockets once any are allowed), and add sensitive folders to `[sandbox] unreadable`.
 
@@ -1648,7 +1649,7 @@ Renders every open agent on the daemon as a live constellation (you at the cente
   window, taken where it is now, mid-turn included, in the pane beside
   the conversation.
   The copy is a full fork that can do anything the agent can, with its
-  tools, in its folder, under its approvals, unless `~/.agent/config.toml`
+  tools, in its folder, under its approvals, unless `~/.sonny/config.toml`
   sets `[sonny] side_chat = "answer"`: then it answers from the agent's
   history and may call no tool. Follow-ups stay with it, and Esc goes
   back. In the pane, every key goes to the side chat but Ctrl+\, which
@@ -1755,7 +1756,7 @@ Renders every open agent on the daemon as a live constellation (you at the cente
   ![The footer leading with ⏵⏵ full access, ? 1 needs you and 37% left in yellow on the right](../docs/sonny/permissions-full-footer.png)
 
   Rows of your own follow Sonny's, as Codex's permission profiles do, from
-  `~/.agent/config.toml`:
+  `~/.sonny/config.toml`:
 
   ```toml
   [sonny]
@@ -1778,7 +1779,7 @@ Renders every open agent on the daemon as a live constellation (you at the cente
   opens it. On Linux sandboxes need bubblewrap.
 
   A tool that keeps a daemon of its own, such as mcpx, can't run inside a
-  sandbox: a command rule in `~/.agent/rules/default.rules`,
+  sandbox: a command rule in `~/.sonny/rules/default.rules`,
   `prefix_rule(pattern = ["mcpx"], decision = "allow")`, has every agent
   run it outside without asking, as Codex's rules do (Codex's own rules
   files work unchanged). A rule names a command's first words
@@ -1834,15 +1835,15 @@ Renders every open agent on the daemon as a live constellation (you at the cente
   row but Full access, a command can't write outside the agent's folder
   and the folders its row adds (`/tmp`, the zen and state folders, and its
   `writable` list), can't change the repository's hooks and config,
-  `~/.agents` or `~/.agent/rules`, can't write any other daemon's store
+  `~/.agents` or `~/.sonny/rules`, can't write any other daemon's store
   you run, and can't reach the daemon's socket, other agents' sockets,
   any other daemon's socket or its agents' sockets, or those of the
-  programs Sonny runs for agents outside the sandbox (`~/.agent/run`).
+  programs Sonny runs for agents outside the sandbox (`~/.sonny/run`).
   A call to run outside the sandbox that may start a daemon waits for
-  you, never the reviewer alone. Nor can it read `~/.agent/keys`, the folder
+  you, never the reviewer alone. Nor can it read `~/.sonny/keys`, the folder
   of the keys the daemon runs with, which no agent's command needs (the `read` tool
   refuses it too), nor any folder you list as `[sandbox] unreadable` in
-  `~/.agent/config.toml`, read when the daemon starts. It leaves open reads of anything
+  `~/.sonny/config.toml`, read when the daemon starts. It leaves open reads of anything
   else you can read, as Codex's `workspace-write` does, your SSH keys, cloud
   credentials and other projects included unless you list them; the network, in every row but
   Read only; and, while the network is on, every other Unix socket that a
@@ -2072,7 +2073,7 @@ Renders every open agent on the daemon as a live constellation (you at the cente
   or `nothing since 11:27` while it is down, a topic Sonny shows linked
   there (an agent of the tasks source, a commons thread, a fact); each
   follow of it and whose, the agent a link, or `no one follows it`; and,
-  muted, `set in ~/.agent/config.toml`, since a source is yours to remove
+  muted, `set in ~/.sonny/config.toml`, since a source is yours to remove
   there and `x` removes nothing on its page; its
   filter and steer in words (`where text starts with "main:"`; one that
   nests or has `$or` as written), digest, quiet, end as a date and what is left
@@ -2331,7 +2332,7 @@ Renders every open agent on the daemon as a live constellation (you at the cente
   so it never flickers. Each new holder writes one, from a copy of itself
   allowed no tool, as many a day as the title passes unless you set a
   cap, and every sky shows the same one; a replay shows the one that was
-  up at its time, from the day's kept in `~/.agent/sonny/haikus.jsonl`.
+  up at its time, from the day's kept in `~/.sonny/haikus.jsonl`.
   `[sonny]` sets `sky_haikus` (false for none), `sky_haiku_daily` (the
   most a day, 0 for no limit), `sky_haiku_keep` (hours kept, 24; 0 keeps
   all), `sky_haiku_window`, `sky_haiku_margin` and `sky_haiku_hold`.
@@ -2416,7 +2417,7 @@ Renders every open agent on the daemon as a live constellation (you at the cente
 
   ![/sky as an agent pulls the cord](../docs/sonny/sky-cord.png)
 - `/mcp` lists your MCP servers (`[sonny.mcp_servers]` in
-  `~/.agent/config.toml`, kept with `sonny mcp add|remove|list|import|tool`), each with
+  `~/.sonny/config.toml`, kept with `sonny mcp add|remove|list|import|tool`), each with
   its tools or why it did not start. Agents reach them through one `exec`
   tool: a script that calls many tools at once and returns only what it
   prints, drawn as `Ran a script: 12 MCP calls (github 10, linear 2)`
@@ -2671,7 +2672,7 @@ Sonny declares tools answered by `sonny-tool-host` ([docs/SONNY.md#tool-host](..
 
 ### Browser and desktop tools
 
-Sonny installs and runs its own integrity-verified copies of `agent-browser` (`0.45.0`) and `agent-desktop` (`1.4.0`) under `~/.agent/sonny/programs/` (hidden from every sandbox), with sockets isolated in walled `~/.agent/run/sonny/`.
+Sonny installs and runs its own integrity-verified copies of `agent-browser` (`0.45.0`) and `agent-desktop` (`1.4.0`) under `~/.sonny/programs/` (hidden from every sandbox), with sockets isolated in walled `~/.sonny/run/sonny/`.
 
 - **`browser`:** Runs each agent in its own session, wraps page text in untrusted-content markers, returns inline screenshots (up to 20/call), blocks extension/plugin/clipboard/DevTools escapes and writes outside the workspace, and routes `[sonny] browser_confirm` actions (`eval`, `download`, `upload`, `state`), vault logins, and offline-agent calls through the agent's approval gate.
 - **`desktop`:** Runs `agent-desktop` serialized across agents (read-only snapshots/screenshots run immediately; clicks, typing, app launches, and clipboard actions wait for approval once). On macOS, grant Accessibility and Screen Recording directly to Sonny's `agent-desktop` copy (`permissions --guide` opens Settings; re-grant after upgrades since it is unsigned).
@@ -2714,7 +2715,7 @@ turn of the agent that starts after reopens it.
 <details>
 <summary><strong>Full details: shared settings</strong></summary>
 
-Settings Sonny keeps for every folder are in `~/.agent/config.toml`'s
+Settings Sonny keeps for every folder are in `~/.sonny/config.toml`'s
 `[sonny]`, which `/config` shows: the chime (`chime`, off by default;
 `chime = true` turns it on) and
 the view (`view`: `words` by default, `steps`, or `verbose` for every
@@ -2732,7 +2733,7 @@ showed.
 At each start Sonny writes what every agent leans on: the
 `memory`, `memory-cleanup`, `plan`, `margin` and `automation` skills, as normal skills
 in `~/.agents/skills` (replacing links the Agent app left there), and
-`~/.agent/memory` and `~/.agent/automation`, scripts that run this Sonny as
+`~/.sonny/memory` and `~/.sonny/automation`, scripts that run this Sonny as
 `sonny memory ...` (facts saved for later agents, in `~/.agents/memory`;
 a live fact's blanks are filled as it is read, as a live note's are)
 and `sonny automation ...` (jobs that wake an agent, which Sonny's scheduler
@@ -2741,7 +2742,7 @@ runs), which other harnesses and scripts run too; Sonny's own agents use the
 their sandbox. A skill Sonny wrote is rewritten when Sonny's
 text changes, until you edit it: from then on it is yours, and Sonny leaves
 it alone, offering its new text through the first bot you open after an
-upgrade, as for its roles. Sonny notes what it last wrote of each in `~/.agent/sonny/skills`;
+upgrade, as for its roles. Sonny notes what it last wrote of each in `~/.sonny/skills`;
 a skill of the same name it has no note of writing (yours, or one an
 earlier Sonny wrote) is left alone too. Remove its folder to get Sonny's.
 With agent-browser installed, Sonny also writes its `agent-browser` skill
@@ -2790,17 +2791,17 @@ Sonny installs its own, at the versions its tools list the commands of
 checked against the integrities it pins (agent-browser's program from the
 package it publishes for each platform, `@agent-browser/cli-PLATFORM`, and
 its skills from its own), into
-`~/.agent/sonny/programs/NAME/`: `sonny setup` installs them, and `sonny
+`~/.sonny/programs/NAME/`: `sonny setup` installs them, and `sonny
 upgrade` brings them to the versions the new Sonny pins (agent-desktop only
 where there is a desktop). The daemon keeps that folder from every
-sandbox, as it keeps `~/.agent/keys`, even one given it by name, so no
+sandbox, as it keeps `~/.sonny/keys`, even one given it by name, so no
 agent can swap a program that runs as you. On macOS, that
 copy is what you grant Accessibility and Screen Recording to. Their
-temporary and socket folder is `~/.agent/run/sonny/`, private, so the
+temporary and socket folder is `~/.sonny/run/sonny/`, private, so the
 background host agent-desktop keeps for its commands, and agent-browser's
 sessions, are ones Sonny started: a copy run from elsewhere, a terminal or
 another app, gets its own host, under that app's permissions, and never
-serves Sonny's calls. The daemon walls `~/.agent/run` off from every
+serves Sonny's calls. The daemon walls `~/.sonny/run` off from every
 sandboxed command, so an agent reaches them only through the tools and
 their approvals, even with its network on.
 [docs/SONNY.md](../docs/SONNY.md) has the details of automations, memory,
@@ -3273,7 +3274,7 @@ them starting the name or a word in it, so `/cms` finds `/commons` and
 ranks first, then names it starts, then a word in a name it starts, then
 the letters. Among equal matches in the slash menu, the commands you run
 more often and more lately come first (each run counts half as much a
-week on, kept in `~/.agent/sonny/picks.json`), so once you use `/commons`
+week on, kept in `~/.sonny/picks.json`), so once you use `/commons`
 more than `/compact`, `/co` and Enter opens `/commons`.
 
 Enter runs the command marked, even on part of its name. `/compact`, which
@@ -3318,7 +3319,7 @@ Write MiniJinja Markdown templates that re-render automatically once a second wh
 | `tasks()`, `task('NAME')` | Current project tasks (as `/status` sees them) |
 | `now()`, `\| ago`, `\| time` | Current time and relative/clock formatting (plus standard Jinja filters & Python methods) |
 
-Example custom config note in `~/.agent/config.toml` (shown at the top of every margin):
+Example custom config note in `~/.sonny/config.toml` (shown at the top of every margin):
 
 ```toml
 [sonny.notes.prs]
@@ -3419,7 +3420,7 @@ request's last word, which the lookout keeps for 200 topics; `.up` and
 `.down_since` while the lookout says it is down; `source('ci:TOPIC')`
 reads that topic's events alone, as a subscription to `NAME:TOPIC`
 hears them), `file('state.json')` (a file in its folder, `| fromjson`
-making JSON fields of it; one in a folder kept from agents, `~/.agent/keys`
+making JSON fields of it; one in a folder kept from agents, `~/.sonny/keys`
 and the config's `[sandbox] unreadable`, is refused with `read_denied`,
 whatever link or path leads there), `modified('state.json')` (when it
 last changed, none while it is not there, refused as `file()` is), `tasks()` and `task('NAME')`
@@ -3538,7 +3539,7 @@ same way, with no row on the band.
 ![The same with NO_COLOR: the agent you are on is its bold alone](../docs/sonny/margin-agents-no-color.png)
 
 The notes are kept by agent in
-`~/.agent/sonny/margin/`, with the newest node of the agent's history they
+`~/.sonny/margin/`, with the newest node of the agent's history they
 were brought up to; the calls stay in its history. A window opened later
 reads the `margin` calls and closes made since that node, however far
 back they are, so a note changed while no window was open shows as it is

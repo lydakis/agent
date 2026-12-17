@@ -11,7 +11,7 @@ use std::path::Path;
 /// Whether the setting is on, as config.toml says now.
 pub fn on() -> bool {
     agent_client::config::path()
-        .and_then(|path| agent_client::config::read(&path).ok())
+        .and_then(|path| crate::config_file::read(&path).ok())
         .is_some_and(|config| config.sonny.start_at_boot)
 }
 

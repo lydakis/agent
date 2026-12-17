@@ -9,8 +9,8 @@
 //! `sonny.browser_confirm` come back from agent-browser as a confirmation,
 //! which the tool host puts to the agent's gate as one step, as `exec` puts
 //! an MCP call that asks first.
+use crate::config_file::BrowserSignins;
 use agent_client::Client;
-use agent_client::config::BrowserSignins;
 use serde_json::{Value, json};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -649,8 +649,9 @@ type Held = Arc<tokio::sync::Mutex<Option<String>>>;
 /// temporary folder, where an agent could put a link in a picture's place.
 fn pictures() -> Result<PathBuf, String> {
     use std::os::unix::fs::PermissionsExt;
-    let home = std::env::var_os("HOME").ok_or("`screenshot` without a path needs HOME")?;
-    let dir = PathBuf::from(home).join(".agent/sonny/browser");
+    let dir = (agent_client::config::home())
+        .ok_or("`screenshot` without a path needs HOME")?
+        .join("browser");
     std::fs::create_dir_all(&dir)
         .and_then(|()| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)))
         .map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -2846,7 +2847,7 @@ enum Kept {
 /// Chrome profile of that name, once, and again when the name changes.
 /// With `data`, Chrome's user-data folder, a stale one is copied now.
 fn kept_profile(key: &str, profile: &str, data: Option<&Path>) -> Kept {
-    if !agent_client::config::named(key) {
+    if !crate::config_file::named(key) {
         return Kept::Failed(format!("{key} is not a link's name"));
     }
     if is_folder(profile) {
@@ -2862,10 +2863,10 @@ fn kept_profile(key: &str, profile: &str, data: Option<&Path>) -> Kept {
             Err(e) => Kept::Failed(format!("{}: {e}", dir.display())),
         };
     }
-    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+    let Some(home) = agent_client::config::home() else {
         return Kept::Failed("HOME is not set".into());
     };
-    let links = home.join(".agent/sonny/links");
+    let links = home.join("linked");
     kept_in(&links.join(key), profile, data)
 }
 
@@ -3232,9 +3233,9 @@ async fn drive(
         .map(|line| checked(line, reach))
         .collect::<Result<_, _>>()
         .map_err(|e| ("browser_refused", e))?;
-    let confirm = match agent_client::config::load() {
+    let confirm = match crate::config_file::load() {
         Ok(config) => confirmed(&config.sonny.browser_confirm),
-        Err(_) => confirmed(&agent_client::config::BROWSER_CONFIRM.map(str::to_owned)),
+        Err(_) => confirmed(&crate::config_file::BROWSER_CONFIRM.map(str::to_owned)),
     };
     // One call at a time in a session, through its confirmations:
     // agent-browser holds one pending action a session and confirms it

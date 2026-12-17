@@ -92,9 +92,9 @@ pub fn window(
     listed.unwrap_or_else(|| unlisted_window(model))
 }
 
-/// The person's list.
+/// The person's list, `models` in the agent's home.
 pub fn path() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".agent").join("models"))
+    crate::config::home().map(|home| home.join("models"))
 }
 
 /// Discovery's catalog beside the person's list at `path`.

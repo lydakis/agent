@@ -1,15 +1,15 @@
 //! When the person last used each agent's window, for a lead that keeps
 //! only so many of its tasks' windows open ([`crate::mux::Room`]): every
-//! window's Sonny marks its agent's file in `~/.agent/sonny/used/` when the
+//! window's Sonny marks its agent's file in `~/.sonny/used/` when the
 //! person focuses, types or clicks there, at most once a [`EVERY`], and the
 //! lead reads the file's time only when it needs room. A file is a
 //! window's own, so two windows never write one line of the same file.
 //!
-//! A lead keeps, in `~/.agent/sonny/aside/`, a file for each of its tasks
+//! A lead keeps, in `~/.sonny/aside/`, a file for each of its tasks
 //! whose window it closed for room, so that one started again still opens
 //! that window when the person asks to see the task ([`aside`]).
 //!
-//! Beside them, in `~/.agent/sonny/held/`, a window's Sonny keeps a file
+//! Beside them, in `~/.sonny/held/`, a window's Sonny keeps a file
 //! while its agent failed or needs the person, as it reports its status to
 //! the multiplexer: such a window is never closed for room, also by a lead
 //! that started again since and has not heard so itself.
@@ -30,8 +30,7 @@ fn in_dir(dir: &str, bot: &str) -> Option<PathBuf> {
     if bot.is_empty() || bot.starts_with('.') || bot.contains(['/', '\0']) {
         return None;
     }
-    let home = std::env::var_os("HOME").filter(|home| !home.is_empty())?;
-    Some(PathBuf::from(home).join(".agent/sonny").join(dir).join(bot))
+    Some(agent_client::config::home()?.join(dir).join(bot))
 }
 
 /// This window's agent's status, as reported to the multiplexer: `error`,

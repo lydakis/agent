@@ -8,18 +8,18 @@
 //! job, written once and never changed while Sonny stays where it is: a
 //! LaunchAgent run at login and kept alive on a Mac, a user service on
 //! Linux. It runs `sonny scheduler`, which is cron for triggers: it reads
-//! their definitions from `~/.agent/automations/jobs`, and runs each one's
+//! their definitions from `~/.sonny/automations/jobs`, and runs each one's
 //! fire as launchd ran it, when one of its calendar times comes (once for
 //! any number missed while the machine slept or the scheduler was not
 //! running), when the path it watches changes, and while its queue of
 //! asks holds one. One fire of a trigger at a time, also across a restart
 //! of the scheduler: a fire holds a lock on its own file in
-//! `~/.agent/automations/.scheduler` while it runs.
+//! `~/.sonny/automations/.scheduler` while it runs.
 //!
 //! Once a minute it also looks whether the person is away
 //! ([`crate::away`]), and runs `sonny away` to tell the leads when they are.
 //!
-//! A write to its doorbell (`~/.agent/automations/.ring`, a FIFO) has it look
+//! A write to its doorbell (`~/.sonny/automations/.ring`, a FIFO) has it look
 //! again at once: a definition change rings it for every trigger, an ask or
 //! a fire's end for that trigger alone. Else it looks at least
 //! every minute, and at a watched path every two seconds. It sleeps until

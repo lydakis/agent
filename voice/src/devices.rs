@@ -34,8 +34,8 @@ const IDLE_PARK: Duration = Duration::from_millis(50);
 pub fn open(opening: &Opening) -> Result<AudioLink, (&'static str, String)> {
     let (link, end) = AudioLink::pair(256);
     let moved = lock::moved().map_err(|e| ("device_lost", e.to_string()))?;
-    let path = std::env::var_os("HOME")
-        .map(|home| std::path::PathBuf::from(home).join(".agent/sonny/voice.lock"))
+    let path = agent_client::config::home()
+        .map(|home| home.join("voice.lock"))
         .ok_or(("device_lost", "HOME is not set".to_owned()))?;
     let held = lock::take(&path, opening.name.as_deref()).map_err(|why| ("device_lost", why))?;
     let opening = opening.clone();

@@ -159,7 +159,7 @@ impl Pending {
 /// Keep the existing one-inspect lookahead within each page.
 pub(super) async fn refresh(
     client: &Client,
-    config: &agent_client::config::Config,
+    config: &crate::config_file::Config,
     prices: Option<&[(String, agent_client::config::Prices)]>,
     rules: Option<&agent_client::rules::Policy>,
     pending: &mut Pending,

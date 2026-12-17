@@ -3,7 +3,7 @@
 //! says how to talk only about that and hold the rest back; `/zen off`
 //! ends it, and the agent tells what it held. While it is on, the window
 //! shows only the turns the person started and the agent's questions.
-//! Kept per agent in `~/.agent/sonny/zen/KEY`, KEY the agent's store and
+//! Kept per agent in `~/.sonny/zen/KEY`, KEY the agent's store and
 //! durable id as [`crate::reactions::key`] makes it, so every window of
 //! the agent and the commons' invites know it, and another store's agent
 //! of the same name, or one made again under it, does not. The agent sets
@@ -43,7 +43,7 @@ pub fn command(prompt: &str, on: bool) -> Option<Result<Command, &'static str>> 
 
 fn file(home: &Path, key: &str) -> Option<PathBuf> {
     (!key.is_empty() && !key.contains('/') && !key.starts_with('.'))
-        .then(|| home.join(".agent/sonny/zen").join(key))
+        .then(|| agent_client::config::home_in(home).join("zen").join(key))
 }
 
 /// The folder of every agent's focus, made when missing: one a sandboxed
@@ -51,7 +51,7 @@ fn file(home: &Path, key: &str) -> Option<PathBuf> {
 /// there.
 pub fn folder() -> Option<PathBuf> {
     use std::os::unix::fs::DirBuilderExt;
-    let folder = home()?.join(".agent/sonny/zen");
+    let folder = agent_client::config::home_in(&home()?).join("zen");
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -187,7 +187,7 @@ mod tests {
     fn only_a_plain_small_focus_file_is_read() {
         let home = std::env::temp_dir().join(format!("sonny-zen-odd-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
-        let dir = home.join(".agent/sonny/zen");
+        let dir = agent_client::config::home_in(&home).join("zen");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("aim"), "the receipts").unwrap();
         std::os::unix::fs::symlink(dir.join("aim"), dir.join("link")).unwrap();

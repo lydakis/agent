@@ -1,7 +1,7 @@
 //! The prompts sent before, which Up and Down bring back into the
 //! composer, as a shell's history does, and Codex's and Claude Code's.
 //!
-//! They are kept in `~/.agent/sonny/history.jsonl`, a line each, so every
+//! They are kept in `~/.sonny/history.jsonl`, a line each, so every
 //! window recalls what any window sent. This window's own come first,
 //! newest first, then the file's from before it opened, as Codex walks a
 //! session's own prompts before the file's: another window sending
@@ -61,14 +61,11 @@ struct Walk<A> {
 }
 
 impl<A: Clone + Default + PartialEq> Recall<A> {
-    /// The prompts kept under `HOME`, the newest keeping `keep` bytes of
-    /// attachments together.
+    /// The prompts kept in Sonny's own folder, the newest keeping `keep`
+    /// bytes of attachments together.
     pub fn load(keep: usize) -> Self {
-        match std::env::var_os("HOME").filter(|h| !h.is_empty()) {
-            Some(home) => Self::kept(
-                &PathBuf::from(home).join(".agent/sonny/history.jsonl"),
-                keep,
-            ),
+        match agent_client::config::home() {
+            Some(folder) => Self::kept(&folder.join("history.jsonl"), keep),
             None => Self {
                 keep,
                 ..Self::default()

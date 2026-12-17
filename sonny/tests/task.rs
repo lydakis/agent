@@ -20,6 +20,8 @@ struct Lab {
     model: std::cell::RefCell<Option<String>>,
     /// The speed its turn runs at, when faster than standard.
     speed: std::cell::RefCell<Option<String>>,
+    /// The agent's home, AGENT_HOME, when a test names one.
+    own: std::cell::RefCell<Option<PathBuf>>,
 }
 
 /// A stand-in for the daemon at a socket of its own: it lists the agents
@@ -110,7 +112,7 @@ impl Lab {
             &agent,
             "#!/bin/sh\ncase \"$1\" in\n\
              run) [ ! -e \"$AGENT_LOG.refuse\" ] || { cat \"$AGENT_LOG.refuse\" >&2; exit 1; }; \
-             for a in \"$@\"; do if [ \"$a\" = - ]; then cat; echo; else printf '%s\\n' \"$a\"; fi; done > \"$AGENT_LOG\"; [ -z \"$AGENT_FAIL\" ] || exit 1; echo '{\"handle\":\"h\"}';;\n\
+             for a in \"$@\"; do if [ \"$a\" = - ]; then cat; echo; else printf '%s\\n' \"$a\"; fi; done > \"$AGENT_LOG\"; printf %s \"$AGENT_CLIENT_TABLE\" > \"$AGENT_LOG.client\"; [ -z \"$AGENT_FAIL\" ] || exit 1; echo '{\"handle\":\"h\"}';;\n\
              ls) if [ \"$3\" = \"$AGENT_BOT\" ] && ! grep -qs \"\\\"name\\\":\\\"$3\\\"\" \"$AGENT_LOG.ls\"; then printf '[{\"name\":\"%s\",\"bot_id\":1}]' \"$3\"; else cat \"$AGENT_LOG.ls\" 2>/dev/null || echo '[]'; fi;;\n\
              inspect) cat \"$AGENT_LOG.inspect\" 2>/dev/null || exit 1;;\n\
              turns) cat \"$AGENT_LOG.turns\" 2>/dev/null || echo '[]';;\n\
@@ -130,6 +132,7 @@ impl Lab {
             bot: std::cell::RefCell::new("demo.lead".into()),
             model: std::cell::RefCell::new(None),
             speed: std::cell::RefCell::new(None),
+            own: std::cell::RefCell::new(None),
         };
         for args in [
             &["init", "-q", "-b", "main"][..],
@@ -172,6 +175,7 @@ impl Lab {
             // What an agent's shell would add of its own daemon and turn.
             .env_remove("AGENT_SOCKET")
             .env_remove("AGENT_TURN")
+            .env_remove("AGENT_CLIENT_TABLE")
             .env("AGENT_BIN", &self.agent)
             .env("AGENT_LOG", self.scratch.join("run.log"))
             .env("AGENT_STORE", self.store())
@@ -187,6 +191,10 @@ impl Lab {
         if fail {
             command.env("AGENT_FAIL", "1");
         }
+        match self.own.borrow().as_deref() {
+            Some(own) => command.env("AGENT_HOME", own),
+            None => command.env_remove("AGENT_HOME"),
+        };
         match self.model.borrow().as_deref() {
             Some(model) => command.env("AGENT_MODEL", model),
             None => command.env_remove("AGENT_MODEL"),
@@ -357,6 +365,38 @@ fn a_task_starts_in_a_worktree_of_its_own_by_default() {
     // Kept on it as running what the project tells every task, for
     // /status, /usage and the footer.
     assert_eq!(lab.profile("demo.fix").as_deref(), Some("task"));
+}
+
+#[test]
+fn a_task_s_agent_leaves_sonny_s_settings_to_sonny() {
+    let lab = Lab::new("client-table");
+    let config = lab.home.join(".agent/config.toml");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    std::fs::write(&config, "[sonny]\ntask_effort = \"high\"\n").unwrap();
+    let (ok, said) = lab.task(false, false);
+    assert!(ok, "{said}");
+    assert!(lab.ran().contains(&"high".to_owned()), "{:?}", lab.ran());
+    let client = std::fs::read_to_string(lab.scratch.join("run.log.client")).unwrap();
+    assert_eq!(client, "sonny");
+}
+
+#[test]
+fn a_task_s_worktree_and_records_are_in_the_home_agent_home_names() {
+    let lab = Lab::new("own-home");
+    let own = lab.scratch.join("apps/.sonny");
+    *lab.own.borrow_mut() = Some(own.clone());
+    let (ok, said) = lab.task(false, false);
+    assert!(ok, "{said}");
+    let worktree = own.join("worktrees/demo.fix");
+    assert_eq!(
+        std::fs::read_to_string(worktree.join("src/lib.rs")).unwrap(),
+        "one\n"
+    );
+    assert!(own.join("worktrees/.stores/demo.fix").exists());
+    assert!(!lab.home.join(".agent").exists());
+    let (ok, said) = lab.remove(&lab.repo, true);
+    assert!(ok, "{said}");
+    assert!(!worktree.exists());
 }
 
 #[test]
@@ -588,6 +628,7 @@ fn a_task_starts_with_the_agent_installed_beside_sonny() {
             .current_dir(&lab.repo)
             .env("GIT_CEILING_DIRECTORIES", env!("CARGO_TARGET_TMPDIR"))
             .env("HOME", &lab.home)
+            .env_remove("AGENT_HOME")
             .env_remove("XDG_STATE_HOME")
             // Run from an agent's shell, the store and socket would be its
             // daemon's: the lab's are found from its home.
@@ -836,7 +877,7 @@ fn a_task_outside_git_works_in_an_empty_folder_of_its_own() {
         .collect();
     assert!(writable.contains(&&state), "{ran:?}");
     assert!(
-        (writable.iter()).all(|folder| folder.ends_with(".agent/sonny/zen") || **folder == state),
+        (writable.iter()).all(|folder| folder.ends_with(".agent/zen") || **folder == state),
         "{ran:?}"
     );
     // The lead's folder is as it was.

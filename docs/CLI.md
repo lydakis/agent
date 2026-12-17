@@ -234,12 +234,18 @@ agent companion ls
 - `add` keeps the companion in the store under `NAME` (1 to 64 letters, digits, `.`, `_`, or `-`, not starting with `.`) and starts it now; every later daemon on that store starts it once it listens. The same spec again changes nothing (`changed: false`); another spec under the name replaces the old one, which is stopped first.
 - `rm` stops and forgets one (`removed: false` when there was none).
 - `ls` lists them, as `stats` does under `companions`, each with its spec, `running`, `pid`, `started_ms`, `restarts`, and `last_exit` (`code` and `signal`, or `spawn_failed` with why, and `at_ms`).
-- Each runs in its own process group with the daemon's environment, its `--env` over that, and `AGENT_STORE`, `AGENT_SOCKET`, `AGENT_BIN`, and `AGENT_COMPANION` (its name), never a bot shell's marks. One given any `--env-var` gets only those of the daemon's variables, and the ones Codex keeps for an MCP server it starts (`HOME`, `LOGNAME`, `PATH`, `SHELL`, `USER`, `__CF_USER_TEXT_ENCODING`, `LANG`, `LC_ALL`, `TERM`, `TMPDIR`, `TZ`), each the daemon has, as Codex's `env_vars`; `AGENT_*` and `--env` still go over them. Its stdin is empty and its output goes to `STORE.companions/NAME.log`.
+- Each runs in its own process group with the daemon's environment, its `--env` over that, and `AGENT_STORE`, `AGENT_SOCKET`, `AGENT_BIN`, `AGENT_COMPANION` (its name), and `AGENT_HOME` and `AGENT_CLIENT_TABLE` when the daemon was started with them, never a bot shell's marks. One given any `--env-var` gets only those of the daemon's variables, and the ones Codex keeps for an MCP server it starts (`HOME`, `LOGNAME`, `PATH`, `SHELL`, `USER`, `__CF_USER_TEXT_ENCODING`, `LANG`, `LC_ALL`, `TERM`, `TMPDIR`, `TZ`), each the daemon has, as Codex's `env_vars`; `AGENT_*` and `--env` still go over them. Its stdin is empty and its output goes to `STORE.companions/NAME.log`.
 - One that exits starts again after 1 s, the wait doubling up to 60 s while it keeps exiting within a minute of starting. The daemon's shutdown stops each with `SIGTERM` to its group, then `SIGKILL` after 5 s.
 - A companion's own sessions keep no daemon from `--idle-exit`, and a daemon on stdio, with no socket to reach it on, runs none.
 - The protocol request is `companions` with `add` (`name`, `command`, `args`, `env`, `env_vars`, `cwd`), `remove` (a name), or neither. A sandboxed bot's commands may not make one, since a companion runs as the daemon does.
 
 ## Connection and startup
+
+### The agent's home
+
+Everything the agent keeps for the person lives in one folder, its home: `config.toml`, `keys/`, `models`, `prices.toml`, `rules/`, `run/`, the default store `state.sqlite`, and its clients' files (Sonny's `worktrees/`, `automations/` and `sonny/`). It is `AGENT_HOME` when that is set, `~/` read as `$HOME` and a relative path from the current folder, else `~/.agent`, as Codex reads `CODEX_HOME`. Skills, roles and `AGENTS.md` stay in `~/.agents`, which every tool shares.
+
+A daemon started with `AGENT_HOME` hands it to its bots' shells, as an absolute path, and `AGENT_CLIENT_TABLE` with it, so an `agent` or a client run there reaches the same home whatever `[shell_environment_policy]` leaves out.
 
 ### Store and socket selection
 
@@ -247,7 +253,7 @@ The local `agent tool` command runs without a daemon. It accepts `--workdir DIR`
 
 Commands connecting to a daemon select their store and socket in this order.
 
-1. **Store:** `--store` → `AGENT_STORE` → `~/.agent/state.sqlite`.
+1. **Store:** `--store` → `AGENT_STORE` → `state.sqlite` in the agent's home.
 2. **Socket:** `--socket` → `AGENT_SOCKET` (unless `--store` was explicit) → derived from the selected store. A socket path that is not UTF-8, which the ready line cannot carry, is refused before anything starts (`socket_path_unsupported`).
 
 ### Starting, upgrading, and stopping the daemon
@@ -268,6 +274,7 @@ Commands connecting to a daemon select their store and socket in this order.
 
 ### Providers, credentials, and hot reload
 
+- **A client's table:** A table or key `~/.agent/config.toml` holds that `agent` does not know is refused (`config_invalid`), except the one top-level table `AGENT_CLIENT_TABLE` names, which belongs to the client that started the process. Sonny sets `sonny` for every `agent` process it starts, so `[sonny]` is Sonny's to read and check, and a mistake there stops Sonny alone. The daemon's hot reload reads the file the same way, with the variable it was started with. With no variable, `[sonny]` is a table `agent` does not know.
 - **Provider resolution:** With no `--provider`, a started daemon takes `AGENT_PROVIDER` (the same specs, separated by whitespace), else `provider` in `~/.agent/config.toml` (the same), else the providers whose key variable is set; a running daemon is not checked against either. With none of them, starting fails with `provider_required`.
 - An explicit `--provider NAME@ACCOUNT` must match an account the running daemon advertises. This check also applies when it serves a single account. A mismatch fails with `daemon_configuration_mismatch` before submission.
 - **Keys file (`~/.agent/keys/env`):** A daemon `agent` starts gets the `KEY=VALUE` lines of this file over `agent`'s own environment (an empty value unsets the name), so it has the same keys whoever starts it: Sonny, an automation's check, a script, or cron. The file is read only then, never for a command a running daemon answers. As Codex keeps `~/.codex/.env` from setting `CODEX_` names, names starting `AGENT_` (any case) are passed over: they are Agent's own settings. A key there names its provider as one in the environment would.

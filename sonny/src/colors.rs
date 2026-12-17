@@ -27,7 +27,7 @@ pub struct Bar {
 /// take theirs; the rest take the colors no pin took, in the followed
 /// leads' order, again from the first past the last.
 pub fn palette(followed: &[String], pinned: &BTreeMap<String, String>) -> Vec<(String, u8)> {
-    let colors = agent_client::config::PROJECT_COLORS;
+    let colors = crate::config_file::PROJECT_COLORS;
     let slot = |color: &str| colors.iter().position(|c| *c == color).map(|n| n as u8);
     let mut projects: Vec<&str> = Vec::new();
     for lead in followed {

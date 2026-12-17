@@ -8,13 +8,13 @@
 //! changing or removing one is a file and nothing the system registers.
 //! The daemon has no clock or watcher of its own.
 //!
-//! A trigger is one definition, `~/.agent/automations/jobs/NAME.json`: the
+//! A trigger is one definition, `~/.sonny/automations/jobs/NAME.json`: the
 //! program its fire runs (this executable with `--trigger-fire` and
 //! everything the fire needs as its arguments), the environment it runs
 //! with, its calendar entries and the path it watches. The scheduler runs
 //! it as launchd runs a job: one fire of a trigger at a time, again while
 //! its queue of asks holds one. What its fires did and leave for the next
-//! (the times its schedule came, messages sent, the commit it saw) is `~/.agent/automations/NAME.json`. A fire messages the agent the
+//! (the times its schedule came, messages sent, the commit it saw) is `~/.sonny/automations/NAME.json`. A fire messages the agent the
 //! trigger was made for, pinned by its id: an agent that is there already,
 //! as a systemd timer activates a unit that is there, made with start_task
 //! or by the person; a working agent's fire waits behind its work, one
@@ -23,7 +23,7 @@
 //! own nightly memory cleanup is a job there too ([`crate::cleanup`]), and
 //! no automation.
 //!
-//! `~/.agent/automation`, a script Sonny writes, is how agents and people
+//! `~/.sonny/automation`, a script Sonny writes, is how agents and people
 //! add, list, fire and remove them.
 use agent_client::Client;
 use serde_json::{Value, json};
@@ -33,7 +33,7 @@ use std::{
     time::Duration,
 };
 
-/// What `~/.agent/automation` runs: `sonny automation ARGS`.
+/// What `~/.sonny/automation` runs: `sonny automation ARGS`.
 pub const VERB: &str = "automation";
 /// The `when` of an automation that only runs when asked to.
 pub const ON_DEMAND: &str = "on demand";
@@ -110,7 +110,7 @@ impl Scheduler {
     }
 }
 
-/// Where triggers live, `~/.agent/automations`: `jobs` holds their
+/// Where triggers live, `~/.sonny/automations`: `jobs` holds their
 /// definitions, and `state` what each one's fires did, their queues of
 /// asks, and the scheduler's own files.
 #[derive(Clone)]
@@ -126,7 +126,7 @@ impl Places {
     }
     /// Under the HOME `home`.
     pub(crate) fn under(home: &Path) -> Self {
-        let state = home.join(".agent/automations");
+        let state = agent_client::config::home_in(home).join("automations");
         Self {
             jobs: state.join("jobs"),
             state,
@@ -297,9 +297,9 @@ impl Daemon {
             .or_else(|| {
                 socket
                     .is_none()
-                    .then(|| std::env::var_os("HOME"))
+                    .then(agent_client::config::home)
                     .flatten()
-                    .map(|h| PathBuf::from(h).join(".agent/state.sqlite"))
+                    .map(|home| home.join("state.sqlite"))
             });
         if store.is_none() && socket.is_none() {
             return Err("no AGENT_STORE or HOME to find the daemon".into());
@@ -1478,11 +1478,11 @@ impl Trigger {
 /// Where a restore leaves the backup's list of triggers, and which
 /// projects' leads were handed theirs, a line each.
 fn restored_list(home: &Path) -> PathBuf {
-    home.join(".agent/sonny/restored-automations.json")
+    agent_client::config::home_in(home).join("restored-automations.json")
 }
 
 fn restored_told(home: &Path) -> PathBuf {
-    home.join(".agent/sonny/restored-told")
+    agent_client::config::home_in(home).join("restored-told")
 }
 
 /// A restore's list of triggers, `held` as the backup holds it, for the
@@ -2590,7 +2590,7 @@ pub const START_GONE: &str = "start-gone";
 /// [`START_GONE`] in the HOME `home`, once.
 pub fn start_gone(home: &Path) {
     let places = Places::under(home);
-    let record = home.join(".agent/sonny/migrated");
+    let record = agent_client::config::home_in(home).join("migrated");
     crate::upgrade::once(&record, START_GONE, || to_agents(&places));
 }
 
@@ -2798,7 +2798,7 @@ fn parse_add(args: &[String], now: i64) -> Result<Add, String> {
     // As the CLI's other spans are written, and only for an `--if`.
     let gate_timeout = match take("--if-timeout") {
         Some(_) if gate.is_none() => return Err(bad("--if-timeout goes with --if".into())),
-        Some(limit) => match agent_client::config::span("--if-timeout", &limit).map_err(bad)? {
+        Some(limit) => match crate::config_file::span("--if-timeout", &limit).map_err(bad)? {
             0 => {
                 return Err(bad(format!(
                     "--if-timeout is more than none, not {limit:?}"
@@ -2971,7 +2971,7 @@ fn orphaned() -> bool {
     })
 }
 
-/// `sonny automation add|list|show|run|remove`, as `~/.agent/automation`
+/// `sonny automation add|list|show|run|remove`, as `~/.sonny/automation`
 /// runs it.
 pub fn cli(args: &[String]) -> i32 {
     if crate::mcp::asks_help(args) {
