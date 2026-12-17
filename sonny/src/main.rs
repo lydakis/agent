@@ -7830,9 +7830,6 @@ struct App {
     /// The last key was a letter typed into the draft: letters already
     /// waiting after it are typed before the next frame.
     lettered: bool,
-    /// The last key was a plain composer edit or cursor move that needs no
-    /// housekeeping pass before drawing.
-    edited: bool,
     /// The prompts sent before, which Up and Down bring back, with the
     /// pictures and quotes each went with.
     recall: recall::Recall<Attached>,
@@ -8416,6 +8413,11 @@ struct App {
     live_looked: Option<Instant>,
     /// When the soonest live block near the viewport is next due a look.
     live_due: Option<Instant>,
+    /// Bumped when `blocks` gains or drops entries, paired with
+    /// [`screen::Screen::near_key`] to reuse near-viewport live block ids
+    /// across composer-only draws.
+    blocks_rev: u64,
+    live_near: Option<(screen::NearKey, u64, Vec<u64>)>,
     /// Where a note was put, to show in the conversation once it is drawn
     /// back that far; and how many more older pages may be read for it.
     jump: Option<(screen::Tag, u8)>,
@@ -10424,7 +10426,6 @@ impl App {
             context_read: None,
             input: prompt::Prompt::default(),
             lettered: false,
-            edited: false,
             recall: recall::Recall::default(),
             pending: Vec::new(),
             marks: Vec::new(),
@@ -10655,6 +10656,8 @@ impl App {
             live_watch: live::Watch::default(),
             live_looked: None,
             live_due: None,
+            blocks_rev: 0,
+            live_near: None,
             jump: None,
             pressed: Vec::new(),
             names: Default::default(),
@@ -11031,16 +11034,6 @@ impl App {
                         held = self.wheel_burst(&mut keys, chat).await;
                     } else if self.lettered {
                         held = self.letter_burst(&mut keys).await;
-                    }
-                    // Plain typing, editing, and wheel scrolling draw right away
-                    // without walking housekeeping first; ticks and wake-ups run
-                    // housekeeping between keys.
-                    if (self.edited || wheel)
-                        && !self.quit
-                        && !self.repaint
-                        && self.pressed.is_empty()
-                    {
-                        continue;
                     }
                 }
                 // Taken only as fast as they are heard: the rest wait in
@@ -14558,6 +14551,28 @@ impl App {
             .extend((from..from + rows).map(|row| (row, tag.clone())));
         self.blocks
             .insert(at, (template.to_owned(), Instant::now()));
+        self.blocks_rev = self.blocks_rev.wrapping_add(1);
+    }
+
+    /// Refreshes `self.live_near` when the viewport, layout, screen tags, or
+    /// tracked live blocks have changed since the last scan.
+    fn refresh_live_near(&mut self) {
+        if self.blocks.is_empty() {
+            self.live_near = None;
+            return;
+        }
+        let key = self.screen.near_key();
+        if matches!(&self.live_near, Some((k, rev, _)) if *k == key && *rev == self.blocks_rev) {
+            return;
+        }
+        let near = self.screen.tags_near_view();
+        let ids: Vec<u64> = self
+            .blocks
+            .keys()
+            .copied()
+            .filter(|at| near.contains(&screen::Tag::Live(*at)))
+            .collect();
+        self.live_near = Some((key, self.blocks_rev, ids));
     }
 
     /// The live blocks in view, or a view from it, filled again once what
@@ -14573,21 +14588,32 @@ impl App {
         self.live_looked = Some(Instant::now());
         // Those the conversation no longer keeps are forgotten, once
         // written into it.
+        let before = self.blocks.len();
         let kept: std::collections::HashSet<screen::Tag> = self.screen.tags().collect();
         self.blocks.retain(|at, (_, drawn)| {
             kept.contains(&screen::Tag::Live(*at)) || drawn.elapsed() < live::FRESH * 5
         });
+        if self.blocks.len() != before {
+            self.blocks_rev = self.blocks_rev.wrapping_add(1);
+        }
         let blocks = &self.blocks;
         self.live_watch
             .retain(|key| key.parse().is_ok_and(|at: u64| blocks.contains_key(&at)));
-        let near = self.screen.tags_near_view();
+        self.refresh_live_near();
+        let ids: Vec<u64> = match &self.live_near {
+            Some((_, _, ids)) if !ids.is_empty() => ids.clone(),
+            _ => return false,
+        };
         let folder = std::path::PathBuf::from(&self.workspace);
         let width = self.prose();
         let mut changed = false;
-        for (at, (template, _)) in &self.blocks {
-            let tag = screen::Tag::Live(*at);
+        for at in ids {
+            let Some((template, _)) = self.blocks.get(&at) else {
+                continue;
+            };
+            let tag = screen::Tag::Live(at);
             let key = at.to_string();
-            if !near.contains(&tag) || !self.live_watch.due(&key, template, &folder) {
+            if !self.live_watch.due(&key, template, &folder) {
                 continue;
             }
             if (self.live_watch).fill(&key, (template, &folder), &self.blanks, None) {
@@ -14600,18 +14626,20 @@ impl App {
     }
 
     /// When the soonest live block near the viewport is next due a look.
-    fn next_live_due(&self, now: Instant) -> Option<Instant> {
-        if self.blocks.is_empty() {
-            return None;
-        }
-        let near = self.screen.tags_near_view();
+    fn next_live_due(&mut self, now: Instant) -> Option<Instant> {
+        self.refresh_live_near();
+        let ids = match &self.live_near {
+            Some((_, _, ids)) if !ids.is_empty() => ids,
+            _ => return None,
+        };
         let folder = std::path::PathBuf::from(&self.workspace);
-        self.blocks
-            .iter()
-            .filter(|(at, _)| near.contains(&screen::Tag::Live(**at)))
-            .map(|(at, (template, _))| {
-                self.live_watch
-                    .next_due(&at.to_string(), template, &folder, now)
+        ids.iter()
+            .filter_map(|at| {
+                let (template, _) = self.blocks.get(at)?;
+                Some(
+                    self.live_watch
+                        .next_due(&at.to_string(), template, &folder, now),
+                )
             })
             .min()
     }
@@ -22338,14 +22366,8 @@ impl App {
         });
     }
 
-    fn edit(&mut self, f: impl FnOnce(&mut prompt::Prompt)) {
-        f(&mut self.input);
-        self.edited = true;
-    }
-
     async fn key(&mut self, mut event: Event) {
         self.lettered = false;
-        self.edited = false;
         // While voice is on, f9 shuts the microphone and again opens it,
         // whatever is typed and whoever has the keys, the pane too, and
         // while the window goes to another agent: a microphone must shut
@@ -22892,7 +22914,7 @@ impl App {
                         }
                     }
                     KeyCode::Char('d') if ctrl && self.blank() => self.quit = true,
-                    KeyCode::Char('d') if ctrl => self.edit(prompt::Prompt::delete),
+                    KeyCode::Char('d') if ctrl => self.input.delete(),
                     KeyCode::Char(c @ ('y' | 'n'))
                         if !ctrl
                             && !alt
@@ -22935,16 +22957,16 @@ impl App {
                     // The prompts sent before, found by typing, as a shell's
                     // and Claude Code's Ctrl+R.
                     KeyCode::Char('r') if ctrl => self.search(),
-                    KeyCode::Char('a') if ctrl => self.edit(prompt::Prompt::home),
-                    KeyCode::Char('e') if ctrl => self.edit(prompt::Prompt::end),
-                    KeyCode::Char('b') if ctrl => self.edit(prompt::Prompt::left),
-                    KeyCode::Char('f') if ctrl => self.edit(prompt::Prompt::right),
-                    KeyCode::Char('u') if ctrl => self.edit(prompt::Prompt::delete_to_start),
-                    KeyCode::Char('k') if ctrl => self.edit(prompt::Prompt::delete_to_end),
-                    KeyCode::Char('w') if ctrl => self.edit(prompt::Prompt::delete_word),
-                    KeyCode::Char('y') if ctrl => self.edit(prompt::Prompt::yank),
+                    KeyCode::Char('a') if ctrl => self.input.home(),
+                    KeyCode::Char('e') if ctrl => self.input.end(),
+                    KeyCode::Char('b') if ctrl => self.input.left(),
+                    KeyCode::Char('f') if ctrl => self.input.right(),
+                    KeyCode::Char('u') if ctrl => self.input.delete_to_start(),
+                    KeyCode::Char('k') if ctrl => self.input.delete_to_end(),
+                    KeyCode::Char('w') if ctrl => self.input.delete_word(),
+                    KeyCode::Char('y') if ctrl => self.input.yank(),
                     // Ctrl-J is the line feed a terminal sends for it.
-                    KeyCode::Char('j') if ctrl => self.edit(|i| i.insert("\n")),
+                    KeyCode::Char('j') if ctrl => self.input.insert("\n"),
                     // A picture on the clipboard, as Codex and Claude Code
                     // take one: terminals paste only text.
                     KeyCode::Char('v') if ctrl => {
@@ -22967,9 +22989,9 @@ impl App {
                     // A plain terminal sends ctrl+6 as control with 6;
                     // some report it as ctrl+^.
                     KeyCode::Char('6' | '^') if ctrl && self.projects_here() => self.go_back(),
-                    KeyCode::Char('b') if alt => self.edit(prompt::Prompt::word_left),
-                    KeyCode::Char('f') if alt => self.edit(prompt::Prompt::word_right),
-                    KeyCode::Char('d') if alt => self.edit(prompt::Prompt::delete_word_forward),
+                    KeyCode::Char('b') if alt => self.input.word_left(),
+                    KeyCode::Char('f') if alt => self.input.word_right(),
+                    KeyCode::Char('d') if alt => self.input.delete_word_forward(),
                     // Think harder for one message, as Claude Code's Alt+T
                     // toggles thinking: again for the most, again for none.
                     // Ctrl+X too, for a terminal or window manager that
@@ -22988,23 +23010,20 @@ impl App {
                         self.shortcuts()
                     }
                     KeyCode::Char(c) if !ctrl => {
-                        self.edit(|i| i.insert(c.encode_utf8(&mut [0; 4])));
+                        self.input.insert(c.encode_utf8(&mut [0; 4]));
                         self.lettered = true;
                     }
                     // At the start of the words, the newest quote over them
                     // goes whole: it is one message, sent whole.
                     KeyCode::Backspace if self.input.at_start() && !self.quotes.is_empty() => {
                         self.quotes.pop();
-                        self.edited = true;
                     }
-                    KeyCode::Backspace if ctrl || alt => self.edit(prompt::Prompt::delete_word),
-                    KeyCode::Backspace => self.edit(prompt::Prompt::backspace),
-                    KeyCode::Delete if ctrl || alt => {
-                        self.edit(prompt::Prompt::delete_word_forward)
-                    }
-                    KeyCode::Delete => self.edit(prompt::Prompt::delete),
-                    KeyCode::Left if ctrl || alt => self.edit(prompt::Prompt::word_left),
-                    KeyCode::Right if ctrl || alt => self.edit(prompt::Prompt::word_right),
+                    KeyCode::Backspace if ctrl || alt => self.input.delete_word(),
+                    KeyCode::Backspace => self.input.backspace(),
+                    KeyCode::Delete if ctrl || alt => self.input.delete_word_forward(),
+                    KeyCode::Delete => self.input.delete(),
+                    KeyCode::Left if ctrl || alt => self.input.word_left(),
+                    KeyCode::Right if ctrl || alt => self.input.word_right(),
                     // With nothing typed, out to every project.
                     KeyCode::Left
                         if self.blank()
@@ -23014,10 +23033,10 @@ impl App {
                     {
                         self.open_projects().await
                     }
-                    KeyCode::Left => self.edit(prompt::Prompt::left),
-                    KeyCode::Right => self.edit(prompt::Prompt::right),
-                    KeyCode::Home => self.edit(prompt::Prompt::home),
-                    KeyCode::End => self.edit(prompt::Prompt::end),
+                    KeyCode::Left => self.input.left(),
+                    KeyCode::Right => self.input.right(),
+                    KeyCode::Home => self.input.home(),
+                    KeyCode::End => self.input.end(),
                     // The questions Esc set aside come back, typed or not,
                     // while a turn runs too, as Codex's alt+↑ opens its
                     // questions: there Esc stops the turn. Not over an
@@ -23062,7 +23081,7 @@ impl App {
                     // Alt-Enter too, for terminals that send Shift-Enter
                     // as a plain Enter.
                     KeyCode::Enter if alt || key.modifiers.contains(KeyModifiers::SHIFT) => {
-                        self.edit(|i| i.insert("\n"))
+                        self.input.insert("\n")
                     }
                     // Calls set aside come back to be answered.
                     KeyCode::Enter
@@ -26547,7 +26566,9 @@ impl App {
             || self.retry.is_some()
             || self.repaint_at.is_some()
             || !self.tasks.is_empty()
-            || (self.kept.ended.is_some() && self.kept.settled != self.kept.ended)
+            || (self.task_window()
+                && self.kept.ended.is_some()
+                && self.kept.settled != self.kept.ended)
             || self.tasking.is_some()
             || self.raising.is_some()
             || self.settling.is_some()
@@ -46749,21 +46770,141 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn plain_editing_keys_set_edited_and_commands_clear_it() {
-        let mut app = app(daemon_answering(|_| json!({})).await);
-        let press = |code, mods| Event::Key(event::KeyEvent::new(code, mods));
-        app.key(press(KeyCode::Char('a'), KeyModifiers::NONE)).await;
-        assert!(app.edited && app.lettered);
-        app.key(press(KeyCode::Backspace, KeyModifiers::NONE)).await;
-        assert!(app.edited && !app.lettered);
-        app.key(press(KeyCode::Char('x'), KeyModifiers::NONE)).await;
-        app.key(press(KeyCode::Left, KeyModifiers::NONE)).await;
-        assert!(app.edited);
-        app.key(press(KeyCode::End, KeyModifiers::NONE)).await;
-        assert!(app.edited);
-        // Submitting is not a plain edit: housekeeping must run.
-        app.key(press(KeyCode::Enter, KeyModifiers::NONE)).await;
-        assert!(!app.edited);
+    async fn quiet_lead_window_is_not_clocked_after_turn_finishes_while_task_window_is() {
+        let turn_ev = |bot: &str, event: &str, turn: i64, data: Value| json!({"event": event, "bot": bot, "turn": turn, "data": data});
+        // A lead window completing a turn sets kept.ended but never settles it
+        // via done_resting(); it must still go quiet instead of staying on 1s ticks.
+        let mut lead = app(daemon_answering(|_| json!({})).await);
+        lead.bot = "shop.lead".into();
+        assert!(!lead.task_window());
+        lead.daemon(turn_ev("shop.lead", "accepted", 1, json!({})))
+            .await;
+        assert!(lead.moving());
+        lead.daemon(turn_ev(
+            "shop.lead",
+            "turn_finished",
+            1,
+            json!({"status": "completed"}),
+        ))
+        .await;
+        assert_eq!(lead.kept.ended, Some(1));
+        assert_eq!(lead.kept.settled, None);
+        assert!(!lead.moving());
+        assert!(!lead.clocked());
+
+        // A standalone task window stays clocked until its ended turn is settled.
+        let mut task = app(daemon_answering(|_| json!({})).await);
+        task.bot = "shop.fix".into();
+        assert!(task.task_window());
+        task.daemon(turn_ev("shop.fix", "accepted", 1, json!({})))
+            .await;
+        task.daemon(turn_ev(
+            "shop.fix",
+            "turn_finished",
+            1,
+            json!({"status": "completed"}),
+        ))
+        .await;
+        assert_eq!(task.kept.ended, Some(1));
+        assert!(task.clocked());
+        task.kept.settled = Some(1);
+        assert!(!task.clocked());
+    }
+
+    #[tokio::test]
+    async fn offscreen_live_block_skips_scrollback_scans_across_composer_edits_and_rearms_when_scrolled_back()
+     {
+        let dir =
+            std::env::temp_dir().join(format!("sonny-offscreen-live-scans-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("prs.txt");
+        std::fs::write(&file, "#41 open").unwrap();
+
+        let (client, mut events) = daemon_with_events(json!({}), |_| json!({})).await;
+        let mut app = app(client);
+        app.any_history = true;
+        app.eyes = None;
+        app.workspace = dir.display().to_string();
+        let call = json!({"markdown": "Open: {{ file('prs.txt') }}"});
+        app.commit_call("l1", Some(1), live::TOOL, &call, "live", false);
+        // Push 1,000 filler rows below the live block so it sits far above the viewport.
+        let filler: Vec<Line<'static>> = (0..1_000)
+            .map(|i| Line::from(format!("filler row {i}")))
+            .collect();
+        app.commit(filler);
+        app.flush();
+
+        let (mut terminal, last) = ScreenProbe::new(100, 30);
+        // Initial draw lays out scrollback and caches that no live block is near view.
+        app.draw(&mut terminal).unwrap();
+        assert_eq!(app.live_due, None);
+        let scans_after_initial = app.screen.near_scans();
+        // 100 alternating insert/backspace composer edits must not rescan scrollback.
+        let press = |code| Event::Key(event::KeyEvent::new(code, KeyModifiers::NONE));
+        for _ in 0..50 {
+            app.key(press(KeyCode::Char('a'))).await;
+            app.draw(&mut terminal).unwrap();
+            assert_eq!(app.live_due, None);
+            app.key(press(KeyCode::Backspace)).await;
+            app.draw(&mut terminal).unwrap();
+            assert_eq!(app.live_due, None);
+        }
+        assert_eq!(
+            app.screen.near_scans(),
+            scans_after_initial,
+            "composer-only edits must not rescan scrollback for offscreen live blocks"
+        );
+
+        // Change the file while the block is offscreen, then scroll back to the top
+        // (positive rows scroll up) and let the real App::run scheduler rearm and refresh it.
+        std::fs::write(&file, "#41 merged, #42 open").unwrap();
+        app.live_watch.later();
+        app.screen.scroll(10_000);
+        app.draw(&mut terminal).unwrap();
+        assert!(
+            app.screen.near_scans() > scans_after_initial,
+            "scrolling must invalidate cached near live blocks"
+        );
+        assert!(
+            app.live_due.is_some(),
+            "scrolling the live block back into view must rearm live_due"
+        );
+        // Now run the real quiet scheduler and verify it refreshes the visible block.
+        std::fs::write(&file, "#41 merged, #42 open, #43 open").unwrap();
+        let (keys, taken) = tokio::sync::mpsc::unbounded_channel();
+        let last_in_drive = last.clone();
+        let drive = async move {
+            let began = Instant::now();
+            while !last_in_drive
+                .lock()
+                .unwrap()
+                .contains("Open: #41 merged, #42 open, #43 open")
+                && began.elapsed() < PLACE_EVERY - Duration::from_millis(500)
+            {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert!(
+                last_in_drive
+                    .lock()
+                    .unwrap()
+                    .contains("Open: #41 merged, #42 open, #43 open"),
+                "scrolled-back live block did not refresh within {:?}:\n{}",
+                began.elapsed(),
+                last_in_drive.lock().unwrap()
+            );
+            for c in "/quit".chars() {
+                keys.send(press(KeyCode::Char(c))).unwrap();
+            }
+            keys.send(press(KeyCode::Enter)).unwrap();
+        };
+        let (ran, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(app.run(&mut terminal, &mut events, taken), drive)
+        })
+        .await
+        .expect("scrolled live block window quit");
+        ran.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

@@ -405,6 +405,23 @@ pub struct Screen {
     has_ends: bool,
     /// Whether any row in this screen has a [`Mark::Written`] timestamp.
     has_written: bool,
+    /// Bumped when a row's tag changes in place or the screen clears, so
+    /// [`Screen::near_key`] invalidates cached near-viewport tags.
+    tags_rev: u64,
+    #[cfg(test)]
+    near_scans: std::cell::Cell<usize>,
+}
+
+/// Snapshot of the viewport, layout, and tag revision read by
+/// [`Screen::tags_near_view`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NearKey {
+    top: usize,
+    drawn: usize,
+    wrapped: usize,
+    rows: usize,
+    laid: usize,
+    tags_rev: u64,
 }
 
 /// What the mark over a message says: its handle, `BOT/N`, the number the
@@ -592,8 +609,10 @@ impl Screen {
             laid: usize::MAX,
             ..finding
         });
+        let tags_rev = self.tags_rev.wrapping_add(1);
         *self = Self::default();
         self.finding = finding;
+        self.tags_rev = tags_rev;
     }
 
     pub fn push(&mut self, lines: Vec<Line<'static>>) {
@@ -755,6 +774,7 @@ impl Screen {
             self.has_ends = true;
         }
         self.rows[at].tag = Some(to);
+        self.tags_rev = self.tags_rev.wrapping_add(1);
         if let Some(shown) = self.shown_at(at) {
             self.shown[shown].role = Role::of(&self.rows[at]);
         }
@@ -911,10 +931,31 @@ impl Screen {
             .then(|| self.area.y + (at - self.top) as u16)
     }
 
+    /// Key identifying the viewport, layout, and tag state read by
+    /// [`Screen::tags_near_view`], so callers can reuse cached near tags
+    /// across composer-only draws without rescanning scrollback.
+    pub fn near_key(&self) -> NearKey {
+        NearKey {
+            top: self.top,
+            drawn: self.drawn,
+            wrapped: self.wrapped,
+            rows: self.rows.len(),
+            laid: self.laid,
+            tags_rev: self.tags_rev,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn near_scans(&self) -> usize {
+        self.near_scans.get()
+    }
+
     /// The tags on rows drawn in the view or within a view of it, and on
     /// the newest rows, not laid out yet: what live blocks are kept filled
     /// in, however many more the conversation holds.
     pub fn tags_near_view(&self) -> std::collections::HashSet<Tag> {
+        #[cfg(test)]
+        self.near_scans.set(self.near_scans.get() + 1);
         let tall = self.drawn.max(1);
         let near = self.top.saturating_sub(tall)..self.top + self.drawn + tall;
         let mut tags = std::collections::HashSet::new();
