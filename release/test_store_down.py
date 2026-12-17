@@ -696,5 +696,66 @@ class StoreDownTest(unittest.TestCase):
         self.assertEqual(self.read("PRAGMA user_version"), [(122,)])
 
 
+
+class PackedStepsDownTest(unittest.TestCase):
+    """135 -> 134 on the two tables it changes: every packed argument and
+    output back to the text it was, and the columns gone."""
+
+    def setUp(self):
+        self.conn = sqlite3.connect(":memory:")
+        self.conn.executescript(
+            "CREATE TABLE bots(id INTEGER PRIMARY KEY, name TEXT, packed_turn INTEGER, packed_step TEXT);"
+            "CREATE TABLE step_calls(id INTEGER PRIMARY KEY, turn INTEGER NOT NULL, call_id TEXT NOT NULL,"
+            "    name TEXT NOT NULL, arguments TEXT NOT NULL, output TEXT, failed INTEGER,"
+            "    arguments_packed INTEGER, output_packed INTEGER);"
+            "INSERT INTO bots VALUES (1,'Bob',7,'script-0/2');")
+        self.rows = [(1, '{"patch":"' + "+ a line\\n" * 300 + '"}', "applied"),
+                     (2, '{"cmd":"cargo test"}', "test ünïcode ... ok\n" * 300),
+                     (3, "{}", None)]
+        for step, arguments, output in self.rows:
+            self.conn.execute("INSERT INTO step_calls(id,turn,call_id,name,arguments,output) VALUES (?,7,?,'shell',?,?)",
+                              (step, f"script-0/{step}", arguments, output))
+
+    def pack(self, step, column):
+        pack = packer()
+        [(text,)] = self.conn.execute(f"SELECT {column} FROM step_calls WHERE id=?", (step,))
+        plain = text.encode()
+        self.conn.execute(f"UPDATE step_calls SET {column}=?,{column}_packed=? WHERE id=?",
+                          (pack(plain), len(plain), step))
+
+    @unittest.skipUnless(packer(), "needs Python 3.14, or the zstandard module")
+    def test_packed_steps_come_back_as_the_text_they_were(self):
+        self.pack(1, "arguments")
+        self.pack(2, "output")
+        store_down.back_135(self.conn)
+        self.assertEqual(self.conn.execute(
+            "SELECT id,arguments,output FROM step_calls ORDER BY id").fetchall(), self.rows)
+        self.assertEqual(self.conn.execute(
+            "SELECT count(*) FROM step_calls WHERE typeof(arguments)='text'"
+            " AND typeof(output) IN ('text','null')").fetchone(), (3,))
+        self.assertFalse({"arguments_packed", "output_packed"}
+                         & {row[1] for row in self.conn.execute("PRAGMA table_info(step_calls)")})
+        self.assertFalse({"packed_turn", "packed_step"}
+                         & {row[1] for row in self.conn.execute("PRAGMA table_info(bots)")})
+
+    def test_packed_steps_need_a_way_to_unpack(self):
+        if not packer():
+            self.skipTest("nothing here packs")
+        self.pack(2, "output")
+        real = store_down.unpacker
+        store_down.unpacker = lambda: None
+        try:
+            with self.assertRaises(SystemExit) as refused:
+                store_down.back_135(self.conn)
+        finally:
+            store_down.unpacker = real
+        self.assertIn("packed steps need Python 3.14", str(refused.exception))
+
+    def test_with_nothing_packed_only_the_columns_go(self):
+        store_down.back_135(self.conn)
+        self.assertEqual(self.conn.execute(
+            "SELECT id,arguments,output FROM step_calls ORDER BY id").fetchall(), self.rows)
+
+
 if __name__ == "__main__":
     unittest.main()
