@@ -52,6 +52,9 @@ class ProviderInstanceTests(ModelFixture):
         stats = client.request('stats')['result']['providers']['openai']
         self.assertEqual(sorted(stats['instances']), ['openai@KEY_A', 'openai@KEY_B'])
         self.assertEqual(stats['away'], len(moved))
+        # Each call's usage names the account it went to.
+        events = client.request('events', bot=next(iter(moved)), after=0, limit=256)['result']['events']
+        self.assertEqual([e['data'].get('instance') for e in events if e['event'] == 'usage'], ['openai@KEY_B'])
         # The limit lifts: a moved bot's next call goes home, and says so.
         self.model.limited_keys = set()
         time.sleep(2.2)

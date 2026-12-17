@@ -307,12 +307,10 @@ pub const STREAMS_PER_CONNECTION: usize = 64;
 /// established stream: text, thinking, or a tool call's arguments.
 /// Keepalives, status and metadata do not count: a provider that sends only
 /// those is stalled once this passes. A stream that sends no bytes at all
-/// fails sooner, on the transport's read bound (`IDLE_READ`). Ten minutes is about where
-/// Claude Code ends a stream of pings alone (its 5-minute event watchdog plus
-/// up to 7.5 more on pings); Anthropic and Bedrock document no gap bound and
-/// say thinking streams can pause, and Claude at high effort on long context
-/// was seen silent for most of a 9-minute call.
-pub const STALL_TIMEOUT: Duration = Duration::from_secs(600);
+/// fails sooner, on the transport's read bound (`IDLE_READ`). Five minutes,
+/// as Codex bounds a stream with nothing arriving and Pi an HTTP body that
+/// sends nothing.
+pub const STALL_TIMEOUT: Duration = Duration::from_secs(300);
 /// How long an established connection may send nothing at all, keepalives
 /// included, before the read fails: a dead connection is found well inside
 /// the stall bound, since both Anthropic and Bedrock ping every few seconds.
@@ -900,6 +898,24 @@ pub struct Usage {
     pub first_token_ms: u64,
     #[serde(skip_serializing_if = "is_zero")]
     pub daemon_ms: u64,
+    /// Of `daemon_ms`, from the last result of the round before landing
+    /// to this call's start: steers taken, compaction checked, the
+    /// context read. What these three leave of it ran from the model's
+    /// last answer to its calls starting.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub after_calls_ms: u64,
+    /// Of `daemon_ms`, from this attempt's start to its request handed to
+    /// the provider.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub build_ms: u64,
+    /// Of `daemon_ms`, from the request handed to the provider to its
+    /// send, less pacing.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub send_ms: u64,
+    /// The instance the call went to, `NAME@ACCOUNT`, when its provider
+    /// has several. Set by the turn that knows it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instance: Option<Box<str>>,
     /// The tier that served the call: the one the provider says (Claude's
     /// `usage.speed`, OpenAI's `service_tier`), which can be standard
     /// though a faster one was asked, else the one the call asked for.
@@ -1408,6 +1424,10 @@ impl Provider {
     pub fn blocked_for(&self, model: &str) -> Option<std::time::Duration> {
         self.pools.get(&self.pool_key(model)).blocked_for()
     }
+    /// A call to `model` stalled, counted in its pool's `stats`.
+    pub fn stalled(&self, model: &str) {
+        self.pools.get(&self.pool_key(model)).stalled();
+    }
 
     /// The quota calls to `model` draw on: Claude's fast mode has a rate
     /// limit of its own, and OpenAI counts every tier against the model's.
@@ -1687,6 +1707,15 @@ impl Provider {
     /// such a model.
     fn cache_hour_for(&self, model: &str) -> bool {
         self.cache_hour && self.takes_cache_hour(model)
+    }
+
+    /// The bytes that put a cache breakpoint on a Claude block, with this
+    /// call's lifetime; `None` for Responses, which caches any prefix.
+    pub fn cache_mark(&self, model: &str) -> Option<Bytes> {
+        (self.family == Family::Anthropic).then(|| {
+            let cache = crate::codec::cache_control(self.cache_hour_for(model));
+            format!(",\"cache_control\":{cache}").into()
+        })
     }
 
     /// Whether a call to `model` here may ask for the hour-long cache at

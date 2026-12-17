@@ -28,17 +28,76 @@ pub struct Goes {
     /// The table cells a word cut in the row above goes on in, each its
     /// first column and how wide its column is.
     pub cells: Vec<(usize, usize)>,
+    /// The web links drawn with their words alone ([`words_end`]): the
+    /// column after each one's words, and its address.
+    pub words: Vec<(usize, String)>,
 }
 
 impl Goes {
     /// How `line` goes on from the line above it, as wrapping marked it.
     pub fn of(line: &Line) -> Self {
+        let mut words = Vec::new();
+        let mut column = 0;
+        for span in &line.spans {
+            if let Some(url) = words_url(span) {
+                words.push((column, url));
+            }
+            column += span.content.width();
+        }
         Goes {
             lead: crate::transcript::lead(line),
             cut: line.alignment == Some(crate::transcript::CUT),
             cells: cell_cuts(line),
+            words,
         }
     }
+}
+
+/// The web addresses of links drawn with their words alone, each the mark
+/// after its words names by its place here.
+static WORDS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// The mark after the words of a link to `url` drawn without its address,
+/// when `url` is a web address: an empty span, which draws nothing, hidden,
+/// its address's place in [`WORDS`] its color. The words, underlined
+/// before it, open `url` as an address drawn after them would. None for
+/// any other address, which is drawn.
+pub fn words_end(url: &str) -> Option<Span<'static>> {
+    let url = url::Url::parse(url).ok()?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        return None;
+    }
+    let mut words = WORDS.lock().unwrap_or_else(|e| e.into_inner());
+    let place = match words.iter().position(|kept| kept == url.as_str()) {
+        Some(place) => place,
+        None if words.len() < 1 << 24 => {
+            words.push(url.into());
+            words.len() - 1
+        }
+        None => return None,
+    };
+    let [_, r, g, b] = (place as u32).to_be_bytes();
+    let style = ratatui::style::Style::new()
+        .fg(Color::Rgb(r, g, b))
+        .add_modifier(Modifier::HIDDEN);
+    Some(Span::styled("", style))
+}
+
+/// Whether `span` is a [`words_end`] mark.
+pub fn is_words_end(span: &Span) -> bool {
+    span.content.is_empty()
+        && span.style.add_modifier.contains(Modifier::HIDDEN)
+        && matches!(span.style.fg, Some(Color::Rgb(..)))
+}
+
+/// The address a [`words_end`] mark names.
+fn words_url(span: &Span) -> Option<String> {
+    let Some(Color::Rgb(r, g, b)) = span.style.fg.filter(|_| is_words_end(span)) else {
+        return None;
+    };
+    let place = u32::from_be_bytes([0, r, g, b]) as usize;
+    let words = WORDS.lock().unwrap_or_else(|e| e.into_inner());
+    words.get(place).cloned()
 }
 
 /// The mark a table's row carries where a word cut at the end of its cell
@@ -205,7 +264,18 @@ pub fn cells(
         if start == 0 || rows[y][start - 1] != "(" || rows[last_y].get(last_end) != Some(&")") {
             continue;
         }
-        parts.splice(0..0, label(&rows, &lead, start - 1, y, &underlined));
+        let open = start - 1;
+        let end = open - usize::from(open > 0 && rows[y][open - 1] == " ");
+        parts.splice(0..0, label(&rows, &lead, end, y, &underlined));
+    }
+    // A web link drawn with its words alone: its words, before its mark.
+    for (y, goes) in goes.iter().enumerate().take(rows.len()) {
+        for (end, url) in &goes.words {
+            let parts = label(&rows, &lead, (*end).min(rows[y].len()), y, &underlined);
+            if !parts.is_empty() {
+                links.push((parts, url.clone()));
+            }
+        }
     }
     let mut out = Vec::new();
     for (parts, target) in links {
@@ -227,14 +297,14 @@ pub fn cells(
     out
 }
 
-/// The underlined text that ends just before the `(` at `open` of row `y`,
-/// a space apart, or at the end of the row above when the bracket starts
-/// its row: each row of it, the first first. A text wrapped over rows goes
-/// on at the end of the row above where it starts a row, past its `lead`.
+/// The underlined text that ends just before column `end` of row `y`, or
+/// at the end of the row above when nothing before `end` is drawn in its
+/// row: each row of it, the first first. A text wrapped over rows goes on
+/// at the end of the row above where it starts a row, past its `lead`.
 fn label(
     rows: &[Vec<&str>],
     lead: &dyn Fn(usize) -> usize,
-    open: usize,
+    end: usize,
     y: usize,
     underlined: &dyn Fn(usize, usize) -> bool,
 ) -> Vec<Part> {
@@ -243,9 +313,9 @@ fn label(
         rows[y][lead..x].iter().all(|s| *s == " ")
     };
     let last_drawn = |y: usize| rows[y].iter().rposition(|s| *s != " ");
-    let mut end = if open >= 2 && rows[y][open - 1] == " " && underlined(open - 2, y) {
-        Some((y, open - 1))
-    } else if y > 0 && starts_row(y, open) {
+    let mut end = if end >= 1 && underlined(end - 1, y) {
+        Some((y, end))
+    } else if y > 0 && starts_row(y, end) {
         last_drawn(y - 1)
             .filter(|&x| underlined(x, y - 1))
             .map(|x| (y - 1, x + 1))

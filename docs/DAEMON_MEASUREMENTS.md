@@ -19615,6 +19615,106 @@ the first):
 | new agent, second | 246-265 | 217-261 |
 | finished agent, new task in a fresh worktree | none | 57-63 |
 
+## A migration's sort spills to disk, 2026-12-17
+
+0.12.16's step to schema 132 builds `events_kind_bot_cursor` over every
+event. With `temp_store=MEMORY`, SQLite's sorter never writes a run to
+disk and holds every index entry in memory, one allocation each: 4.1 GB
+on a 114 GB store of about 45 million events (an upgrade on 2026-12-16).
+A migration now runs with `temp_store=FILE`, so the sort goes in runs to
+SQLite's temporary folder, and memory goes back to `MEMORY` once the
+migration commits.
+
+The real daemon opening a 0.12.15 store (`bench.store_gen`, `--lead-turns
+400 --agents 64`) until it says `ready`, release builds of main e27bc586
+and this change in one target folder, Linux x86_64; warm is the store in
+the page cache, cold after dropping it; medians of the rounds:
+
+| Store | Events | Measure | Main | Change |
+| --- | ---: | --- | ---: | ---: |
+| `--times 200`, 1.5 GB | 2.3M | warm, s (3 rounds) | 2.30 | 1.63 |
+| | | cold, s (3 rounds) | 3.63 | 2.90 |
+| | | peak RSS, MB | 222 | 21 |
+| `--times 800`, 6.1 GB | 9.2M | warm, s (2 rounds) | 10.4 | 7.3 |
+| | | cold, s (1 round) | 15.5 | 11.8 |
+| | | peak RSS, MB | 850 | 20 |
+
+Sorting runs read back in order beats sorting millions of separate
+allocations, so the change is faster at both sizes; memory stays flat
+where main's grows with the events.
+
+## The steps of idle agents' scripts packed (schema 135), 2026-12-17
+
+Schema 135 packs what a script's steps ran with and printed (`step_calls`
+arguments and outputs) under the rule and in the pass that pack an idle
+agent's history: a bot with no turn running whose last turn ended a week
+ago, zstd level 3, each value only when that is smaller, 1 MiB batches
+while no turn runs. [STORAGE_GROWTH.md](STORAGE_GROWTH.md#the-steps-of-idle-agents-scripts-packed-schema-135)
+has the design.
+
+### 40,000 agents
+
+`bench/step_packing.py` on a `bench.store_gen` store of 40,000 agents and
+40,220 turns given 122,656 steps (1,408 MB of arguments and outputs, shaped
+as the load profile's box keeps them), every agent's last turn moved back
+eight days, release builds of main e27bc586 and this change, three rounds
+a side, Linux x86_64:
+
+| Measure | Main | Change |
+| --- | ---: | ---: |
+| Step bytes after the pass | 1,408 MB | 435 MB (3.24x smaller) |
+| File before | 1,591 MB | 1,591 MB |
+| File after the pass | 1,607 MB | 695 to 697 MB |
+| File after `store_shrink` | 1,581 MB | 590 MB |
+| The pass, s | 62.0 to 66.1 | 78.7 to 86.5 |
+| `store_shrink`'s VACUUM, s | 7.7 to 9.4 | 2.3 to 3.5 |
+| Ready, at the upgrade, s | 0.01 to 0.04 | 0.02 to 0.05 |
+
+The pass runs only while no turn runs, a batch at a time, so the 17 s more
+it takes never stand in a turn's way; on a store where some turn always
+runs it waits for a quiet moment, or `store shrink` packs at once.
+
+Reading one call's steps (`step_calls`), 2,000 calls whose outputs are 4
+to 500 KB, three passes, on each side's packed and vacuumed store with
+nothing else running, four rounds alternating which side goes first
+(`step_packing read`); the median of the rounds' medians, the range of the
+rounds in brackets:
+
+| ms | Main, plain | Change, packed |
+| --- | ---: | ---: |
+| p50 | 0.62 (0.60 to 0.70) | 0.74 (0.70 to 0.77) |
+| p90 | 1.52 (1.47 to 1.60) | 1.75 (1.70 to 1.80) |
+| p99 | 4.45 (4.39 to 4.50) | 5.03 (4.69 to 5.16) |
+
+Reading a packed step costs its decoding, about 0.1 ms at the median and
+0.6 ms at the p99, only for agents idle a week; the steps of a turn that
+ran in the last week are never packed.
+
+### The screen against main
+
+`bench.perf_gate` benches, release builds of main e27bc586 and this change,
+six rounds a side alternating which side goes first (the first two screens,
+each side always second, swung by 20 to 60% toward whichever ran second),
+the binaries' page cache dropped before each bench:
+
+| Bench | Measure | Main | Change |
+| --- | --- | ---: | ---: |
+| admission | lone submit CPU, ms | 36.6 | 35.7 |
+| admission | burst submit p99, ms | 4.21 | 4.18 |
+| completion | release to terminal p99, ms | 10.22 | 10.53 |
+| footprint | idle RSS, MiB | 25.2 | 25.4 |
+| footprint | per idle bot, KiB | 1.49 | 1.53 |
+| footprint | RSS after a turn each, MiB | 41.0 | 42.0 |
+| footprint | CPU per turn, ms | 0.904 | 0.838 |
+| footprint | written to disk per turn, KiB | 44.8 | 45.4 |
+| lifecycle | CPU, s | 0.59 | 0.605 |
+| lifecycle | p95 turn, ms | 577.9 | 579.4 |
+| lifecycle | peak RSS, MiB | 34.7 | 35.2 |
+
+Even: nothing on a turn's path changed, and every difference is inside
+the spread of single rounds (RSS after a turn read 40.4 to 44.6 MiB on
+the change across screens, 41.0 to 42.0 on main).
+
 ## Release 0.12.16 against 0.12.15
 
 0.12.16 is a patch release, cut on 12-16. It holds every pull request merged since 0.12.15 up to #1995, the release commit 48241e67, including the native Mac app (#1986, #1988, #1994) and agent metadata (#1978, #1995). The protocol moves from 139 to 142 (#1976, #1989, #1978), and the schema from 131 to 134 (#1778, #1976, #1978).
@@ -19684,3 +19784,94 @@ The busy runs' history readers served 1,510 to 1,620 a second on 0.12.16 against
 | 10,000 | 28.25 | 28.5 |
 
 - Even at every size.
+
+## Metrics to choose perf work by, 2026-12-17
+
+Six measures ride on rows the daemon already writes, with no schema step:
+a `usage` event's `after_calls_ms`, `build_ms`, `send_ms` and `instance`;
+`metrics` on a foreground command's or a wait's `tool_completed` and a
+daemon step's `step_completed`; `behind` on a `queued` event; and
+`stalls` in each pool's `stats`, an in-memory count. A queued submission
+to a running bot reads one bot row by its name for `behind`; nothing else
+reads the store. Matched screen as the Perf workflow runs it (Sonny's
+screen left out: this container has no ALSA to build Sonny), three rounds
+alternating main e27bc58 and this change, release builds of
+`--bin agent` in separate target folders, binaries copied fresh before
+each round, Linux x86_64, 4 CPUs; medians of the gate's runs:
+
+| Bench | Measure | Main | Change |
+| --- | --- | ---: | ---: |
+| admission | lone submit CPU, ms | 40.1 | 40.6 |
+| admission | burst submit p99, ms | 5.60 | 6.35 |
+| completion | release to terminal p99, ms | 12.0 | 12.3 |
+| footprint | idle RSS, MiB | 21.8 | 21.9 |
+| footprint | per idle bot, KiB | 2.43 | 2.16 |
+| footprint | RSS after a turn each, MiB | 39.7 | 39.7 |
+| footprint | CPU per turn, ms | 0.95 | 0.95 |
+| footprint | written to disk per turn, KiB | 46.0 | 44.4 |
+| lifecycle | CPU, s | 0.65 | 0.70 |
+| lifecycle | p95 turn, ms | 592 | 583 |
+| lifecycle | peak RSS, MiB | 32.8 | 33.0 |
+
+The store's work per turn is the same on both sides, and the gate warns
+on nothing. Burst submit p99 overlaps in every round (main 5.0 to 14.7,
+the change 4.9 to 10.8), as does lifecycle CPU (0.64 to 0.72 on main,
+0.63 to 0.71 with the change).
+
+What the fields add to the store, at a day of 304k model calls, 454k
+shell commands and 27k waits, as JSON in the events they join: about
+50 bytes a call for the three timings (each left out at zero) and 30 more
+where a provider has several accounts, about 15 to 24 MB; about 70 bytes a
+command, 32 MB; about 55 bytes a wait, 1.5 MB; and about 17 bytes a
+queued message. Some 50 to 60 MB a day in all.
+
+## Claude calls mark where the last call ended, and thinking binds to the tools, 2026-12-17
+
+Each Claude request now puts a cache breakpoint on the last block of the
+window item before the newest reply, and the thinking fingerprint hashes the
+tools sent with the window. Measured on a synthetic Messages endpoint that
+caches as the API documents it (entries only at breakpoints, the automatic
+one on the last block, a 20-block lookback from each), driven by the real
+daemon: one 20-round turn per row, 200-byte tool results.
+
+| Parallel calls a round | Read from cache, main | Read from cache, change |
+| ---: | ---: | ---: |
+| 4 | 91.1% | 91.1% |
+| 10 | 5.7% | 90.8% |
+| 12 | 4.8% | (not run) |
+| 20 | 3.0% | 90.6% |
+
+A tool set re-declared between turns, on an endpoint that refuses thinking
+bound elsewhere: main sent the old thinking and was refused once (400) before
+the resend; the change sends it as text and is not refused. Either way that
+call writes the whole history again, since the tools come first in the cache.
+
+The same lab measured routine elision against none for an 80-round turn of
+16 KB results in a 200k window: 7.2% of input written with elision, 7.1%
+without (where three compactions take the place of three elision moves).
+
+Matched screen as the Perf workflow runs it (Sonny's screen left out: this
+container has no ALSA to build Sonny), two rounds alternating main 00fbe4a
+and this change, release builds in one target folder, Linux x86_64:
+
+| Bench | Measure | Main | Change |
+| --- | --- | ---: | ---: |
+| admission | lone submit CPU, ms | 43.5 | 38.1 |
+| admission | burst submit p99, ms | 5.02 | 5.18 |
+| completion | release to terminal p99, ms | 11.7 | 10.5 |
+| footprint | idle RSS, MiB | 21.9 | 22.0 |
+| footprint | per idle bot, KiB | 2.14 | 2.17 |
+| footprint | RSS after a turn each, MiB | 40.0 | 38.8 |
+| footprint | CPU per turn, ms | 0.94 | 0.93 |
+| footprint | written to disk per turn, KiB | 48.9 | 46.4 |
+| lifecycle | CPU, s | 0.61 | 0.67 |
+| lifecycle | p95 turn, ms | 586 | 594 |
+| lifecycle | peak RSS, MiB | 33.2 | 33.2 |
+
+The screen runs Responses agents, which take none of the changed code but a
+branch per item read. Lifecycle CPU overlaps between the sides (main 0.60 to
+0.80 s per run, the change 0.58 to 0.74). A first pass showed the change's
+idle RSS 4 MiB higher: all of it was the binary's own mapped pages, and it
+went away once both binaries were copied afresh, so it came from how the
+freshly linked file sat in the page cache, not from the change. A Claude call
+parses one item more (the one it marks) as it streams.

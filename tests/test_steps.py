@@ -268,12 +268,14 @@ class DaemonStepTests(ModelFixture):
         polled = self.step(client, turn, step='4', name='wait',
                            arguments={'handles': [long['handle']], 'timeout_ms': 0})['result']
         self.assertEqual(json.loads(polled['output'])['pending'], [long['handle']], polled)
+        self.assertEqual(self.ended(client, turn, 'script-0/4')['metrics'], {'procs': 1, 'messages': 0, 'ended': 'timeout'})
         own = self.step(client, turn, step='5', name='wait', arguments={'handles': [f'Lead/{turn}']})['result']
         self.assertTrue(own['failed'])
         self.assertEqual(json.loads(own['output'])['error'], 'invalid_handle')
         stopped = self.step(client, turn, step='6', name='wait',
                             arguments={'handles': [long['handle']], 'terminate': True})['result']
         self.assertIn(long['handle'], json.loads(stopped['output'])['results'], stopped)
+        self.assertEqual(self.ended(client, turn, 'script-0/6')['metrics'], {'procs': 1, 'messages': 0, 'ended': 'terminate'})
         # History reads as the bot, whole pages: its turns listed.
         listed = self.step(client, turn, step='8', name='history', arguments={'bot': 'Lead'})
         self.assertNotIn('error', listed, listed)
@@ -300,7 +302,10 @@ class DaemonStepTests(ModelFixture):
         output = json.loads(step['output'])
         self.assertEqual(output['stdout'].split('\n')[:2], [str(self.path.resolve()), f'Lead {turn}'])
         self.assertEqual((output['exit_code'], output['success']), (3, False))
-        self.assertTrue(self.ended(client, turn, 'script-0/1')['failed'])
+        ended = self.ended(client, turn, 'script-0/1')
+        self.assertTrue(ended['failed'])
+        # How the step's time split: waiting for a place, starting, running, writing.
+        self.assertEqual(sorted(ended['metrics']), ['queued_ms', 'run_ms', 'start_ms', 'write_ms'])
         self.answer(client, turn)
         self.assertEqual(client.finished(turn)['data']['status'], 'completed')
 
