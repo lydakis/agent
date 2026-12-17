@@ -104,6 +104,9 @@ struct Span<'a> {
     /// Effort changes, each an item sent ahead of the item whose id it
     /// names ([`effort_marks`]); those for items outside `ids` are unsent.
     marks: &'a [(i64, Bytes)],
+    /// The item that takes a cache breakpoint, with the breakpoint's bytes
+    /// ([`Provider::cache_mark`]); `None` when no item does.
+    anchor: Option<&'a (i64, Bytes)>,
 }
 impl Span<'_> {
     const EMPTY: Span<'static> = Span {
@@ -114,19 +117,23 @@ impl Span<'_> {
         elided: 0,
         reasoning: false,
         marks: &[],
+        anchor: None,
     };
 }
 
 /// A stable fingerprint of what a window's thinking is bound to: the
-/// encoded prefix in front of it, its first item, and the endpoint and model
-/// that read it back. A signature is only valid for the model that wrote it,
-/// on the endpoint that holds its key. FNV-1a, so it survives restarts and
+/// encoded prefix in front of it, the tools sent with it, its first item,
+/// and the endpoint and model that read it back. A signature is only valid
+/// for the model that wrote it, on the endpoint that holds its key, behind
+/// the same tools and instructions. FNV-1a, so it survives restarts and
 /// upgrades.
-fn fingerprint(prefix: &[u8], first: i64, url: &str, model: &str) -> i64 {
+fn fingerprint(prefix: &[u8], tools: &[u8], first: i64, url: &str, model: &str) -> i64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     let reader = [url, model].map(|part| (part.len() as u64).to_le_bytes());
     for byte in prefix
         .iter()
+        .chain(&(tools.len() as u64).to_le_bytes())
+        .chain(tools)
         .chain(&first.to_le_bytes())
         .chain(&reader[0])
         .chain(url.as_bytes())
@@ -279,6 +286,7 @@ fn batches(ids: &[i64], sizes: &[u32], pictured: &[i32]) -> Vec<Vec<i64>> {
 /// Stored items read batch by batch and joined by commas, each batch after
 /// the items the ones before it held. A batch can come back empty when
 /// every item in it held only replayed thinking.
+#[allow(clippy::too_many_arguments)]
 fn item_chunks(
     store: Store,
     chunks: Arc<[Vec<i64>]>,
@@ -287,6 +295,7 @@ fn item_chunks(
     elided: i64,
     marks: Arc<[(i64, Bytes)]>,
     replaced: Arc<[(i64, Bytes)]>,
+    anchor: Option<(i64, Bytes)>,
 ) -> impl futures_util::Stream<Item = std::io::Result<Bytes>> + Send + 'static {
     stream::unfold((0, Joined::default()), move |(index, joined)| {
         let (store, chunks, marks, replaced) = (
@@ -295,6 +304,7 @@ fn item_chunks(
             marks.clone(),
             replaced.clone(),
         );
+        let anchor = anchor.clone();
         async move {
             let count = chunks.len();
             if index == count {
@@ -310,6 +320,7 @@ fn item_chunks(
                         elided,
                         &marks,
                         &replaced,
+                        anchor.as_ref().map(|(id, mark)| (*id, &mark[..])),
                         &mut joined,
                     )?;
                     Ok((bytes, joined))
@@ -1578,6 +1589,7 @@ impl Turn {
         strip: Strip,
         reasoning: Option<&[u32]>,
         marks: &[(i64, Bytes)],
+        anchor: Option<&(i64, Bytes)>,
         tail: &Bytes,
     ) -> Items {
         match &context.window {
@@ -1591,6 +1603,7 @@ impl Turn {
                     elided: w.elided,
                     reasoning: reasoning.is_some(),
                     marks,
+                    anchor,
                 },
                 strip,
                 tail.clone(),
@@ -1638,22 +1651,30 @@ impl Turn {
         &self,
         record: &mut agent_runtime::store::Bot,
         context: &mut Context,
+        tools: &serde_json::value::RawValue,
         (provider, model): (&Provider, &str),
     ) -> Result<()> {
         if let Some(window) = &context.window {
             context.thinking = self
-                .bound(record, &context.prefix.bytes, window, (provider, model))
+                .bound(
+                    record,
+                    &context.prefix.bytes,
+                    tools,
+                    window,
+                    (provider, model),
+                )
                 .await?;
         }
         Ok(())
     }
 
-    /// The strip for `window` sent behind `prefix` to `model` on `provider`,
-    /// recorded on the bot as what its next request sends.
+    /// The strip for `window` sent behind `prefix` and `tools` to `model`
+    /// on `provider`, recorded on the bot as what its next request sends.
     async fn bound(
         &self,
         record: &mut agent_runtime::store::Bot,
         prefix: &[u8],
+        tools: &serde_json::value::RawValue,
         window: &Window,
         (provider, model): (&Provider, &str),
     ) -> Result<Strip> {
@@ -1667,7 +1688,13 @@ impl Turn {
             // per call.
             return Ok(record.thinking);
         }
-        let prefix = fingerprint(prefix, window.ids[0], provider.url().as_str(), model);
+        let prefix = fingerprint(
+            prefix,
+            tools.get().as_bytes(),
+            window.ids[0],
+            provider.url().as_str(),
+            model,
+        );
         let (next, elided) = (window.ids[window.ids.len() - 1] + 1, window.elided);
         let mut strip = record.thinking;
         if record.thinking_prefix != Some(prefix) || elided < record.thinking_elided {
@@ -1734,6 +1761,7 @@ impl Turn {
             elided: window.elided,
             reasoning: reasoning.is_some(),
             marks,
+            anchor: None,
         };
         self.framed_items(
             copy.prefix.clone(),
@@ -1754,6 +1782,7 @@ impl Turn {
             elided,
             reasoning,
             marks,
+            anchor,
         } = span;
         let stripped: usize = ids
             .iter()
@@ -1768,6 +1797,11 @@ impl Turn {
             .cloned()
             .collect();
         let marked: usize = marks.iter().map(|(_, mark)| mark.len() + 1).sum();
+        // The anchor's mark goes into its item, which counts it.
+        let anchor = anchor
+            .filter(|(id, _)| ids.binary_search(id).is_ok())
+            .cloned();
+        let marked = marked + anchor.as_ref().map_or(0, |(_, mark)| mark.len());
         let weight = (prefix.len()
             + sizes.iter().map(|&size| size as usize).sum::<usize>()
             + ids.len().saturating_sub(1)
@@ -1786,6 +1820,7 @@ impl Turn {
                 elided,
                 marks.clone(),
                 Arc::from([]),
+                anchor.clone(),
             ));
             if tail.is_empty() {
                 items.boxed()
@@ -3597,7 +3632,13 @@ impl Turn {
             plan.summary_bytes,
         )?);
         let thinking = self
-            .bound(record, &view.prefix.bytes, window, (summarizer, model))
+            .bound(
+                record,
+                &view.prefix.bytes,
+                tools,
+                window,
+                (summarizer, model),
+            )
             .await?;
         let sent = if whole { window.ids.len() } else { span.end };
         let marks = self.mark_sizes(window);
@@ -3895,6 +3936,7 @@ impl Turn {
                         elided,
                         Arc::from([]),
                         digests.clone(),
+                        None,
                     ))
                     .chain(stream::iter([Ok(tail.clone())]))
                     .boxed()
@@ -4640,7 +4682,7 @@ impl Turn {
             if self.stopping.load(Relaxed) {
                 return Ok(Round::Drained);
             }
-            self.bind_thinking(&mut record, &mut context, (provider, model))
+            self.bind_thinking(&mut record, &mut context, &tools, (provider, model))
                 .await?;
             // This call's view replaces the last one's, which goes before
             // the call streams.
@@ -5447,10 +5489,31 @@ impl Turn {
                 _ => None,
             }
             .unwrap_or_default();
+            // On Claude, a breakpoint where the last call ended: the
+            // window item before the newest the model wrote. The API looks
+            // back only about 20 blocks from a breakpoint for a cached
+            // prefix, so a round of many parallel calls would otherwise
+            // leave the last call's cache out of reach and write it all
+            // again (Anthropic's prompt-caching guide, read 2026-12-17).
+            let anchor = match body {
+                Body::Window(Context {
+                    window: Some(window),
+                    ..
+                }) => provider.cache_mark(model).and_then(|mark| {
+                    let newest = window.ids.binary_search(&record.work.read?).ok()?;
+                    Some((window.ids[newest.checked_sub(1)?], mark))
+                }),
+                _ => None,
+            };
             let items = match body {
-                Body::Window(context) => {
-                    self.items(context, strip, reasoning.as_deref(), &marks, &tail)
-                }
+                Body::Window(context) => self.items(
+                    context,
+                    strip,
+                    reasoning.as_deref(),
+                    &marks,
+                    anchor.as_ref(),
+                    &tail,
+                ),
                 Body::Copied(copy) => self.copied_items(copy, reasoning.as_deref(), &marks),
                 Body::Span(plan, stripped, digests) => {
                     self.span_items(plan, stripped, digests).await?
@@ -5948,6 +6011,7 @@ impl Turn {
                         elided: window.elided,
                         reasoning: reasoning.is_some(),
                         marks,
+                        anchor: None,
                     };
                     let strip = if reasoning.is_some() {
                         strip

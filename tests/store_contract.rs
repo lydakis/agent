@@ -17842,6 +17842,7 @@ fn a_round_larger_than_a_catch_up_step_goes_with_its_largest_results_as_digests(
             plan.elided,
             &[],
             &digests,
+            None,
             &mut Default::default(),
         )
         .unwrap();
@@ -18296,6 +18297,7 @@ fn requests_leave_out_blank_text_at_the_length_the_store_counted() {
                     0,
                     &[],
                     &[],
+                    None,
                     &mut joined,
                 )
                 .unwrap();
@@ -18307,6 +18309,7 @@ fn requests_leave_out_blank_text_at_the_length_the_store_counted() {
                     0,
                     &[],
                     &[],
+                    None,
                     &mut joined,
                 )
                 .unwrap(),
@@ -18316,6 +18319,35 @@ fn requests_leave_out_blank_text_at_the_length_the_store_counted() {
                 db.items_by_ids(&window.ids, strip, 0).unwrap(),
                 "{at}"
             );
+        }
+        // A cache breakpoint on any one item makes the request the mark
+        // longer, whether the item takes it or goes with spaces instead.
+        let mark = br#","cache_control":{"type":"ephemeral"}"#;
+        for &id in &window.ids {
+            let anchor = Some((id, &mark[..]));
+            let sent = db
+                .items_sent(
+                    &window.ids,
+                    strip.into(),
+                    false,
+                    0,
+                    &[],
+                    &[],
+                    anchor,
+                    &mut Joined::default(),
+                )
+                .unwrap();
+            assert_eq!(sent.len(), counted + mark.len(), "{id}");
+            let sent: Vec<Value> =
+                serde_json::from_slice(&[b"[", &sent[..], b"]"].concat()).unwrap();
+            assert_eq!(sent[1..].iter().map(text).collect::<Vec<_>>(), expected);
+            if id == window.ids[0] {
+                let blocks = sent[0]["content"].as_array().unwrap();
+                assert_eq!(
+                    blocks[blocks.len() - 1]["cache_control"]["type"],
+                    "ephemeral"
+                );
+            }
         }
         let tail = db.items_by_ids(&window.ids[1..], strip, 0).unwrap();
         assert_eq!(tail.len(), counted - window.sizes[0] as usize - 1);

@@ -768,6 +768,13 @@ class Model(http.server.BaseHTTPRequestHandler):
             pass
 
 
+def unmarked(messages):
+    """Messages without their cache breakpoints: each call marks where the
+    last one ended, so the same history differs only in those marks."""
+    return [{**m, 'content': [{k: v for k, v in b.items() if k != 'cache_control'} for b in m['content']]}
+            for m in messages]
+
+
 def thinking_binding(request, before, host):
     """What a synthetic signature binds to, as newer Claude models do: the
     model, the endpoint that holds the key (here the Host header), the system
@@ -851,6 +858,16 @@ class AnthropicModel(http.server.BaseHTTPRequestHandler):
             marks = [b['cache_control'] for b in request.get('tools', []) + request.get('system', [])
                      + [b for m in request['messages'] for b in m['content']] if 'cache_control' in b]
             ttls = [{'5m': 300, '1h': 3600}[m.get('ttl', '5m')] for m in marks + [request['cache_control']]]
+            # It takes four breakpoints at most, the request's own among them.
+            if len(ttls) > 4:
+                body = (b'{"type":"error","error":{"type":"invalid_request_error","message":'
+                        b'"A maximum of 4 blocks with cache_control may be provided."}}')
+                self.send_response(400)
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                self.wfile.flush()
+                return
             if any(later > earlier for earlier, later in zip(ttls, ttls[1:])):
                 body = (b'{"type":"error","error":{"type":"invalid_request_error","message":'
                         b'"a ttl=1h cache_control block must not come after a ttl=5m cache_control block"}}')
@@ -1300,6 +1317,55 @@ class AnthropicRuntimeTests(unittest.TestCase):
         self.assertTrue(model.requests.empty())
         usage = [m['data'] for m in client.saved if m.get('event') == 'usage']
         self.assertEqual([(u['cache_write_tokens'], u['cache_write_1h_tokens']) for u in usage], [(3, 3)] * 2)
+
+    def test_each_call_marks_where_the_last_call_ended(self):
+        # The API finds a cached prefix only about 20 blocks back from a
+        # breakpoint, and a round of many calls adds more than that: each
+        # call marks the end of the last one, so its cache stays in reach.
+        client, model, path = self.start()
+        client.request('create', bot='Bob', workspace=str(path), effort='low')
+        calls = json.dumps([['echo', {'text': str(n)}] for n in range(12)])
+        for key, prompt in (('m1', 'calls:' + calls), ('m2', 'hello')):
+            turn = client.request('submit', bot='Bob', request_id=key, prompt=prompt)['result']['message']
+            self.assertEqual(client.finished(turn)['data']['status'], 'completed')
+        requests = [model.requests.get(timeout=1) for _ in range(3)]
+        marked = [[(m, b) for m, message in enumerate(r['messages'])
+                   for b, block in enumerate(message['content']) if 'cache_control' in block]
+                  for r in requests]
+        # The first call has no last call; each one after it marks the last
+        # block in front of the newest reply: the prompt, then the twelfth
+        # result.
+        ends = [[], *[[(m - 1, len(r['messages'][m - 1]['content']) - 1)]
+                      for r in requests[1:] for m in [max(n for n, message in enumerate(r['messages'])
+                                                          if message['role'] == 'assistant')]]]
+        self.assertEqual(marked, ends)
+        self.assertEqual(ends[1][0][0], 0)
+        result = requests[2]['messages'][ends[2][0][0]]['content'][-1]
+        self.assertEqual((result['type'], result['tool_use_id'], result['cache_control']),
+                         ('tool_result', 'toolu_echo_12', {'type': 'ephemeral'}))
+
+    def test_a_changed_tool_list_sends_the_turn_without_its_old_thinking(self):
+        # Thinking is bound to the tools it was written beside: once they
+        # change, the next turn sends it as text alone, not as a block the
+        # provider refuses.
+        client, model, path = self.start()
+        model.bind_thinking, model.binding_errors = True, []
+        note = {'name': 'note', 'description': 'A tool.',
+                'parameters': {'type': 'object', 'properties': {'text': {'type': 'string'}}}}
+        client.request('declare_set', set='base', tools=[note])
+        client.request('create', bot='Bob', workspace=str(path), effort='low', sets=['base'])
+        turn = client.request('submit', bot='Bob', request_id='t1', prompt='tool:x')['result']['message']
+        self.assertEqual(client.finished(turn)['data']['status'], 'completed')
+        client.request('declare_set', set='base', tools=[note, {**note, 'name': 'wave'}])
+        turn = client.request('submit', bot='Bob', request_id='t2', prompt='hello')['result']['message']
+        self.assertEqual(client.finished(turn)['data']['status'], 'completed')
+        requests = []
+        while not model.requests.empty():
+            requests.append(model.requests.get())
+        self.assertEqual(model.binding_errors, [])
+        self.assertEqual([[t['name'] for t in r['tools']][2:] for r in requests],
+                         [['note']] * 2 + [['note', 'wave']])
+        self.assertFalse([b for m in requests[-1]['messages'] for b in m['content'] if b['type'] == 'thinking'])
 
     def test_configure_moves_a_bot_to_the_hour_long_cache(self):
         client, model, path = self.start()

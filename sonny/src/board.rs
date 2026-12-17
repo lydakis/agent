@@ -285,6 +285,18 @@ pub fn followed(store: &std::path::Path, agent: &str) -> Option<String> {
         .find_map(|sub| sub.filter.as_ref()?["board"][0].as_str().map(str::to_owned))
 }
 
+/// End the follow of the board the agent `agent` worked from for its last
+/// task, as [`works_from`] made it, once its task works from `board`
+/// instead, or from none. One it changed is its own, and stays.
+pub fn left(store: &std::path::Path, agent: &str, board: Option<&str>) {
+    for sub in crate::lookout::subs::read(store, agent) {
+        let of = (sub.filter.as_ref()).and_then(|filter| filter["board"][0].as_str());
+        if sub.about.as_deref().is_some_and(works) && of != board {
+            let _ = crate::lookout::subs::end(store, agent, &sub);
+        }
+    }
+}
+
 /// Whether `about` says a follow is of its task's board.
 fn works(about: &str) -> bool {
     about.starts_with(WORKS_FROM)
@@ -2311,6 +2323,18 @@ mod tests {
         // Starting a helper there keeps it marked too.
         follow_kept(&store, "shop.w1", "shop/a", Some(2));
         assert_eq!(followed(&store, "shop.w1").as_deref(), Some("shop/a"));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn an_agent_on_a_task_of_the_same_board_keeps_following_it() {
+        let home = home("left");
+        let store = home.join("store");
+        crate::lookout::subs::put(&store, "shop.w1", works_from("shop/a", Some(2))).unwrap();
+        left(&store, "shop.w1", Some("shop/a"));
+        assert_eq!(followed(&store, "shop.w1").as_deref(), Some("shop/a"));
+        left(&store, "shop.w1", Some("shop/b"));
+        assert_eq!(followed(&store, "shop.w1"), None);
         let _ = std::fs::remove_dir_all(&home);
     }
 
