@@ -647,14 +647,16 @@ fn named_home(given: &std::ffi::OsStr, home: Option<&Path>) -> Option<PathBuf> {
 /// is there: a person who runs agent alone and Sonny too has both, and no
 /// agent of either reaches into the other's, whichever daemon runs.
 pub fn homes() -> Vec<PathBuf> {
-    let mut homes: Vec<PathBuf> = home().into_iter().collect();
-    let person = std::env::var_os("HOME")
-        .filter(|home| !home.is_empty())
-        .map(PathBuf::from);
-    for other in person
-        .iter()
-        .flat_map(|person| [".agent", ".sonny"].map(|name| person.join(name)))
-    {
+    match std::env::var_os("HOME").filter(|home| !home.is_empty()) {
+        Some(person) => homes_in(Path::new(&person)),
+        None => home().into_iter().collect(),
+    }
+}
+
+/// [`homes`] for a person whose `$HOME` is `person`.
+pub fn homes_in(person: &Path) -> Vec<PathBuf> {
+    let mut homes = vec![home_in(person)];
+    for other in [".agent", ".sonny"].map(|name| person.join(name)) {
         if !homes.contains(&other) && other.is_dir() {
             homes.push(other);
         }
