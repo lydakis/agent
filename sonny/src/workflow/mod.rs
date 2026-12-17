@@ -256,7 +256,7 @@ pub async fn call(
     }
     if !on() {
         return Err(refused(
-            "workflows are off: [sonny.workflows] enabled = false in ~/.agent/config.toml".into(),
+            "workflows are off: [sonny.workflows] enabled = false in ~/.sonny/config.toml".into(),
         ));
     }
     if is_worker(&bot) {

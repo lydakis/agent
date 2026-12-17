@@ -4,7 +4,7 @@
 //! `sonny`. A process list shows the name of the file a process was
 //! started from, which a changed `argv[0]` or a symbolic link does not
 //! change everywhere, so each name is a hard link to its program in
-//! `~/.agent/sonny/programs/names/`, where no sandboxed agent writes. Where
+//! `~/.sonny/programs/names/`, where no sandboxed agent writes. Where
 //! a link cannot be made (another file system, a program the person does
 //! not own), it is a link to one private copy of the program instead, and
 //! where neither can be made, the program runs by its own name as before.
@@ -77,7 +77,7 @@ pub fn path(name: &str) -> PathBuf {
 /// The names folder: `names` in the pinned programs' folder.
 fn dir() -> PathBuf {
     agent_client::config::programs()
-        .unwrap_or_else(|| std::env::temp_dir().join(".agent/sonny/programs"))
+        .unwrap_or_else(|| std::env::temp_dir().join(".sonny/programs"))
         .join("names")
 }
 
@@ -285,7 +285,7 @@ mod tests {
     fn a_name_is_known_however_home_spells_the_names_folder() {
         let root = temp();
         let real = root.join("local/home/me");
-        let names = real.join(".agent/sonny/programs/names");
+        let names = agent_client::config::home_in(&real).join("programs/names");
         std::fs::create_dir_all(&names).unwrap();
         let sonny = program(&root, "sonny", "#!/bin/sh\n");
         let host = named_in(&names, &sonny, TOOL_HOST).unwrap();
@@ -294,7 +294,7 @@ mod tests {
         // resolved.
         std::fs::create_dir_all(root.join("home")).unwrap();
         std::os::unix::fs::symlink(&real, root.join("home/me")).unwrap();
-        let spelled = root.join("home/me/.agent/sonny/programs/names");
+        let spelled = root.join("home/me/.agent/programs/names");
         let given = Some(sonny.clone().into_os_string());
         assert_eq!(program_of(host.clone(), &spelled, given.clone()), sonny);
         assert_eq!(program_of(host.clone(), &names, given.clone()), sonny);

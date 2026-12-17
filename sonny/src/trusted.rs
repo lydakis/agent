@@ -3,9 +3,9 @@
 //! written against, as Codex runs the binary its npm package ships rather
 //! than one found on `PATH`. `sonny setup` and `sonny upgrade` install each
 //! from its npm release, checked against the integrity pinned here, into
-//! `~/.agent/sonny/programs/NAME/`, and the tools run only that copy, with
-//! `~/.agent/run/sonny/` as its temporary folder. The daemon keeps
-//! `~/.agent` read-only to every sandbox and walls off `~/.agent/run`, so
+//! `~/.sonny/programs/NAME/`, and the tools run only that copy, with
+//! `~/.sonny/run/sonny/` as its temporary folder. The daemon keeps
+//! `~/.sonny` read-only to every sandbox and walls off `~/.sonny/run`, so
 //! no agent can swap a program that runs as the person, and none is looked
 //! for anywhere an agent writes. What a program leaves running in that
 //! temporary folder, as agent-desktop leaves the helper that keeps what
@@ -124,8 +124,7 @@ fn files(program: &str, origin: &Path) -> Vec<PathBuf> {
 /// Where the programs are installed, one folder each: a folder the daemon
 /// keeps from every sandbox ([`agent_client::config::programs`]).
 fn programs() -> PathBuf {
-    agent_client::config::programs()
-        .unwrap_or_else(|| std::env::temp_dir().join(".agent/sonny/programs"))
+    agent_client::config::programs().unwrap_or_else(|| std::env::temp_dir().join(".sonny/programs"))
 }
 
 /// The program `name` runs as, in `programs`: its native program for

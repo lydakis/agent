@@ -3585,11 +3585,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         let home = base.join(".agent");
         std::fs::create_dir_all(home.join("automations/jobs")).unwrap();
-        std::fs::create_dir_all(home.join("sonny/zen")).unwrap();
+        std::fs::create_dir_all(home.join("zen")).unwrap();
         std::fs::write(home.join("config.toml"), "").unwrap();
         let base = std::fs::canonicalize(&base).unwrap();
         let home = base.join(".agent");
-        let zen = home.join("sonny/zen");
+        let zen = home.join("zen");
         let daemon = Daemon {
             protected_paths: vec![home.clone()],
             ..protecting()

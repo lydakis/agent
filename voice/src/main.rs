@@ -281,7 +281,7 @@ impl Model {
     }
 }
 
-/// The OpenAI API key, as the runtime finds it: ~/.agent/keys/env over this
+/// The OpenAI API key, as the runtime finds it: ~/.sonny/keys/env over this
 /// process's own.
 fn openai_key() -> Option<String> {
     const NAME: &str = "OPENAI_API_KEY";
@@ -296,7 +296,7 @@ fn openai_key() -> Option<String> {
 }
 
 /// Bedrock Runtime in the region `start` names, else the AWS chain's, with
-/// keys from the AWS chain: the variables Sonny keeps in ~/.agent/keys/env
+/// keys from the AWS chain: the variables Sonny keeps in ~/.sonny/keys/env
 /// (where setup keeps `AWS_PROFILE`) over this process's own, as Sonny
 /// signs its MCP servers.
 fn endpoint(start: &Start) -> Result<sonic::Endpoint, (&'static str, String)> {
