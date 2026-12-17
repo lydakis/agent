@@ -22,6 +22,13 @@ use std::path::{Path, PathBuf};
 /// the upgrade step `sonny-home` is asked for after.
 pub const MOVED: &str = "sonny-home";
 
+/// The folders of Sonny's that keep each agent's files by its
+/// [`crate::reactions::key`], which names its store's path.
+const KEYED: [&str; 4] = ["reactions", "answered", "zen", "margin"];
+
+/// The marker's line for a store rehomed, before its path.
+const REHOMED: &str = "rehomed ";
+
 /// The marker, in the home being moved: each step done, a line each.
 const MARKER: &str = ".moving";
 
@@ -34,6 +41,12 @@ const SONNY: &str = "sonny";
 /// How long the move waits for automations' fires already running.
 const FIRES: std::time::Duration = std::time::Duration::from_secs(180);
 
+/// A (from, to) of paths.
+type Pair<'a> = (&'a Path, &'a Path);
+
+/// `agent store rehome` on a store, for each pair.
+type Rehome<'a> = dyn Fn(&Path, &[Pair]) -> Result<(), String> + 'a;
+
 /// What the move does outside the two folders, which tests stand in for:
 /// the daemons and the scheduler it stops and starts, and agent's rewrite
 /// of a store's paths.
@@ -42,8 +55,9 @@ pub(crate) struct Outside<'a> {
     pub stop: &'a dyn Fn(&Path, &Path) -> Result<(), String>,
     /// Start the daemon of `store` on `socket` again.
     pub start: &'a dyn Fn(&Path, &Path) -> Result<(), String>,
-    /// Rewrite the paths `store` keeps from under `from` to under `to`.
-    pub rehome: &'a dyn Fn(&Path, &Path, &Path) -> Result<(), String>,
+    /// Rewrite the paths `store` keeps from under each `from` to under its
+    /// `to`, the first pair a path is under.
+    pub rehome: &'a Rehome<'a>,
     /// Have the system let go of this HOME's scheduler.
     pub let_go: &'a dyn Fn(),
     /// Set the scheduler up again.
@@ -71,7 +85,7 @@ pub fn at_start(scheduler: bool) -> Result<(), String> {
         start: &|store, socket| {
             crate::start_daemon(store, socket, false).map_err(|e| e.to_string())
         },
-        rehome: &|store, from, to| rehome(store, from, to),
+        rehome: &rehome,
         let_go: &|| {
             if !scheduler {
                 crate::scheduler::let_go_here(&home)
@@ -132,35 +146,65 @@ pub fn nothing_names_old_home() -> bool {
 struct Homes {
     old: PathBuf,
     new: PathBuf,
-    /// Each (from, to) the move rewrites: the absolute ones, then `~/`.
+    /// The two homes, (old, new), as the kept paths may name them: by
+    /// HOME's path, its real path, and `~/`.
+    roots: Vec<(String, String)>,
+    /// Each (from, to) the move rewrites, the narrowest first: what was in
+    /// Sonny's own folder goes where [`fold`] puts it.
     pairs: Vec<(String, String)>,
 }
 
 impl Homes {
     fn of(home: &Path) -> Self {
-        let mut pairs = Vec::new();
+        let mut roots = Vec::new();
         let real = std::fs::canonicalize(home).unwrap_or_else(|_| home.to_owned());
         for home in [home, real.as_path()] {
-            let pair = (
+            let root = (
                 home.join(".agent").to_string_lossy().into_owned(),
                 home.join(".sonny").to_string_lossy().into_owned(),
             );
-            if !pairs.contains(&pair) {
-                pairs.push(pair);
+            if !roots.contains(&root) {
+                roots.push(root);
             }
         }
-        pairs.push(("~/.agent".into(), "~/.sonny".into()));
+        roots.push(("~/.agent".into(), "~/.sonny".into()));
+        let pairs = (roots.iter())
+            .flat_map(|(old, new)| {
+                [
+                    (
+                        format!("{old}/{SONNY}/links"),
+                        format!("{new}/{}", folded("links")),
+                    ),
+                    (format!("{old}/{SONNY}"), new.clone()),
+                    (old.clone(), new.clone()),
+                ]
+            })
+            .collect();
         Self {
             old: home.join(".agent"),
             new: home.join(".sonny"),
+            roots,
             pairs,
         }
     }
 
-    /// The pairs the other way, to undo.
-    fn back(&self) -> Vec<(String, String)> {
-        (self.pairs.iter())
-            .map(|(from, to)| (to.clone(), from.clone()))
+    /// The pairs the other way, to undo: each name [`fold`] moved, as the
+    /// marker has them, back into Sonny's own folder.
+    fn back(&self, marker: &Path) -> Vec<(String, String)> {
+        let names: Vec<String> = (crate::upgrade::lines(marker).into_iter())
+            .filter_map(|line| Some(line.strip_prefix("folded ")?.to_owned()))
+            .collect();
+        (self.roots.iter())
+            .flat_map(|(old, new)| {
+                (names.iter())
+                    .map(move |name| {
+                        (
+                            format!("{new}/{}", folded(name)),
+                            format!("{old}/{SONNY}/{name}"),
+                        )
+                    })
+                    .chain([(new.clone(), old.clone())])
+            })
             .collect()
     }
 
@@ -381,10 +425,15 @@ fn finish(homes: &Homes, outside: &Outside, listed: &[(PathBuf, PathBuf)]) -> Re
             "repairing the task worktrees' git links",
             &|_| repair(&homes.new.join("worktrees")),
         ),
+        // Each store recorded as it is done: one is a long rewrite, done
+        // once, and undone alone.
         ("stores", "rewriting the paths the stores keep", &|pairs| {
+            let done = crate::upgrade::lines(&marker);
             for store in &stores {
-                for (from, to) in Homes::paths(pairs) {
-                    (outside.rehome)(store, from, to)?;
+                let line = format!("{REHOMED}{}", store.display());
+                if !done.contains(&line) {
+                    (outside.rehome)(store, &Homes::paths(pairs).collect::<Vec<_>>())?;
+                    crate::upgrade::add(&marker, &[line]);
                 }
             }
             Ok(())
@@ -405,7 +454,9 @@ fn finish(homes: &Homes, outside: &Outside, listed: &[(PathBuf, PathBuf)]) -> Re
             continue;
         }
         if let Err(error) = step(&homes.pairs) {
-            return Err(match undo(homes, &steps[..at]) {
+            // The failing step too: what it did before it failed is undone,
+            // and each step undone where it did nothing changes nothing.
+            return Err(match undo(homes, outside, &steps[..=at]) {
                 Ok(()) => format!(
                     "Sonny's home was not moved to {}: {words} failed ({error}), and all is \
                      back in {}; fix that and start Sonny again",
@@ -434,23 +485,29 @@ type Step<'a> = (
     &'a dyn Fn(&[(String, String)]) -> Result<(), String>,
 );
 
-/// The steps done of `steps` undone, newest first, and the folder renamed
-/// back: worktrees repaired once they are back where git last knew them.
-fn undo(homes: &Homes, steps: &[Step]) -> Result<(), String> {
+/// `steps` undone, newest first, and the folder renamed back: worktrees
+/// repaired once they are back where git last knew them.
+fn undo(homes: &Homes, outside: &Outside, steps: &[Step]) -> Result<(), String> {
     let marker = homes.new.join(MARKER);
-    let done = crate::upgrade::lines(&marker);
-    let back = homes.back();
+    let back = homes.back(&marker);
     for (name, _, step) in steps.iter().rev() {
         match *name {
             "fold" => unfold(&homes.new, &marker)?,
             "worktrees" => {}
-            _ if done.iter().any(|line| line == name) => step(&back)?,
-            _ => {}
+            "stores" => {
+                let back: Vec<_> = Homes::paths(&back).collect();
+                for line in crate::upgrade::lines(&marker) {
+                    if let Some(store) = line.strip_prefix(REHOMED) {
+                        (outside.rehome)(Path::new(store), &back)?;
+                    }
+                }
+            }
+            _ => step(&back)?,
         }
     }
     std::fs::rename(&homes.new, &homes.old)
         .map_err(|e| format!("{} to {}: {e}", homes.new.display(), homes.old.display()))?;
-    if done.iter().any(|line| line == "worktrees") {
+    if steps.iter().any(|(name, _, _)| *name == "worktrees") {
         repair(&homes.old.join("worktrees"))?;
     }
     let _ = std::fs::remove_file(homes.old.join(MARKER));
@@ -798,7 +855,6 @@ fn records(home: &Path, stores: &[PathBuf], pairs: &[(String, String)]) -> Resul
             write(&file, &moved)?;
         }
     }
-    let reactions = home.join("reactions");
     let hash = |store: &Path| {
         crate::reactions::key(store, 0)
             .trim_end_matches("-0")
@@ -807,16 +863,15 @@ fn records(home: &Path, stores: &[PathBuf], pairs: &[(String, String)]) -> Resul
     for store in stores {
         for (from, to) in Homes::paths(pairs) {
             let (was, now) = (hash(&from.join(store)), hash(&to.join(store)));
-            for entry in std::fs::read_dir(&reactions)
-                .into_iter()
-                .flatten()
-                .flatten()
-            {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if let Some(rest) = name.strip_prefix(&format!("{was}-")) {
-                    let to = reactions.join(format!("{now}-{rest}"));
-                    std::fs::rename(entry.path(), &to)
-                        .map_err(|e| format!("{}: {e}", to.display()))?;
+            // What each agent keeps by its store's path and its id.
+            for kept in KEYED.map(|folder| home.join(folder)) {
+                for entry in std::fs::read_dir(&kept).into_iter().flatten().flatten() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if let Some(rest) = name.strip_prefix(&format!("{was}-")) {
+                        let to = kept.join(format!("{now}-{rest}"));
+                        std::fs::rename(entry.path(), &to)
+                            .map_err(|e| format!("{}: {e}", to.display()))?;
+                    }
                 }
             }
         }
@@ -838,18 +893,21 @@ fn stop(store: &Path, socket: &Path) -> Result<(), String> {
     )
 }
 
-/// `agent store rehome` on `store`, from `from` to `to`.
-fn rehome(store: &Path, from: &Path, to: &Path) -> Result<(), String> {
+/// `agent store rehome` on `store`, for each pair.
+fn rehome(store: &Path, pairs: &[Pair]) -> Result<(), String> {
     let agent = crate::agent_bin_or_missing()?;
-    agent_run(
-        std::process::Command::new(&agent)
-            .args(["store", "rehome", "--from"])
-            .arg(from)
-            .arg("--to")
-            .arg(to)
-            .arg("--store")
-            .arg(store),
-    )
+    for (from, to) in pairs {
+        agent_run(
+            std::process::Command::new(&agent)
+                .args(["store", "rehome", "--from"])
+                .arg(from)
+                .arg("--to")
+                .arg(to)
+                .arg("--store")
+                .arg(store),
+        )?;
+    }
+    Ok(())
 }
 
 /// `command` run to its end; what it said on failure.
@@ -935,7 +993,14 @@ mod tests {
             self.put(".agent/automations/jobs/a.json", &format!("{job}\n"));
             self.put(".agent/worktrees/.stores/demo.fix", &format!("{store}\n"));
             let key = crate::reactions::key(Path::new(&store), 7);
-            self.put(&format!(".agent/sonny/reactions/{key}.json"), "{}");
+            for kept in [
+                format!("reactions/{key}.json"),
+                format!("answered/{key}/1.json"),
+                format!("zen/{key}"),
+                format!("margin/{key}.json"),
+            ] {
+                self.put(&format!(".agent/sonny/{kept}"), "{}");
+            }
             let repo = self.0.join("repo");
             std::fs::create_dir_all(&repo).unwrap();
             self.git(&repo, &["init", "-q"]);
@@ -961,8 +1026,9 @@ mod tests {
     #[derive(Default)]
     struct Asked {
         said: RefCell<Vec<String>>,
-        /// A rehome fails while this is set.
-        refuse: std::cell::Cell<bool>,
+        /// A store's rehome to the new home fails while its path holds
+        /// this.
+        refuse: RefCell<Option<String>>,
     }
 
     fn moved(home: &Home, asked: &Asked) -> Result<(), String> {
@@ -976,22 +1042,28 @@ mod tests {
                 say(format!("start {}", store.display()));
                 Ok(())
             },
-            rehome: &|store, from, to| {
-                say(format!(
-                    "rehome {} {} {}",
-                    store.display(),
-                    from.display(),
-                    to.display()
-                ));
-                match asked.refuse.get() {
-                    true => Err("store_busy".into()),
-                    false => Ok(()),
+            rehome: &|store, pairs| {
+                say(format!("rehome {} {}", store.display(), said(pairs)));
+                let forward = pairs[0].1.starts_with(home.new_home());
+                match asked.refuse.borrow().as_deref() {
+                    Some(text) if forward && store.to_string_lossy().contains(text) => {
+                        Err("store_busy".into())
+                    }
+                    _ => Ok(()),
                 }
             },
             let_go: &|| say("let go".into()),
             schedule: &|| say("schedule".into()),
         };
         move_in(&home.0, &outside, None)
+    }
+
+    /// The pairs a rehome was given, as the stand-in says them.
+    fn said(pairs: &[Pair]) -> String {
+        let pairs = pairs
+            .iter()
+            .map(|(from, to)| format!("{}>{}", from.display(), to.display()));
+        pairs.collect::<Vec<_>>().join(" ")
     }
 
     fn assert_moved(home: &Home) {
@@ -1021,7 +1093,14 @@ mod tests {
             format!("{store}\n")
         );
         let key = crate::reactions::key(Path::new(&store), 7);
-        assert!(new.join(format!("reactions/{key}.json")).exists());
+        for kept in [
+            format!("reactions/{key}.json"),
+            format!("answered/{key}/1.json"),
+            format!("zen/{key}"),
+            format!("margin/{key}.json"),
+        ] {
+            assert!(new.join(&kept).exists(), "{kept}");
+        }
         let worktree = new.join("worktrees/demo.fix");
         assert_eq!(home.git(&worktree, &["status", "--porcelain"]), " M a\n");
         let listed = home.git(&home.0.join("repo"), &["worktree", "list", "--porcelain"]);
@@ -1046,16 +1125,21 @@ mod tests {
         // The same store file, so what is keyed on it stays.
         let store = home.new_home().join("state.sqlite");
         assert_eq!(std::fs::metadata(&store).unwrap().ino(), inode);
-        let old = home.old().to_string_lossy().into_owned();
+        let (old, new) = (home.old(), home.new_home());
+        let pairs = [
+            (old.join("sonny/links"), new.join("linked")),
+            (old.join("sonny"), new.clone()),
+            (old.clone(), new.clone()),
+        ];
+        let pairs: Vec<_> = pairs
+            .iter()
+            .map(|(from, to)| (from.as_path(), to.as_path()))
+            .collect();
         assert_eq!(
             *asked.said.borrow(),
             [
                 "let go".to_owned(),
-                format!(
-                    "rehome {} {old} {}",
-                    store.display(),
-                    home.new_home().display()
-                ),
+                format!("rehome {} {}", store.display(), said(&pairs)),
                 "schedule".to_owned(),
             ]
         );
@@ -1119,7 +1203,7 @@ mod tests {
                 say(format!("start {}", store.display()));
                 Ok(())
             },
-            rehome: &|_, _, _| Ok(()),
+            rehome: &|_, _| Ok(()),
             let_go: &|| {},
             schedule: &|| {},
         };
@@ -1178,7 +1262,7 @@ mod tests {
         };
         let kept = before(&home);
         let asked = Asked::default();
-        asked.refuse.set(true);
+        *asked.refuse.borrow_mut() = Some(String::new());
         let error = moved(&home, &asked).unwrap_err();
         // What failed, and what to do, in the words the person sees.
         assert!(
@@ -1207,8 +1291,11 @@ mod tests {
         );
         let worktree = home.old().join("worktrees/demo.fix");
         assert_eq!(home.git(&worktree, &["status", "--porcelain"]), " M a\n");
+        for kept in [format!("answered/{key}/1.json"), format!("zen/{key}")] {
+            assert!(home.old().join("sonny").join(&kept).exists(), "{kept}");
+        }
         // And the next start moves it.
-        asked.refuse.set(false);
+        *asked.refuse.borrow_mut() = None;
         moved(&home, &asked).unwrap();
         assert_moved(&home);
     }
@@ -1254,6 +1341,30 @@ mod tests {
     }
 
     #[test]
+    fn a_store_rehomed_before_another_failed_is_put_back() {
+        let home = Home::new("stores");
+        home.shared_install();
+        let other = home.old().join("other.sqlite");
+        std::fs::write(&other, "").unwrap();
+        let entry = serde_json::json!({"store": other, "socket": home.0.join("o.sock")});
+        home.put(".agent/run/daemons/1.json", &entry.to_string());
+        let asked = Asked::default();
+        *asked.refuse.borrow_mut() = Some("state.sqlite".into());
+        moved(&home, &asked).unwrap_err();
+        let rehomed: Vec<String> = (asked.said.take().into_iter())
+            .filter_map(|line| Some(line.strip_prefix("rehome ")?.split(' ').next()?.to_owned()))
+            .collect();
+        let (other, own) = (
+            home.new_home().join("other.sqlite"),
+            home.new_home().join("state.sqlite"),
+        );
+        // `other` first, then the home's own, which fails; `other` back.
+        let names = [&other, &own, &other].map(|store| store.display().to_string());
+        assert_eq!(rehomed, names);
+        assert!(!home.new_home().exists());
+    }
+
+    #[test]
     fn a_path_moves_only_as_a_whole() {
         let pairs = vec![("/h/.agent".to_owned(), "/h/.sonny".to_owned())];
         assert_eq!(
@@ -1268,5 +1379,21 @@ mod tests {
             Some(PathBuf::from("/h/.sonny/a"))
         );
         assert_eq!(relocated(Path::new("/h/.agentx/a"), &pairs), None);
+        // What was in Sonny's own folder goes where the fold put it.
+        let homes = Homes::of(Path::new("/h"));
+        for (path, now) in [
+            (
+                "/h/.agent/sonny/programs/names/sonny-lookout",
+                "/h/.sonny/programs/names/sonny-lookout",
+            ),
+            ("/h/.agent/sonny/links/a.json", "/h/.sonny/linked/a.json"),
+            ("/h/.agent/links/sock", "/h/.sonny/links/sock"),
+        ] {
+            assert_eq!(
+                relocated(Path::new(path), &homes.pairs),
+                Some(PathBuf::from(now))
+            );
+            assert_eq!(relocated_text(path, &homes.pairs), now);
+        }
     }
 }
