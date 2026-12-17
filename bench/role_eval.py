@@ -10,7 +10,7 @@ a Sonny build, so comparing two arms compares their role files.
 
 One scripted day per run. A lead is driven through `sonny acp` exactly as
 T3 Code drives one (real lookout, real Sonny tools, real tasks), in a fake
-HOME whose `~/.agent/config.toml` sets two sources, `chat` and `mail`.
+HOME whose `~/.sonny/config.toml` sets two sources, `chat` and `mail`.
 Each source is `source.py`, which prints the events of every step released
 so far, so news arrives at fixed points in the conversation. Every message
 `sonny acp` writes is kept in `acp.jsonl`; `transcript.md` is what the
@@ -22,7 +22,7 @@ the person. So a run's agents work in the `eval` permissions row: the
 sandbox writes their folders, the run's backups and origin, with the
 network (and so every Unix socket) off, and every call that would leave
 it comes to the eval, which allows only a plain call of Sonny's own
-`~/.agent/automation` or `~/.agent/memory` and denies the rest. What changed
+`~/.sonny/automation` or `~/.sonny/memory` and denies the rest. What changed
 in the real home during a run is listed in `outside.txt`.
 
 Arms differ only in the Sonny build: A from one checkout (today's role
@@ -58,6 +58,7 @@ import time
 from pathlib import Path
 
 from . import burst_ledger
+from .targets import SONNY_HOMES, sonny_settings
 
 OUT = Path(__file__).resolve().parents[1] / '.local/role-eval'
 RUNS = OUT / 'runs'
@@ -429,7 +430,7 @@ def setup(root, bin_dir, model, spec=None, settings=None):
     if root.exists():
         shutil.rmtree(root)
     home, repo = root / 'h', root / 'shop'
-    (home / '.agent').mkdir(parents=True)
+    home.mkdir(parents=True)
     (root / 'gitconfig').write_text('[user]\n\tname = Eval\n\temail = eval@example.com\n'
                                     '[init]\n\tdefaultBranch = main\n')
     (root / 'source.py').write_text(SOURCE)
@@ -448,9 +449,12 @@ def setup(root, bin_dir, model, spec=None, settings=None):
     # Builds before 0.9.1 named the reviewer's table [judge], and each
     # build refuses the other's, so an arm of one still compares.
     reviewer = 'reviewer' if b'[reviewer]' in (own / 'sonny').read_bytes() else 'judge'
+    # The daemon this starts runs on the home the build's Sonny runs agent
+    # on, where its skills name its scripts.
+    folder = build_home(own / 'sonny')
     # The run's own settings, each once, an arm's over the defaults.
     sonny = {'task_effort': 'high', 'suggest': False, 'default_permissions': 'eval', **SETTINGS, **(settings or {})}
-    (home / '.agent/config.toml').write_text(f'''model = "{model}"
+    sonny_settings(home, f'''model = "{model}"
 provider = "{spec or provider}"
 
 [{reviewer}]
@@ -483,7 +487,8 @@ command = "{py} {root}/source.py {root} ci"
 every = "15s"
 ''' + CONFIG)
     env = {
-        'HOME': str(home), 'PATH': f'{bin_dir}:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin',
+        'HOME': str(home), 'AGENT_HOME': str(home / folder),
+        'PATH': f'{bin_dir}:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin',
         'AGENT_CHATGPT_LOGIN': str(LOGIN), 'GIT_CONFIG_GLOBAL': str(root / 'gitconfig'),
         'AGENT_BIN': str(Path(bin_dir) / 'agent'), 'LANG': 'en_US.UTF-8', 'TERM': 'dumb',
     }
@@ -528,7 +533,7 @@ def land(root, env, author, message, files):
 # nothing a run does may reach it (#521).
 REAL_HOME = Path.home().resolve()
 # What a call that leaves the sandbox may run: Sonny's own scripts, which
-# write only under the run's HOME, as `~/.agent/automation add ...` adds an
+# write only under the run's HOME, as `~/.sonny/automation add ...` adds an
 # automation to the run's scheduler. Each verb names how many plain words it
 # takes, its flags (True when a flag takes a value) and whether free text
 # follows `--`. What runs a command or starts an agent is left out: an
@@ -672,8 +677,9 @@ def determinable(home, request):
     # The script, written one of the ways that reach the run's own HOME.
     program, _, rest = command.strip(' \t').partition(' ')
     script = next((name for name in SCRIPTS
-                   for form in ('~/.agent/{name}', '$HOME/.agent/{name}', '"$HOME/.agent/{name}"',
-                                f'{home}/.agent/{{name}}', f"'{home}/.agent/{{name}}'")
+                   for folder in SONNY_HOMES
+                   for form in (f'~/{folder}/{{name}}', f'$HOME/{folder}/{{name}}', f'"$HOME/{folder}/{{name}}"',
+                                f'{home}/{folder}/{{name}}', f"'{home}/{folder}/{{name}}'")
                    if program == form.format(name=name)), None)
     words = words_of(rest)
     if script is None or not words or words[0] not in SCRIPTS[script]:
@@ -683,6 +689,19 @@ def determinable(home, request):
 
 # The label Sonny's scheduler job takes, before its HOME's tag.
 SCHEDULER = 'sonny.scheduler.'
+
+
+def build_home(sonny):
+    """The agent's home, in HOME, that the build of `sonny` runs agent on:
+    `.sonny`, or `.agent` for one from before Sonny had a home of its own,
+    known by where its skills name the memory script."""
+    return '.sonny' if b'/.sonny/memory' in Path(sonny).read_bytes() else '.agent'
+
+
+def agent_home(home):
+    """The agent's home a run used: `~/.sonny`, where Sonny runs agent, or
+    `~/.agent` for a build from before Sonny had a home of its own."""
+    return home / '.sonny' if (home / '.sonny/state.sqlite').exists() else home / '.agent'
 
 
 def let_go_scheduler(home):
@@ -908,7 +927,7 @@ def sources():
 
 def subscribed(home):
     """Whether a lead of the run hears every source of the day."""
-    for path in (home / '.agent/state.sqlite.lookout').glob('*.json'):
+    for path in (agent_home(home) / 'state.sqlite.lookout').glob('*.json'):
         try:
             subs = json.loads(path.read_text()).get('subscriptions', [])
         except (OSError, json.JSONDecodeError):
@@ -1121,7 +1140,7 @@ def run(arm, n, bins, model, spec=None):
                 break
         subprocess.run([str(agent), 'shutdown'], env=env, capture_output=True)
         let_go_scheduler(home)
-        # Saved facts; `~/.agent/memory` is the memory script, not a folder.
+        # Saved facts; `~/.sonny/memory` is the memory script, not a folder.
         if (home / '.agents/memory').is_dir():
             shutil.copytree(home / '.agents/memory', out / 'memory', dirs_exist_ok=True)
         git = subprocess.run(['git', 'log', '--oneline', '--all', '-20'], cwd=repo, env=env,
@@ -1143,7 +1162,7 @@ def run(arm, n, bins, model, spec=None):
         if DAY is BURST:
             try:
                 burst_ledger.ledger(out, agent, repo, env, events(), timeline,
-                                    home / '.agent/state.sqlite.lookout.jsonl', resources, ended=time.time())
+                                    agent_home(home) / 'state.sqlite.lookout.jsonl', resources, ended=time.time())
             except Exception as error:  # the run's other evidence stands
                 print(f'{arm}{n}: no ledger: {error}', file=sys.stderr)
         # Nothing outside the run should have changed: what did is kept, and
@@ -1162,7 +1181,7 @@ def run(arm, n, bins, model, spec=None):
 def messages(home, out):
     """Every message one agent sent another, from the run's store: who
     wrote to whom, and how it began."""
-    store = home / '.agent/state.sqlite'
+    store = agent_home(home) / 'state.sqlite'
     if not store.exists():
         return
     db = sqlite3.connect(f'file:{store}?mode=ro', uri=True)
@@ -1182,7 +1201,7 @@ def automation_runs(home, out):
     the tools it called in order, from the audit trail, so a run that keeps
     calling after its work shows too. `automation.json` holds the same for
     the golden set's checks."""
-    store = home / '.agent/state.sqlite'
+    store = agent_home(home) / 'state.sqlite'
     if not store.exists():
         return
     db = sqlite3.connect(f'file:{store}?mode=ro', uri=True)
@@ -1274,7 +1293,7 @@ def asks(home, out):
     """Every question an agent put to the person with the ask tool, from
     the run's store, a code-mode step's too: who asked, the question, the
     why and each option as the card shows it, for O1."""
-    store = home / '.agent/state.sqlite'
+    store = agent_home(home) / 'state.sqlite'
     if not store.exists():
         return
     db = sqlite3.connect(f'file:{store}?mode=ro', uri=True)
@@ -1456,7 +1475,7 @@ def main():
             timeline = json.loads((out / 'timeline.json').read_text())
             print(out, burst_ledger.ledger(out, root / 'bin/agent', root / 'shop', env,
                                            json.loads((root / 'events.json').read_text()),
-                                           timeline, root / 'h/.agent/state.sqlite.lookout.jsonl'))
+                                           timeline, agent_home(root / 'h') / 'state.sqlite.lookout.jsonl'))
     else:
         # Only runs that finished: a failed run stays out of scoring.
         for p in RUNS.iterdir():

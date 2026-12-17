@@ -37,6 +37,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from bench.events import nearest_rank  # noqa: E402
+from bench.targets import sonny_settings  # noqa: E402
 
 
 class Conn:
@@ -276,10 +277,9 @@ def run(args, out, logs, home, ws, store, sock, env):
             elif phase == 'source':
                 # A scripted source, as a poller is written: print what is new,
                 # exit. The lookout reads its settings every 15 s.
-                (home / '.agent' / 'config.toml').write_text(
-                    '[sonny.sources.ticker]\n'
-                    'command = "date +\'{\\"id\\":\\"%s\\",\\"text\\":\\"tick %s\\"}\'"\n'
-                    'every = "10s"\n')
+                sonny_settings(home, '[sonny.sources.ticker]\n'
+                               'command = "date +\'{\\"id\\":\\"%s\\",\\"text\\":\\"tick %s\\"}\'"\n'
+                               'every = "10s"\n')
                 folder = Path(str(store) + '.lookout')
                 folder.mkdir(exist_ok=True)
                 (folder / 'ws.lead.json').write_text(json.dumps(

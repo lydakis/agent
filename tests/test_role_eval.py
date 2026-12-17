@@ -318,6 +318,8 @@ class ConfinedTests(unittest.TestCase):
         for allowed in ['~/.agent/automation add --bot shop.lead --every 10m -- "Check the tasks"',
                         '"$HOME/.agent/automation" remove watch',
                         '"$HOME/.agent/automation" rm watch',
+                        '~/.sonny/automation ls',
+                        f'{home}/.sonny/memory save flow --type project -- \'text\'',
                         f'{home}/.agent/memory save flow --type project -- \'text\'',
                         "~/.agent/automation add --bot shop.lead --cron '*/5 * * * *' -- 'Is it {done}? Yes!'"]:
             self.assertTrue(role_eval.determinable(home, shell(allowed)), allowed)

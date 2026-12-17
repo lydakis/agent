@@ -37,6 +37,7 @@ import time
 from pathlib import Path
 
 from . import role_eval
+from .targets import sonny_settings
 
 # Bytes per token, as the daemon estimates them.
 BYTES_PER_TOKEN = 4
@@ -280,7 +281,7 @@ def run(bin_dir, out, minutes, every, window, saves, open_window, edit_rule=None
     scratch.mkdir(exist_ok=True)
     root = Path(tempfile.mkdtemp(prefix='run-', dir=scratch))
     home, repo = root / 'h', root / 'shop'
-    (home / '.agent').mkdir(parents=True)
+    home.mkdir(parents=True)
     (root / 'gitconfig').write_text('[user]\n\tname = Eval\n\temail = eval@example.com\n'
                                     '[init]\n\tdefaultBranch = main\n')
     (root / 'source.py').write_text(SOURCE)
@@ -289,7 +290,7 @@ def run(bin_dir, out, minutes, every, window, saves, open_window, edit_rule=None
     for name in ('agent', 'sonny'):
         shutil.copy2(Path(bin_dir) / name, own / name)
     model = 'syn/sol-synthetic'
-    (home / '.agent/config.toml').write_text(f'''model = "{model}"
+    sonny_settings(home, f'''model = "{model}"
 provider = "syn=responses,{url}"
 
 [reviewer]
@@ -306,7 +307,8 @@ every = "{every}s"
 [context_windows]
 "{model}" = {window}
 ''')
-    env = {'HOME': str(home), 'PATH': f'{own}:/usr/bin:/bin:/usr/sbin:/sbin',
+    env = {'HOME': str(home), 'AGENT_HOME': str(home / role_eval.build_home(own / 'sonny')),
+           'PATH': f'{own}:/usr/bin:/bin:/usr/sbin:/sbin',
            'GIT_CONFIG_GLOBAL': str(root / 'gitconfig'), 'AGENT_BIN': str(own / 'agent'),
            'LANG': 'en_US.UTF-8', 'TERM': 'dumb'}
     for path, text in role_eval.FILES.items():

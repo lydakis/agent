@@ -114,7 +114,8 @@ vulnerability, whether or not the code's own documentation agrees.
   macOS, with the mode names, writable folders and profiles ported from
   Codex ([sandbox](docs/RUST_PROTOTYPE.md#sandbox)). Reads stay open in
   every mode but for the folders kept from agents (`--unreadable`:
-  `~/.agent/keys`, Sonny's programs and the person's `[sandbox]
+  `~/.agent/keys`, and `~/.sonny/keys` where it is there, whichever of
+  agent and Sonny runs, Sonny's programs and the person's `[sandbox]
   unreadable`): a confined command can read any other file the person
   can, the store included, and its model provider sees what it reads.
 - A sandboxed bot never runs unconfined for want of a sandbox: creating one

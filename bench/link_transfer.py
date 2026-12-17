@@ -46,7 +46,7 @@ def probes(path, stop, pipe):
 
 def run(binary, size, calls):
     with tempfile.TemporaryDirectory(prefix='sonny-link-') as home:
-        link = Path(home) / '.agent/links'
+        link = Path(home) / '.sonny/links'
         path = str(link / 'm.sock')
         with subprocess.Popen([binary, 'link', 'serve', 'm'], stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE, env={**clean_env(), 'HOME': home}) as server:

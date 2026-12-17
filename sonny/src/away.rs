@@ -234,9 +234,7 @@ fn socket() -> Result<PathBuf, String> {
         None => {
             let store = match std::env::var_os("AGENT_STORE") {
                 Some(store) => PathBuf::from(store),
-                None => folder()
-                    .and_then(|sonny| Some(sonny.parent()?.join("state.sqlite")))
-                    .ok_or("no HOME")?,
+                None => folder().ok_or("no HOME")?.join("state.sqlite"),
             };
             agent_client::socket::default_socket(&store).map_err(|e| e.to_string())?
         }
@@ -564,6 +562,23 @@ mod tests {
     use super::*;
 
     const AT: i64 = 1_795_000_000_000;
+
+    #[test]
+    fn the_daemon_reached_by_default_is_that_of_the_store_in_sonnys_home() {
+        // Only where neither is set, as in CI: a shell an agent runs tests
+        // in may name its own daemon.
+        if ["AGENT_SOCKET", "AGENT_STORE"]
+            .iter()
+            .any(|name| std::env::var_os(name).is_some())
+        {
+            return;
+        }
+        let store = agent_client::config::home().unwrap().join("state.sqlite");
+        assert_eq!(
+            socket(),
+            Ok(agent_client::socket::default_socket(&store).unwrap())
+        );
+    }
 
     #[test]
     fn the_person_is_away_once_the_minutes_pass_and_told_once_for_each_absence() {
