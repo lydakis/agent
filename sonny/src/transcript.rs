@@ -862,7 +862,7 @@ fn wrap_rows(
         let mut spans = first.spans;
         spans.extend(
             (line.spans.into_iter())
-                .filter(|span| !span.content.is_empty())
+                .filter(|span| !span.content.is_empty() || crate::links::is_words_end(span))
                 .map(|span| Span::styled(span.content, style.patch(span.style))),
         );
         return vec![Line {
@@ -880,6 +880,11 @@ fn wrap_rows(
     let mut joins = false;
     let mut used = 0;
     for span in line.spans {
+        // A link's words drawn alone end where it is put, after them.
+        if crate::links::is_words_end(&span) {
+            rows.last_mut().unwrap().0.push(span);
+            continue;
+        }
         let style = line.style.patch(span.style);
         for word in words(&span.content) {
             let mut word: &str = word;
