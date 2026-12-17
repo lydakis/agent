@@ -1187,7 +1187,13 @@ Its old folder, branch, uncommitted changes and follows stay as they were:
 moved out of is freed past `[sonny] task_worktrees` as an idle task's is.
 An agent whose work is still open (not closed) takes more only with
 `reason`, as a new task beside the starter's others does, and the
-`tasks_exist` refusal lists each task with its title.
+`tasks_exist` refusal lists each task with its title. Given a new task, an
+agent keeps the titles of the three tasks it had before, the latest first,
+in its `sonny.earlier` metadata, and both refusals list them after its
+title, as `divide (idle): Check the README examples (earlier: Round half
+cents to even)`, so the starter can give the work to the agent that knows
+that code. Only those refusals show them; older titles drop off the list,
+and the agent's conversation keeps all its work.
 
 How to use a board is the commons skill's Boards section; the tool's own
 description only names its keys (George, 11-20: ship a skill rather than
