@@ -686,6 +686,21 @@ class SocketAndCliTests(ModelFixture):
         self.assertIsNone(rows['Declined'])
         self.assertEqual(rows['Own'], 'Keep it short.')
 
+    def test_a_new_bot_s_metadata_rides_its_first_message_too(self):
+        # Kept on the bot as it is made, and listed again with the message
+        # it was sent with, as a later message's is (protocol 143).
+        env = dict(clean_env(), AGENT_MODEL='openai/synthetic-model')
+        made = subprocess.run([*self.base, 'run', '--store', str(self.store), '--provider',
+                               f'openai=responses,{self.url}', '--tools', 'echo', '--new', '--bot', 'Titled',
+                               '--metadata', '{"app.title":"Check the examples"}', '--detach', 'hello'],
+                              env=env, capture_output=True, text=True, cwd=self.path)
+        self.assertEqual(made.returncode, 0, made.stderr)
+        self.agent('wait', '--store', str(self.store), json.loads(made.stdout)['handle'])
+        with sqlite3.connect(self.store) as db:
+            kept = db.execute('SELECT message IS NOT NULL, changes FROM metadata_changes ORDER BY id').fetchall()
+        self.assertEqual(kept, [(0, '{"app.title":"Check the examples"}'),
+                                (1, '{"app.title":"Check the examples"}')])
+
     def test_run_refuses_a_stale_bot_identity(self):
         env = dict(clean_env(), AGENT_MODEL='openai/synthetic-model')
         created = subprocess.run([*self.base, 'run', '--store', str(self.store), '--provider',

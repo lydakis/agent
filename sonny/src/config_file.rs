@@ -180,6 +180,7 @@ fn sonny(table: Option<&toml::Value>) -> Result<Sonny, String> {
         "auto_update",
         "commons",
         "code_mode",
+        "agent_tools_in_scripts",
         "boards",
         "commons_invites",
         "commons_invite_tokens",
@@ -271,6 +272,7 @@ fn sonny(table: Option<&toml::Value>) -> Result<Sonny, String> {
             "commons" => Some(&mut sonny.commons),
             "boards" => Some(&mut sonny.boards),
             "code_mode" => Some(&mut sonny.code_mode),
+            "agent_tools_in_scripts" => Some(&mut sonny.agent_tools_in_scripts),
             "commons_pointer" => Some(&mut sonny.commons_pointer),
             "start_at_boot" => Some(&mut sonny.start_at_boot),
             "auto_update" => Some(&mut sonny.auto_update),
@@ -544,6 +546,12 @@ pub struct Sonny {
     /// `exec` scripts, their model shown `exec` in their place. Off, their
     /// model calls those tools directly again. On by default.
     pub code_mode: bool,
+    /// In code mode, whether agents reach their agent and task tools
+    /// (`send_message`, `spawn_agent`, `start_task` and the rest) only from
+    /// `exec` scripts too, as Codex's `multi_agent_tools_in_code_mode`
+    /// moves its multi-agent tools. Off by default, as Codex's is: they
+    /// stay direct calls.
+    pub agent_tools_in_scripts: bool,
     /// The least commons threads a day that send invites before answers
     /// earn more, the square root of the week's agents when that is more:
     /// each answered thread adds one, up to as many again.
@@ -999,6 +1007,7 @@ impl Default for Sonny {
             commons: true,
             boards: true,
             code_mode: true,
+            agent_tools_in_scripts: false,
             commons_invites: 3,
             commons_invite_tokens: 1_000_000,
             commons_pointer: true,

@@ -5,10 +5,25 @@ use super::history_index::{Moment, race};
 use super::{artifact, audit};
 /// SQL for a node's item as it was written: a packed one (`packed` holds
 /// its length) unpacked, a plain one as it is. `unpacked!(n)` reads the
-/// node aliased `n`.
+/// node aliased `n`. `unpacked!(text output)` reads a step's `output` (or
+/// `arguments`) as the text it was, packed when `output_packed` holds its
+/// length.
 macro_rules! unpacked {
     () => {
         "CASE WHEN packed IS NULL THEN item ELSE unpack(item,packed) END"
+    };
+    (text $column:ident) => {
+        concat!(
+            "CASE WHEN ",
+            stringify!($column),
+            "_packed IS NULL THEN ",
+            stringify!($column),
+            " ELSE CAST(unpack(",
+            stringify!($column),
+            ",",
+            stringify!($column),
+            "_packed) AS TEXT) END"
+        )
     };
     ($n:ident) => {
         concat!(
@@ -3031,10 +3046,12 @@ pub struct CompactionPlan {
     /// of the threshold: the messages kept beside a pinned prompt take no
     /// more than it, newest first.
     pub keep_bytes: i64,
-    /// Whether the rest of the turn after `ids`, up to `cut`, is too large
-    /// for the request even as stubs: it goes unread, and the request
-    /// says so.
-    pub unread: bool,
+    /// The tool results the request sends as digests, and the most each
+    /// may take: a round too large for the request whole has its largest
+    /// results read by the summarizer first, each on its own and in pieces
+    /// where it is larger than a request, and what it wrote of each takes
+    /// that result's place. `sizes` counts them at that most.
+    pub digests: Vec<(i64, usize)>,
 }
 impl CompactionPlan {
     /// The characters a request asks for in a summary of at most `bytes`:
@@ -3047,13 +3064,11 @@ impl CompactionPlan {
     }
     /// The summarizer request around the span's items: the previous summary
     /// to merge, if any, with its separating comma, and the request to
-    /// write, with its leading comma, after a note on the part left unread
-    /// when there is one.
+    /// write, with its leading comma.
     pub fn frame(
         family: Family,
         previous_summary: Option<&str>,
         summary_bytes: usize,
-        unread: bool,
     ) -> Result<(Vec<u8>, Vec<u8>)> {
         let mut head = Vec::new();
         if let Some(previous) = previous_summary {
@@ -3062,14 +3077,7 @@ impl CompactionPlan {
             ))?;
             head.push(b',');
         }
-        let mut tail = Vec::new();
-        if unread {
-            tail.push(b',');
-            tail.extend(family.user_item(
-                "[not shown: the rest of this turn, larger than a summary request can take]",
-            )?);
-        }
-        tail.push(b',');
+        let mut tail = vec![b','];
         tail.extend(family.user_item(&format!(
             "[compaction request] Write the summary of the conversation above now, following your instructions. Keep the summary within {} characters.",
             Self::characters(summary_bytes)
@@ -3090,6 +3098,52 @@ impl CompactionPlan {
         self.summary_bytes = self.summary_bytes.min(replaced.saturating_sub(kept));
         self.summary_bytes > 0
     }
+    /// What takes a digested result's output in a summary request: a note
+    /// on what it is, then what the summarizer wrote of each piece.
+    pub fn digest_text(len: usize, pieces: &[String]) -> String {
+        format!(
+            "[digest of this tool result, which the summarizer wrote from all {len} bytes of it; the result is retained in full]\n{}",
+            pieces.join("\n")
+        )
+    }
+    /// The one item of a request for a digest of one piece of a tool
+    /// result, bytes `from..to` of its `len`: the person's messages the step
+    /// covers, the call, the piece, and the request to write at most
+    /// `bytes` ([`Self::digests`]).
+    pub fn digest_request(
+        family: Family,
+        prompts: &[(i64, String)],
+        call: &str,
+        piece: &str,
+        (from, to, len): (usize, usize, usize),
+        bytes: usize,
+    ) -> Result<Vec<u8>> {
+        let mut texts = Vec::new();
+        if !prompts.is_empty() {
+            let words: Vec<&str> = prompts.iter().map(|(_, text)| text.as_str()).collect();
+            texts.push(format!(
+                "[the person's messages in these turns]\n{}",
+                words.join("\n\n")
+            ));
+        }
+        texts.push(format!("[tool call] {call}"));
+        let (label, which) = match (from, to) == (0, len) {
+            true => (
+                format!("[tool result, {len} bytes]"),
+                "The tool result above",
+            ),
+            false => (
+                format!("[tool result, {len} bytes: bytes {from} to {to} of it]"),
+                "The tool result above is one piece of a result that",
+            ),
+        };
+        texts.push(format!("{label}\n{piece}"));
+        texts.push(format!(
+            "[digest request] {which} is too large to summarize with the rest of its round. Write a digest of it, following your instructions, for the summary to read in its place. Reply with the digest only, within {} characters.",
+            Self::characters(bytes)
+        ));
+        family.user_item(&texts.join("\n\n"))
+    }
     /// The request that turns a copy of the bot's call into a summary
     /// request, with its leading comma: the client's instructions travel
     /// in it, since the copy keeps the bot's own.
@@ -3101,6 +3155,21 @@ impl CompactionPlan {
         request.insert(0, b',');
         Ok(request)
     }
+}
+/// What a digest of a stored tool result is written from: the call it
+/// answers, as its tool's name and arguments, and its output. `kept` is
+/// the digest already written of it for the same summarizer, when the
+/// result goes in no more than the bytes asked for with it; `begun`, when
+/// none is, the digests of its pieces written so far, joined by line
+/// breaks, with the byte of the output they reach; `frame` is what the
+/// result weighs with no digest written yet.
+#[derive(Debug)]
+pub struct DigestSource {
+    pub call: String,
+    pub output: String,
+    pub kept: Option<String>,
+    pub begun: Option<(usize, String)>,
+    pub frame: usize,
 }
 /// Where compaction planning stands: a plan, or a backlog larger than the
 /// budget to walk first.
@@ -3124,8 +3193,8 @@ type CatchUpRow = (
     i64,
 );
 /// A catch-up walk from the head back to the previous cut. Only the rows
-/// that start inside the budget are kept, so its memory is bounded by the
-/// budget however long the backlog is.
+/// that start inside the item budget are kept, so its memory is bounded by
+/// the budget however long the backlog is.
 #[derive(Debug)]
 pub struct CatchUp {
     bot_id: i64,
@@ -3144,14 +3213,8 @@ pub struct CatchUp {
     bounds: (i64, i64, i64, i64),
     /// Where the next piece starts, and the child it continues from.
     next: Option<(i64, Option<i64>, Option<i64>)>,
-    /// Rows inside the budget, in no particular order.
+    /// Rows inside the item budget, in no particular order.
     rows: Vec<CatchUpRow>,
-    /// Whether every result is sized as its stub
-    /// ([`Database::compaction_plan`]).
-    stubbed: bool,
-    /// In a stubbed walk, the oldest prompt past the budget so far: where
-    /// a part left unread ends.
-    beyond: Option<CatchUpRow>,
 }
 impl CatchUp {
     pub fn done(&self) -> bool {
@@ -5043,7 +5106,8 @@ pub enum Pack {
 /// to keep. Packing: its history's nodes after `after` through `through`,
 /// which its history then counts as packed through. Unpacking: its
 /// history's nodes after `through` through `after`, and it then counts as
-/// packed through `through` (0: none).
+/// packed through `through` (0: none). Packing also packs the steps of
+/// its turns: those past `steps_after` through `steps_through`.
 pub struct Packing {
     bot_id: i64,
     after: i64,
@@ -5051,15 +5115,29 @@ pub struct Packing {
     unpack: bool,
     /// Each node's id, its item as read, and that item as it is kept.
     items: Vec<(i64, Vec<u8>, Vec<u8>)>,
+    steps_after: StepsPacked,
+    steps_through: StepsPacked,
+    /// Each step's id, the column packed (`arguments` or `output`), its
+    /// text as read, and that text packed.
+    steps: Vec<(i64, &'static str, String, Vec<u8>)>,
+}
+/// How far packing has been through a bot's steps (`packed_turn`,
+/// `packed_step`): the steps of its turns through `turn` (0: none), and
+/// of the turn after it those through the key `step` ("": none).
+#[derive(Clone)]
+struct StepsPacked {
+    turn: i64,
+    step: String,
 }
 impl Packing {
     /// The bot this batch packs: where the pass goes on from.
     pub fn bot_id(&self) -> i64 {
         self.bot_id
     }
-    /// How many items it packs, or unpacks.
+    /// How many items it packs, or unpacks: nodes' items, and steps'
+    /// arguments and outputs.
     pub fn items(&self) -> usize {
-        self.items.len()
+        self.items.len() + self.steps.len()
     }
     /// Whether it unpacks a woken bot's items.
     pub fn unpacks(&self) -> bool {
@@ -5078,7 +5156,7 @@ pub struct Shrinkable {
     pub due_bots: i64,
     /// The bytes of the items of their histories not yet packed, from
     /// `total_bytes`: what packing reads, a fork's inherited part counted
-    /// with it, pictures left out.
+    /// with it, pictures and the steps of their turns left out.
     pub due_bytes: i64,
 }
 impl Shrinkable {
@@ -5160,7 +5238,7 @@ impl Database {
     /// before versioning, stores at versions 1 to 5 and stores from newer
     /// binaries are rejected; an older store from version 6 on is migrated
     /// forward, one version at a time, at open.
-    pub const SCHEMA: i32 = 134;
+    pub const SCHEMA: i32 = 136;
     /// The person's messages a compaction keeps verbatim, newest first:
     /// per-message text, and the total text plus `(ordinal, String)` entry
     /// metadata. Empty entries cost space too, so the retained list cannot
@@ -5481,6 +5559,9 @@ impl Database {
             CREATE INDEX IF NOT EXISTS pins_node ON pins(node);
             CREATE TABLE IF NOT EXISTS stubs(node INTEGER PRIMARY KEY REFERENCES nodes(id),
                 item BLOB NOT NULL);
+            CREATE TABLE IF NOT EXISTS digests(node INTEGER NOT NULL REFERENCES nodes(id),
+                setup INTEGER NOT NULL, text TEXT NOT NULL, until INTEGER,
+                PRIMARY KEY(node,setup)) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS declined(node INTEGER PRIMARY KEY REFERENCES nodes(id),
                 item BLOB NOT NULL);
             CREATE TABLE IF NOT EXISTS stop_notes(node INTEGER PRIMARY KEY REFERENCES nodes(id));
@@ -5529,7 +5610,8 @@ impl Database {
                 last_started_ms INTEGER, last_finished_ms INTEGER, last_error TEXT,
                 configure_pending TEXT, refused_summary TEXT, closed_ms INTEGER, profile TEXT,
                 family_start INTEGER, packed_node INTEGER, tool_choice TEXT, ending INTEGER,
-                context_tokens INTEGER, context_window INTEGER, metadata TEXT);
+                context_tokens INTEGER, context_window INTEGER, metadata TEXT, packed_turn INTEGER,
+                packed_step TEXT);
             CREATE UNIQUE INDEX IF NOT EXISTS bots_id ON bots(id);
             CREATE TABLE IF NOT EXISTS texts(id INTEGER PRIMARY KEY, digest TEXT NOT NULL UNIQUE,
                 text TEXT NOT NULL, events INTEGER NOT NULL DEFAULT 0);
@@ -5554,7 +5636,7 @@ impl Database {
             CREATE INDEX IF NOT EXISTS steps_running ON steps(turn,call_id) WHERE ended_ms IS NULL;
             CREATE TABLE IF NOT EXISTS step_calls(id INTEGER PRIMARY KEY, turn INTEGER NOT NULL,
                 call_id TEXT NOT NULL, name TEXT NOT NULL, arguments TEXT NOT NULL, output TEXT,
-                failed INTEGER);
+                failed INTEGER, arguments_packed INTEGER, output_packed INTEGER);
             CREATE UNIQUE INDEX IF NOT EXISTS step_calls_call ON step_calls(turn,call_id);
             CREATE TABLE IF NOT EXISTS stepped_calls(node INTEGER NOT NULL, call_id TEXT NOT NULL,
                 turn INTEGER NOT NULL, PRIMARY KEY(node,call_id)) WITHOUT ROWID;
@@ -9527,13 +9609,6 @@ impl Database {
     /// ([`CompactionPlan::replaces`]). A span larger than the budget is caught up
     /// oldest first instead: this returns the walk to take in pieces with
     /// `catch_up_piece`, and `catch_up_plan` chooses from it.
-    ///
-    /// With `stubbed`, every tool result that has a stub goes to the
-    /// summarizer as that stub, even above the bot's elision floor, as Pi
-    /// shortens every tool result in its summary requests, and the span is
-    /// always caught up in steps. The caller asks for this when no step
-    /// fits otherwise.
-    #[allow(clippy::too_many_arguments)]
     pub fn compaction_plan(
         &self,
         name: &str,
@@ -9542,7 +9617,6 @@ impl Database {
         max_bytes: i64,
         max_items: i64,
         again: bool,
-        stubbed: bool,
     ) -> Result<Option<Planning>> {
         let bot = self.inspect(name)?;
         let Some(head) = bot.head else {
@@ -9584,9 +9658,9 @@ impl Database {
         ): Span = self
             .conn
                 .prepare_cached(
-                    "SELECT COALESCE(c.cut,-1),h.total_bytes-MIN(h.total_elided,COALESCE(?4,e.saved,0)),
-                        h.depth,COALESCE(p.total_bytes-MIN(p.total_elided,COALESCE(?4,e.saved,0)),0),
-                        COALESCE(p.depth,0),COALESCE(?4,e.through,0),COALESCE(?4,e.saved,0),c.pinned,pn.turn_seq,
+                    "SELECT COALESCE(c.cut,-1),h.total_bytes-MIN(h.total_elided,COALESCE(e.saved,0)),
+                        h.depth,COALESCE(p.total_bytes-MIN(p.total_elided,COALESCE(e.saved,0)),0),
+                        COALESCE(p.depth,0),COALESCE(e.through,0),COALESCE(e.saved,0),c.pinned,pn.turn_seq,
                         h.total_thinking,COALESCE(p.total_thinking,0)
                  FROM nodes h LEFT JOIN compactions c ON c.node=?2
                  LEFT JOIN nodes cut ON cut.id=c.cut LEFT JOIN nodes p ON p.id=cut.parent
@@ -9594,7 +9668,7 @@ impl Database {
                  LEFT JOIN elisions e ON e.node=?3
                  WHERE h.id=?1",
                 )?
-                .query_row(params![head, bot.compaction, bot.elision, stubbed.then_some(i64::MAX)], |r| {
+                .query_row(params![head, bot.compaction, bot.elision], |r| {
                     Ok((
                         r.get(0)?,
                         r.get(1)?,
@@ -9610,8 +9684,7 @@ impl Database {
                     ))
                 })?;
         let totals = (head_total, before, depth_before, thinking_before);
-        if stubbed
-            || head_total - head_thinking - (before - thinking_before) > max_bytes
+        if head_total - head_thinking - (before - thinking_before) > max_bytes
             || head_depth - depth_before > max_items
         {
             return Ok(Some(Planning::CatchUp(CatchUp {
@@ -9625,8 +9698,6 @@ impl Database {
                 bounds: (keep_bytes, keep_items, max_bytes, max_items),
                 next: Some((head, None, None)),
                 rows: Vec::new(),
-                stubbed,
-                beyond: None,
             })));
         }
         // A source bot's turn records may be deleted while its nodes survive
@@ -9762,7 +9833,6 @@ impl Database {
             bot.family()?,
             plan.previous_summary.as_deref(),
             plan.summary_bytes,
-            false,
         )?;
         if plan.sizes.iter().map(|s| *s as usize).sum::<usize>()
             + plan.ids.len().saturating_sub(1)
@@ -9783,8 +9853,6 @@ impl Database {
                 bounds: (keep_bytes, keep_items, max_bytes, max_items),
                 next: Some((head, None, None)),
                 rows: Vec::new(),
-                stubbed,
-                beyond: None,
             })));
         }
         Ok(plan.replaces().then_some(Planning::Plan(plan)))
@@ -9802,24 +9870,24 @@ impl Database {
         let (elided, saved) = walk.elision;
         // Each row carries its child on the lineage, so cutting at a prompt
         // child needs no parent lookup: the span ends at this row. Only rows
-        // inside the budget, the piece's oldest row, and, throughout a
-        // stubbed walk, prompts leave SQLite; a stubbed walk keeps the
-        // oldest past the budget. The budget holds bytes as the summarizer
-        // is sent them, without thinking.
+        // inside the item budget and the piece's oldest row leave SQLite,
+        // and prompts only inside the byte budget too, which holds bytes as
+        // the summarizer is sent them, without thinking. Rows past the byte
+        // budget size a round no step can hold whole
+        // ([`Database::catch_up_plan`]).
         let mut statement = self.conn.prepare_cached(
             "WITH RECURSIVE chain(id,parent,depth,total_bytes,turn_seq,child,child_seq,k,total_thinking,pictured) AS (
                 SELECT id,parent,depth,total_bytes-MIN(total_elided,?9),turn_seq,?3,?4,1,total_thinking,
-                    CASE WHEN id<=?11 AND elided>0 THEN 0 ELSE pictured END
+                    CASE WHEN id<=?10 AND elided>0 THEN 0 ELSE pictured END
                 FROM nodes WHERE id=?1
                 UNION ALL SELECT n.id,n.parent,n.depth,n.total_bytes-MIN(n.total_elided,?9),
-                    n.turn_seq,c.id,c.turn_seq,c.k+1,n.total_thinking,CASE WHEN n.id<=?11 AND n.elided>0 THEN 0 ELSE n.pictured END
+                    n.turn_seq,c.id,c.turn_seq,c.k+1,n.total_thinking,CASE WHEN n.id<=?10 AND n.elided>0 THEN 0 ELSE n.pictured END
                 FROM nodes n JOIN chain c ON n.id=c.parent WHERE c.id IS NOT ?2 AND c.k<?5)
              SELECT c.id,c.parent,c.depth,c.total_bytes,c.turn_seq,c.child,c.child_seq,
                 CASE WHEN c.total_bytes-c.total_thinking<=?7 AND c.depth<=?8 THEN
                     (SELECT substr(o.text,1,?6) FROM openings o WHERE o.node=c.id AND NOT EXISTS(
                     SELECT 1 FROM senders s WHERE s.node=c.id AND (s.bot IS NOT NULL OR s.origin IS NOT NULL))) END,c.total_thinking,c.pictured
-             FROM chain c WHERE (c.total_bytes-c.total_thinking<=?7 AND c.depth<=?8)
-                OR c.k=?5 OR c.id IS ?2 OR c.parent IS NULL OR (?10 AND c.turn_seq IS NOT NULL)",
+             FROM chain c WHERE c.depth<=?8 OR c.k=?5 OR c.id IS ?2 OR c.parent IS NULL",
         )?;
         let (max_total, max_depth) = (
             (before - thinking_before).saturating_add(max_bytes),
@@ -9835,7 +9903,6 @@ impl Database {
             max_total,
             max_depth,
             saved,
-            walk.stubbed,
             elided
         ])?;
         let mut last: Option<(i64, i64, Option<i64>, Option<i64>)> = None;
@@ -9854,13 +9921,8 @@ impl Database {
                 thinking,
                 r.get(9)?,
             );
-            if total - thinking <= max_total && depth <= max_depth {
+            if depth <= max_depth {
                 walk.rows.push(row);
-            } else if walk.stubbed
-                && seq.is_some()
-                && walk.beyond.as_ref().is_none_or(|oldest| depth < oldest.1)
-            {
-                walk.beyond = Some(row);
             }
             if last.is_none_or(|(_, oldest, _, _)| depth < oldest) {
                 last = Some((id, depth, parent, seq));
@@ -9881,10 +9943,12 @@ impl Database {
     /// result, or a message that follows another or the model's reply. As
     /// in Pi, the tail targets are aims, not limits: when no end leaves
     /// them, the shortest run that fits is taken, which keeps the most.
-    /// Refused with `compaction_span_limit` when no end fits; the caller
-    /// then plans a stubbed walk, in which the part of a turn past the
-    /// budget goes unread, up to the next prompt. Nothing when the step
-    /// takes nothing off the view ([`CompactionPlan::replaces`]).
+    /// When no end fits, the shortest run that may end a step goes with its
+    /// largest tool results as digests ([`CompactionPlan::digests`]), so the
+    /// summarizer reads every byte of a round larger than its request.
+    /// Refused with `compaction_span_limit` only when that run does not fit
+    /// even so. Nothing when the step takes nothing off the view
+    /// ([`CompactionPlan::replaces`]).
     pub fn catch_up_plan(&self, name: &str, walk: CatchUp) -> Result<Option<CompactionPlan>> {
         if !walk.done() {
             return fail("compaction_walk_incomplete");
@@ -9908,25 +9972,18 @@ impl Database {
             partial,
             bounds: (keep_bytes, keep_items, max_bytes, max_items),
             mut rows,
-            stubbed,
-            beyond,
             ..
         } = walk;
         // Oldest first.
-        rows.extend(beyond);
         rows.sort_unstable_by_key(|row| row.1);
         // The request carries the previous summary and the request to write
         // besides the span, and a comma between the span's items.
         let previous_summary = self.previous_summary(&bot)?;
         let (family, summary_bytes) = (bot.family()?, (max_bytes as usize / 3).min(64 * 1024));
-        // The bytes left for the span, with or without the note on a part
-        // left unread.
-        let room = |unread: bool| -> Result<i64> {
-            let (head, tail) =
-                CompactionPlan::frame(family, previous_summary.as_deref(), summary_bytes, unread)?;
-            Ok(max_bytes - (head.len() + tail.len()) as i64 + 1)
-        };
-        let span_bytes = room(false)?;
+        // The bytes left for the span.
+        let (head, tail) =
+            CompactionPlan::frame(family, previous_summary.as_deref(), summary_bytes)?;
+        let span_bytes = max_bytes - (head.len() + tail.len()) as i64 + 1;
         let span_items = max_items - 1 - previous_summary.is_some() as i64;
         // The span ending at row i is cut at its child, which must start a
         // turn and follow at least one prompt.
@@ -9988,37 +10045,79 @@ impl Database {
                 }
             }
         }
-        // A stubbed walk past every end: the person's messages that open the
-        // stretch go whole, as far as they fit, so no call is parted from
-        // its result; the rest of the turn goes unread, and the next prompt
-        // is the cut.
-        let mut unread = None;
-        if end.is_none() && stubbed {
-            let fits = fit(room(true)?, span_items - 1);
-            let mut read = 0;
-            while read < fits && kind(rows[read].0)? == Part::Message {
-                read += 1;
-            }
-            let next = (read.max(1)..rows.len()).find(|&index| rows[index].3.is_some());
-            if let Some(next) = next
-                && read > 0
-                && prompted(next - 1)
-            {
-                end = Some((read - 1, false));
-                unread = Some(rows[next].0);
+        // No step fits whole: the shortest goes, with its largest tool
+        // results sent as digests until the rest fits and no result sent
+        // whole is larger than a digest. Each digest takes an even share of
+        // what is left, and no more than its result or a summary.
+        let mut digests = Vec::new();
+        if end.is_none() {
+            // Each row's kind, oldest first, read once.
+            let mut kinds = Vec::new();
+            for index in 0..rows.len() {
+                let (id, depth, .., child, child_seq, _, _, _) = rows[index];
+                if depth - depth_before > span_items {
+                    break;
+                }
+                kinds.push(kind(id)?);
+                let within = match (child_seq, child) {
+                    _ if !prompted(index) => continue,
+                    (Some(_), _) => false,
+                    (None, Some(child)) if kinds[index].starts(kind(child)?) => true,
+                    _ => continue,
+                };
+                let mut sent = before - thinking_before;
+                let mut results = Vec::new();
+                for (index, &(_, _, total, .., thinking, pictured)) in
+                    rows[..=index].iter().enumerate()
+                {
+                    // A result sent with pictures goes whole: a digest is
+                    // written from text.
+                    if kinds[index] == Part::Result && pictured == 0 {
+                        results.push((total - thinking - sent, index));
+                    }
+                    sent = total - thinking;
+                }
+                results.sort_unstable_by(|a, b| b.cmp(a));
+                let mut whole = sent - (before - thinking_before) + depth - depth_before;
+                // A digest's share; one for a character at least.
+                let share = |whole: i64, n: usize| match n {
+                    0 => 0,
+                    n => ((span_bytes - whole) / n as i64).min(summary_bytes as i64),
+                };
+                let mut chosen = Vec::new();
+                for &(bytes, index) in &results {
+                    if !chosen.is_empty() && share(whole, chosen.len()) >= bytes.max(2) {
+                        break;
+                    }
+                    whole -= bytes;
+                    chosen.push((bytes, index));
+                }
+                if share(whole, chosen.len()) < 2 {
+                    return Err(Error::with(
+                        "compaction_span_limit",
+                        "the oldest unsummarized round exceeds the summary request even with its tool results as digests; original history remains available",
+                    )
+                    .facts(json!({"span_bytes":span_bytes,"round_bytes":sent - (before - thinking_before),
+                        "whole_bytes":whole,"results":results.len()})));
+                }
+                let share = share(whole, chosen.len());
+                digests = chosen
+                    .into_iter()
+                    .map(|(bytes, index)| (index, share.min(bytes)))
+                    .collect();
+                end = Some((index, within));
+                break;
             }
         }
         let Some((end, within)) = end else {
-            return fail_with(
+            return Err(Error::with(
                 "compaction_span_limit",
-                "the oldest unsummarized turn exceeds the context budget; original history remains available",
-            );
+                "the oldest unsummarized round has more items than a summary request can take; original history remains available",
+            )
+            .facts(json!({"span_bytes":span_bytes,"span_items":span_items})));
         };
         // The cut is the node that follows the span on the head's lineage.
-        let cut = match unread {
-            Some(next) => next,
-            None => rows[end].4.ok_or(Error::new("storage_error"))?,
-        };
+        let cut = rows[end].4.ok_or(Error::new("storage_error"))?;
         let mut previous = before;
         let span = rows[..=end]
             .iter()
@@ -10037,7 +10136,12 @@ impl Database {
             elided,
         );
         plan.keep_bytes = keep_bytes;
-        plan.unread = unread.is_some();
+        for &(index, bytes) in &digests {
+            // Sent as text: its pictures go with its output.
+            plan.sizes[index] = bytes as u32;
+            plan.pictured[index] = 0;
+            plan.digests.push((plan.ids[index], bytes as usize));
+        }
         if let Some((_, turn)) = partial {
             plan.covered = (plan.covered.0.min(turn), plan.covered.1.max(turn));
         }
@@ -10142,8 +10246,103 @@ impl Database {
             summary_bytes,
             elided,
             keep_bytes: 0,
-            unread: false,
+            digests: Vec::new(),
         }
+    }
+    /// The most items back from a tool result its call is looked for.
+    const DIGEST_CALL_WALK: usize = 4096;
+    /// What a digest of the tool result `node` is written from, for the
+    /// summarizer `setup` ([`Bot::summary_setup`]), with the digest kept of
+    /// it when that goes in `bytes` ([`CompactionPlan::digests`]). The
+    /// call is found walking back from the result, rounds being short.
+    pub fn digest_source(&self, node: i64, setup: u64, bytes: usize) -> Result<DigestSource> {
+        let mut read = self.conn.prepare_cached(concat!(
+            "SELECT parent,",
+            unpacked!(),
+            " FROM nodes WHERE id=?"
+        ))?;
+        let mut item = |id: i64| -> Result<(Option<i64>, Vec<u8>)> {
+            Ok(read.query_row([id], |r| Ok((r.get(0)?, r.get_ref(1)?.as_blob()?.to_vec())))?)
+        };
+        let (mut parent, result) = item(node)?;
+        let (_, call_id, output) =
+            super::context::tool_result(&result).ok_or(Error::new("storage_error"))?;
+        let mut call = String::new();
+        for _ in 0..Self::DIGEST_CALL_WALK {
+            let Some(id) = parent else { break };
+            let (up, item) = item(id)?;
+            if let Some(text) = super::context::call_text(&item, &call_id) {
+                call = text;
+                break;
+            }
+            parent = up;
+        }
+        let digested = |text: &str| {
+            super::context::with_output(&result, text).ok_or(Error::new("storage_error"))
+        };
+        let frame = digested(&CompactionPlan::digest_text(output.len(), &[]))?.len();
+        let row: Option<(String, Option<i64>)> = self
+            .conn
+            .prepare_cached("SELECT text,until FROM digests WHERE node=? AND setup=?")?
+            .query_row(params![node, setup as i64], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        let (kept, begun) = match row {
+            Some((text, None)) if digested(&text)?.len() <= bytes => (Some(text), None),
+            Some((text, Some(until))) => (None, Some((until as usize, text))),
+            _ => (None, None),
+        };
+        Ok(DigestSource {
+            call,
+            output,
+            kept,
+            begun,
+            frame,
+        })
+    }
+    /// Keep a digest of the tool result `node` the summarizer `setup` wrote,
+    /// in place of any it wrote before: the whole digest, or with `until`,
+    /// the digests of its pieces so far, which reach that byte of the
+    /// output ([`DigestSource::begun`]); those never replace a whole one,
+    /// which another branch summarizing the same history may have written.
+    pub fn put_digest(
+        &mut self,
+        node: i64,
+        setup: u64,
+        text: &str,
+        until: Option<usize>,
+    ) -> Result<()> {
+        self.conn
+            .prepare_cached(
+                "INSERT INTO digests(node,setup,text,until) VALUES (?1,?2,?3,?4)
+                 ON CONFLICT(node,setup) DO UPDATE SET text=?3,until=?4
+                 WHERE ?4 IS NULL OR until IS NOT NULL",
+            )?
+            .execute(params![node, setup as i64, text, until.map(|at| at as i64)])?;
+        Ok(())
+    }
+    /// The tool results `nodes`, each with the digest the summarizer `setup`
+    /// wrote in place of its output, as a summary request sends them.
+    pub fn digest_items(&self, nodes: &[i64], setup: u64) -> Result<Vec<(i64, Bytes)>> {
+        let mut read = self.conn.prepare_cached(concat!(
+            "SELECT ",
+            unpacked!(n),
+            ",d.text FROM nodes n JOIN digests d ON d.node=n.id",
+            " WHERE n.id=? AND d.setup=? AND d.until IS NULL"
+        ))?;
+        nodes
+            .iter()
+            .map(|&node| {
+                let (item, text): (Vec<u8>, String) = read
+                    .query_row(params![node, setup as i64], |r| {
+                        Ok((r.get_ref(0)?.as_blob()?.to_vec(), r.get(1)?))
+                    })
+                    .optional()?
+                    .ok_or(Error::new("storage_error"))?;
+                let item =
+                    super::context::with_output(&item, &text).ok_or(Error::new("storage_error"))?;
+                Ok((node, Bytes::from(item)))
+            })
+            .collect()
     }
     /// Record a compaction at the current head. The separate cut marks the
     /// context start; branches may independently summarize the same cut.
@@ -10677,6 +10876,7 @@ impl Database {
             false,
             elided,
             &[],
+            &[],
             None,
             &mut Joined::default(),
         )
@@ -10685,8 +10885,10 @@ impl Database {
     /// `reasoning` a Responses reasoning item `strip` names left out whole
     /// too, as [`Self::reasoning_of`] counts it. A message of only blank
     /// text goes as spaces (see [`Joined`]). Each of `marks`, by the id of
-    /// the item it goes before, is an item of its own sent ahead of it. The
-    /// item `anchor` names takes its cache breakpoint ([`super::context::anchored`]).
+    /// the item it goes before, is an item of its own sent ahead of it.
+    /// Each of `replaced`, by the id of the item it stands for, is sent in
+    /// that item's place. The item `anchor` names takes its cache
+    /// breakpoint ([`super::context::anchored`]).
     #[allow(clippy::too_many_arguments)]
     pub fn items_sent(
         &self,
@@ -10695,6 +10897,7 @@ impl Database {
         reasoning: bool,
         elided: i64,
         marks: &[(i64, bytes::Bytes)],
+        replaced: &[(i64, bytes::Bytes)],
         anchor: Option<(i64, &[u8])>,
         joined: &mut Joined,
     ) -> Result<Vec<u8>> {
@@ -10719,6 +10922,12 @@ impl Database {
                 Some(mark) => joined.send(out, &super::context::anchored(item, mark)),
                 None => joined.send(out, item),
             };
+            // A digest replaces its result as a stub does
+            // ([`CompactionPlan::digests`]).
+            if let Some((_, item)) = replaced.iter().find(|(node, _)| *node == id) {
+                send(joined, &mut out, item);
+                continue;
+            }
             if id <= elided
                 && let Some(stub) = stubs
                     .query_row([id], |r| Ok(r.get_ref(0)?.as_blob()?.to_vec()))
@@ -15727,10 +15936,12 @@ impl Database {
             Some((name, output, failed)) => Some((name == "shell", output.to_owned(), failed)),
             None => self
                 .conn
-                .prepare_cached(
-                    "SELECT name='shell',output,failed FROM step_calls
-                     WHERE turn=? AND call_id=? AND output IS NOT NULL",
-                )?
+                .prepare_cached(concat!(
+                    "SELECT name='shell',",
+                    unpacked!(text output),
+                    ",failed FROM step_calls
+                     WHERE turn=? AND call_id=? AND output IS NOT NULL"
+                ))?
                 .query_row(params![turn, id], |r| {
                     Ok((
                         r.get(0)?,
@@ -17458,6 +17669,22 @@ impl Database {
             person,
             quotes,
         } = words;
+        // The metadata changes it was sent with, as `history_items` lists
+        // them: counted before its words, whole or left out, so cutting
+        // the words keeps it within the budget.
+        let mut metadata_cut = false;
+        let metadata = match metadata::of_message(&self.conn, turn)? {
+            Some(changes) => {
+                let changes = metadata::echoed(&changes)?;
+                let size = crate::output::encoded_len(&changes)?;
+                metadata_cut = size > *left;
+                (!metadata_cut).then(|| {
+                    *left -= size;
+                    changes
+                })
+            }
+            None => None,
+        };
         let mut text = text.unwrap_or_default();
         let truncated = cut(&mut text, left);
         let mut entry = json!({"message":turn,"text":text});
@@ -17490,6 +17717,11 @@ impl Database {
         }
         if !quotes.is_empty() {
             entry["quotes"] = json!(quotes);
+        }
+        if let Some(changes) = metadata {
+            entry["metadata"] = changes;
+        } else if metadata_cut {
+            entry["truncated"] = json!(true);
         }
         Ok(entry)
     }
@@ -19644,7 +19876,8 @@ impl Database {
     /// (no turn runs), the next items still plain in the history of the
     /// first bot from id `from` on with no turn running and its last
     /// ended [`super::pack::IDLE_MS`] or more before `now_ms`, oldest
-    /// first, until [`super::pack::BATCH_BYTES`] are read. A pass starts
+    /// first, until [`super::pack::BATCH_BYTES`] are read, after the
+    /// steps of its turns ([`Self::steps_to_pack`]). A pass starts
     /// at 0 and goes on from each batch's bot, so it reads each bot row
     /// once however many bots it packs; a bot it went past becomes due in
     /// a later pass. A bot's
@@ -19658,19 +19891,33 @@ impl Database {
         // One snapshot for the whole batch: a bot deleted meanwhile is
         // read as it was, and `packed` finds it gone.
         let _snapshot = self.conn.unchecked_transaction()?;
-        let due: Option<(i64, String, i64, i64, bool)> = self
+        type Due = (i64, String, i64, i64, bool, i64, StepsPacked);
+        let due: Option<Due> = self
             .conn
             .prepare_cached(&format!(
-                "SELECT id,name,COALESCE(packed_node,0),head,{WOKEN} FROM bots
+                "SELECT id,name,COALESCE(packed_node,0),COALESCE(head,0),{WOKEN},COALESCE(last_turn,0),
+                     COALESCE(packed_turn,0),COALESCE(packed_step,'') FROM bots
                  WHERE id>=?2 AND status!='deleting' AND ({WOKEN} OR (?3 AND running_turn IS NULL
-                   AND head>COALESCE(packed_node,0) AND last_finished_ms<=?1))
+                   AND {PACK_DUE} AND last_finished_ms<=?1))
                  ORDER BY id LIMIT 1"
             ))?
             .query_row(params![cutoff, from, quiet], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                let steps = StepsPacked {
+                    turn: r.get(6)?,
+                    step: r.get(7)?,
+                };
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    steps,
+                ))
             })
             .optional()?;
-        let Some((bot_id, name, after, head, woken)) = due else {
+        let Some((bot_id, name, after, head, woken, last_turn, steps)) = due else {
             return Ok(Pack::Due(self.pack_due(now_ms)?));
         };
         let mut batch = Packing {
@@ -19679,7 +19926,21 @@ impl Database {
             through: head,
             unpack: woken,
             items: Vec::new(),
+            steps_after: steps.clone(),
+            steps_through: steps,
+            steps: Vec::new(),
         };
+        // The steps of its turns first, then its history: a bot counts as
+        // packed once both are.
+        let read = if woken {
+            0
+        } else {
+            self.steps_to_pack(&mut batch, &name, last_turn)?
+        };
+        if read >= super::pack::BATCH_BYTES {
+            batch.through = after;
+            return Ok(Pack::Batch(batch));
+        }
         // Its first turn's first node: a fork's history above it is the
         // parent's, packed, if ever, with the parent.
         let first: Option<i64> = self
@@ -19757,7 +20018,7 @@ impl Database {
         let mut packer = super::pack::packer()?;
         // `total_bytes` leaves out what pictures weigh, so the bytes read
         // end the batch too.
-        let mut read = 0;
+        let mut read = read;
         for id in chain {
             if let Some(plain) = item
                 .query_row([id], |r| r.get::<_, Vec<u8>>(0))
@@ -19774,6 +20035,56 @@ impl Database {
             }
         }
         Ok(Pack::Batch(batch))
+    }
+    /// The steps of the bot `name`'s turns through `last_turn` that
+    /// packing has not been through, oldest first, packed into `batch`
+    /// until [`super::pack::BATCH_BYTES`] of their arguments and outputs
+    /// are read; how many were. A step's arguments and its output are
+    /// each packed only when that is smaller. Its turns run no more, so
+    /// their steps change no more: a woken bot's stay packed, and are
+    /// unpacked as they are read.
+    fn steps_to_pack(&self, batch: &mut Packing, name: &str, last_turn: i64) -> Result<usize> {
+        let mut turns = self
+            .conn
+            .prepare_cached("SELECT id FROM turns WHERE bot=?1 AND id>?2 AND id<=?3 ORDER BY id")?;
+        let mut steps = self.conn.prepare_cached(
+            "SELECT id,call_id,arguments,output,arguments_packed IS NULL,output_packed IS NULL
+             FROM step_calls WHERE turn=?1 AND call_id>?2 ORDER BY call_id",
+        )?;
+        let mut packer = super::pack::packer()?;
+        let (mut read, mut at) = (0, batch.steps_after.clone());
+        let mut turns = turns.query(params![name, at.turn, last_turn])?;
+        while let Some(turn) = turns.next()? {
+            let turn: i64 = turn.get(0)?;
+            let mut rows = steps.query(params![turn, at.step])?;
+            while let Some(row) = rows.next()? {
+                let id: i64 = row.get(0)?;
+                for (column, text, plain) in [("arguments", 2, 4), ("output", 3, 5)] {
+                    let text: Option<String> = row.get(text)?;
+                    let (Some(text), true) = (text, row.get::<_, bool>(plain)?) else {
+                        continue;
+                    };
+                    read += text.len();
+                    if let Some(packed) = super::pack::pack(&mut packer, text.as_bytes())? {
+                        batch.steps.push((id, column, text, packed));
+                    }
+                }
+                at.step = row.get(1)?;
+                if read >= super::pack::BATCH_BYTES {
+                    batch.steps_through = at;
+                    return Ok(read);
+                }
+            }
+            at = StepsPacked {
+                turn,
+                step: String::new(),
+            };
+        }
+        batch.steps_through = StepsPacked {
+            turn: last_turn,
+            step: String::new(),
+        };
+        Ok(read)
     }
     /// A woken bot's packed items, newest first from where its history
     /// counts as packed through (`batch.after`) down to its first turn,
@@ -19818,7 +20129,7 @@ impl Database {
         let next: Option<i64> = self.conn.query_row(
             &format!(
                 "SELECT MIN(CASE WHEN {WOKEN} THEN ?1
-                   WHEN head<=COALESCE(packed_node,0) THEN NULL
+                   WHEN NOT {PACK_DUE} THEN NULL
                    WHEN running_turn IS NOT NULL THEN ?2 ELSE last_finished_ms END)
                  FROM bots WHERE status!='deleting'"
             ),
@@ -19834,12 +20145,32 @@ impl Database {
     /// another way meanwhile (deleted, or packed by another pass) is left.
     pub fn packed(&mut self, batch: Packing) -> Result<bool> {
         let tx = self.conn.savepoint()?;
-        let held = tx
-            .prepare_cached(
-                "UPDATE bots SET packed_node=NULLIF(?3,0) WHERE id=?1 AND COALESCE(packed_node,0)=?2",
+        let (steps_after, steps_through) = (&batch.steps_after, &batch.steps_through);
+        let held =
+            tx.prepare_cached(
+                "UPDATE bots SET packed_node=NULLIF(?3,0),packed_turn=NULLIF(?5,0),
+                     packed_step=NULLIF(?7,'')
+                 WHERE id=?1 AND COALESCE(packed_node,0)=?2 AND COALESCE(packed_turn,0)=?4
+                     AND COALESCE(packed_step,'')=?6",
             )?
-            .execute(params![batch.bot_id, batch.after, batch.through])?
-            == 1;
+            .execute(params![
+                batch.bot_id,
+                batch.after,
+                batch.through,
+                steps_after.turn,
+                steps_through.turn,
+                steps_after.step,
+                steps_through.step
+            ])? == 1;
+        if held {
+            for (id, column, text, packed) in &batch.steps {
+                tx.prepare_cached(&format!(
+                    "UPDATE step_calls SET {column}=?2,{column}_packed=?3
+                     WHERE id=?1 AND {column}_packed IS NULL AND {column}=?4"
+                ))?
+                .execute(params![id, packed, text.len() as i64, text])?;
+            }
+        }
         if held && batch.unpack {
             let mut update = tx.prepare_cached(
                 "UPDATE nodes SET item=?2,packed=NULL WHERE id=?1 AND packed IS NOT NULL AND item=?3",
@@ -19878,10 +20209,12 @@ impl Database {
                 .query_row(&format!("PRAGMA {name}"), [], |r| r.get(0))?)
         };
         let (due_bots, due_bytes) = self.conn.query_row(
-            "SELECT COUNT(*),COALESCE(SUM(h.total_bytes-COALESCE(p.total_bytes,0)),0)
-             FROM bots b JOIN nodes h ON h.id=b.head LEFT JOIN nodes p ON p.id=b.packed_node
-             WHERE b.status!='deleting' AND b.running_turn IS NULL
-               AND b.head>COALESCE(b.packed_node,0) AND b.last_finished_ms<=?",
+            &format!(
+                "SELECT COUNT(*),COALESCE(SUM(h.total_bytes-COALESCE(p.total_bytes,0)),0)
+                 FROM bots b JOIN nodes h ON h.id=b.head LEFT JOIN nodes p ON p.id=b.packed_node
+                 WHERE b.status!='deleting' AND b.running_turn IS NULL AND {PACK_DUE}
+                   AND b.last_finished_ms<=?"
+            ),
             [now_ms - super::pack::IDLE_MS],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
@@ -22101,12 +22434,16 @@ impl Database {
             page.next = some.then(|| json!(0));
             return Ok(page);
         }
-        let mut read = self.conn.prepare_cached(
-            "SELECT id,call_id,name,arguments,output,failed FROM step_calls
+        let mut read = self.conn.prepare_cached(concat!(
+            "SELECT id,call_id,name,",
+            unpacked!(text arguments),
+            ",",
+            unpacked!(text output),
+            ",failed FROM step_calls
              WHERE turn=?1 AND call_id>=?2 AND call_id<?3 AND id>?4
                 AND (?6 IS NULL OR name IN (SELECT value FROM json_each(?6)))
-             ORDER BY id LIMIT ?5",
-        )?;
+             ORDER BY id LIMIT ?5"
+        ))?;
         let rows = read.query_map(
             params![
                 turn,
@@ -22234,7 +22571,8 @@ impl Database {
         let mut query = self.conn.prepare_cached(&format!(
             "SELECT CASE WHEN length(n.item)<=?2 THEN n.item END,s.bot,s.turn,s.bot_id,s.origin,
                 s.person,s.quotes,n.written_ms,s.attached,n.message,m.bot,x.node IS NOT NULL,
-                s.spoken IS NOT NULL
+                s.spoken IS NOT NULL,
+                (SELECT c.changes FROM metadata_changes c WHERE c.message=n.message)
              FROM (SELECT id,{PICTURELESS} AS item,written_ms,message FROM
                 (SELECT n.id,COALESCE(d.item,{N_ITEM}) AS item,n.written_ms,n.message FROM nodes n LEFT JOIN declined d ON d.node=n.id WHERE n.id=?1)) n
              LEFT JOIN senders s ON s.node=n.id LEFT JOIN messages m ON m.id=n.message
@@ -22258,6 +22596,7 @@ impl Database {
                 Option<String>,
                 bool,
                 bool,
+                Option<String>,
             );
             let (
                 raw,
@@ -22273,6 +22612,7 @@ impl Database {
                 to,
                 stop_note,
                 spoken,
+                metadata,
             ): Row = query.query_row(params![node, maximum as i64], |r| {
                 Ok((
                     r.get(0)?,
@@ -22288,6 +22628,7 @@ impl Database {
                     r.get(10)?,
                     r.get(11)?,
                     r.get(12)?,
+                    r.get(13)?,
                 ))
             })?;
             let mut entry = match raw {
@@ -22309,6 +22650,11 @@ impl Database {
             if let (Some(message), Some(to)) = (message, to) {
                 entry["message"] = json!(message);
                 entry["handle"] = json!(format!("{to}/{message}"));
+            }
+            // The metadata changes it was sent with, as its event carried
+            // them, so a client reads again what it kept on the message.
+            if let Some(changes) = metadata {
+                entry["metadata"] = serde_json::from_str(&changes)?;
             }
             // The note a stopped turn left for the model, which no one
             // sent: a client shows it or not as it likes.
@@ -23188,6 +23534,10 @@ fn ended_by_call(conn: &Connection, bot: &str) -> Result<bool> {
         .flatten()
         .unwrap_or(false))
 }
+/// A bot with something packing has not been through: nodes of its
+/// history, or turns whose steps it has not packed.
+const PACK_DUE: &str =
+    "(head>COALESCE(packed_node,0) OR COALESCE(last_turn,0)>COALESCE(packed_turn,0))";
 /// A bot with packed items that works again: a turn running, or one
 /// ended since the cutoff (`?1`). Packing unpacks its items.
 const WOKEN: &str = "(packed_node IS NOT NULL
@@ -25515,7 +25865,7 @@ fn store_size(bytes: u64) -> String {
 /// copied before, as every step was.
 const ADDS_ONLY: &[i32] = &[
     110, 112, 115, 116, 117, 118, 119, 120, 121, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132,
-    133, 134,
+    133, 134, 135, 136,
 ];
 
 /// Whether every step from `from` to [`Database::SCHEMA`] only adds.
@@ -27356,6 +27706,33 @@ fn migrate_since_73(conn: &Connection, from: i32) -> Result<()> {
     if from < 134 {
         migrate_metadata(conn)?;
     }
+    // 134 -> 135: a step's arguments and output may be packed, as a
+    // node's item is (`arguments_packed` and `output_packed`, their
+    // lengths), and a bot records how far packing has been through the
+    // steps of its turns (`packed_turn`, `packed_step`); none is yet. Each
+    // is added only when missing: a store from before 118 gets
+    // `step_calls` whole from the common DDL.
+    if from < 135 {
+        for (table, column, kind) in [
+            ("step_calls", "arguments_packed", "INTEGER"),
+            ("step_calls", "output_packed", "INTEGER"),
+            ("bots", "packed_turn", "INTEGER"),
+            ("bots", "packed_step", "TEXT"),
+        ] {
+            let missing: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name=?1)
+                    AND NOT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name=?2)",
+                [table, column],
+                |r| r.get(0),
+            )?;
+            if missing {
+                conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind}"))?;
+            }
+        }
+    }
+    // 135 -> 136: digests the summarizer wrote of tool results too large
+    // for a summary request with the rest of their round; the table is in
+    // the common DDL.
     Ok(())
 }
 
@@ -29229,6 +29606,7 @@ fn free_node(conn: &Connection, id: i64, name: &str) -> Result<Option<i64>> {
         "DELETE FROM compactions WHERE node=?",
         "DELETE FROM elisions WHERE node=?",
         "DELETE FROM stubs WHERE node=?",
+        "DELETE FROM digests WHERE node=?",
         "DELETE FROM declined WHERE node=?",
         "DELETE FROM stop_notes WHERE node=?",
         "DELETE FROM cut_replies WHERE node=?",
