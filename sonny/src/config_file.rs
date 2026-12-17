@@ -17,6 +17,7 @@
 //! chime = true                  # rings when work ends or waits; quiet by default
 //! view = "steps"               # "words", the default: your words and the agent's; "steps" adds what it did between; "verbose" every tool call
 //! text_width = 0                # the widest the conversation is written, 100 by default; 0 the window's whole width
+//! drag_width = true             # drag the line beside the conversation to set text_width; off by default
 //! margin_opens = "never"         # "always", the default, or "unless-closed"
 //! margin_notes = 8              # the most notes a margin holds, 6 by default; past it a new one is refused
 //! margin_note_lines = 20         # the most rows a note draws, at the margin's own width, 40 by default; past it the note is refused
@@ -167,6 +168,7 @@ fn sonny(table: Option<&toml::Value>) -> Result<Sonny, String> {
         "chime",
         "view",
         "text_width",
+        "drag_width",
         "margin_opens",
         "margin_notes",
         "margin_note_lines",
@@ -263,6 +265,7 @@ fn sonny(table: Option<&toml::Value>) -> Result<Sonny, String> {
         }
         if let Some(switch) = match key.as_str() {
             "chime" => Some(&mut sonny.chime),
+            "drag_width" => Some(&mut sonny.drag_width),
             "suggest" => Some(&mut sonny.suggest),
             "suggest_ideas" => Some(&mut sonny.suggest_ideas),
             "commons" => Some(&mut sonny.commons),
@@ -496,6 +499,9 @@ pub struct Sonny {
     /// the window: 0 for the window's whole width. At least
     /// [`TEXT_WIDTH_LEAST`] otherwise.
     pub text_width: u64,
+    /// Whether a drag on the line between the conversation and the
+    /// margin or the pane sets `text_width`; off by default.
+    pub drag_width: bool,
     /// When a note the agent puts up or changes opens the margin.
     pub margin_opens: MarginOpens,
     /// The most notes a margin holds: a new one past it is refused, and
@@ -1014,6 +1020,7 @@ impl Default for Sonny {
             chime: false,
             view: View::default(),
             text_width: TEXT_WIDTH,
+            drag_width: false,
             start_at_boot: false,
             auto_update: true,
             margin_opens: MarginOpens::default(),
