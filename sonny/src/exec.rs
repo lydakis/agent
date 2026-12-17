@@ -152,12 +152,13 @@ Use `await tools.tool_search({query: "...", limit: 8})` for BM25-ranked discover
 
 /// In code mode, the agent's own tools on `tools`: its shell and file
 /// tools, which its model is shown only here, and its agent tools, which
-/// it keeps as direct calls too. The daemon runs each call as a step of
+/// it keeps as direct calls too unless the person keeps them for scripts
+/// (`{AGENTS_ONLY}`, `{AGENTS_SAME}`). The daemon runs each call as a step of
 /// the `exec` call, decided and recorded as the same call from the model
 /// would be.
 const DAEMON_TOOLS: &str = r#"# This agent's own tools
 Your shell and file tools are on `tools` too, and only there: `tools.shell`, `tools.write_stdin`, `tools.read`, `tools.write`, `tools.edit`, `tools.apply_patch` and `tools.web_fetch`, as far as you have them. Each runs as its own call would, in your folder, under the same rules, sandbox and approvals, and resolves to a `CallToolResult` whose text is what the tool returns (`tools.shell`'s is JSON with `stdout`, `stderr` and `exit_code`, each stream whole: one too large for the reply is `null`, and `stdout_file` or `stderr_file` names the file that holds it, or `stdout_artifact` or `stderr_artifact` its copy for `tools.read`'s `artifact`, with `stdout_dropped` or `stderr_dropped` counting the bytes none holds); one that fails resolves with `isError: true`. A command runs until it exits, unless its `timeout_ms` ends it, and the script's time stops meanwhile; one runs at a time. With `background: true` it starts apart and resolves at once to its `proc:N` handle, which you `wait` on as a direct call's: hand the handle back with `text()`. With `detach: true` it resolves at once to its handle and `pid`, and outlives your turn. With `tty: true` it runs in a terminal and resolves to what it wrote within `yield_time_ms`, with its handle while it runs, which `tools.write_stdin` types into, reads or kills. `ALL_TOOLS` has their full declarations and descriptions.
-Your agent tools are on `tools` too: `tools.send_message`, `tools.list_agents`, `tools.pause_agents`, `tools.spawn_agent`, `tools.close_agent` and `tools.interrupt_agent`, as far as you have them. Each is the same call as its direct one, which you still have.
+Your agent tools are on `tools` too{AGENTS_ONLY}: `tools.send_message`, `tools.list_agents`, `tools.pause_agents`, `tools.spawn_agent`, `tools.close_agent` and `tools.interrupt_agent`, as far as you have them. {AGENTS_SAME}
 ```ts
 declare const tools: {
   {SHELL}
@@ -199,20 +200,64 @@ const SHELL_ESCALATING: &str = r#"shell(args: {
     prefix_rule?: string[];
   }): Promise<CallToolResult>;"#;
 
-/// Whether code mode is on: the agents' own tools reached only through
-/// `exec` (`[sonny] code_mode`, on unless the config says otherwise).
-pub fn code_mode() -> bool {
-    agent_client::config::load().map_or(true, |config| config.sonny.code_mode)
-}
+/// Sonny's tools that code mode keeps for scripts, as Codex nests a
+/// client's tools in `exec`: what an agent keeps, finds and does beside
+/// the conversation. Shown still are those that reach the person or other
+/// agents (`ask`, the agent and task tools) and end a turn, as Codex keeps
+/// `request_user_input` and its multi-agent tools direct. In the order
+/// `exec` declares them in full while [`SONNYS`] holds them: the small
+/// ones called most first.
+pub const NESTED: [&str; 12] = [
+    crate::reactions::TOOL,
+    crate::plan::TOOL,
+    crate::served::MEMORY,
+    crate::live::TOOL,
+    crate::served::SHOW,
+    crate::problems::TOOL,
+    crate::margin::TOOL,
+    crate::served::AUTOMATIONS,
+    crate::served::FOLLOWS,
+    crate::served::COMMONS,
+    crate::served::BROWSER,
+    crate::served::DESKTOP,
+];
+
+/// The agent and task tools `[sonny] agent_tools_in_scripts` keeps for
+/// scripts too, as Codex's `multi_agent_tools_in_code_mode` does its
+/// multi-agent tools.
+pub const AGENT_TOOLS: [&str; 11] = [
+    "send_message",
+    "list_agents",
+    "pause_agents",
+    "spawn_agent",
+    "close_agent",
+    "interrupt_agent",
+    crate::served::START,
+    crate::served::REMOVE,
+    crate::served::WORKFLOW,
+    crate::served::PROJECT,
+    crate::asks::CLOSE,
+];
 
 /// The `steps_only` setting `config` gives Sonny's agents: in code mode,
-/// the daemon's shell and file tools, kept for `exec`; otherwise none,
-/// so an agent made by one in code mode shows its tools again.
+/// the daemon's shell and file tools and [`NESTED`], kept for `exec`, and
+/// [`AGENT_TOOLS`] when the person keeps those for scripts too; otherwise
+/// none, so an agent made by one in code mode shows its tools again.
 pub fn steps_only(config: &agent_client::config::Config) -> Value {
-    match config.sonny.code_mode {
-        true => json!(["*"]),
-        false => json!([]),
+    json!(nested(config))
+}
+
+/// The tools `config` keeps for scripts, `"*"` for the daemon's shell and
+/// file tools: those [`steps_only`] names.
+pub fn nested(config: &agent_client::config::Config) -> Vec<&'static str> {
+    if !config.sonny.code_mode {
+        return Vec::new();
     }
+    let agents = config.sonny.agent_tools_in_scripts;
+    (["*"].into_iter())
+        .chain(NESTED)
+        .chain(AGENT_TOOLS.into_iter().filter(|_| agents))
+        .collect()
 }
 
 /// The MCP result types the declarations name, after Codex's.
@@ -232,18 +277,29 @@ type CallToolResult<TStructured = { [key: string]: unknown }> = {
 };
 ```"#;
 
-/// `exec`, declared for every agent while the person has servers on, or
-/// `None`: its description lists them, with the tools they last listed.
-/// An agent that `escalates`, one in a sandbox, is shown `tools.shell`'s
-/// fields for leaving it, as its daemon shows them on a direct call.
-pub fn tool(escalates: bool) -> Option<Value> {
-    let servers = agent_client::config::load().ok()?.sonny.mcp_servers;
+/// `exec`, declared for every agent while the person has servers on or
+/// code mode is, or `None`: its description lists the servers, with the
+/// tools they last listed, and in code mode the agent's own tools it
+/// reaches only here, of `sonnys`, Sonny's other tools, those [`nested`]
+/// names. An agent that `escalates`, one in a sandbox, is shown
+/// `tools.shell`'s fields for leaving it, as its daemon shows them on a
+/// direct call.
+pub fn tool(escalates: bool, sonnys: &[Value]) -> Option<Value> {
+    let config = agent_client::config::load().ok()?;
+    let nested = nested(&config);
+    let code = config.sonny.code_mode.then(|| Code {
+        sonnys: (nested.iter())
+            .filter_map(|name| sonnys.iter().find(|tool| tool["name"] == *name))
+            .collect(),
+        agent_tools: config.sonny.agent_tools_in_scripts,
+    });
+    let servers = config.sonny.mcp_servers;
     let servers: Servers = servers.into_iter().filter(|(_, s)| s.enabled).collect();
     // The machines linked here that lend servers of their own.
     let machines: Vec<crate::link::Machine> = (crate::link::machines().into_iter())
         .filter(|machine| !machine.servers.is_empty())
         .collect();
-    let code_mode = code_mode();
+    let code_mode = code.is_some();
     if servers.is_empty() && machines.is_empty() && !code_mode {
         return None;
     }
@@ -266,7 +322,7 @@ pub fn tool(escalates: bool) -> Option<Value> {
         .collect();
     Some(json!({
         "name": NAME,
-        "description": description(&servers, &known, &machines, &shells, code_mode, escalates),
+        "description": description(&servers, &known, &machines, &shells, code.as_ref(), escalates),
         "parameters": {
             "type": "object",
             "properties": {"input": {"type": "string",
@@ -292,18 +348,35 @@ fn description(
     known: &BTreeMap<String, Known>,
     machines: &[crate::link::Machine],
     shells: &[crate::link::Machine],
-    code_mode: bool,
+    code: Option<&Code>,
     escalates: bool,
 ) -> String {
     let mut sections = vec![DESCRIPTION.to_owned(), TYPES.to_owned()];
-    if code_mode {
+    if let Some(code) = code {
         let shell = match escalates {
             true => SHELL_ESCALATING,
             false => SHELL,
         };
-        sections.push(DAEMON_TOOLS.replace("{SHELL}", shell));
+        let (only, same) = match code.agent_tools {
+            true => (
+                ", and only there",
+                "Each is the same call as its direct one would be.",
+            ),
+            false => (
+                "",
+                "Each is the same call as its direct one, which you still have.",
+            ),
+        };
+        sections.push(
+            (DAEMON_TOOLS.replace("{SHELL}", shell))
+                .replace("{AGENTS_ONLY}", only)
+                .replace("{AGENTS_SAME}", same),
+        );
         if !shells.is_empty() {
             sections.push(elsewhere(shells));
+        }
+        if !code.sonnys.is_empty() {
+            sections.push(sonnys(&code.sonnys));
         }
     }
     let mut left = DECLARATIONS;
@@ -348,6 +421,46 @@ fn description(
     }
     sections.extend(collided);
     sections.join("\n\n")
+}
+
+/// What code mode gives an agent's `exec`: Sonny's tools it reaches only
+/// from scripts, and whether its agent tools are among them.
+struct Code<'a> {
+    sonnys: Vec<&'a Value>,
+    agent_tools: bool,
+}
+
+/// The bytes of declarations of Sonny's tools kept for scripts that
+/// `exec`'s description holds, beside a line for each: with its servers'
+/// at their most, both its texts stay within the daemon's bound on a set.
+const SONNYS: usize = 6_500;
+
+/// The section on `tools`, Sonny's tools the agent reaches only from
+/// scripts, in [`NESTED`]'s order then [`AGENT_TOOLS`]': each one's
+/// heading, description and declaration, as Codex writes every nested
+/// tool into `exec`'s, while [`SONNYS`] holds them, and a line with the
+/// first sentence of what it does for each of the rest.
+fn sonnys(tools: &[&Value]) -> String {
+    let mut section = "# Your other tools\nThese tools of yours are on `tools` too, and only there, as far as you have them. Each is the same call as its direct one would be, and resolves to a `CallToolResult` whose text is what the tool returns; one that fails resolves with `isError: true`. What one shows the person shows as it would from a direct call. `ALL_TOOLS` has the full declarations of those listed here by a line.".to_owned();
+    let (mut left, mut declared) = (SONNYS, String::new());
+    for tool in tools {
+        let Some((name, _, entry)) = own_tool(tool, Runs::Sonny) else {
+            continue;
+        };
+        let text = entry["description"].as_str().unwrap_or_default();
+        if text.len() <= left {
+            left -= text.len();
+            declared.push_str(&format!("\n\n{text}"));
+            continue;
+        }
+        let about = tool["description"].as_str().unwrap_or_default().trim();
+        let first = match about.find(". ") {
+            Some(end) => &about[..=end],
+            None => about.lines().next().unwrap_or_default(),
+        };
+        section.push_str(&format!("\n- `tools.{name}`: {first}"));
+    }
+    section + &declared
 }
 
 /// What [`DAEMON_TOOLS`] adds for `shells`, the machines linked here that
@@ -4824,6 +4937,134 @@ mod tests {
         );
     }
 
+    /// Code mode keeps Sonny's own tools for scripts as Codex nests a
+    /// client's, and leaves shown those that reach the person or other
+    /// agents; the switch moves the agent and task tools too, and code
+    /// mode off shows everything again.
+    #[test]
+    fn code_mode_keeps_sonny_s_own_tools_for_scripts() {
+        let mut config = agent_client::config::Config::default();
+        let kept = nested(&config);
+        for name in [
+            "*",
+            "memory",
+            "follows",
+            "browser",
+            "react",
+            "plan",
+            "show_agent",
+        ] {
+            assert!(kept.contains(&name), "{name}");
+        }
+        let shown = [
+            "exec",
+            "wait",
+            "history",
+            "web_search",
+            "ask",
+            "end_turn",
+            "send_message",
+            "spawn_agent",
+            "start_task",
+            "close_ask",
+            "workflow",
+            "new_project",
+        ];
+        for name in shown {
+            assert!(!kept.contains(&name), "{name}");
+        }
+        config.sonny.agent_tools_in_scripts = true;
+        let kept = nested(&config);
+        for name in [
+            "send_message",
+            "spawn_agent",
+            "start_task",
+            "close_ask",
+            "new_project",
+        ] {
+            assert!(kept.contains(&name), "{name}");
+        }
+        for name in ["exec", "wait", "history", "web_search", "ask", "end_turn"] {
+            assert!(!kept.contains(&name), "{name}");
+        }
+        config.sonny.code_mode = false;
+        assert!(nested(&config).is_empty());
+        assert_eq!(steps_only(&config), json!([]));
+    }
+
+    /// `exec` describes each of Sonny's tools the agent reaches only from
+    /// scripts, as Codex writes its nested tools into `exec`'s, and says
+    /// its agent tools are direct calls too only while they are.
+    #[test]
+    fn exec_describes_the_tools_it_alone_reaches() {
+        let memory = json!({"name": "memory", "description": "Keep notes.",
+            "parameters": {"type": "object", "properties": {"read": {"type": "string"}}}});
+        let code = Code {
+            sonnys: vec![&memory],
+            agent_tools: false,
+        };
+        let none = BTreeMap::new();
+        let text = description(&Servers::new(), &none, &[], &[], Some(&code), false);
+        assert!(text.contains("# Your other tools\n"), "{text}");
+        assert!(text.contains("### `memory`\nKeep notes.\n```ts\ndeclare const tools: { memory(args: { read?: string; }): Promise<CallToolResult>; };"));
+        // Past what the description holds of them, a line each.
+        let long = json!({"name": "follows", "description": format!("Follow sources. {}", "x".repeat(SONNYS)),
+            "parameters": {"type": "object"}});
+        let code = Code {
+            sonnys: vec![&memory, &long],
+            agent_tools: false,
+        };
+        let text = description(&Servers::new(), &none, &[], &[], Some(&code), false);
+        assert!(
+            text.contains("\n- `tools.follows`: Follow sources.\n"),
+            "{text}"
+        );
+        assert!(!text.contains("### `follows`"));
+        assert!(text.contains("### `memory`"));
+        assert!(text.contains("which you still have."));
+        let code = Code {
+            sonnys: Vec::new(),
+            agent_tools: true,
+        };
+        let text = description(&Servers::new(), &none, &[], &[], Some(&code), false);
+        assert!(text.contains("Your agent tools are on `tools` too, and only there:"));
+        assert!(!text.contains("which you still have"));
+        assert!(!text.contains("# Your other tools"));
+    }
+
+    /// `exec`, with both its texts, still fits the daemon's bound on a set
+    /// (64 KiB) with every tool code mode may keep for scripts described
+    /// in it and its servers' declarations at their most.
+    #[test]
+    fn exec_fits_a_set_with_every_tool_kept_for_scripts() {
+        let others: Vec<Value> = (crate::declared::sets().into_iter())
+            .filter(|set| set.name != crate::declared::EXEC)
+            .flat_map(|set| set.tools)
+            .chain([crate::served::commons()])
+            // As where agent-browser and agent-desktop are installed.
+            .chain([
+                json!({"name": "browser", "description": crate::browser::DESCRIPTION,
+                    "parameters": {"type": "object"}}),
+                json!({"name": "desktop", "description": crate::desktop::DESCRIPTION,
+                    "parameters": {"type": "object"}}),
+            ])
+            .collect();
+        let code = Code {
+            sonnys: (NESTED.iter().chain(&AGENT_TOOLS))
+                .filter_map(|name| others.iter().find(|tool| tool["name"] == *name))
+                .collect(),
+            agent_tools: true,
+        };
+        let none = (Servers::new(), BTreeMap::new());
+        let open = description(&none.0, &none.1, &[], &[], Some(&code), false);
+        let confined = description(&none.0, &none.1, &[], &[], Some(&code), true);
+        let size = json!({"name": NAME, "description": open, "description_sandboxed": confined})
+            .to_string()
+            .len();
+        let most = 2 * (DECLARATIONS + 2_000) + size;
+        assert!(most < 64 * 1024, "{size} bytes, at most {most}");
+    }
+
     #[test]
     fn the_description_declares_tools_while_they_fit() {
         let servers: Servers = [(
@@ -4846,7 +5087,7 @@ mod tests {
             },
         )]
         .into();
-        let text = description(&servers, &known, &[], &[], false, false);
+        let text = description(&servers, &known, &[], &[], None, false);
         assert!(text.contains("## test\nTest tools"));
         assert!(text.contains("declare const tools: { mcp__test__tool0(args: { [key: string]: unknown; }): Promise<CallToolResult>; };"));
         let declared = text.matches("### `mcp__test__").count();
@@ -4854,10 +5095,14 @@ mod tests {
         assert!(text.ends_with(&format!("{} more tools are in `ALL_TOOLS`.", 40 - declared)));
         // A server not listed yet is still named.
         let unlisted: BTreeMap<String, Known> = [("test".to_owned(), Known::default())].into();
-        assert!(
-            description(&servers, &unlisted, &[], &[], false, false).contains("once it starts")
-        );
+        assert!(description(&servers, &unlisted, &[], &[], None, false).contains("once it starts"));
     }
+
+    /// Code mode with none of Sonny's tools kept for scripts.
+    const CODE: Code = Code {
+        sonnys: Vec::new(),
+        agent_tools: false,
+    };
 
     /// In code mode, `tools.shell` shows the fields for leaving the
     /// sandbox, in Codex's words as the daemon gives them on a direct
@@ -4865,21 +5110,21 @@ mod tests {
     #[test]
     fn only_an_agent_in_a_sandbox_is_shown_the_shell_s_fields_for_leaving_it() {
         let none = (Servers::new(), BTreeMap::new());
-        let confined = description(&none.0, &none.1, &[], &[], true, true);
+        let confined = description(&none.0, &none.1, &[], &[], Some(&CODE), true);
         assert!(confined.contains(r#"sandbox_permissions?: "use_default" | "require_escalated";"#));
         assert!(confined.contains("// Sandbox permissions for the command. Set to \"require_escalated\" to request running without sandbox restrictions; defaults to \"use_default\"."));
         assert!(confined.contains("justification?: string;"));
         assert!(confined.contains("// Only set if sandbox_permissions is \"require_escalated\". Request approval from the user to run this command outside the sandbox."));
         assert!(confined.contains("prefix_rule?: string[];"));
         assert!(confined.contains("// Reusable approval prefix for `command`, only with `sandbox_permissions: \"require_escalated\"`; for example [\"git\", \"pull\"]."));
-        let free = description(&none.0, &none.1, &[], &[], true, false);
+        let free = description(&none.0, &none.1, &[], &[], Some(&CODE), false);
         assert!(free.contains("shell(args: { command: string; workdir?: string; timeout_ms?: number; background?: boolean; detach?: boolean; tty?: boolean; yield_time_ms?: number }): Promise<CallToolResult>;"));
         assert!(free.contains("write_stdin(args: { handle: string; chars?: string; yield_time_ms?: number; kill?: boolean }): Promise<CallToolResult>;"));
         for field in ["sandbox_permissions", "justification", "prefix_rule"] {
             assert!(!free.contains(field), "{field}");
         }
         // Out of code mode, no agent's tools are declared there at all.
-        assert!(!description(&none.0, &none.1, &[], &[], false, true).contains("tools.shell"));
+        assert!(!description(&none.0, &none.1, &[], &[], None, true).contains("tools.shell"));
     }
 
     /// A machine linked here that runs the agent's own tools is named
@@ -4901,17 +5146,25 @@ mod tests {
             &none.1,
             &[],
             &[shell(&["/Users/me/code"], true)],
-            true,
+            Some(&CODE),
             false,
         );
         assert!(writes.contains("also take `machine`"), "{writes}");
         assert!(writes.contains("- `mac`: starts in /Users/me/code, writes only /Users/me/code; commands reach the network."));
-        let reads = description(&none.0, &none.1, &[], &[shell(&[], false)], true, false);
+        let reads = description(
+            &none.0,
+            &none.1,
+            &[],
+            &[shell(&[], false)],
+            Some(&CODE),
+            false,
+        );
         assert!(reads.contains(
             "- `mac`: starts in /Users/me, reads only, writing nothing; commands reach no network."
         ));
         assert!(
-            !description(&none.0, &none.1, &[], &[], true, false).contains("also take `machine`")
+            !description(&none.0, &none.1, &[], &[], Some(&CODE), false)
+                .contains("also take `machine`")
         );
     }
 
@@ -4952,7 +5205,7 @@ mod tests {
             &known,
             std::slice::from_ref(&machine),
             &[],
-            false,
+            None,
             false,
         );
         let fixed = DESCRIPTION.len() + TYPES.len();
@@ -4996,7 +5249,7 @@ mod tests {
                 &BTreeMap::new(),
                 &[machine],
                 &[],
-                false,
+                None,
                 true,
             )
         };
@@ -6341,7 +6594,7 @@ text(ALL_TOOLS.map(t => t.name).join(","));"#,
                 )
             })
             .collect();
-        let described = description(&servers, &known, &[], &[], false, false);
+        let described = description(&servers, &known, &[], &[], None, false);
         assert!(
             !described.contains("### `mcp__my_server__echo`"),
             "{described}"
