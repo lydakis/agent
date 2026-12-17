@@ -85,6 +85,7 @@ mod mux;
 mod named;
 mod needs;
 mod new;
+mod own;
 mod pane;
 mod picker;
 mod pinned;
@@ -3903,8 +3904,9 @@ fn daemon_paths(
 ) -> Result<(PathBuf, PathBuf), String> {
     let store = match store.or_else(|| std::env::var_os("AGENT_STORE").map(PathBuf::from)) {
         Some(store) => store,
-        None => PathBuf::from(std::env::var_os("HOME").ok_or("set --store or HOME")?)
-            .join(".agent/state.sqlite"),
+        None => (agent_client::config::home())
+            .ok_or("set --store or HOME")?
+            .join("state.sqlite"),
     };
     // One store under two names is one lookout's.
     let store = agent_client::socket::canonical_store(&store).map_err(|e| e.to_string())?;

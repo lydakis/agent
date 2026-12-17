@@ -53,7 +53,7 @@ pub fn install_own() {
     let (Some(home), Some(sonny)) = (std::env::var_os("HOME"), sonny_path()) else {
         return;
     };
-    let state = PathBuf::from(home).join(".agent");
+    let state = agent_client::config::home_in(Path::new(&home));
     for (name, usage) in [
         ("memory", agent_client::memory::usage()),
         (crate::trigger::VERB, crate::trigger::USAGE),
@@ -189,7 +189,7 @@ fn install_files(name: &str, files: &[(&str, &str, u32)]) -> Option<PathBuf> {
 /// Where Sonny notes what it last wrote of each skill: a line of
 /// `FINGERPRINT FILE` for each file.
 fn records(home: &Path) -> PathBuf {
-    home.join(".agent/sonny/skills")
+    crate::own::folder_in(home).join("skills")
 }
 
 /// The fingerprints Sonny last wrote of `name`'s files, if it noted any.
@@ -373,11 +373,11 @@ pub fn install_role(name: &str, text: &str) -> Option<PathBuf> {
 }
 
 /// `text` as the role `name` in `home`, when the file is missing or as
-/// Sonny last noted writing it, in `~/.agent/sonny/agents/NAME`. A file
-/// Sonny never noted, or a link, is the person's.
+/// Sonny last noted writing it, in `agents/NAME` in Sonny's own folder. A
+/// file Sonny never noted, or a link, is the person's.
 fn install_role_in(home: &Path, name: &str, text: &str) -> Option<PathBuf> {
     let path = home.join(".agents/agents").join(format!("{name}.md"));
-    let record = home.join(".agent/sonny/agents").join(name);
+    let record = crate::own::folder_in(home).join("agents").join(name);
     let noted = format!("{}\n", crate::project::fingerprint(text));
     let now = match std::fs::symlink_metadata(&path) {
         Ok(meta) if meta.file_type().is_symlink() => return None,
@@ -450,13 +450,13 @@ pub const UPGRADE_ORIGIN: &str = "sonny.upgrade";
 
 /// Where Sonny sets its new text of a skill or role the person edited.
 fn upgrades(home: &Path) -> PathBuf {
-    home.join(".agent/sonny/upgrades")
+    crate::own::folder_in(home).join("upgrades")
 }
 
 /// Where Sonny keeps whole what it last wrote of each, which is what an
 /// edited one started from.
 fn shipped(home: &Path) -> PathBuf {
-    home.join(".agent/sonny/shipped")
+    crate::own::folder_in(home).join("shipped")
 }
 
 /// The skills and roles set beside the person's edits that no bot was
@@ -574,7 +574,7 @@ const FEATURES: &str = include_str!("../FEATURES.md");
 
 /// Where this Sonny's register is, for agents to read.
 fn register(home: &Path) -> PathBuf {
-    home.join(".agent/sonny/FEATURES.md")
+    crate::own::folder_in(home).join("FEATURES.md")
 }
 
 /// The register as the person last heard of it.
@@ -585,7 +585,7 @@ fn heard(home: &Path) -> PathBuf {
 /// The setup steps an upgrade offered the person, a line each, so none is
 /// offered twice.
 fn offered(home: &Path) -> PathBuf {
-    home.join(".agent/sonny/offered")
+    crate::own::folder_in(home).join("offered")
 }
 
 fn offered_in(home: &Path) -> Vec<String> {
@@ -595,7 +595,7 @@ fn offered_in(home: &Path) -> Vec<String> {
 /// The upgrade steps a bot was asked to do, a line `ID KEY` each, KEY
 /// naming the Sonny that asked, so none is asked twice of one Sonny.
 fn tried(home: &Path) -> PathBuf {
-    home.join(".agent/sonny/tried")
+    crate::own::folder_in(home).join("tried")
 }
 
 /// Which Sonny asks: its register, which every feature's change edits.
@@ -637,7 +637,7 @@ fn queue_news(
     offers: &[crate::setup::Step],
     steps: &[crate::upgrade::Step],
 ) {
-    keep(&home.join(".agent/sonny"), &[("FEATURES.md", features)]);
+    keep(&crate::own::folder_in(home), &[("FEATURES.md", features)]);
     match std::fs::read_to_string(heard(home)) {
         Err(_) => {
             keep(&shipped(home), &[("FEATURES.md", features)]);

@@ -54,7 +54,7 @@ pub(crate) fn home() -> Option<PathBuf> {
 /// the daemon records a workspace. Not a workflow's worker, whose run
 /// makes its own again.
 fn task_of(home: &Path, workspace: &Path) -> Option<String> {
-    let folders = home.join(".agent/worktrees");
+    let folders = agent_client::config::home_in(home).join("worktrees");
     let below = match workspace.strip_prefix(&folders) {
         Ok(below) => below.to_owned(),
         Err(_) => workspace

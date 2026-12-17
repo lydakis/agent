@@ -116,18 +116,14 @@ const CODES: [&str; 15] = [
 
 type Failed = (&'static str, String);
 
-fn home() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(PathBuf::from)
-}
-
 /// Where the machines linked here keep their sockets and what they lend.
 pub(crate) fn here() -> Option<PathBuf> {
-    Some(home()?.join(".agent/links"))
+    Some(agent_client::config::home()?.join("links"))
 }
 
 /// Where this machine's own links say how they stand.
 fn mine() -> Option<PathBuf> {
-    Some(home()?.join(".agent/sonny/links"))
+    Some(crate::own::folder()?.join("links"))
 }
 
 /// `dir`, made if need be, that only the person reads.

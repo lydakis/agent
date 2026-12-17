@@ -173,7 +173,7 @@ fn detect(home: &Path, var: &dyn Fn(&str) -> Option<String>) -> Found {
         Some(path) => PathBuf::from(path).is_file(),
         None => ["keys/chatgpt.json", "chatgpt.json"]
             .iter()
-            .any(|at| home.join(".agent").join(at).is_file()),
+            .any(|at| agent_client::config::home_in(home).join(at).is_file()),
     };
     let config = var("AWS_CONFIG_FILE").map_or_else(|| home.join(".aws/config"), PathBuf::from);
     let credentials = var("AWS_SHARED_CREDENTIALS_FILE")

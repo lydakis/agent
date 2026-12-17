@@ -30,8 +30,7 @@ fn in_dir(dir: &str, bot: &str) -> Option<PathBuf> {
     if bot.is_empty() || bot.starts_with('.') || bot.contains(['/', '\0']) {
         return None;
     }
-    let home = std::env::var_os("HOME").filter(|home| !home.is_empty())?;
-    Some(PathBuf::from(home).join(".agent/sonny").join(dir).join(bot))
+    Some(crate::own::folder()?.join(dir).join(bot))
 }
 
 /// This window's agent's status, as reported to the multiplexer: `error`,
