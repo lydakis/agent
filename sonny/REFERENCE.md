@@ -763,6 +763,7 @@ Settings live in `~/.agent/config.toml` (editable via `/config`) and can be over
 | Side chat mode | `[sonny] side_chat` | — | `"work"` (full tools) or `"answer"` (no tools) |
 | Conversation view & chime | `[sonny] view`, `chime` | — | `"words"` (`steps`, `verbose`); `chime = false` |
 | Conversation width | `[sonny] text_width` | — | `100` (min `40`; `0` = full window width) |
+| Drag the line beside the conversation to set its width | `[sonny] drag_width` | — | `false` |
 | Next-message suggestions | `[sonny] suggest`, `suggest_ideas` | — | Both `true` |
 | Commons & boards | `[sonny] commons`, `boards` | — | Both `true` (`boards` requires `commons`) |
 | Margin behavior & limits | `[sonny] margin_opens`, `margin_notes`, `margin_note_lines` | — | `"always"` (`unless-closed`, `never`); `6` notes; `40` rows |
@@ -800,6 +801,7 @@ at its model's own effort (`AGENT_EFFORT` when its model is
 | What `/side`'s copy may do | `[sonny] side_chat` (`work`, the default, or `answer`) | |
 | The chime, and what the conversation shows | `[sonny] chime` (true or false), `view` (`words`, the default, `steps` or `verbose`) | |
 | The widest the conversation is written | `[sonny] text_width` (100 by default, at least 40, 0 for the window's whole width) | |
+| Whether a drag on the line beside the conversation sets its width | `[sonny] drag_width` (false, the default, or true) | |
 | A guess at your next message | `[sonny] suggest` (true, the default, or false) | |
 | An idea or a tip where no guess is obvious | `[sonny] suggest_ideas` (true, the default, or false) | |
 | Whether agents have the commons | `[sonny] commons` (true, the default, or false) | |
@@ -3078,7 +3080,12 @@ reads as a column rather than a band across the screen. `[sonny] text_width` (in
 sets another width, at least 40, the pane beside the conversation taking the rest; 0 lets the
 conversation fill the window, as Claude Code's does, and the margin, a file or a card then
 shares the window with it half and half (in a window under 81 columns, one at a time, Ctrl+\
-flipping between the two).
+flipping between the two). With `[sonny] drag_width = true` (in `/config`), a press on the line
+between the conversation and the margin or the pane drags it: the conversation follows the
+mouse, at least 40 wide and leaving the margin its 40, and the width let go at is written as
+`text_width`. At a new width, from a drag or the window resized, the conversation is laid again
+once read (scrolled up, once back at the end), its tables a grid where they fit and records
+where they don't.
 
 ![A reply at text_width = 0 filling a 170-column window, as Claude Code's does](../docs/sonny/text-width-0.png)
 

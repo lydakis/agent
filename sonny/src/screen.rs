@@ -2772,8 +2772,21 @@ impl Screen {
         while from > 0 && top - from < LINK_ROWS && cut(from) {
             from -= 1;
         }
+        // Below, also a row after one that ends underlined: the words of a
+        // link drawn without its address may go on there to its mark.
+        let ends_underlined = |row: usize| {
+            let line = &self.shown[row].line;
+            (line.spans.iter().rev())
+                .find(|span| !span.content.trim().is_empty())
+                .is_some_and(|span| {
+                    (line.style.patch(span.style).add_modifier).contains(Modifier::UNDERLINED)
+                })
+        };
         let mut to = bottom;
-        while to < self.shown.len() && to - bottom < LINK_ROWS && cut(to) {
+        while to < self.shown.len()
+            && to - bottom < LINK_ROWS
+            && (cut(to) || ends_underlined(to - 1))
+        {
             to += 1;
         }
         let mut rows = Buffer::empty(Rect::new(0, 0, drawn.width, (to - from) as u16));
@@ -3181,6 +3194,10 @@ fn split(line: Line<'static>, columns: usize) -> (Line<'static>, Vec<Span<'stati
     for span in line.spans {
         let style = line.style.patch(span.style);
         if span.content.is_empty() {
+            // A link's words drawn alone end where it is put.
+            if left == 0 && crate::links::is_words_end(&span) {
+                text.push(span);
+            }
             continue;
         }
         if left == 0 {
@@ -4334,6 +4351,39 @@ mod tests {
         screen.scroll(1);
         screen.render(area, &mut Buffer::empty(area), |_| None);
         assert_eq!(click(&mut screen), Some(Action::Open(url.into())));
+    }
+
+    #[test]
+    fn a_link_drawn_with_its_words_alone_opens_with_its_mark_past_the_screens_edge() {
+        let url = "https://example.com/acme/app/pull/12";
+        let link = Style::new().add_modifier(Modifier::UNDERLINED);
+        let lines = vec![
+            Line::from(vec![
+                Span::raw("  see "),
+                Span::styled("your review of", link),
+            ]),
+            Line::from(vec![
+                Span::raw("  "),
+                Span::styled("the store split", link),
+                crate::links::words_end(url).unwrap(),
+                Span::raw(" today"),
+            ]),
+        ];
+        let click = |screen: &mut Screen, x: u16| {
+            screen.mouse(mouse(MouseEventKind::Down(MouseButton::Left), x, 0));
+            screen.mouse(mouse(MouseEventKind::Up(MouseButton::Left), x, 0))
+        };
+        // Its first words above the screen.
+        let (mut screen, _) = screen(lines.clone(), 40, 1);
+        assert_eq!(click(&mut screen, 6), Some(Action::Open(url.into())));
+        // Its mark below.
+        let mut screen = Screen::default();
+        screen.push(lines);
+        let area = Rect::new(0, 0, 40, 1);
+        screen.render(area, &mut Buffer::empty(area), |_| None);
+        screen.scroll(1);
+        screen.render(area, &mut Buffer::empty(area), |_| None);
+        assert_eq!(click(&mut screen, 8), Some(Action::Open(url.into())));
     }
 
     #[test]

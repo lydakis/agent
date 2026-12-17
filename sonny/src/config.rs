@@ -312,6 +312,15 @@ pub const SETTINGS: &[Setting] = &[
         default: "100",
     },
     Setting {
+        key: "sonny.drag_width",
+        group: "View",
+        name: "drag width",
+        label: "drag the line beside the conversation to set its text width",
+        about: "a press on the line between the conversation and the margin or the pane, dragged, sets the text width, written when let go",
+        values: SWITCH,
+        default: "false",
+    },
+    Setting {
         key: "sonny.project_colors",
         group: "View",
         name: "project colors",

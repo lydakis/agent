@@ -862,7 +862,7 @@ fn wrap_rows(
         let mut spans = first.spans;
         spans.extend(
             (line.spans.into_iter())
-                .filter(|span| !span.content.is_empty())
+                .filter(|span| !span.content.is_empty() || crate::links::is_words_end(span))
                 .map(|span| Span::styled(span.content, style.patch(span.style))),
         );
         return vec![Line {
@@ -880,6 +880,11 @@ fn wrap_rows(
     let mut joins = false;
     let mut used = 0;
     for span in line.spans {
+        // A link's words drawn alone end where it is put, after them.
+        if crate::links::is_words_end(&span) {
+            rows.last_mut().unwrap().0.push(span);
+            continue;
+        }
         let style = line.style.patch(span.style);
         for word in words(&span.content) {
             let mut word: &str = word;
@@ -1593,9 +1598,12 @@ const WORKFLOW: &str = "a workflow";
 /// The words view's `↳` row: who started the turn its reply answers,
 /// muted, each agent's name in the agents' color with where it runs on
 /// the row and the bot it opens, as the `└` row's are; names give way to
-/// `+N` before it passes `width`.
+/// `+N` before it passes `width`. A turn that began a task, `started` its
+/// title, says so after them, `· started TITLE`, muted, the title cut at a
+/// word first and then dropped with `started`, so the names stay whole.
 pub fn came_row(
     names: &[(String, Option<String>)],
+    started: Option<&str>,
     width: usize,
 ) -> (Line<'static>, Vec<(u16, u16, String)>) {
     let mut row = "↳".to_owned();
@@ -1639,9 +1647,41 @@ pub fn came_row(
         column += wide;
     }
     if shown < names.len() {
-        spans.push(Span::raw(format!(" +{}", names.len() - shown)).dim());
+        let more = format!(" +{}", names.len() - shown);
+        column += more.width();
+        spans.push(Span::raw(more).dim());
+    }
+    let said = if names.is_empty() {
+        " started "
+    } else {
+        " · started "
+    };
+    let title =
+        started.and_then(|title| at_word(title, width.saturating_sub(column + said.width())));
+    if let Some(title) = title {
+        spans.push(Span::raw(format!("{said}{title}")).dim());
     }
     (Line::from(spans), buttons)
+}
+
+/// `text` whole in `room` columns, else as many of its words as leave
+/// room for a `…` after them; none when not even one does.
+fn at_word(text: &str, room: usize) -> Option<String> {
+    if text.width() <= room {
+        return Some(text.to_owned());
+    }
+    let mut kept = String::new();
+    for word in text.split(' ') {
+        let next = match kept.is_empty() {
+            true => word.to_owned(),
+            false => format!("{kept} {word}"),
+        };
+        if next.width() + 1 > room {
+            break;
+        }
+        kept = next;
+    }
+    (!kept.is_empty()).then(|| format!("{kept}…"))
 }
 
 /// The row that gathers messages between agents that came one after
@@ -4563,7 +4603,7 @@ mod tests {
             ("↻ automation".to_owned(), None),
             ("fix".to_owned(), Some("calc.fix".to_owned())),
         ];
-        let (line, links) = came_row(&names, 80);
+        let (line, links) = came_row(&names, None, 80);
         assert_eq!(line.to_string(), "↳ halves, ↻ automation, fix");
         assert_eq!(
             links,
@@ -4575,7 +4615,7 @@ mod tests {
         assert_eq!(line.spans[2].style.fg, Some(Color::Blue));
         assert_eq!(line.spans[4].style.fg, None);
         // Names that give way to `+N` take their links with them.
-        let (line, links) = came_row(&names, 14);
+        let (line, links) = came_row(&names, None, 14);
         assert_eq!(line.to_string(), "↳ halves +2");
         assert_eq!(links, [(2, 8, "calc.halves".to_owned())]);
     }
