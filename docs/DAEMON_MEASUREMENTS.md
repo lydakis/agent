@@ -19938,3 +19938,73 @@ request, which look up the digests only when a plan has any. Per idle bot
 and disk written per turn moved with the runner: two more footprint rounds
 gave main 1.44 to 1.64 KiB and 44.7 to 57.7 KiB, the change 1.51 to 1.82 KiB
 and 39.8 to 46.4 KiB.
+
+## Release 0.12.17 against 0.12.16
+
+0.12.17 is a patch release, cut on 12-17. It holds every pull request merged since 0.12.16 up to #2018, the release commit e7dad631. The protocol moves from 142 to 143 (#2019), and the schema from 134 to 136 (#2008, #2014).
+
+The full set measures v0.12.16 (48241e6) against the release commit e7dad63. Ends, conversation opens and lead switches at 50 and 5,000 agents were also run earlier in the night against 2aa45d3 (main after #2008, before #2004, #2012, #2014, #2018, #2019, #2021 and #2029), and busy conversation opens once more against d9a9eea. The setup is the same as "Release 0.12.16 against 0.12.15", on a 4-CPU Linux cloud container.
+
+### Low end
+
+`bench.ends --end low`, twelve rounds a side:
+
+| Measure | 0.12.16 median | 0.12.17 median | 0.12.16 range | 0.12.17 range |
+| --- | ---: | ---: | ---: | ---: |
+| window start, s | 0.04 | 0.04 | 0.04 to 0.05 | 0.04 to 0.05 |
+| key p99, ms | 1.31 | 1.38 | 1.13 to 2.48 | 1.06 to 2.84 |
+| turn p50, ms | 3.15 | 2.95 | 2.75 to 4.1 | 2.35 to 3.93 |
+| turn p99, ms | 14.42 | 14.32 | 11.53 to 15.99 | 10.66 to 21.36 |
+| idle daemon PSS, MiB | 22.45 | 22.2 | 21.9 to 23.2 | 21.6 to 23.6 |
+| idle window PSS, MiB | 16.65 | 16.8 | 16.3 to 17 | 16.5 to 17 |
+| idle window wakeups, /s | 5.6 | 5.6 | 5.5 to 5.7 | 5.5 to 5.7 |
+
+- Even. On 2aa45d3, four rounds: turn p50 2.33 against 2.43 ms, idle window 16.55 against 16.45 MiB.
+
+### High end
+
+`bench.ends --end high --windows 32 --layout spread`, four rounds a side:
+
+| Measure | 0.12.16 median | 0.12.17 median | 0.12.16 range | 0.12.17 range |
+| --- | ---: | ---: | ---: | ---: |
+| turns finished | 8688.5 | 8708.5 | 8254 to 9024 | 8367 to 9137 |
+| scripts finished | 1773.5 | 1711 | 1575 to 1901 | 1560 to 1918 |
+| windows CPU, % | 5.47 | 5.75 | 5.15 to 6.09 | 4.89 to 6.07 |
+| windows PSS, MiB | 148.35 | 148.85 | 148.2 to 148.7 | 148.8 to 149.8 |
+| daemon CPU, % | 173.95 | 173.77 | 171.8 to 176.78 | 171.05 to 174.84 |
+| daemon PSS, MiB | 43.3 | 43.55 | 43.1 to 43.3 | 43.3 to 43.8 |
+| key p50, ms | 3.09 | 3.42 | 2.9 to 3.5 | 2.63 to 4.34 |
+| key p99, ms | 23.11 | 19.05 | 17.91 to 23.21 | 17.93 to 26.38 |
+| window start p50, ms | 15.95 | 13.16 | 10.94 to 19.96 | 10.51 to 15.12 |
+| window start p99, ms | 50.36 | 50.89 | 49.61 to 51.28 | 49.36 to 60.96 |
+
+- Even on work done, CPU and latency. The 32 windows use about 0.5 MiB more in all (148.85 against 148.35, ranges apart) and the daemon about 0.25 MiB more: under 0.6% each. On 2aa45d3 (two rounds) the windows were 148.65 against 148.4 MiB and the daemon 43.9 against 44.1.
+
+### Opening a busy lead's conversation
+
+`bench.conversation_open`, milliseconds to the conversation's first frame (warm, then cold after setup). Idle ran six rounds a side, busy four, late two:
+
+| Load | 0.12.16 | 0.12.17 | 0.12.16 (earlier) | 2aa45d3 |
+| --- | ---: | ---: | ---: | ---: |
+| idle, warm | 26.3 | 24.6 | 21.95 | 21.9 |
+| idle, cold | 32.0 | 33.0 | 32.45 | 31.1 |
+| `--busy 4 --busy-people 4`, warm | 56.1 | 57.5 | 42.8 | 47.55 |
+| `--busy 4 --busy-people 4`, cold | 66.8 | 74.0 | 76.2 | 55.85 |
+| `--delay-ms 20`, warm | 107.6 | 107.7 | 103.6 | 105.3 |
+| `--delay-ms 20`, cold | 118.7 | 113.0 | 116.55 | 111.85 |
+
+The busy runs' history readers served 1,410 to 1,550 a second on 0.12.17 against 1,360 to 1,660 on 0.12.16 (p99 8.2 to 8.8 against 7.9 to 9.2 ms).
+
+- Even. The busy warm open was 4.8 ms later on 2aa45d3 over two rounds; four rounds on d9a9eea gave 52 against 46 ms with single laps from 32 to 68 ms on both sides (rank test z = 1.47, not a difference), and the release commit 57.5 against 56.1. The idle warm open is even this time (six rounds, z = -0.54), so the 3 ms seen in 0.12.16's run did not come back.
+
+### Lead switch
+
+`bench.lead_switch`, two rounds at 50, 5,000 and 10,000 agents on the release commit. The median, in milliseconds, of every step until the conversation shows:
+
+| Agents | 0.12.16 | 0.12.17 |
+| ---: | ---: | ---: |
+| 50 | 17.4 | 15.4 |
+| 5,000 | 21.75 | 22.1 |
+| 10,000 | 27.95 | 25.65 |
+
+- Even at every size.
