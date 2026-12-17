@@ -1112,7 +1112,8 @@ pub fn rows(markdown: &str) -> usize {
 fn drawn(markdown: &str) -> Vec<usize> {
     let (first, rest) = leads();
     crate::term::measuring(|| {
-        crate::transcript::markdown_lines(&Markdown::default(), markdown, WIDTH, (&first, &rest))
+        let note = Markdown::default().link_words();
+        crate::transcript::markdown_lines(&note, markdown, WIDTH, (&first, &rest))
     })
 }
 
@@ -2031,8 +2032,11 @@ impl Margin {
         };
         match shown {
             Body::Markdown(text) => {
-                let mut markdown = Markdown::in_folder(folder.unwrap_or(workspace));
+                let mut markdown = Markdown::in_folder(folder.unwrap_or(workspace)).link_words();
                 whole.rows = crate::transcript::markdown(&mut markdown, text, width, leads());
+                // Counted with web links' words alone: where the terminal
+                // draws their addresses too, it may take more rows.
+                whole.most = NOTE_ROWS;
             }
             Body::Template(_) => {
                 let (rows, head) = self.filled_lines(id, width, folder.unwrap_or(workspace));
@@ -2146,7 +2150,7 @@ impl Margin {
                     }
                 }
                 body => {
-                    let mut markdown = Markdown::in_folder(workspace);
+                    let mut markdown = Markdown::in_folder(workspace).link_words();
                     let text = said(body);
                     Whole {
                         rows: crate::transcript::markdown(&mut markdown, &text, width, leads()),
@@ -2338,7 +2342,7 @@ fn text_lines(path: &Path, text: &str, folder: &Path, width: usize) -> (Vec<Line
     let shown = lines.len().min(FILE_LINES);
     let out = match extension.as_str() {
         "md" | "markdown" | "mdx" => {
-            let mut markdown = Markdown::document(folder);
+            let mut markdown = Markdown::document(folder).link_words();
             crate::transcript::markdown(&mut markdown, &lines[..shown].join("\n"), width, leads())
         }
         // Code as code, whatever it holds.
@@ -3380,6 +3384,77 @@ mod tests {
         // Never fewer than one.
         set_limits(0, 0);
         assert_eq!((most_notes(), most_lines()), (1, 1));
+    }
+
+    #[test]
+    fn a_web_link_shows_its_words_alone_where_the_terminal_opens_them() {
+        use ratatui::{buffer::Buffer, layout::Rect};
+        let note = "Waiting on [your review of the store split](https://example.com/acme/app/pull/12) \
+            and [checks](https://example.com/acme/app/pull/12/checks).\n\n\
+            Notes in [the plan](plan.md).";
+        let draw = || {
+            let mut markdown = Markdown::in_folder(Path::new("/tmp")).link_words();
+            crate::transcript::markdown(&mut markdown, note, WIDTH, leads())
+        };
+        let text = |lines: &[Line]| -> String {
+            (lines.iter())
+                .map(|line| {
+                    line.spans
+                        .iter()
+                        .map(|s| s.content.as_ref())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        // Drawn for a terminal Codex doesn't know: every address shows.
+        let plain = draw();
+        assert!(text(&plain).contains("(https://"), "{}", text(&plain));
+        // One that opens links: the words alone, a file's address still.
+        let words = crate::term::measuring(draw);
+        let shown = text(&words);
+        assert!(!shown.contains("https://"), "{shown}");
+        assert!(shown.contains("(plan.md)"), "{shown}");
+        assert!(words.len() < plain.len());
+        // The count is the words' alone, whatever this terminal shows.
+        assert_eq!(rows(note), words.len());
+        // Each link's words open its address, wrapped over rows too, as
+        // the margin's own width and a wider one wrap them.
+        for width in [WIDTH, WIDTH + 12] {
+            let mut screen = crate::screen::Screen::default();
+            screen.push(words.clone());
+            let area = Rect::new(0, 0, width as u16, 10);
+            let mut buf = Buffer::empty(area);
+            screen.render(area, &mut buf, |_| None);
+            let mut opened: Vec<(String, String)> = Vec::new();
+            for (_, _, cell) in screen.link_cells(&buf) {
+                let symbol = cell.symbol();
+                let (url, word) = match symbol.strip_prefix("\x1b]8;;") {
+                    Some(rest) => rest.split_once("\x1b\\").unwrap(),
+                    None => ("", symbol),
+                };
+                let word = word.trim_end_matches("\x1b]8;;\x1b\\");
+                match opened.last_mut() {
+                    Some((last, words)) if url.is_empty() || url == last => {
+                        words.push_str(if url.is_empty() { "" } else { " " });
+                        words.push_str(word);
+                    }
+                    _ => opened.push((url.to_owned(), word.to_owned())),
+                }
+            }
+            assert_eq!(
+                opened,
+                [
+                    (
+                        "https://example.com/acme/app/pull/12",
+                        "your review of the store split"
+                    ),
+                    ("https://example.com/acme/app/pull/12/checks", "checks"),
+                ]
+                .map(|(url, words)| (url.to_owned(), words.to_owned())),
+                "{width}: {shown}"
+            );
+        }
     }
 
     #[test]
