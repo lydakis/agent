@@ -45,8 +45,9 @@ pub fn rehome(store: &Path, moves: &[(PathBuf, PathBuf)]) -> Result<Rehomed> {
             }
         }
     }
-    // Innermost first: a folder is longer than any that holds it.
-    moves.sort_by_key(|(from, _)| std::cmp::Reverse(from.len()));
+    // Innermost first, as a folder is longer than any that holds it, and
+    // the same folder given twice side by side.
+    moves.sort_by(|(a, _), (b, _)| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
     if moves.is_empty() || moves.windows(2).any(|pair| pair[0].0 == pair[1].0) {
         return fail_with(
             "usage",
@@ -366,6 +367,11 @@ mod tests {
         assert_eq!(moves(&all).unwrap(), Rehomed::default());
         for refused in [
             &[("/h/.agent", "/a"), ("/h/.agent/", "/b")][..],
+            &[
+                ("/h/.agent", "/a"),
+                ("/h/.agenx", "/b"),
+                ("/h/.agent", "/c"),
+            ],
             &[("/h/.agent", "/h/.sonny"), ("/src", "/h/.agent/src")],
             &[("/h/.agent", "/h/.sonny"), ("/h/.sonny/x", "/y")],
             &[],
