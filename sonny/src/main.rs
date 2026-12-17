@@ -3594,6 +3594,19 @@ fn replaces(kept: &Value, start: Companions, version: &str) -> bool {
             .is_some_and(|theirs| update::parse_version(version).is_some_and(|ours| theirs < ours))
 }
 
+/// [`start_companions`] adding to the daemon at `socket`, from where no
+/// runtime runs yet.
+fn add_companions(socket: &Path) -> Result<(), String> {
+    let runtime = (tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build())
+    .map_err(|e| e.to_string())?;
+    runtime.block_on(async {
+        let client = Client::connect(socket).await.map_err(|e| e.to_string())?.0;
+        start_companions(&client, Companions::Add).await
+    })
+}
+
 /// This Sonny's release.
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 

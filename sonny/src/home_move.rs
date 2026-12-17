@@ -90,7 +90,11 @@ pub fn at_start(scheduler: bool) -> Result<(), String> {
         stop: &stop,
         detached: &detached,
         start: &|store, socket| {
-            crate::start_daemon(store, socket, false).map_err(|e| e.to_string())
+            crate::start_daemon(store, socket, false).map_err(|e| e.to_string())?;
+            // The companions it brings back may be an older Sonny's, which
+            // look for the old home: this one's replace them, as a window's
+            // start does.
+            crate::add_companions(socket)
         },
         rehome: &rehome,
         let_go: &|| {
@@ -471,7 +475,7 @@ fn finish(homes: &Homes, outside: &Outside, listed: &[(PathBuf, PathBuf)]) -> Re
         (
             "worktrees",
             "repairing the task worktrees' git links",
-            &|_| repair(&homes.new.join("worktrees")),
+            &|pairs| repair(&homes.new.join("worktrees"), pairs),
         ),
         // Each store recorded as it is done: one is a long rewrite, done
         // once, and undone alone.
@@ -561,7 +565,7 @@ fn undo(homes: &Homes, outside: &Outside, steps: &[Step]) -> Result<(), String> 
     std::fs::rename(&homes.new, &homes.old)
         .map_err(|e| format!("{} to {}: {e}", homes.new.display(), homes.old.display()))?;
     if steps.iter().any(|(name, _, _)| *name == "worktrees") {
-        repair(&homes.old.join("worktrees"))?;
+        repair(&homes.old.join("worktrees"), &back)?;
     }
     let _ = std::fs::remove_file(homes.old.join(MARKER));
     Ok(())
@@ -778,8 +782,9 @@ fn forget(marker: &Path, line: &str) {
 }
 
 /// Git's links to each worktree in `worktrees` made again where it is now,
-/// a `git worktree repair` for each repository's worktrees together.
-fn repair(worktrees: &Path) -> Result<(), String> {
+/// a `git worktree repair` for each repository's worktrees together; a
+/// repository that was in the home is where `pairs` moved it.
+fn repair(worktrees: &Path, pairs: &[(String, String)]) -> Result<(), String> {
     let mut repositories: std::collections::BTreeMap<PathBuf, Vec<PathBuf>> = Default::default();
     for entry in std::fs::read_dir(worktrees).into_iter().flatten().flatten() {
         let dir = entry.path();
@@ -791,17 +796,20 @@ fn repair(worktrees: &Path) -> Result<(), String> {
         let Some(admin) = text.trim().strip_prefix("gitdir: ").map(PathBuf::from) else {
             continue;
         };
+        // A repository in the home, such as a task's own, moved with it.
+        let admin = relocated(&admin, pairs).unwrap_or(admin);
         // A repository removed since has nothing to repair.
         let Some(common) = admin.parent().and_then(Path::parent).filter(|c| c.is_dir()) else {
             continue;
         };
         repositories.entry(common.to_owned()).or_default().push(dir);
     }
-    for worktrees in repositories.values() {
+    // Repaired from the repository's side, which mends both ends.
+    for (common, worktrees) in &repositories {
         let out = agent_client::process::output(
             std::process::Command::new("git")
-                .arg("-C")
-                .arg(&worktrees[0])
+                .arg("--git-dir")
+                .arg(common)
                 .args(["worktree", "repair"])
                 .args(worktrees),
         )
@@ -1162,6 +1170,13 @@ mod tests {
                 &["worktree", "add", "-q", worktree.to_str().unwrap()],
             );
             std::fs::write(worktree.join("a"), "2").unwrap();
+            // A task's own repository, in the home, and a task of it.
+            let own = self.old().join("worktrees/own");
+            std::fs::create_dir_all(&own).unwrap();
+            self.git(&own, &["init", "-q"]);
+            self.git(&own, &["commit", "-q", "--allow-empty", "-m", "one"]);
+            let task = self.old().join("worktrees/own.fix");
+            self.git(&own, &["worktree", "add", "-q", task.to_str().unwrap()]);
         }
     }
 
@@ -1278,6 +1293,16 @@ mod tests {
         let listed = home.git(&home.0.join("repo"), &["worktree", "list", "--porcelain"]);
         assert!(
             listed.contains(&format!("worktree {}\n", worktree.display())),
+            "{listed}"
+        );
+        let task = new.join("worktrees/own.fix");
+        assert_eq!(home.git(&task, &["status", "--porcelain"]), "");
+        let listed = home.git(
+            &new.join("worktrees/own"),
+            &["worktree", "list", "--porcelain"],
+        );
+        assert!(
+            listed.contains(&format!("worktree {}\n", task.display())),
             "{listed}"
         );
         assert!(crate::upgrade::done(&new.join("migrated"), MOVED));
@@ -1515,7 +1540,7 @@ mod tests {
                 fold(&home.new_home(), &marker).unwrap();
             }
             if done > 1 {
-                repair(&home.new_home().join("worktrees")).unwrap();
+                repair(&home.new_home().join("worktrees"), &homes.pairs).unwrap();
             }
             let names = ["fold", "worktrees", "stores", "config", "automations"];
             for (at, name) in names.iter().enumerate().take(done) {
