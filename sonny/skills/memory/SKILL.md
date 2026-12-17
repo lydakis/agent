@@ -43,12 +43,12 @@ its line is cut. An index whose names alone do not fit ends with how many
 facts it leaves out; `search` finds them. When there is
 no such section, or yours may be out of date because the agent has been
 running a while, call the memory tool with nothing, or run
-`"$HOME/.agent/memory" show` where you have no memory tool. Either gives both
+`"$HOME/.sonny/memory" show` where you have no memory tool. Either gives both
 indexes as JSON: `user` and `project`, each with its folder's absolute
 `dir` and its `index` text, and the project's `name`. `project` is null
 outside a project. When a fact's description bears on the task, open it
 with the memory tool's `read` NAME, with `user` or `project` NAME for its
-scope, or with `"$HOME/.agent/memory" read NAME [SCOPE]`. Either gives the
+scope, or with `"$HOME/.sonny/memory" read NAME [SCOPE]`. Either gives the
 fact's whole file as `text` and records that an agent read it; the nightly
 cleanup checks facts no agent has read in 30 days, so open facts this way
 rather than with the `read` tool. An empty index means nothing is saved
@@ -56,7 +56,7 @@ yet.
 
 Before asking the person something or working it out again, search for
 it: the memory tool's `search` with a few words, or
-`"$HOME/.agent/memory" search WORDS... [SCOPE]`. It searches the person's
+`"$HOME/.sonny/memory" search WORDS... [SCOPE]`. It searches the person's
 facts and the project's, every fact rather than an index's head, and
 gives those whose file holds every word, case aside, best first, each with
 its index line and the lines that hold a word.
@@ -75,21 +75,21 @@ with `name`, `type`, `description`, `source` and `text`, and `confirmed`
 or `pushed_back` to set a count, `read` NAME, `search` WORDS,
 `remove` NAME, `index` or `check`, and `user` or `project` NAME for the scope. It writes
 memory for you even where your shell cannot. Without the tool, use
-`"$HOME/.agent/memory"`, the script Sonny writes, with the same fields as
+`"$HOME/.sonny/memory"`, the script Sonny writes, with the same fields as
 below. Every reply is one JSON object on stdout; a failure is one
 `{"error", "detail"}` object on stderr with exit 1.
 
 ```sh
-"$HOME/.agent/memory" show [SCOPE]
-"$HOME/.agent/memory" read NAME [SCOPE]
-"$HOME/.agent/memory" search WORDS... [SCOPE]
-"$HOME/.agent/memory" save NAME --type TYPE --description TEXT --source TEXT [--external] [--live true|false] [--confirmed N] [--pushed-back N] [SCOPE] -- TEXT
-"$HOME/.agent/memory" save NAME --type TYPE --description TEXT --source TEXT [--external] [--live true|false] [--confirmed N] [--pushed-back N] [SCOPE] -- - <<'EOF'
+"$HOME/.sonny/memory" show [SCOPE]
+"$HOME/.sonny/memory" read NAME [SCOPE]
+"$HOME/.sonny/memory" search WORDS... [SCOPE]
+"$HOME/.sonny/memory" save NAME --type TYPE --description TEXT --source TEXT [--external] [--live true|false] [--confirmed N] [--pushed-back N] [SCOPE] -- TEXT
+"$HOME/.sonny/memory" save NAME --type TYPE --description TEXT --source TEXT [--external] [--live true|false] [--confirmed N] [--pushed-back N] [SCOPE] -- - <<'EOF'
 longer text
 EOF
-"$HOME/.agent/memory" rm NAME [SCOPE]
-"$HOME/.agent/memory" index [SCOPE]
-"$HOME/.agent/memory" check [SCOPE]
+"$HOME/.sonny/memory" rm NAME [SCOPE]
+"$HOME/.sonny/memory" index [SCOPE]
+"$HOME/.sonny/memory" check [SCOPE]
 ```
 
 - SCOPE is `--user` for the person's memory, or `--project NAME`. Without
