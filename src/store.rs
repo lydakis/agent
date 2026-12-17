@@ -33,8 +33,8 @@ pub use db::{
     RelatesTo, Replaced, Resumed, Room, SANDBOX, SETTINGS, Served, Settings, Shared, Shrinkable,
     Spend, Started, Step, StepAsk, StepOpened, Stepped, StepsOf, Strip, Switch, TRAILER,
     TURN_VIEW_ACCOUNTING, Trailer, Translation, TurnBudget, TurnOptions, Unproven, UsageQuery,
-    Waiting, Wake, Window, WindowStart, Work, cache_hit, glob, listed_command, metadata, share,
-    unserved,
+    WaitEnd, Waiting, Wake, Window, WindowStart, Work, cache_hit, glob, listed_command, metadata,
+    share, unserved,
 };
 
 /// A read on a reader's connection, given what counts its reader free
