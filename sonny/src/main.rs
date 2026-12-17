@@ -56,6 +56,7 @@ mod herdr;
 mod highlight;
 mod hint;
 mod home;
+mod home_move;
 mod html;
 mod image;
 mod js;
@@ -4112,6 +4113,11 @@ fn main() -> std::process::ExitCode {
     // a new agent's instructions.
     agent_client::memory::fill_with(&template::Live);
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Before anything reads a setting or starts a daemon.
+    if let Err(error) = home_move::at_start() {
+        eprintln!("sonny: {error}");
+        return std::process::ExitCode::FAILURE;
+    }
     let result = match args.split_first() {
         // The tool host runs this for each call of a tool Sonny answers.
         Some((tool, rest)) if tool == "tool" => {
@@ -10803,6 +10809,12 @@ impl App {
         }
         if let Some(said) = updated_notice(&self.options) {
             self.notice = Some(said);
+        }
+        if let Some(moved) = home_move::notice() {
+            self.notice = Some(match self.notice.take() {
+                Some(said) => format!("{said} · {moved}"),
+                None => moved,
+            });
         }
         // The first message `/new` was given, sent as the person wrote it:
         // a message as it is, never a command or a shell line typed anew.

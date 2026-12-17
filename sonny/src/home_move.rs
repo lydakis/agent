@@ -1,0 +1,1191 @@
+//! The one-time move of an install from `~/.agent`, the home Sonny shared
+//! with agent before 0.13.0, to Sonny's own `~/.sonny`.
+//!
+//! The first Sonny to start after the upgrade does it before it reads any
+//! setting or starts a daemon; any other waits on a lock on HOME. It stops
+//! the daemons on the old home's stores and the scheduler, renames the
+//! folder in one step, folds Sonny's own `sonny/` folder up into it, and
+//! points what names the old place at the new one: git's links to task
+//! worktrees, the paths the stores keep (`agent store rehome`), path values
+//! in `config.toml`, the automations' definitions and Sonny's few records
+//! that keep a path. Then it starts again what it stopped. There is no copy
+//! and no background work: upgrades stop rather than slow down.
+//!
+//! A marker in the home, `.moving`, moves with the rename and names each
+//! step done after it, so a move cut short resumes. A step that fails after
+//! the rename undoes the steps done, in reverse, and renames the folder
+//! back. The person's own scripts and commands are not rewritten: the
+//! upgrade step `sonny-home` asks the lead to list them for the person.
+use std::path::{Path, PathBuf};
+
+/// The record in Sonny's `migrated` file that this home was moved, which
+/// the upgrade step `sonny-home` is asked for after.
+pub const MOVED: &str = "sonny-home";
+
+/// The marker, in the home being moved: each step done, a line each.
+const MARKER: &str = ".moving";
+
+/// Left in the new home for the next window to say once.
+const NOTICE: &str = ".moved";
+
+/// The folder of Sonny's own files in the old home, folded into the new.
+const SONNY: &str = "sonny";
+
+/// How long the move waits for automations' fires already running.
+const FIRES: std::time::Duration = std::time::Duration::from_secs(180);
+
+/// What the move does outside the two folders, which tests stand in for:
+/// the daemons and the scheduler it stops and starts, and agent's rewrite
+/// of a store's paths.
+pub(crate) struct Outside<'a> {
+    /// Shut down the daemon holding `store`, which listens on `socket`.
+    pub stop: &'a dyn Fn(&Path, &Path) -> Result<(), String>,
+    /// Start the daemon of `store` on `socket` again.
+    pub start: &'a dyn Fn(&Path, &Path) -> Result<(), String>,
+    /// Rewrite the paths `store` keeps from under `from` to under `to`.
+    pub rehome: &'a dyn Fn(&Path, &Path, &Path) -> Result<(), String>,
+    /// Have the system let go of this HOME's scheduler.
+    pub let_go: &'a dyn Fn(),
+    /// Set the scheduler up again.
+    pub schedule: &'a dyn Fn(),
+}
+
+/// Move this HOME's install, when it has one to move. A process a daemon
+/// started (its companions, its agents' shells, the tool calls they make)
+/// never moves it: the move would stop that daemon under it.
+pub fn at_start() -> Result<(), String> {
+    let under_daemon = ["AGENT_COMPANION", "AGENT_BOT_ID"]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some());
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+        return Ok(());
+    };
+    if under_daemon {
+        return Ok(());
+    }
+    let outside = Outside {
+        stop: &stop,
+        start: &|store, socket| {
+            crate::start_daemon(store, socket, false).map_err(|e| e.to_string())
+        },
+        rehome: &|store, from, to| rehome(store, from, to),
+        let_go: &|| crate::scheduler::let_go_here(&home),
+        schedule: &crate::scheduler::at_start,
+    };
+    move_in(&home, &outside, own_fire())
+}
+
+/// What a window says once after the move, the first to ask.
+pub fn notice() -> Option<String> {
+    let home = PathBuf::from(std::env::var_os("HOME")?);
+    let told = home.join(".sonny").join(NOTICE);
+    let taken = told.with_extension(format!("{}", std::process::id()));
+    std::fs::rename(&told, &taken).ok()?;
+    let _ = std::fs::remove_file(taken);
+    Some("Sonny's home moved from ~/.agent to ~/.sonny".to_owned())
+}
+
+/// The shell startup files the upgrade step `sonny-home` looks through.
+const STARTUP: [&str; 7] = [
+    ".zshrc",
+    ".zprofile",
+    ".zshenv",
+    ".bashrc",
+    ".bash_profile",
+    ".profile",
+    ".config/fish/config.fish",
+];
+
+/// Whether the upgrade step `sonny-home` is done: nothing was moved here,
+/// or none of the person's shell startup files names the old home.
+pub fn nothing_names_old_home() -> bool {
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+        return true;
+    };
+    let homes = Homes::of(&home);
+    !crate::upgrade::done(&homes.new.join("migrated"), MOVED)
+        || STARTUP.iter().all(|file| {
+            std::fs::read_to_string(home.join(file)).map_or(true, |text| {
+                relocated_text(&text, &homes.pairs) == text
+                    && !["$HOME/.agent", "${HOME}/.agent"]
+                        .iter()
+                        .any(|old| text.contains(old))
+            })
+        })
+}
+
+/// The two homes of the HOME `home`, by its path and its real path when
+/// they differ: the paths kept by what the move rewrites may name either.
+struct Homes {
+    old: PathBuf,
+    new: PathBuf,
+    /// Each (from, to) the move rewrites: the absolute ones, then `~/`.
+    pairs: Vec<(String, String)>,
+}
+
+impl Homes {
+    fn of(home: &Path) -> Self {
+        let mut pairs = Vec::new();
+        let real = std::fs::canonicalize(home).unwrap_or_else(|_| home.to_owned());
+        for home in [home, real.as_path()] {
+            let pair = (
+                home.join(".agent").to_string_lossy().into_owned(),
+                home.join(".sonny").to_string_lossy().into_owned(),
+            );
+            if !pairs.contains(&pair) {
+                pairs.push(pair);
+            }
+        }
+        pairs.push(("~/.agent".into(), "~/.sonny".into()));
+        Self {
+            old: home.join(".agent"),
+            new: home.join(".sonny"),
+            pairs,
+        }
+    }
+
+    /// The pairs the other way, to undo.
+    fn back(&self) -> Vec<(String, String)> {
+        (self.pairs.iter())
+            .map(|(from, to)| (to.clone(), from.clone()))
+            .collect()
+    }
+
+    /// The absolute pairs, as paths.
+    fn paths(pairs: &[(String, String)]) -> impl Iterator<Item = (&Path, &Path)> {
+        (pairs.iter())
+            .filter(|(from, _)| from.starts_with('/'))
+            .map(|(from, to)| (Path::new(from.as_str()), Path::new(to.as_str())))
+    }
+}
+
+/// What a start finds.
+#[derive(Debug, PartialEq)]
+enum Found {
+    /// Nothing of Sonny's in `~/.agent`, or a move done.
+    Nothing,
+    /// An install to move.
+    Move,
+    /// A move cut short after its rename.
+    Resume,
+}
+
+pub(crate) fn move_in(
+    home: &Path,
+    outside: &Outside,
+    mine: Option<(u64, u64)>,
+) -> Result<(), String> {
+    let homes = Homes::of(home);
+    // Once moved, what every start pays: two lookups.
+    if std::fs::symlink_metadata(&homes.old).is_err() && !homes.new.join(MARKER).exists() {
+        return Ok(());
+    }
+    // Opened as a folder: no file is left in HOME.
+    let lock = std::fs::File::open(home).map_err(|e| format!("{}: {e}", home.display()))?;
+    lock.lock()
+        .map_err(|e| format!("{}: {e}", home.display()))?;
+    match found(home, &homes)? {
+        Found::Nothing => Ok(()),
+        Found::Resume => {
+            finish(&homes, outside, &[])?;
+            // What it stopped before it was cut short is started by
+            // whatever needs it; the scheduler is this start's to bring back.
+            (outside.schedule)();
+            Ok(())
+        }
+        Found::Move => move_now(&homes, outside, mine),
+    }
+}
+
+fn found(home: &Path, homes: &Homes) -> Result<Found, String> {
+    if homes.new.join(MARKER).exists() {
+        return Ok(Found::Resume);
+    }
+    let Ok(old) = std::fs::symlink_metadata(&homes.old) else {
+        return Ok(Found::Nothing);
+    };
+    if !sonnys(&homes.old) {
+        return Ok(Found::Nothing);
+    }
+    let both = || {
+        format!(
+            "Sonny's home moves from {} to {}, and both are there; keep the one you use, move \
+             the other away, and start Sonny again",
+            homes.old.display(),
+            homes.new.display()
+        )
+    };
+    if std::fs::symlink_metadata(&homes.new).is_ok() {
+        return Err(both());
+    }
+    if old.file_type().is_symlink() {
+        return Err(format!(
+            "Sonny's home moves from {} to {} by one rename, and {} is a link; put the folder \
+             it names at {} yourself, remove the link, and start Sonny again",
+            homes.old.display(),
+            homes.new.display(),
+            homes.old.display(),
+            homes.new.display()
+        ));
+    }
+    use std::os::unix::fs::MetadataExt;
+    let disk = std::fs::metadata(home).map_err(|e| format!("{}: {e}", home.display()))?;
+    if old.dev() != disk.dev() {
+        return Err(format!(
+            "Sonny's home moves from {} to {} by one rename, and {} is on another disk than {}; \
+             move it there yourself and start Sonny again",
+            homes.old.display(),
+            homes.new.display(),
+            homes.old.display(),
+            home.display()
+        ));
+    }
+    Ok(Found::Move)
+}
+
+/// Whether `old` holds anything of Sonny's: its folder, automations, or
+/// its table in the settings. One without is a standalone agent's.
+fn sonnys(old: &Path) -> bool {
+    old.join(SONNY).is_dir()
+        || old.join("automations").is_dir()
+        || std::fs::read_to_string(old.join("config.toml"))
+            .ok()
+            .and_then(|text| text.parse::<toml::Table>().ok())
+            .is_some_and(|table| table.contains_key("sonny"))
+}
+
+/// Stop what runs on the old home, rename it, and finish. On a failure
+/// what it stopped stays stopped: the next start tries again, and the
+/// error says what it waits for.
+fn move_now(homes: &Homes, outside: &Outside, mine: Option<(u64, u64)>) -> Result<(), String> {
+    let listed = daemons(&homes.old);
+    let mut stopped = Vec::new();
+    for (store, socket) in &listed {
+        if store.starts_with(&homes.old) && held(store) {
+            (outside.stop)(store, socket)?;
+            stopped.push(store);
+        }
+    }
+    // A daemon of an earlier release elsewhere reads the old list of
+    // daemons to keep the others' stores from its sandbox, and would find
+    // none once it moved.
+    if let Some((store, _)) = listed.iter().find(|(store, _)| held(store)) {
+        return Err(format!(
+            "a daemon still runs on {}; shut it down (agent shutdown --store {}) and start Sonny \
+             again",
+            store.display(),
+            store.display()
+        ));
+    }
+    (outside.let_go)();
+    fires(&homes.old, mine)?;
+    let marker = homes.old.join(MARKER);
+    std::fs::write(&marker, "").map_err(|e| format!("{}: {e}", marker.display()))?;
+    std::fs::rename(&homes.old, &homes.new).map_err(|e| {
+        let _ = std::fs::remove_file(&marker);
+        format!("{} to {}: {e}", homes.old.display(), homes.new.display())
+    })?;
+    finish(homes, outside, &listed)?;
+    // What it stopped starts again where it is now, on its store's socket.
+    for store in stopped
+        .into_iter()
+        .filter_map(|store| relocated(store, &homes.pairs))
+    {
+        if let Ok(socket) = agent_client::socket::default_socket(&store) {
+            let _ = (outside.start)(&store, &socket);
+        }
+    }
+    (outside.schedule)();
+    Ok(())
+}
+
+/// Every step after the rename not done yet, each recorded in the marker
+/// as it is done; on a failure, those done undone and the folder renamed
+/// back. `listed` names the daemons' stores as the old list had them,
+/// read again from the moved list on a resume.
+fn finish(homes: &Homes, outside: &Outside, listed: &[(PathBuf, PathBuf)]) -> Result<(), String> {
+    let marker = homes.new.join(MARKER);
+    let listed = match listed.is_empty() {
+        true => daemons(&homes.new),
+        false => listed.to_owned(),
+    };
+    let mut stores: Vec<PathBuf> = (listed.iter())
+        .map(|(store, _)| relocated(store, &homes.pairs).unwrap_or_else(|| store.clone()))
+        .filter(|store| store.exists())
+        .collect();
+    stores.sort();
+    stores.dedup();
+    // The stores in the home, by their place in it: what the reactions'
+    // files are named by.
+    let inside: Vec<PathBuf> = (stores.iter())
+        .filter_map(|store| Some(store.strip_prefix(&homes.new).ok()?.to_owned()))
+        .collect();
+    let steps: [Step; 6] = [
+        ("fold", &|_| fold(&homes.new, &marker)),
+        ("worktrees", &|_| repair(&homes.new.join("worktrees"))),
+        ("stores", &|pairs| {
+            for store in &stores {
+                for (from, to) in Homes::paths(pairs) {
+                    (outside.rehome)(store, from, to)?;
+                }
+            }
+            Ok(())
+        }),
+        ("config", &|pairs| {
+            config(&homes.new.join("config.toml"), pairs)
+        }),
+        ("automations", &|pairs| {
+            automations(&homes.new.join("automations/jobs"), pairs)
+        }),
+        ("records", &|pairs| records(&homes.new, &inside, pairs)),
+    ];
+    let done = crate::upgrade::lines(&marker);
+    for (at, (name, step)) in steps.iter().enumerate() {
+        if done.iter().any(|line| line == name) {
+            continue;
+        }
+        if let Err(error) = step(&homes.pairs) {
+            return Err(match undo(homes, &steps[..at]) {
+                Ok(()) => format!(
+                    "Sonny's home was not moved to {}: {error}",
+                    homes.new.display()
+                ),
+                Err(undone) => format!(
+                    "Sonny's home was moved to {} but not finished ({error}), nor moved back \
+                     ({undone}); start Sonny again to finish it",
+                    homes.new.display()
+                ),
+            });
+        }
+        crate::upgrade::add(&marker, &[(*name).to_owned()]);
+    }
+    let _ = std::fs::write(homes.new.join(NOTICE), "");
+    crate::upgrade::add(&homes.new.join("migrated"), &[MOVED.to_owned()]);
+    std::fs::remove_file(&marker).map_err(|e| format!("{}: {e}", marker.display()))
+}
+
+type Step<'a> = (
+    &'a str,
+    &'a dyn Fn(&[(String, String)]) -> Result<(), String>,
+);
+
+/// The steps done of `steps` undone, newest first, and the folder renamed
+/// back: worktrees repaired once they are back where git last knew them.
+fn undo(homes: &Homes, steps: &[Step]) -> Result<(), String> {
+    let marker = homes.new.join(MARKER);
+    let done = crate::upgrade::lines(&marker);
+    let back = homes.back();
+    for (name, step) in steps.iter().rev() {
+        match *name {
+            "fold" => unfold(&homes.new, &marker)?,
+            "worktrees" => {}
+            _ if done.iter().any(|line| line == name) => step(&back)?,
+            _ => {}
+        }
+    }
+    std::fs::rename(&homes.new, &homes.old)
+        .map_err(|e| format!("{} to {}: {e}", homes.new.display(), homes.old.display()))?;
+    if done.iter().any(|line| line == "worktrees") {
+        repair(&homes.old.join("worktrees"))?;
+    }
+    let _ = std::fs::remove_file(homes.old.join(MARKER));
+    Ok(())
+}
+
+/// `path` under the `to` of the pair whose `from` it is at or under.
+fn relocated(path: &Path, pairs: &[(String, String)]) -> Option<PathBuf> {
+    Homes::paths(pairs).find_map(|(from, to)| Some(to.join(path.strip_prefix(from).ok()?)))
+}
+
+/// `text` with every path at or under a `from` of `pairs` under its `to`:
+/// a `from` counts only as a whole path, not the start of a longer name.
+fn relocated_text(text: &str, pairs: &[(String, String)]) -> String {
+    let name = |c: char| c.is_alphanumeric() || matches!(c, '.' | '_' | '-');
+    let mut text = text.to_owned();
+    for (from, to) in pairs {
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text.as_str();
+        while let Some(at) = rest.find(from.as_str()) {
+            out.push_str(&rest[..at]);
+            let before = out.chars().last();
+            let after = rest[at + from.len()..].chars().next();
+            let whole = !before.is_some_and(|c| name(c) || c == '/') && !after.is_some_and(name);
+            out.push_str(if whole { to } else { from });
+            rest = &rest[at + from.len()..];
+        }
+        out.push_str(rest);
+        text = out;
+    }
+    text
+}
+
+/// Each daemon the home's list of daemons names, by its store and socket,
+/// and the home's own store's when it has one and is not listed.
+fn daemons(home: &Path) -> Vec<(PathBuf, PathBuf)> {
+    let mut listed: Vec<(PathBuf, PathBuf)> = (std::fs::read_dir(home.join("run/daemons")))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.path().extension().is_some_and(|e| e == "json"))
+        .filter_map(|entry| {
+            let text = std::fs::read_to_string(entry.path()).ok()?;
+            let known: serde_json::Value = serde_json::from_str(&text).ok()?;
+            let store = PathBuf::from(known["store"].as_str()?);
+            let socket = match known["socket"].as_str() {
+                Some(socket) => PathBuf::from(socket),
+                None => agent_client::socket::default_socket(&store).ok()?,
+            };
+            Some((store, socket))
+        })
+        .collect();
+    let own = home.join("state.sqlite");
+    if let Ok(store) = agent_client::socket::canonical_store(&own)
+        && own.exists()
+        && !listed.iter().any(|(listed, _)| *listed == store)
+        && let Ok(socket) = agent_client::socket::default_socket(&store)
+    {
+        listed.push((store, socket));
+    }
+    listed.sort();
+    listed
+}
+
+/// Whether a daemon holds `store`: the lock each takes beside it.
+fn held(store: &Path) -> bool {
+    let mut lock = store.as_os_str().to_owned();
+    lock.push(".owner-lock");
+    std::fs::File::open(lock).is_ok_and(|file| {
+        matches!(
+            file.try_lock_shared(),
+            Err(std::fs::TryLockError::WouldBlock)
+        )
+    })
+}
+
+/// The lock of the automation whose fire this process is, by its file's
+/// device and inode, which the move does not wait on.
+fn own_fire() -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let fd: i32 = std::env::var(crate::scheduler::LOCK_FD)
+        .ok()?
+        .parse()
+        .ok()?;
+    // SAFETY: the descriptor is only looked at, through a File that is
+    // never dropped, so it stays this process's.
+    let file = std::mem::ManuallyDrop::new(unsafe {
+        <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(fd)
+    });
+    let meta = file.metadata().ok()?;
+    Some((meta.dev(), meta.ino()))
+}
+
+/// Wait for the automations' fires running now to end, but this one's:
+/// each holds its lock until it does.
+fn fires(old: &Path, mine: Option<(u64, u64)>) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    let deadline = std::time::Instant::now() + FIRES;
+    let locks = old.join("automations/.scheduler");
+    for entry in std::fs::read_dir(&locks).into_iter().flatten().flatten() {
+        let path = entry.path();
+        let Ok(file) = std::fs::File::open(&path) else {
+            continue;
+        };
+        let ours = file.metadata().ok().map(|m| (m.dev(), m.ino()));
+        if path.extension().is_none_or(|e| e != "lock") || ours == mine {
+            continue;
+        }
+        while let Err(std::fs::TryLockError::WouldBlock) = file.try_lock() {
+            if std::time::Instant::now() > deadline {
+                return Err(format!(
+                    "an automation's fire still runs ({}); start Sonny again once it ends",
+                    path.file_stem().unwrap_or_default().to_string_lossy()
+                ));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+    }
+    Ok(())
+}
+
+/// The name a file of Sonny's folder takes in the new home: its own, but
+/// for `links`, whose name is the link sockets' there.
+fn folded(name: &str) -> &str {
+    match name {
+        "links" => "linked",
+        name => name,
+    }
+}
+
+/// Sonny's own folder in `home` folded up into it, a rename each, each
+/// recorded in `marker` so it can be undone.
+fn fold(home: &Path, marker: &Path) -> Result<(), String> {
+    let inner = home.join(SONNY);
+    let Ok(entries) = std::fs::read_dir(&inner) else {
+        return Ok(());
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name
+            .to_str()
+            .ok_or_else(|| format!("{}: a name that is not UTF-8", entry.path().display()))?;
+        let to = home.join(folded(name));
+        if std::fs::symlink_metadata(&to).is_ok() {
+            return Err(format!(
+                "{} and {} are both there",
+                entry.path().display(),
+                to.display()
+            ));
+        }
+        std::fs::rename(entry.path(), &to).map_err(|e| format!("{}: {e}", to.display()))?;
+        crate::upgrade::add(marker, &[format!("folded {name}")]);
+    }
+    std::fs::remove_dir(&inner).map_err(|e| format!("{}: {e}", inner.display()))
+}
+
+/// What [`fold`] moved, back in Sonny's own folder.
+fn unfold(home: &Path, marker: &Path) -> Result<(), String> {
+    let inner = home.join(SONNY);
+    for line in crate::upgrade::lines(marker) {
+        let Some(name) = line.strip_prefix("folded ") else {
+            continue;
+        };
+        let from = home.join(folded(name));
+        if std::fs::symlink_metadata(&from).is_err() {
+            continue;
+        }
+        std::fs::create_dir_all(&inner).map_err(|e| format!("{}: {e}", inner.display()))?;
+        std::fs::rename(&from, inner.join(name)).map_err(|e| format!("{}: {e}", from.display()))?;
+    }
+    Ok(())
+}
+
+/// Git's links to each worktree in `worktrees` made again where it is now,
+/// a `git worktree repair` for each repository's worktrees together.
+fn repair(worktrees: &Path) -> Result<(), String> {
+    let mut repositories: std::collections::BTreeMap<PathBuf, Vec<PathBuf>> = Default::default();
+    for entry in std::fs::read_dir(worktrees).into_iter().flatten().flatten() {
+        let dir = entry.path();
+        // A worktree's `.git` is a file naming its folder in the
+        // repository's: `.git/worktrees/NAME`.
+        let Ok(text) = std::fs::read_to_string(dir.join(".git")) else {
+            continue;
+        };
+        let Some(admin) = text.trim().strip_prefix("gitdir: ").map(PathBuf::from) else {
+            continue;
+        };
+        // A repository removed since has nothing to repair.
+        let Some(common) = admin.parent().and_then(Path::parent).filter(|c| c.is_dir()) else {
+            continue;
+        };
+        repositories.entry(common.to_owned()).or_default().push(dir);
+    }
+    for worktrees in repositories.values() {
+        let out = agent_client::process::output(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&worktrees[0])
+                .args(["worktree", "repair"])
+                .args(worktrees),
+        )
+        .map_err(|e| format!("git worktree repair: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "git worktree repair in {}: {}",
+                worktrees[0].display(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The path values in the settings at `file` that name a place in the old
+/// home, named in the new, each where it is, comments and all. A file that
+/// does not read, or whose values are written in a way a plain change of
+/// the quoted text would not reach, is left as it is.
+fn config(file: &Path, pairs: &[(String, String)]) -> Result<(), String> {
+    let Ok(text) = std::fs::read_to_string(file) else {
+        return Ok(());
+    };
+    let Ok(table) = text.parse::<toml::Table>() else {
+        return Ok(());
+    };
+    let mut want = toml::Value::Table(table);
+    let mut changes = Vec::new();
+    fn each(value: &mut toml::Value, change: &mut dyn FnMut(&mut String)) {
+        match value {
+            toml::Value::String(text) => change(text),
+            toml::Value::Array(values) => values.iter_mut().for_each(|v| each(v, change)),
+            toml::Value::Table(table) => table.iter_mut().for_each(|(_, v)| each(v, change)),
+            _ => {}
+        }
+    }
+    each(&mut want, &mut |value| {
+        let moved = relocated_text(value, pairs);
+        let whole = pairs
+            .iter()
+            .any(|(from, _)| value == from || value.starts_with(&format!("{from}/")));
+        if whole && moved != *value {
+            changes.push((value.clone(), moved.clone()));
+            *value = moved;
+        }
+    });
+    if changes.is_empty() {
+        return Ok(());
+    }
+    let mut changed = text;
+    for (was, now) in &changes {
+        for quote in ['"', '\''] {
+            changed = changed.replace(
+                &format!("{quote}{was}{quote}"),
+                &format!("{quote}{now}{quote}"),
+            );
+        }
+    }
+    if changed.parse::<toml::Table>().map(toml::Value::Table).ok() != Some(want) {
+        return Ok(());
+    }
+    write(file, &changed)
+}
+
+/// `text` written over `file`, keeping its mode.
+fn write(file: &Path, text: &str) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(file).map_or(0o600, |m| m.permissions().mode() & 0o7777);
+    agent_client::files::replace_mode(file, text.as_bytes(), mode)
+}
+
+/// The flags of an automation's program, and the job's own key, that hold
+/// a path; its `--if` is the writer's command, left as it is.
+const PATH_FLAGS: [&str; 5] = ["--store", "--socket", "--dir", "--commit", "--file"];
+
+/// Each automation's definition in `jobs` naming its paths in the new home:
+/// a socket that was its store's own is the moved store's own.
+fn automations(jobs: &Path, pairs: &[(String, String)]) -> Result<(), String> {
+    for entry in std::fs::read_dir(jobs).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.extension().is_none_or(|e| e != "json") {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(mut job) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        let moved = |value: &str| relocated(Path::new(value), pairs);
+        let Some(program) = job["program"].as_array_mut() else {
+            continue;
+        };
+        let value = |program: &[serde_json::Value], flag: &str| {
+            let at = program.iter().position(|arg| arg == flag)?;
+            Some(PathBuf::from(program.get(at + 1)?.as_str()?))
+        };
+        let store = value(program, "--store");
+        let own_socket = store.as_deref().and_then(|store| {
+            let socket = value(program, "--socket")?;
+            let new = moved(&store.to_string_lossy())?;
+            (agent_client::socket::default_socket(store).ok()? == socket)
+                .then(|| agent_client::socket::default_socket(&new).ok())
+                .flatten()
+        });
+        let mut changed = false;
+        for at in 1..program.len() {
+            let Some(flag) = program[at - 1].as_str().filter(|f| PATH_FLAGS.contains(f)) else {
+                continue;
+            };
+            let now = match (flag, &own_socket) {
+                ("--socket", Some(socket)) => Some(socket.clone()),
+                _ => program[at].as_str().and_then(moved),
+            };
+            if let Some(now) = now {
+                program[at] = serde_json::json!(now);
+                changed = true;
+            }
+        }
+        if let Some(now) = job["watch"].as_str().and_then(moved) {
+            job["watch"] = serde_json::json!(now);
+            changed = true;
+        }
+        if changed {
+            write(&path, &format!("{job}\n"))?;
+        }
+    }
+    Ok(())
+}
+
+/// Sonny's records that keep a path in the home: which store each task's
+/// folder is of, and the sockets `away` and the haiku keep; and the
+/// reactions' files, named by a hash of their store's path, for each of
+/// `stores`, a store's place in the home.
+fn records(home: &Path, stores: &[PathBuf], pairs: &[(String, String)]) -> Result<(), String> {
+    let kept = (std::fs::read_dir(home.join("worktrees/.stores")).into_iter())
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .chain([home.join("away"), home.join("haiku.json")]);
+    for file in kept {
+        let Ok(text) = std::fs::read_to_string(&file) else {
+            continue;
+        };
+        let moved = relocated_text(&text, pairs);
+        if moved != text {
+            write(&file, &moved)?;
+        }
+    }
+    let reactions = home.join("reactions");
+    let hash = |store: &Path| {
+        crate::reactions::key(store, 0)
+            .trim_end_matches("-0")
+            .to_owned()
+    };
+    for store in stores {
+        for (from, to) in Homes::paths(pairs) {
+            let (was, now) = (hash(&from.join(store)), hash(&to.join(store)));
+            for entry in std::fs::read_dir(&reactions)
+                .into_iter()
+                .flatten()
+                .flatten()
+            {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if let Some(rest) = name.strip_prefix(&format!("{was}-")) {
+                    let to = reactions.join(format!("{now}-{rest}"));
+                    std::fs::rename(entry.path(), &to)
+                        .map_err(|e| format!("{}: {e}", to.display()))?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Shut down the daemon on `store`, as `agent shutdown` does: an older
+/// one is sent SIGTERM and waited for.
+fn stop(store: &Path, socket: &Path) -> Result<(), String> {
+    let agent = crate::agent_bin_or_missing()?;
+    agent_run(
+        std::process::Command::new(&agent)
+            .arg("shutdown")
+            .arg("--store")
+            .arg(store)
+            .arg("--socket")
+            .arg(socket),
+    )
+}
+
+/// `agent store rehome` on `store`, from `from` to `to`.
+fn rehome(store: &Path, from: &Path, to: &Path) -> Result<(), String> {
+    let agent = crate::agent_bin_or_missing()?;
+    agent_run(
+        std::process::Command::new(&agent)
+            .args(["store", "rehome", "--from"])
+            .arg(from)
+            .arg("--to")
+            .arg(to)
+            .arg("--store")
+            .arg(store),
+    )
+}
+
+/// `command` run to its end; what it said on failure.
+fn agent_run(command: &mut std::process::Command) -> Result<(), String> {
+    let out = agent_client::process::output(command).map_err(|e| e.to_string())?;
+    match out.status.success() {
+        true => Ok(()),
+        false => Err(String::from_utf8_lossy(&out.stderr).trim().to_owned()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    /// A HOME of its own, removed after.
+    struct Home(PathBuf);
+
+    impl Home {
+        fn new(name: &str) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("sonny-move-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Home(std::fs::canonicalize(dir).unwrap())
+        }
+        fn old(&self) -> PathBuf {
+            self.0.join(".agent")
+        }
+        fn new_home(&self) -> PathBuf {
+            self.0.join(".sonny")
+        }
+        fn put(&self, path: &str, text: &str) {
+            let path = self.0.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        fn read(&self, path: &str) -> String {
+            std::fs::read_to_string(self.0.join(path)).unwrap_or_else(|e| panic!("{path}: {e}"))
+        }
+        fn git(&self, dir: &Path, args: &[&str]) -> String {
+            let out = agent_client::process::output(
+                std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(dir)
+                    .args(args)
+                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                    .env("GIT_AUTHOR_NAME", "t")
+                    .env("GIT_AUTHOR_EMAIL", "t@example.com")
+                    .env("GIT_COMMITTER_NAME", "t")
+                    .env("GIT_COMMITTER_EMAIL", "t@example.com"),
+            )
+            .unwrap();
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        }
+
+        /// An install of Sonny's as 0.12 laid it out: its own folder, a
+        /// store, settings naming places in it, an automation, a task's
+        /// worktree with work not committed, and a reaction.
+        fn shared_install(&self) {
+            let home = self.0.display();
+            self.put(".agent/sonny/FEATURES.md", "features");
+            self.put(".agent/sonny/links/mine.json", "{}");
+            self.put(".agent/links/sock", "");
+            self.put(".agent/state.sqlite", "store");
+            self.put(
+                ".agent/config.toml",
+                &format!(
+                    "# my settings\nprices = \"~/.agent/prices.toml\" # mine\n\n[sandbox]\n\
+                     unreadable = ['{home}/.agent/keys', \"~/.agentx\"]\n\n[sonny]\nlead_effort = \"high\"\n"
+                ),
+            );
+            let store = format!("{home}/.agent/state.sqlite");
+            let job = serde_json::json!({
+                "program": ["/bin/sonny", "--trigger-fire", "--name", "a",
+                    "--dir", format!("{home}/.agent/worktrees/demo.fix"),
+                    "--if", "test -f ~/.agent/flag",
+                    "--store", store, "--socket", format!("{store}.sock"), "--", "hi"],
+                "environment": {}, "calendar": [],
+            });
+            self.put(".agent/automations/jobs/a.json", &format!("{job}\n"));
+            self.put(".agent/worktrees/.stores/demo.fix", &format!("{store}\n"));
+            let key = crate::reactions::key(Path::new(&store), 7);
+            self.put(&format!(".agent/sonny/reactions/{key}.json"), "{}");
+            let repo = self.0.join("repo");
+            std::fs::create_dir_all(&repo).unwrap();
+            self.git(&repo, &["init", "-q"]);
+            std::fs::write(repo.join("a"), "1").unwrap();
+            self.git(&repo, &["add", "a"]);
+            self.git(&repo, &["commit", "-qm", "one"]);
+            let worktree = self.old().join("worktrees/demo.fix");
+            self.git(
+                &repo,
+                &["worktree", "add", "-q", worktree.to_str().unwrap()],
+            );
+            std::fs::write(worktree.join("a"), "2").unwrap();
+        }
+    }
+
+    impl Drop for Home {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// What the stand-ins were asked.
+    #[derive(Default)]
+    struct Asked {
+        said: RefCell<Vec<String>>,
+        /// A rehome fails while this is set.
+        refuse: std::cell::Cell<bool>,
+    }
+
+    fn moved(home: &Home, asked: &Asked) -> Result<(), String> {
+        let say = |line: String| asked.said.borrow_mut().push(line);
+        let outside = Outside {
+            stop: &|store, _| {
+                say(format!("stop {}", store.display()));
+                Ok(())
+            },
+            start: &|store, _| {
+                say(format!("start {}", store.display()));
+                Ok(())
+            },
+            rehome: &|store, from, to| {
+                say(format!(
+                    "rehome {} {} {}",
+                    store.display(),
+                    from.display(),
+                    to.display()
+                ));
+                match asked.refuse.get() {
+                    true => Err("store_busy".into()),
+                    false => Ok(()),
+                }
+            },
+            let_go: &|| say("let go".into()),
+            schedule: &|| say("schedule".into()),
+        };
+        move_in(&home.0, &outside, None)
+    }
+
+    fn assert_moved(home: &Home) {
+        let new = home.new_home();
+        assert!(std::fs::symlink_metadata(home.old()).is_err());
+        assert_eq!(home.read(".sonny/FEATURES.md"), "features");
+        assert!(new.join("linked/mine.json").exists() && new.join("links/sock").exists());
+        assert!(!new.join(SONNY).exists() && !new.join(MARKER).exists());
+        let config = home.read(".sonny/config.toml");
+        assert!(config.starts_with("# my settings\nprices = \"~/.sonny/prices.toml\" # mine\n"));
+        assert!(config.contains(&format!("['{}/keys', \"~/.agentx\"]", new.display())));
+        let job = home.read(".sonny/automations/jobs/a.json");
+        let store = format!("{}/state.sqlite", new.display());
+        assert!(
+            job.contains(&format!(
+                "\"--store\",\"{store}\",\"--socket\",\"{store}.sock\""
+            )),
+            "{job}"
+        );
+        assert!(job.contains(&format!("{}/worktrees/demo.fix", new.display())));
+        assert!(
+            job.contains("test -f ~/.agent/flag"),
+            "the writer's command stays"
+        );
+        assert_eq!(
+            home.read(".sonny/worktrees/.stores/demo.fix"),
+            format!("{store}\n")
+        );
+        let key = crate::reactions::key(Path::new(&store), 7);
+        assert!(new.join(format!("reactions/{key}.json")).exists());
+        let worktree = new.join("worktrees/demo.fix");
+        assert_eq!(home.git(&worktree, &["status", "--porcelain"]), " M a\n");
+        let listed = home.git(&home.0.join("repo"), &["worktree", "list", "--porcelain"]);
+        assert!(
+            listed.contains(&format!("worktree {}\n", worktree.display())),
+            "{listed}"
+        );
+        assert!(crate::upgrade::done(&new.join("migrated"), MOVED));
+    }
+
+    #[test]
+    fn a_shared_install_moves_once_by_one_rename() {
+        use std::os::unix::fs::MetadataExt;
+        let home = Home::new("shared");
+        home.shared_install();
+        let inode = std::fs::metadata(home.old().join("state.sqlite"))
+            .unwrap()
+            .ino();
+        let asked = Asked::default();
+        moved(&home, &asked).unwrap();
+        assert_moved(&home);
+        // The same store file, so what is keyed on it stays.
+        let store = home.new_home().join("state.sqlite");
+        assert_eq!(std::fs::metadata(&store).unwrap().ino(), inode);
+        let old = home.old().to_string_lossy().into_owned();
+        assert_eq!(
+            *asked.said.borrow(),
+            [
+                "let go".to_owned(),
+                format!(
+                    "rehome {} {old} {}",
+                    store.display(),
+                    home.new_home().display()
+                ),
+                "schedule".to_owned(),
+            ]
+        );
+        // Said once, by the first window to ask.
+        assert!(home.new_home().join(NOTICE).exists());
+        // Once moved, a start does nothing.
+        moved(&home, &asked).unwrap();
+        assert_eq!(asked.said.borrow().len(), 3);
+    }
+
+    #[test]
+    fn a_standalone_agent_s_home_is_left_alone() {
+        let home = Home::new("standalone");
+        home.put(".agent/config.toml", "model = \"a/b\"\n");
+        home.put(".agent/state.sqlite", "store");
+        let asked = Asked::default();
+        moved(&home, &asked).unwrap();
+        assert!(home.old().join("state.sqlite").exists() && !home.new_home().exists());
+        assert!(asked.said.borrow().is_empty());
+        // Beside a moved Sonny too.
+        std::fs::create_dir_all(home.new_home()).unwrap();
+        moved(&home, &asked).unwrap();
+    }
+
+    #[test]
+    fn it_stops_rather_than_guess() {
+        let home = Home::new("guess");
+        home.put(".agent/sonny/FEATURES.md", "features");
+        home.put(".sonny/config.toml", "");
+        let asked = Asked::default();
+        let both = moved(&home, &asked).unwrap_err();
+        assert!(both.contains("both are there"), "{both}");
+        std::fs::remove_dir_all(home.new_home()).unwrap();
+        // A link to the folder elsewhere.
+        std::fs::rename(home.old(), home.0.join("elsewhere")).unwrap();
+        std::os::unix::fs::symlink(home.0.join("elsewhere"), home.old()).unwrap();
+        let link = moved(&home, &asked).unwrap_err();
+        assert!(link.contains("is a link"), "{link}");
+        assert!(asked.said.borrow().is_empty() && !home.new_home().exists());
+    }
+
+    #[test]
+    fn its_daemon_is_stopped_and_started_again_where_it_moved() {
+        let home = Home::new("daemons");
+        home.shared_install();
+        let store = home.old().join("state.sqlite");
+        let lock = std::fs::File::create(home.0.join(".agent/state.sqlite.owner-lock")).unwrap();
+        lock.lock().unwrap();
+        let asked = Asked::default();
+        let say = |line: String| asked.said.borrow_mut().push(line);
+        let outside = Outside {
+            stop: &|store, _| {
+                lock.unlock().unwrap();
+                say(format!("stop {}", store.display()));
+                Ok(())
+            },
+            start: &|store, _| {
+                say(format!("start {}", store.display()));
+                Ok(())
+            },
+            rehome: &|_, _, _| Ok(()),
+            let_go: &|| {},
+            schedule: &|| {},
+        };
+        move_in(&home.0, &outside, None).unwrap();
+        let new = home.new_home().join("state.sqlite");
+        assert_eq!(
+            *asked.said.borrow(),
+            [
+                format!("stop {}", store.display()),
+                format!("start {}", new.display())
+            ]
+        );
+    }
+
+    #[test]
+    fn a_daemon_still_running_elsewhere_stops_it_before_anything_changes() {
+        let home = Home::new("elsewhere");
+        home.shared_install();
+        let other = home.0.join("other.sqlite");
+        std::fs::write(&other, "").unwrap();
+        let entry = serde_json::json!({"store": other, "socket": home.0.join("other.sock")});
+        home.put(".agent/run/daemons/1.json", &entry.to_string());
+        let lock = std::fs::File::create(home.0.join("other.sqlite.owner-lock")).unwrap();
+        lock.lock().unwrap();
+        let asked = Asked::default();
+        let error = moved(&home, &asked).unwrap_err();
+        assert!(error.contains(&other.display().to_string()), "{error}");
+        assert!(home.old().join("sonny").exists() && !home.new_home().exists());
+        // Once it stops, the move goes on, and that store's paths are
+        // rewritten too.
+        drop(lock);
+        moved(&home, &asked).unwrap();
+        assert_moved(&home);
+        assert!(
+            asked
+                .said
+                .borrow()
+                .iter()
+                .any(|l| l.starts_with(&format!("rehome {}", other.display())))
+        );
+    }
+
+    #[test]
+    fn a_failure_after_the_rename_puts_everything_back() {
+        let home = Home::new("back");
+        home.shared_install();
+        let before = |home: &Home| {
+            [
+                "config.toml",
+                "automations/jobs/a.json",
+                "worktrees/.stores/demo.fix",
+            ]
+            .map(|file| home.read(&format!(".agent/{file}")))
+        };
+        let kept = before(&home);
+        let asked = Asked::default();
+        asked.refuse.set(true);
+        let error = moved(&home, &asked).unwrap_err();
+        assert!(
+            error.contains("was not moved") && error.contains("store_busy"),
+            "{error}"
+        );
+        assert!(!home.new_home().exists() && !home.old().join(MARKER).exists());
+        assert_eq!(before(&home), kept);
+        assert!(home.old().join("sonny/links/mine.json").exists());
+        let store = home.old().join("state.sqlite");
+        let key = crate::reactions::key(&store, 7);
+        assert!(
+            home.old()
+                .join(format!("sonny/reactions/{key}.json"))
+                .exists()
+        );
+        let worktree = home.old().join("worktrees/demo.fix");
+        assert_eq!(home.git(&worktree, &["status", "--porcelain"]), " M a\n");
+        // And the next start moves it.
+        asked.refuse.set(false);
+        moved(&home, &asked).unwrap();
+        assert_moved(&home);
+    }
+
+    #[test]
+    fn a_move_cut_short_resumes_where_it_stopped() {
+        // Cut short right after the rename, then after each step.
+        for done in 0..=5 {
+            let home = Home::new(&format!("resume{done}"));
+            home.shared_install();
+            // Moved by hand as far as `done` steps.
+            let homes = Homes::of(&home.0);
+            std::fs::write(home.old().join(MARKER), "").unwrap();
+            std::fs::rename(home.old(), home.new_home()).unwrap();
+            let marker = home.new_home().join(MARKER);
+            if done > 0 {
+                fold(&home.new_home(), &marker).unwrap();
+            }
+            if done > 1 {
+                repair(&home.new_home().join("worktrees")).unwrap();
+            }
+            let names = ["fold", "worktrees", "stores", "config", "automations"];
+            for (at, name) in names.iter().enumerate().take(done) {
+                match at {
+                    3 => config(&home.new_home().join("config.toml"), &homes.pairs).unwrap(),
+                    4 => automations(&home.new_home().join("automations/jobs"), &homes.pairs)
+                        .unwrap(),
+                    _ => {}
+                }
+                crate::upgrade::add(&marker, &[(*name).to_owned()]);
+            }
+            let asked = Asked::default();
+            moved(&home, &asked).unwrap();
+            assert_moved(&home);
+            let rehomed = asked
+                .said
+                .borrow()
+                .iter()
+                .filter(|l| l.starts_with("rehome"))
+                .count();
+            assert_eq!(rehomed, usize::from(done < 3), "after {done} steps");
+        }
+    }
+
+    #[test]
+    fn a_path_moves_only_as_a_whole() {
+        let pairs = vec![("/h/.agent".to_owned(), "/h/.sonny".to_owned())];
+        assert_eq!(
+            relocated_text(
+                "/h/.agent /h/.agent/a \"/h/.agent\" /h/.agentx /x/h/.agent /h/.agent.b",
+                &pairs
+            ),
+            "/h/.sonny /h/.sonny/a \"/h/.sonny\" /h/.agentx /x/h/.agent /h/.agent.b"
+        );
+        assert_eq!(
+            relocated(Path::new("/h/.agent/a"), &pairs),
+            Some(PathBuf::from("/h/.sonny/a"))
+        );
+        assert_eq!(relocated(Path::new("/h/.agentx/a"), &pairs), None);
+    }
+}

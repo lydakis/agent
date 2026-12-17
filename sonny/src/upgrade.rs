@@ -64,6 +64,14 @@ pub const STEPS: &[Step] = &[
         },
         retire: "0.14.0",
     },
+    // Sonny's home moved from ~/.agent to ~/.sonny; what of the person's
+    // own still names the old place is theirs to change (0.13.0).
+    Step {
+        id: crate::home_move::MOVED,
+        text: include_str!("../upgrades/sonny-home.md"),
+        done: crate::home_move::nothing_names_old_home,
+        retire: "0.15.0",
+    },
 ];
 
 /// Something Sonny does once itself, by [`once`], for as long as it is
@@ -79,6 +87,12 @@ pub struct Migration {
 /// Every migration, through [`once`] or where it is read, so none outlives
 /// its release.
 pub const MIGRATIONS: &[Migration] = &[
+    // Sonny's home moves from ~/.agent, which it shared with agent, to its
+    // own ~/.sonny, once, before anything reads it (0.13.0).
+    Migration {
+        id: crate::home_move::MOVED,
+        retire: "0.15.0",
+    },
     // Sonny's nightly memory cleanup, an automation before, moves to its
     // own job on the scheduler, keeping its time, model and daemon
     // (0.11.0).
