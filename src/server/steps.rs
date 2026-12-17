@@ -34,9 +34,10 @@ use agent_runtime::{
     fail_with,
     output::{self, Output},
     store::{
-        ArtifactLines, Capture, ProcessKind, Resumed, Retained, StepAsk, StepOpened, Stepped, Store,
+        ArtifactLines, Capture, ProcessKind, Resumed, Retained, StepAsk, StepOpened, Stepped,
+        Store, WaitEnd,
     },
-    tools::{Outcome, POLL_YIELD_MS, Prepared, ReadSource, Slot},
+    tools::{Metrics, Outcome, POLL_YIELD_MS, Prepared, ReadSource, Slot},
 };
 use serde_json::{Value, json};
 use std::{
@@ -196,13 +197,14 @@ enum State {
     Deciding,
     /// On a gate, to run confined when `confined` once allowed.
     Gated { confined: bool },
-    /// Allowed and waiting for a place: a command when `command`, and
-    /// one that runs with a process slot when `slot`.
+    /// Allowed and waiting for a place since `since`: a command when
+    /// `command`, and one that runs with a process slot when `slot`.
     Lined {
         capture: Arc<Capture>,
         confined: bool,
         command: bool,
         slot: bool,
+        since: tokio::time::Instant,
     },
     /// Running; the sender stops it.
     Running {
@@ -259,6 +261,8 @@ struct Running {
     confined: bool,
     prepared: Prepared,
     slot: Option<Slot>,
+    /// How long it waited in line for its place.
+    lined: std::time::Duration,
     /// The pull cord as it was when the step was let start: a pause
     /// between then and its task's first poll still stops it.
     cord: agent_runtime::tools::Cord,
@@ -848,6 +852,7 @@ impl Service {
             confined,
             command,
             slot,
+            since: tokio::time::Instant::now(),
         };
         // One that needs no process slot needs no place: it starts now,
         // never behind a command waiting for one.
@@ -914,6 +919,7 @@ impl Service {
             capture,
             confined,
             command,
+            since,
             ..
         } = std::mem::replace(&mut flight.state, State::Ending)
         else {
@@ -933,6 +939,7 @@ impl Service {
             confined,
             prepared,
             slot,
+            lined: since.elapsed(),
             cord: self.registry.cord(),
             turn: key.0,
             id: flight.ask.id(),
@@ -980,7 +987,7 @@ impl Service {
         let waiter = self.handles.request_waiter();
         let (waited, any) = match &parks {
             Parks::Poll { handle, .. } => (vec![format!("proc:{handle}")], true),
-            Parks::Wait { handles, any } => (handles.clone(), *any),
+            Parks::Wait { handles, any, .. } => (handles.clone(), *any),
         };
         flight.state = State::Parked { waiter, parks };
         let serial = flight.serial;
@@ -1011,7 +1018,13 @@ impl Service {
             let (owner, handle) = match *parks {
                 Parks::Poll { owner, handle } => (owner, handle),
                 // What each handle came to, as a turn's wait tells it.
-                Parks::Wait { .. } => {
+                Parks::Wait {
+                    ref handles,
+                    any,
+                    terminate,
+                } => {
+                    let ends = terminate.then_some(WaitEnd::Terminate);
+                    let metrics = turn::waited_metrics(handles, &results, any, false, ends);
                     flight.state = State::Running {
                         stop: None,
                         command: false,
@@ -1040,7 +1053,11 @@ impl Service {
                             Ok(()) => tokio::task::spawn_blocking(move || turn::waited(results))
                                 .await
                                 .map_err(|_| Error::new("turn_task_failed"))
-                                .flatten(),
+                                .flatten()
+                                .map(|outcome| Outcome {
+                                    metrics: Some(metrics),
+                                    ..outcome
+                                }),
                             Err(error) => Err(error),
                         };
                         (key, serial, Done::Ran(ran))
@@ -1363,13 +1380,8 @@ fn failed_task() -> Error {
 
 fn failure(error: Error) -> Outcome {
     Outcome {
-        output: json!({"error":error.code,"detail":error.detail}).to_string(),
-        artifacts: Vec::new(),
-        files: Default::default(),
-        parts: Vec::new(),
         failed: true,
-        dropped: Vec::new(),
-        ends_turn: false,
+        ..Outcome::text(json!({"error":error.code,"detail":error.detail}).to_string())
     }
 }
 
@@ -1422,8 +1434,15 @@ enum Ran {
 /// What a parked step waits on: `owner`'s terminal `handle`, polled, or a
 /// wait's handles, all of them or `any`.
 pub(super) enum Parks {
-    Poll { owner: i64, handle: i64 },
-    Wait { handles: Vec<String>, any: bool },
+    Poll {
+        owner: i64,
+        handle: i64,
+    },
+    Wait {
+        handles: Vec<String>,
+        any: bool,
+        terminate: bool,
+    },
 }
 
 async fn run(
@@ -1436,6 +1455,7 @@ async fn run(
         confined,
         prepared,
         slot,
+        lined,
         cord,
         turn,
         id,
@@ -1573,7 +1593,11 @@ async fn run(
         )
         .await??;
         return Ok(Ran::Parks {
-            parks: Parks::Wait { handles, any },
+            parks: Parks::Wait {
+                handles,
+                any,
+                terminate,
+            },
             deadline_ms: timeout_ms.map(|t| handles_now() + t),
         });
     }
@@ -1597,7 +1621,7 @@ async fn run(
                     turn,
                     &id,
                 );
-                registry
+                let mut outcome = registry
                     .foreground_holding(
                         command,
                         Prepared::folder(&workspace, workdir.as_deref()),
@@ -1609,7 +1633,12 @@ async fn run(
                         spill,
                         slot,
                     )
-                    .await
+                    .await?;
+                // Its wait for a slot was in the line, before it ran.
+                if let Some(Metrics::Command { queued, .. }) = &mut outcome.metrics {
+                    *queued += lined;
+                }
+                Ok(outcome)
             }
             // As a turn's background command: the bot's, not the call's, so
             // its handle outlives the script, which hands it on for the
@@ -2285,6 +2314,7 @@ mod tests {
                     confined: false,
                     command: true,
                     slot: true,
+                    since: tokio::time::Instant::now(),
                 },
                 Prepared::Shell {
                     command: "true".into(),
@@ -2399,15 +2429,7 @@ mod tests {
         if !service.steps.current(&key, serial) {
             return;
         }
-        let ran = || Outcome {
-            output: "hi".into(),
-            artifacts: Vec::new(),
-            files: Default::default(),
-            parts: Vec::new(),
-            failed: false,
-            dropped: Vec::new(),
-            ends_turn: false,
-        };
+        let ran = || Outcome::text("hi".into());
         match phase {
             Phase::Asked | Phase::Lined => service.pump_steps(),
             Phase::Deciding => {

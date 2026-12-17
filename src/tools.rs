@@ -1765,6 +1765,53 @@ pub struct Outcome {
     /// every result carries it ends the turn with no further model call.
     /// Only a result that did not fail carries it.
     pub ends_turn: bool,
+    /// What the daemon measured of the call, kept with its end's event.
+    pub metrics: Option<Metrics>,
+}
+
+/// What the daemon measured of a call, for whoever weighs where the time
+/// goes: kept on the event its end writes, never part of its result.
+#[derive(Debug, Clone, Copy)]
+pub enum Metrics {
+    /// A command: how long it waited for a process slot (its sandbox's
+    /// hold and a script's line included), how long its spawn and cleanup
+    /// around the run took, how long it ran, and when it ended, so its
+    /// event says how long its result took to reach the store.
+    Command {
+        queued: Duration,
+        start: Duration,
+        run: Duration,
+        ended: std::time::Instant,
+    },
+    /// A wait: how many of its handles were commands and messages, and
+    /// what ended it: `resolved`, `first` (with `any`), `terminate`,
+    /// `steer`, `timeout`, or `yield` (the 10 s of a wait given no time
+    /// on calls that yielded).
+    Wait {
+        procs: usize,
+        messages: usize,
+        ended: &'static str,
+    },
+}
+impl Metrics {
+    /// As its event keeps it, as of now.
+    pub fn to_json(self) -> serde_json::Value {
+        let ms = |time: Duration| time.as_millis() as u64;
+        match self {
+            Metrics::Command {
+                queued,
+                start,
+                run,
+                ended,
+            } => json!({"queued_ms":ms(queued),"start_ms":ms(start),"run_ms":ms(run),
+                "write_ms":ms(ended.elapsed())}),
+            Metrics::Wait {
+                procs,
+                messages,
+                ended,
+            } => json!({"procs":procs,"messages":messages,"ended":ended}),
+        }
+    }
 }
 impl Outcome {
     /// The pictures among its parts.
@@ -1794,6 +1841,7 @@ impl Outcome {
             failed: false,
             dropped: Vec::new(),
             ends_turn: false,
+            metrics: None,
         }
     }
 }
@@ -3236,13 +3284,9 @@ impl Registry {
             output["cut"] = json!("the page ends past 4 MiB; only its start was read");
         }
         Outcome {
-            output: output.to_string(),
             artifacts,
-            files: Files::default(),
-            parts: Vec::new(),
             failed: !success,
-            dropped: Vec::new(),
-            ends_turn: false,
+            ..Outcome::text(output.to_string())
         }
     }
 
@@ -3323,13 +3367,11 @@ impl Registry {
             }
         };
         Outcome {
-            output: output.to_string(),
             artifacts,
             files,
-            parts: Vec::new(),
             failed: !success,
             dropped: lost,
-            ends_turn: false,
+            ..Outcome::text(output.to_string())
         }
     }
 
@@ -3402,7 +3444,8 @@ impl Registry {
     ) -> impl Future<Output = Result<Outcome>> + Send + 'static {
         let registry = self.clone();
         async move {
-            let (mut stdout, mut stderr, exit, elapsed) = {
+            let asked = std::time::Instant::now();
+            let (mut stdout, mut stderr, exit, run, queued) = {
                 // Held until the command and the sandbox around it are
                 // gone, and taken before the slot, so no slot waits on it.
                 let mut hold = crate::sandbox::hold_for(sandbox.as_deref()).await;
@@ -3415,9 +3458,10 @@ impl Registry {
                         .await
                         .map_err(|_| Error::new("tool_scheduler_closed"))?,
                 };
+                let queued = asked.elapsed();
                 let _place = place.take();
                 let _ = started.send(());
-                shell(
+                let (stdout, stderr, exit, run) = shell(
                     &command,
                     &workspace,
                     timeout_ms.map(Duration::from_millis),
@@ -3429,16 +3473,26 @@ impl Registry {
                     Some(&place.peek),
                     slot,
                 )
-                .await?
+                .await?;
+                (stdout, stderr, exit, run, queued)
             };
+            let ended = std::time::Instant::now();
+            let start = (ended - asked).saturating_sub(queued + run);
             // The streams' files are finished with no process slot held.
             tokio::join!(stdout.settle(), stderr.settle());
             let bytes = stdout.len() + stderr.len();
-            registry
+            let mut outcome = registry
                 .off_runtime(bytes, move |registry| {
-                    registry.shell_outcome(stdout, stderr, exit, elapsed)
+                    registry.shell_outcome(stdout, stderr, exit, run)
                 })
-                .await
+                .await?;
+            outcome.metrics = Some(Metrics::Command {
+                queued,
+                start,
+                run,
+                ended,
+            });
+            Ok(outcome)
         }
     }
 

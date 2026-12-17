@@ -351,7 +351,14 @@ output item (OpenAI's `response.output_item.added`, Claude's
 daemon's own time before the send since the turn's segment began or its
 last call answered, less the calls it ran, the summaries that held the
 turn, pacing, and failed attempts with their waits; a summary's call counts
-only its own preparing), and the store keeps running
+only its own preparing). Three parts of `daemon_ms` follow it, each left
+out at zero: `after_calls_ms`, from the last result of the round before
+landing to the call's start (steers taken, compaction checked, the context
+read); `build_ms`, from the attempt's start to its request handed to the
+provider; and `send_ms`, from then to the send, less pacing. What they
+leave of `daemon_ms` ran from the model's last answer to its calls
+starting. `instance` names the account a call went to, `NAME@ACCOUNT`,
+when its provider has several. The store keeps running
 totals: per turn (`input_tokens`, `output_tokens`, `cached_input_tokens`,
 `model_rounds`, `started_ms`, `finished_ms`) and per bot (`tokens_used`,
 `input_tokens`, `cached_input_tokens`). Each bot also keeps how full its
@@ -449,7 +456,8 @@ kept by tokio as it runs. `hub` counts the events published (`durable`,
 `live`), the copies `delivered` to followers' queues (replayed ones too),
 and the followers `dropped` for falling behind. Each provider pool adds what it did to its
 calls: `admitted`, `waited` (admitted after waiting in the gate) with
-`waited_ms`, `parked`, `closed` (a refusal closed the pool) and `overloads`.
+`waited_ms`, `parked`, `closed` (a refusal closed the pool), `overloads`,
+and `stalls` (calls the model sent nothing on for the stall bound).
 
 A budget counts one of two measures, named by `budget_counts`: `tokens`, the
 default, is the provider's usage, every call's input and output, the history
@@ -2252,7 +2260,13 @@ written once as it closes), `queued` (a submission waiting its turn), `accepted`
 (with a 2 KiB argument preview, and `approvals` and the planning `node`
 for a gated call), `tool_completed` (with retained artifact names; `failed`
 for a call that failed, `denied` for a denied one, which also carries
-the refused call's `name` and argument preview as `tool_started` would),
+the refused call's `name` and argument preview as `tool_started` would;
+`metrics`, what the daemon measured of it: for a command run in the
+foreground, `queued_ms` waiting for a process slot, `start_ms` its spawn
+and cleanup around the run, `run_ms`, and `write_ms` its result reaching
+the store; for a `wait`, its handles' `procs` and `messages` and what
+`ended` it: `resolved`, `first`, `terminate`, `steer`, `timeout`, or
+`yield`),
 `approval_requested` (a round's gated calls, see [tool approval](#tool-approval)),
 `turn_waiting` and `turn_resumed` (a parked turn's handles, the call whose
 verdict it waits for, or with `load: true` the command the load gate holds, and its wake-up), `turn_paced` (a turn parked at its model-call boundary because its
@@ -2619,7 +2633,10 @@ the message's number and handle at once, and `wait`, `messages`, and
   requests interleave with a long backlog. `--max-pending` and
   `--max-pending-bytes` bound the waiting work; past either, a submission
   that would wait answers `pending_limit`. A `queued` event records the
-  submission; the `accepted` event comes when the turn actually starts, with
+  submission, with `behind`, what it waits on: the running turn in its
+  model call (`model`) or its calls (`calls`), parked (the bot's status,
+  such as `waiting` or `paced`), the bot's earlier work (`line`), or a free
+  active slot (`slot`); the `accepted` event comes when the turn actually starts, with
   the node its prompt became. Queued turns survive restart: recovery ends
   the interrupted running turn and the line moves at once.
 - `steer`: a queued turn the bot's running turn may absorb. At the running
@@ -4769,7 +4786,8 @@ turn's refused calls; it counts toward the bot's denial counts as a call
 does. A step its gates allowed is among the turn's calls a judge of a
 later call sees, as running until its client reports how it ended:
 `{"op":"step_result","bot","turn","call_id","step","failed"}` records
-`step_completed` (`call_id`, `step_of`, and `failed` when it did), so the
+`step_completed` (`call_id`, `step_of`, and `failed` when it did; a
+daemon step's carries `metrics` as its call's `tool_completed` would), so the
 step counts as done; told twice it keeps the first, and a step no gate
 allowed is `no_allowed_step`. While any step of a
 call waits, the call's time stops: it cannot run out, its parked turn has
