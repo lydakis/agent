@@ -3,6 +3,8 @@ wrote: who started each turn, what each left behind, and which Lookout
 source woke the turns Lookout started."""
 import json
 import os
+import shutil
+import sqlite3
 import time
 import unittest
 
@@ -38,19 +40,20 @@ class TurnLedgerTests(ModelFixture):
         sent = run('shop.lead', 'm', calls(('send_message', {'to': 'shop.fix', 'message': 'hi'})))
         listed = client.request('messages', bot='shop.fix', after=0)['result']['messages']
         client.finished(next(m['message'] for m in listed if m.get('from', {}).get('turn') == sent))
-        run('shop.lead', 'lookout-a', calls(('end_turn', {})), origin='lookout')
+        quiet = run('shop.lead', 'lookout-a', calls(('end_turn', {})), origin='lookout')
         # A read in one round, then the end: it only looked.
         self.model.call_script = [('echo', {'text': 'x'}), ('end_turn', {})]
         run('shop.lead', 'lookout-b', 'script', origin='lookout')
         self.model.call_script = None
         run('shop.lead', 'lookout-c', 'hello', origin='lookout')
-        # Lookout's log names the sources each note carried.
+        # Lookout's log names the sources each note carried; a note taken
+        # to run later can be logged before the window starts.
         log = self.path / 'state.sqlite.lookout.jsonl'
         log.write_text(''.join(json.dumps(line) + '\n' for line in (
             {'at_ms': since + 1, 'lead': 'shop.lead', 'seated': True},
             {'at_ms': since + 2, 'lead': 'shop.lead', 'woke': ['ci/1/5/0'], 'request_id': 'lookout-a'},
             {'at_ms': since + 3, 'lead': 'shop.lead', 'woke': ['ci/2/6/0'], 'request_id': 'lookout-b'},
-            {'at_ms': since + 4, 'lead': 'shop.lead', 'woke': ['tasks/shop.fix/9/ended', 'ci/3/7/0'],
+            {'at_ms': since - 60_000, 'lead': 'shop.lead', 'woke': ['tasks/shop.fix/9/ended', 'ci/3/7/0'],
              'request_id': 'lookout-c'})))
         client.close()
 
@@ -72,3 +75,20 @@ class TurnLedgerTests(ModelFixture):
         self.assertEqual(report['total']['turns'], 7)
         # The text report reads the same numbers.
         self.assertIn('Turns Lookout started, by source', turn_ledger.text(report))
+
+        # A script's call is judged by its steps: one that only read, and
+        # one whose only step failed, leave what their steps left.
+        copy = self.path / 'scripted.sqlite'
+        shutil.copy(self.path / 'state.sqlite', copy)
+        with sqlite3.connect(copy) as db:
+            bot_id = db.execute("SELECT id FROM bots WHERE name='shop.lead'").fetchone()[0]
+            at = db.execute('SELECT MAX(at_ms) FROM audit').fetchone()[0]
+            for call, step, kind, access, outcome in (
+                    ('exec-1', None, 'mcp', 'unknown', 'completed'), ('exec-1', '1', 'file', 'read', 'completed'),
+                    ('exec-2', None, 'mcp', 'unknown', 'completed'), ('exec-2', '1', 'shell', 'unknown', 'failed')):
+                db.execute('INSERT INTO audit(at_ms,bot_id,bot,turn,call_id,step,tool,kind,place,approved,access,'
+                           'outcome,preview) VALUES (?,?,?,?,?,?,?,?,NULL,?,?,?,?)',
+                           (at, bot_id, 'shop.lead', quiet, call, step, 'exec' if step is None else 'read',
+                            kind, 'nobody', access, outcome, ''))
+        scripted = turn_ledger.ledger(copy, since, int(time.time() * 1000) + 1000, log)
+        self.assertEqual(labels(scripted['lookout_sources']['ci']), {'looked': 2}, scripted)

@@ -20,7 +20,8 @@ Every label comes from rows the daemon and Lookout already keep:
                          sending anyone a message
                 nothing  none of these
                 A call that failed or was denied counts for nothing, and
-                so does `end_turn`, which only ends the turn.
+                so does `end_turn`, which only ends the turn. A call that
+                ran steps (a script's calls) counts by its steps alone.
 
 A turn Lookout started is tied to the sources whose events woke it by the
 note's request ID, from Lookout's log beside the store
@@ -57,6 +58,15 @@ OUTSIDE = ('shell', 'mcp', 'browser', 'desktop')
 ENDS = 'end_turn'
 
 
+def effect(kind, access):
+    """What one call that ran left, by what its audit row says."""
+    if access == 'write':
+        return 'wrote'
+    if kind in OUTSIDE and access != 'read':
+        return 'ran'
+    return 'looked'
+
+
 def first_audit_id(db, since_ms):
     """The first audit ID at or after `since_ms`, by halving the ID range:
     IDs run in time order, and `at_ms` has no index."""
@@ -73,8 +83,10 @@ def first_audit_id(db, since_ms):
     return low
 
 
-def woken_by(log, since_ms):
-    """Each (lead, request ID) of a Lookout note to the sources it carried."""
+def woken_by(log):
+    """Each (lead, request ID) of a Lookout note to the sources it carried,
+    from the whole log: a note sent before the window can start a turn in
+    it, when the daemon took it to run later."""
     notes = {}
     if not log or not Path(log).exists():
         return notes
@@ -84,7 +96,7 @@ def woken_by(log, since_ms):
                 entry = json.loads(line)
             except ValueError:
                 continue
-            if 'woke' not in entry or entry.get('at_ms', 0) < since_ms:
+            if 'woke' not in entry:
                 continue
             sources = sorted({key.split('/', 1)[0] for key in entry['woke']})
             notes[(entry.get('lead'), entry.get('request_id'))] = sources
@@ -106,18 +118,24 @@ def ledger(store, since_ms, until_ms, log=None, top=10):
     if turns:
         first = first_audit_id(db, since_ms)
         if first is not None:
-            for turn, kind, access in db.execute(
-                    "SELECT turn, kind, access FROM audit"
-                    " WHERE id >= ? AND outcome NOT IN ('failed', 'denied') AND tool <> ?", (first, ENDS)):
-                row = turns.get(turn)
-                if row is None:
+            # A call that ran steps (a script's calls) is judged by its
+            # steps alone: the call itself only carries them.
+            calls, stepped = {}, set()
+            for turn, call, step, kind, access, outcome in db.execute(
+                    'SELECT turn, call_id, step, kind, access, outcome FROM audit WHERE id >= ? AND tool <> ?',
+                    (first, ENDS)):
+                if turn not in turns:
                     continue
-                if access == 'write':
-                    row['left'].add('wrote')
-                elif kind in OUTSIDE and access != 'read':
-                    row['left'].add('ran')
-                else:
-                    row['left'].add('looked')
+                left = None if outcome in ('failed', 'denied') else effect(kind, access)
+                if step is None:
+                    calls[(turn, call)] = left
+                    continue
+                stepped.add((turn, call))
+                if left:
+                    turns[turn]['left'].add(left)
+            for (turn, call), left in calls.items():
+                if left and (turn, call) not in stepped:
+                    turns[turn]['left'].add(left)
         for sender, turn in db.execute(
                 'SELECT from_bot, from_turn FROM messages WHERE id > ? AND from_turn IS NOT NULL', (min(turns),)):
             row = turns.get(turn)
@@ -135,7 +153,7 @@ def ledger(store, since_ms, until_ms, log=None, top=10):
         into[label]['turns'] += 1
         into[label]['tokens'] += row['tokens']
 
-    notes = woken_by(log, since_ms)
+    notes = woken_by(log)
     by_starter, by_source, quiet = defaultdict(tally), defaultdict(tally), defaultdict(int)
     total = tally()
     for row in turns.values():
