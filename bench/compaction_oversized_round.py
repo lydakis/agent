@@ -338,6 +338,8 @@ def option_digest(sc, model, args):
     order = sorted(range(CALLS), key=lambda i: -len(sc.results[i]))
     digested = []
     piece_room = args.room - 8192  # the call, the prompt and the asks beside a piece
+    if piece_room <= 0:
+        return None, "no digest request fits"
 
     def plan_pieces(chosen):
         return {i: pieces(sc.results[i], piece_room) for i in chosen}

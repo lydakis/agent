@@ -3351,16 +3351,10 @@ impl Turn {
                 return Ok(Err(Summary::Skipped));
             }
             for (from, to) in pieces {
-                // Each is a call, checked as each is, with a round left
-                // for the summary after it.
-                if let Some(error) = record.exhausted().or_else(|| {
-                    (*model_rounds + 1 >= self.settings().max_rounds()).then(|| {
-                        Error::with(
-                            "tool_round_limit",
-                            "no round is left for the summary after a digest",
-                        )
-                    })
-                }) {
+                // Each is a call, checked against the budgets as each is. It
+                // takes no round of the bot's: a plan's pieces are few and
+                // known, and the summary it serves takes its round.
+                if let Some(error) = record.exhausted() {
                     self.compaction_failed(turn, &error).await?;
                     return Ok(Err(Summary::Skipped));
                 }
@@ -3404,7 +3398,6 @@ impl Turn {
                         return Ok(Err(Summary::Skipped));
                     }
                 };
-                *model_rounds += 1;
                 if let Some(usage) = &completion.usage {
                     record.charge(usage, Charge::Aside);
                 }
