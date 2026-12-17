@@ -263,9 +263,16 @@ fn found(home: &Path, homes: &Homes) -> Result<Found, String> {
 }
 
 /// Whether `old` holds anything of Sonny's: its folder, automations, or
-/// its table in the settings. One without is a standalone agent's.
+/// its table in the settings. One without is a standalone agent's. Its
+/// folder's `programs` alone is not: a daemon of an earlier release makes
+/// it to wall it off, and a Sonny of one still open installs there again
+/// what any Sonny installs anew.
 fn sonnys(old: &Path) -> bool {
-    old.join(SONNY).is_dir()
+    std::fs::read_dir(old.join(SONNY))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|entry| entry.file_name() != "programs")
         || old.join("automations").is_dir()
         || std::fs::read_to_string(old.join("config.toml"))
             .ok()
@@ -1064,6 +1071,7 @@ mod tests {
         let home = Home::new("standalone");
         home.put(".agent/config.toml", "model = \"a/b\"\n");
         home.put(".agent/state.sqlite", "store");
+        home.put(".agent/sonny/programs/names/sonny-daemon", "");
         let asked = Asked::default();
         moved(&home, &asked).unwrap();
         assert!(home.old().join("state.sqlite").exists() && !home.new_home().exists());
