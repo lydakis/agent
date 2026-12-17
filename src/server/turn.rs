@@ -1642,7 +1642,13 @@ impl Turn {
     ) -> Result<()> {
         if let Some(window) = &context.window {
             context.thinking = self
-                .bound(record, &context.prefix.bytes, tools, window, (provider, model))
+                .bound(
+                    record,
+                    &context.prefix.bytes,
+                    tools,
+                    window,
+                    (provider, model),
+                )
                 .await?;
         }
         Ok(())
@@ -1778,7 +1784,9 @@ impl Turn {
             .collect();
         let marked: usize = marks.iter().map(|(_, mark)| mark.len() + 1).sum();
         // The anchor's mark goes into its item, which counts it.
-        let anchor = anchor.filter(|(id, _)| ids.binary_search(id).is_ok()).cloned();
+        let anchor = anchor
+            .filter(|(id, _)| ids.binary_search(id).is_ok())
+            .cloned();
         let marked = marked + anchor.as_ref().map_or(0, |(_, mark)| mark.len());
         let weight = (prefix.len()
             + sizes.iter().map(|&size| size as usize).sum::<usize>()
@@ -3388,7 +3396,13 @@ impl Turn {
             plan.summary_bytes,
         )?);
         let thinking = self
-            .bound(record, &view.prefix.bytes, tools, window, (summarizer, model))
+            .bound(
+                record,
+                &view.prefix.bytes,
+                tools,
+                window,
+                (summarizer, model),
+            )
             .await?;
         let sent = if whole { window.ids.len() } else { span.end };
         let marks = self.mark_sizes(window);

@@ -1095,7 +1095,18 @@ discards provider-specific state such as thinking signatures.
 Anthropic requests carry a `cache_control` breakpoint after the instructions
 and top-level automatic caching for the growing history, so repeated prefixes
 are read from the provider cache once they exceed the model's minimum; the
-[live run](ANTHROPIC_SMOKE.md) records the effect. Anthropic caches any
+[live run](ANTHROPIC_SMOKE.md) records the effect. The cache keeps entries
+only at breakpoints, and a request looks for one only about 20 blocks back
+from each of its own; every thinking block, tool call and tool result is a
+block, so a round of ten or more parallel calls would put the last request's
+entry out of reach and write the whole history again. Each request therefore
+also marks where the last one ended: the last block of the window item
+before the newest reply (none when that block is thinking, blank text or
+already marked). On a synthetic endpoint that caches this way, a 20-round
+turn of 10 and 20 parallel calls read 5.7% and 3.0% of its input from cache
+without the mark and 90.8% and 90.6% with it, as calls of 4 did either way.
+With the instructions and a compaction summary that makes four breakpoints,
+the most the API takes. Anthropic caches any
 byte-identical prefix, so a fork reads its source's cache with no key.
 Responses requests carry a `prompt_cache_key`, also sent as the `session-id`
 header that the ChatGPT backend routes on: the store's identity plus the id
@@ -1128,9 +1139,11 @@ changed. A signature is also only valid for the model that wrote it, on the
 endpoint that holds its key. Anthropic requests therefore send a block only
 while the context in front of the window, the model, and the endpoint are the
 ones it was written under. Each request fingerprints all three (the encoded
-pinned prefix, the window's first item, the provider's URL, and the model);
+pinned prefix, the tools as sent, the window's first item, the provider's URL,
+and the model);
 when the fingerprint differs from the bot's last, the window slid, a
-compaction or note landed, a turn or fork runs on another model, or the
+compaction or note landed, the tools changed between turns, a turn or fork
+runs on another model, or the
 provider name now points at another endpoint, and
 every node written before that request is sent without its thinking from
 then on. Other harnesses do the same by recording the producer on each
@@ -6006,8 +6019,8 @@ The request begins with one user item `[compaction summary, version N,
 covering turns A to B]` with the summary and verbatim prompts, the
 omission notice, then the window from the cut.
 The stable summary block precedes the changing omission notice; Anthropic
-gets explicit cache breakpoints on these blocks, alongside the existing system
-and automatic tail breakpoints (at most four in total). The summary prefix stays
+gets explicit cache breakpoints on these blocks, alongside the existing system,
+last-call and automatic tail breakpoints (at most four in total). The summary prefix stays
 fixed until the next compaction; moving the window can still invalidate the
 later suffix. A summarizer failure leaves the
 context view unchanged, preserves any billable usage, is kept as a durable

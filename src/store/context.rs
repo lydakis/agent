@@ -944,7 +944,10 @@ mod tests {
             {"type":"tool_result","tool_use_id":"b","content":"y"}]});
         let sent = marked(result.clone());
         assert_eq!(sent["content"][0], result["content"][0]);
-        assert_eq!(sent["content"][1]["cache_control"], json!({"type":"ephemeral"}));
+        assert_eq!(
+            sent["content"][1]["cache_control"],
+            json!({"type":"ephemeral"})
+        );
         // A block the API takes no breakpoint on, one already marked, and
         // content that is no list go unmarked, padded to the same length.
         for item in [

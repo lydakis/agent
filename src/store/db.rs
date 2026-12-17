@@ -10669,7 +10669,9 @@ impl Database {
     /// `reasoning` a Responses reasoning item `strip` names left out whole
     /// too, as [`Self::reasoning_of`] counts it. A message of only blank
     /// text goes as spaces (see [`Joined`]). Each of `marks`, by the id of
-    /// the item it goes before, is an item of its own sent ahead of it.
+    /// the item it goes before, is an item of its own sent ahead of it. The
+    /// item `anchor` names takes its cache breakpoint ([`super::context::anchored`]).
+    #[allow(clippy::too_many_arguments)]
     pub fn items_sent(
         &self,
         ids: &[i64],

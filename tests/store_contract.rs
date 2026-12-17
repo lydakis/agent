@@ -18145,17 +18145,61 @@ fn requests_leave_out_blank_text_at_the_length_the_store_counted() {
         for at in 1..window.ids.len() {
             let mut joined = Joined::default();
             let mut batches = db
-                .items_sent(&window.ids[..at], strip.into(), false, 0, &[], &mut joined)
+                .items_sent(
+                    &window.ids[..at],
+                    strip.into(),
+                    false,
+                    0,
+                    &[],
+                    None,
+                    &mut joined,
+                )
                 .unwrap();
             batches.extend(
-                db.items_sent(&window.ids[at..], strip.into(), false, 0, &[], &mut joined)
-                    .unwrap(),
+                db.items_sent(
+                    &window.ids[at..],
+                    strip.into(),
+                    false,
+                    0,
+                    &[],
+                    None,
+                    &mut joined,
+                )
+                .unwrap(),
             );
             assert_eq!(
                 batches,
                 db.items_by_ids(&window.ids, strip, 0).unwrap(),
                 "{at}"
             );
+        }
+        // A cache breakpoint on any one item makes the request the mark
+        // longer, whether the item takes it or goes with spaces instead.
+        let mark = br#","cache_control":{"type":"ephemeral"}"#;
+        for &id in &window.ids {
+            let anchor = Some((id, &mark[..]));
+            let sent = db
+                .items_sent(
+                    &window.ids,
+                    strip.into(),
+                    false,
+                    0,
+                    &[],
+                    anchor,
+                    &mut Joined::default(),
+                )
+                .unwrap();
+            assert_eq!(sent.len(), counted + mark.len(), "{id}");
+            let sent: Vec<Value> =
+                serde_json::from_slice(&[b"[", &sent[..], b"]"].concat()).unwrap();
+            assert_eq!(sent[1..].iter().map(text).collect::<Vec<_>>(), expected);
+            if id == window.ids[0] {
+                let blocks = sent[0]["content"].as_array().unwrap();
+                assert_eq!(
+                    blocks[blocks.len() - 1]["cache_control"]["type"],
+                    "ephemeral"
+                );
+            }
         }
         let tail = db.items_by_ids(&window.ids[1..], strip, 0).unwrap();
         assert_eq!(tail.len(), counted - window.sizes[0] as usize - 1);
