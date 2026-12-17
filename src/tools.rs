@@ -5388,7 +5388,7 @@ async fn detach(
         Ok(()) => spawn_detached(command, workspace, registry, environment, sandbox, stopper).await,
         Err(error) => Err(error),
     };
-    let (child, detached, sandboxed, started, held) = match spawned {
+    let (child, init, detached, sandboxed, started, held) = match spawned {
         Ok(spawned) => spawned,
         // A command that never started ends here, as its own call says.
         Err(error) => {
@@ -5411,7 +5411,7 @@ async fn detach(
         let _ = read.send(since);
         watch_detached(
             pulls,
-            Leader::Child(child),
+            Leader::Child(child, init),
             pid,
             sandboxed,
             started,
@@ -5426,12 +5426,13 @@ async fn detach(
     })
 }
 
-/// A detached command started: its child, its pid (its leader's start is
-/// read once its watcher owns it), whether a sandbox holds it, when it
-/// started, and what it holds while it runs.
+/// A detached command started: its child, what finds its sandbox's init,
+/// its pid (its leader's start is read once its watcher owns it), whether
+/// a sandbox holds it, when it started, and what it holds while it runs.
 #[cfg(unix)]
 type Spawned = (
     tokio::process::Child,
+    Option<crate::sandbox::Init>,
     Detached,
     bool,
     std::time::Instant,
@@ -5505,6 +5506,7 @@ async fn spawn_detached(
         .map_err(|e| not_started(e, workspace))?;
     // Its sandbox is held until it is gone, not only the command.
     drop(process);
+    let init = ended.init();
     if let Some(held) = &mut held {
         held.waits_for(ended);
     }
@@ -5512,6 +5514,7 @@ async fn spawn_detached(
     let held: Box<dyn Send> = Box::new((permit, held, listening));
     Ok((
         child,
+        init,
         Detached { pid, since: None },
         sandboxed,
         started,
@@ -5606,20 +5609,100 @@ fn ended_unwatched(code: Option<i32>) -> Outcome {
 /// The leader of a detached command's group, as its watcher knows it.
 #[cfg(unix)]
 enum Leader {
-    /// This daemon started it: its child, whose exit it waits on.
-    Child(tokio::process::Child),
+    /// This daemon started it: its child, whose exit it waits on, and what
+    /// finds the init of its sandbox's pid namespace, where one is.
+    Child(tokio::process::Child, Option<crate::sandbox::Init>),
     /// An earlier daemon did: its start time, read once a second while it
     /// runs, one file, never a walk of every process, and the file its
     /// shell records how it exited in.
     Found { since: u64, exit: Option<PathBuf> },
 }
 
-/// Watch detached command `pid` until nothing it left in its group runs:
-/// its `leader`, the child this daemon started or one an earlier daemon
-/// did, found again, then what it left. A pull of the cord or a stop on its handle kills the
-/// group, and with `sandboxed` the pid namespace it runs in; `held` (its
-/// lasting slot, what its sandbox keeps in place) goes with its end, which
-/// goes to `tracked`'s `done`.
+/// The init of the pid namespace a sandboxed detached command runs in, on
+/// Linux: its pid and when it started. bubblewrap exits once the command
+/// has, but its init runs on while anything in the namespace does, and
+/// killing the init ends everything in it, whatever left the command's
+/// group or session.
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+struct Namespace {
+    pid: u32,
+    since: u64,
+}
+
+#[cfg(unix)]
+impl Namespace {
+    async fn runs(self) -> bool {
+        tokio::task::spawn_blocking(move || leader_runs(self.pid, self.since))
+            .await
+            .unwrap_or(false)
+    }
+
+    /// Send `signal` to the init, or with `group` to the group it leads,
+    /// which holds the command, while the init is still the one that
+    /// started then.
+    async fn signal(self, signal: libc::c_int, group: bool) {
+        let target = if group {
+            -(self.pid as i32)
+        } else {
+            self.pid as i32
+        };
+        let _ = tokio::task::spawn_blocking(move || {
+            if leader_runs(self.pid, self.since) {
+                // SAFETY: kill only signals the process; it touches no memory.
+                unsafe { libc::kill(target, signal) };
+            }
+        })
+        .await;
+    }
+}
+
+/// The namespace whose init `init` finds, while that init runs.
+#[cfg(target_os = "linux")]
+async fn namespace_of(init: &Option<Arc<crate::sandbox::Init>>) -> Option<Namespace> {
+    let init = init.clone()?;
+    tokio::task::spawn_blocking(move || {
+        let pid = init.pid()?;
+        let since = leader_since(pid)?;
+        // Read while the init still ran, so its pid was no other's yet.
+        init.runs().then_some(Namespace { pid, since })
+    })
+    .await
+    .ok()
+    .flatten()
+}
+#[cfg(all(unix, not(target_os = "linux")))]
+async fn namespace_of(_: &Option<Arc<crate::sandbox::Init>>) -> Option<Namespace> {
+    None
+}
+
+/// The namespace bubblewrap, the process `pid`, made, while it runs.
+#[cfg(target_os = "linux")]
+async fn namespace_under(pid: u32) -> Option<Namespace> {
+    tokio::task::spawn_blocking(move || {
+        children(pid).into_iter().find_map(|init| {
+            let init = init as u32;
+            let since = leader_since(init)?;
+            // Still bubblewrap's child once its start was read: the init.
+            (stat(Path::new(&format!("/proc/{init}/stat")))?.parent == pid)
+                .then_some(Namespace { pid: init, since })
+        })
+    })
+    .await
+    .ok()
+    .flatten()
+}
+#[cfg(all(unix, not(target_os = "linux")))]
+async fn namespace_under(_: u32) -> Option<Namespace> {
+    None
+}
+
+/// Watch detached command `pid` until nothing it left runs: its `leader`,
+/// the child this daemon started or one an earlier daemon did, found
+/// again, then what it left in its group, or, `sandboxed` on Linux, in its
+/// pid namespace. A pull of the cord or a stop on its handle kills the
+/// group and the namespace; `held` (its lasting slot, what its sandbox
+/// keeps in place) goes with its end, which goes to `tracked`'s `done`.
 #[cfg(unix)]
 async fn watch_detached(
     mut pulls: watch::Receiver<u64>,
@@ -5642,48 +5725,89 @@ async fn watch_detached(
     // is its parent, and what ended it otherwise.
     let mut ended: Option<Result<Option<std::process::ExitStatus>>> = None;
     let mut exit = None;
-    if let Leader::Found { since, exit: file } = leader {
-        exit = file;
-        let runs = move || async move {
-            tokio::task::spawn_blocking(move || leader_runs(pid, since))
-                .await
-                .unwrap_or(false)
-        };
-        while ended.is_none() && runs().await {
-            tokio::select! {
-                Ok(()) = pulls.changed() => {
-                    end_detached(pid, sandboxed, None).await;
-                    ended = Some(Err(stopped_by_pause()));
+    // Its sandbox's pid namespace, once found, and, when this daemon
+    // started it, what tells when the namespace's init has exited.
+    let mut namespace = None;
+    let mut init = None;
+    match leader {
+        Leader::Found { since, exit: file } => {
+            exit = file;
+            let runs = move || async move {
+                tokio::task::spawn_blocking(move || leader_runs(pid, since))
+                    .await
+                    .unwrap_or(false)
+            };
+            while ended.is_none() && runs().await {
+                // Found while bubblewrap runs: once it has exited, its
+                // init is no longer its child.
+                if sandboxed && namespace.is_none() {
+                    namespace = namespace_under(pid).await;
                 }
-                kill = stop_sent(&mut stop) => {
-                    end_detached(pid, sandboxed, None).await;
-                    ended = Some(Err(stopped(kill)));
+                tokio::select! {
+                    Ok(()) = pulls.changed() => {
+                        end_detached(pid, sandboxed, None, namespace).await;
+                        ended = Some(Err(stopped_by_pause()));
+                    }
+                    kill = stop_sent(&mut stop) => {
+                        end_detached(pid, sandboxed, None, namespace).await;
+                        ended = Some(Err(stopped(kill)));
+                    }
+                    () = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
                 }
-                () = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
             }
         }
-    } else if let Leader::Child(mut child) = leader {
-        ended = tokio::select! {
-            // Its end is the group's, below; the leader's status is what
-            // it says of how it went.
-            status = child.wait() => Some(Ok(status.ok())),
-            Ok(()) = pulls.changed() => {
-                end_detached(pid, sandboxed, Some(&mut child)).await;
-                let _ = child.wait().await;
-                Some(Err(stopped_by_pause()))
-            }
-            kill = stop_sent(&mut stop) => {
-                end_detached(pid, sandboxed, Some(&mut child)).await;
-                let _ = child.wait().await;
-                Some(Err(stopped(kill)))
+        Leader::Child(mut child, found) => {
+            init = found.map(Arc::new);
+            ended = tokio::select! {
+                // Its end is the group's or the namespace's, below; the
+                // leader's status is what it says of how it went.
+                status = child.wait() => Some(Ok(status.ok())),
+                Ok(()) = pulls.changed() => {
+                    let namespace = namespace_of(&init).await;
+                    end_detached(pid, sandboxed, Some(&mut child), namespace).await;
+                    let _ = child.wait().await;
+                    Some(Err(stopped_by_pause()))
+                }
+                kill = stop_sent(&mut stop) => {
+                    let namespace = namespace_of(&init).await;
+                    end_detached(pid, sandboxed, Some(&mut child), namespace).await;
+                    let _ = child.wait().await;
+                    Some(Err(stopped(kill)))
+                }
+            };
+            namespace = namespace_of(&init).await;
+        }
+    }
+    // What it left running, as `cmd &` leaves, is still the pull's or its
+    // handle's to end, and still holds the command's place, so a launcher
+    // that starts a service and exits does not hand its slot to the next
+    // while the service runs: what runs in its pid namespace, sandboxed on
+    // Linux, until the init has exited, as its pipe tells, or, found again,
+    // looked at each second.
+    while let (None | Some(Ok(_)), Some(left)) = (&ended, namespace) {
+        if !left.runs().await {
+            break;
+        }
+        let exited = async {
+            match &init {
+                Some(init) => init.exited().await,
+                None => tokio::time::sleep(std::time::Duration::from_secs(1)).await,
             }
         };
+        tokio::select! {
+            Ok(()) = pulls.changed() => {
+                end_detached(pid, sandboxed, None, namespace).await;
+                ended = Some(Err(stopped_by_pause()));
+            }
+            kill = stop_sent(&mut stop) => {
+                end_detached(pid, sandboxed, None, namespace).await;
+                ended = Some(Err(stopped(kill)));
+            }
+            () = exited => {}
+        }
     }
-    // What it left running in its group, as `cmd &` leaves, is still the
-    // pull's or its handle's to end, and still holds the command's place:
-    // looked for each second until the group is empty, so a launcher that
-    // starts a service and exits does not hand its slot to the next while
-    // the service runs. The kernel keeps a group's id from new processes
+    // Otherwise what is left in its group, looked for each second until
+    // the group is empty. The kernel keeps a group's id from new processes
     // while any member lives, so only that last second could see it reused.
     let members = move || async move {
         tokio::task::spawn_blocking(move || group_members(group))
@@ -5694,7 +5818,7 @@ async fn watch_detached(
     // and can miss a member forked while it read: three walks a second
     // apart must agree that nothing runs.
     let mut exited = 0;
-    while !matches!(ended, Some(Err(_))) && exited < 3 {
+    while namespace.is_none() && !matches!(ended, Some(Err(_))) && exited < 3 {
         match members().await {
             Members::Gone => break,
             Members::Running => exited = 0,
@@ -5705,11 +5829,11 @@ async fn watch_detached(
         }
         tokio::select! {
             Ok(()) = pulls.changed() => {
-                end_detached(pid, sandboxed, None).await;
+                end_detached(pid, sandboxed, None, None).await;
                 ended = Some(Err(stopped_by_pause()));
             }
             kill = stop_sent(&mut stop) => {
-                end_detached(pid, sandboxed, None).await;
+                end_detached(pid, sandboxed, None, None).await;
                 ended = Some(Err(stopped(kill)));
             }
             () = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
@@ -5734,24 +5858,33 @@ async fn watch_detached(
     });
 }
 
-/// Stop detached command `pid`: SIGTERM, then SIGKILL to what is left of
-/// its group and, `sandboxed`, its namespace, once its leader has exited,
-/// when this daemon started it, its `child`, or `STOP_GRACE` has passed.
+/// Stop detached command `pid`: SIGTERM to its group, or the group its
+/// `namespace`'s init leads, then, once its leader has exited, when this
+/// daemon started it, its `child`, or `STOP_GRACE` has passed, SIGKILL to
+/// what is left of its group and, `sandboxed` on Linux, all of its
+/// namespace, through its init.
 #[cfg(unix)]
-async fn end_detached(pid: u32, sandboxed: bool, child: Option<&mut tokio::process::Child>) {
+async fn end_detached(
+    pid: u32,
+    sandboxed: bool,
+    child: Option<&mut tokio::process::Child>,
+    namespace: Option<Namespace>,
+) {
     let group = pid as i32;
-    terminate(group, sandboxed).await;
-    let reaped = match child {
-        Some(child) => tokio::time::timeout(STOP_GRACE, child.wait()).await.is_ok(),
-        None => {
-            tokio::time::sleep(STOP_GRACE).await;
-            false
+    match namespace {
+        Some(namespace) => namespace.signal(libc::SIGTERM, true).await,
+        None => terminate(group, sandboxed).await,
+    }
+    match child {
+        Some(child) => {
+            let _ = tokio::time::timeout(STOP_GRACE, child.wait()).await;
         }
-    };
-    // bubblewrap exits once its namespace's init has: a leader reaped
-    // left no namespace, and its pid's children are no longer its own.
-    if sandboxed && !reaped {
-        end_namespace(pid).await;
+        None => tokio::time::sleep(STOP_GRACE).await,
+    }
+    match namespace {
+        Some(namespace) => namespace.signal(libc::SIGKILL, false).await,
+        None if sandboxed => end_namespace(pid).await,
+        None => {}
     }
     // SAFETY: kill with a negative pid signals the process group setsid
     // made this command lead; it touches no memory.
@@ -5945,18 +6078,22 @@ async fn end_namespace(_: u32) {}
 /// its children.
 #[cfg(target_os = "linux")]
 async fn namespace_inits(pid: u32) -> Vec<i32> {
-    tokio::task::spawn_blocking(move || {
-        let path = format!("/proc/{pid}/task/{pid}/children");
-        if let Ok(children) = std::fs::read_to_string(path) {
-            return children
-                .split_whitespace()
-                .filter_map(|c| c.parse().ok())
-                .collect();
-        }
-        children_by_parent(pid)
-    })
-    .await
-    .unwrap_or_default()
+    tokio::task::spawn_blocking(move || children(pid))
+        .await
+        .unwrap_or_default()
+}
+
+/// The children of process `pid`.
+#[cfg(target_os = "linux")]
+fn children(pid: u32) -> Vec<i32> {
+    let path = format!("/proc/{pid}/task/{pid}/children");
+    if let Ok(children) = std::fs::read_to_string(path) {
+        return children
+            .split_whitespace()
+            .filter_map(|c| c.parse().ok())
+            .collect();
+    }
+    children_by_parent(pid)
 }
 
 /// Linux can be built without CONFIG_PROC_CHILDREN. On those hosts only,

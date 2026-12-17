@@ -19684,3 +19684,19 @@ The busy runs' history readers served 1,510 to 1,620 a second on 0.12.16 against
 | 10,000 | 28.25 | 28.5 |
 
 - Even at every size.
+
+## A sandboxed detached command's stop ends its whole pid namespace, 2026-12-17
+
+A stop on a sandboxed detached command now kills its pid namespace's init, so what left the command's group (`setsid`, `timeout`) ends too, and the command holds its lasting slot until the namespace is empty. The watcher learns the init's end from the sandbox's sync pipe (one epoll registration, no polling); a daemon that found the command after a restart looks at the init once a second, as it does the leader.
+
+`bench_detached.py` (48 detach turns of `sleep 8; exit 3`, then a wait on every handle), four alternating rounds a side, main e27bc58 against this change, both binaries copied and their page cache dropped before the runs. Medians:
+
+| | Turn p50 ms | Turn p95 ms | All ends recorded s | Daemon CPU s | Daemon peak RSS MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Sandboxed, main | 97.6 | 103.5 | 12.71 | 0.78 | 26.1 |
+| Sandboxed, this change | 94.9 | 99.6 | 12.62 | 0.74 | 25.9 |
+| Unsandboxed, main | 97.0 | 102.2 | 12.68 | 0.79 | 25.9 |
+| Unsandboxed, this change | 96.2 | 101.5 | 12.66 | 0.77 | 26.1 |
+
+- Even. A first version that looked at the init once a second recorded sandboxed ends 0.6 s later (12.71 against 13.32 s); waiting on the pipe removed that.
+- Before the binaries were copied together, the change's binary, built last, read 1.4 MiB more RSS in every round: page-cache fault-around on the newer file, not the code.
