@@ -134,6 +134,11 @@ impl Prompt {
         put_back(&mut self.killed, piece, with);
     }
 
+    /// Where the cursor is, in bytes.
+    pub fn at(&self) -> usize {
+        self.at
+    }
+
     /// Whether the cursor is before every word, nothing selected.
     pub fn at_start(&self) -> bool {
         self.at == 0 && self.selection().is_none()
@@ -258,6 +263,13 @@ impl Prompt {
         self.goal = None;
         self.anchor = None;
         self.at = 0;
+    }
+
+    /// After every word.
+    pub fn bottom(&mut self) {
+        self.goal = None;
+        self.anchor = None;
+        self.at = self.text.len();
     }
 
     /// The start of the cursor's line.
