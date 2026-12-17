@@ -8859,6 +8859,14 @@ impl Database {
     fn in_lineage(&self, head: Option<i64>, node: i64) -> Result<bool> {
         in_lineage(&self.conn, head, node)
     }
+    /// Are all `nodes` on the path from `head` back to the root?
+    fn all_in_lineage(
+        &self,
+        head: Option<i64>,
+        nodes: impl ExactSizeIterator<Item = i64>,
+    ) -> Result<bool> {
+        all_in_lineage(&self.conn, head, nodes)
+    }
     /// The bounded model context for the bot's next request: the newest
     /// turns that fit `context_bytes` and `context_items`, starting at a turn
     /// boundary, with every tool result through the bot's elision floor
@@ -22332,7 +22340,7 @@ impl Database {
     ) -> Result<Value> {
         let snapshot = self.conn.unchecked_transaction()?;
         let bot = self.inspect(name)?;
-        let page = self.steps_page(&bot, at, call_id, names, after, limit, None)?;
+        let page = self.steps_page(&bot, at, call_id, names, after, limit, None, false)?;
         snapshot.commit()?;
         Ok(json!({"steps":page.steps,"next_after":page.next}))
     }
@@ -22354,6 +22362,9 @@ impl Database {
         }
         let snapshot = self.conn.unchecked_transaction()?;
         let bot = self.inspect(name)?;
+        if !self.all_in_lineage(bot.head, calls.iter().map(|(node, _)| *node))? {
+            return fail("item_not_in_bot_history");
+        }
         let mut room = STEP_PAGE_BYTES;
         let mut pages = Vec::with_capacity(calls.len());
         for (node, call_id) in calls {
@@ -22361,7 +22372,7 @@ impl Database {
             let mut named = json!({"node":node,"call_id":call_id,"steps":[],"next_after":i64::MIN});
             room = room.saturating_sub(crate::output::encoded_len(&named)? + 1);
             let at = StepsOf::Node(*node);
-            let page = self.steps_page(&bot, at, call_id, names, None, limit, Some(room))?;
+            let page = self.steps_page(&bot, at, call_id, names, None, limit, Some(room), true)?;
             room -= page.bytes;
             named["steps"] = json!(page.steps);
             named["next_after"] = json!(page.next);
@@ -22385,11 +22396,12 @@ impl Database {
         after: Option<i64>,
         limit: usize,
         room: Option<usize>,
+        lineage_verified: bool,
     ) -> Result<StepsPage> {
         let head = bot.head;
         let turn = match at {
             StepsOf::Node(node) => {
-                if !self.in_lineage(head, node)? {
+                if !lineage_verified && !self.in_lineage(head, node)? {
                     return fail("item_not_in_bot_history");
                 }
                 self.conn
@@ -22546,17 +22558,17 @@ impl Database {
         if wanted.is_empty() || wanted.len() > 400 {
             return fail_with("invalid_history_limit", "nodes must name 1 to 400 nodes");
         }
-        let unique: HashSet<i64> = wanted.iter().copied().collect();
-        if unique.len() != wanted.len() {
-            return fail("duplicate_history_node");
+        if wanted.len() > 1 {
+            let unique: HashSet<i64> = wanted.iter().copied().collect();
+            if unique.len() != wanted.len() {
+                return fail("duplicate_history_node");
+            }
         }
         let snapshot = self.conn.unchecked_transaction()?;
         let bot = self.inspect(name)?;
         let head = bot.head;
-        for &node in wanted {
-            if !self.in_lineage(head, node)? {
-                return fail("item_not_in_bot_history");
-            }
+        if !self.all_in_lineage(head, wanted.iter().copied())? {
+            return fail("item_not_in_bot_history");
         }
         // What the history holds said of each, read for the page at once.
         let (mut related, more) =
@@ -29759,10 +29771,80 @@ fn in_lineage(conn: &Connection, head: Option<i64>, node: i64) -> Result<bool> {
     let Some(head) = head else {
         return Ok(false);
     };
-    let (Some(top), Some(below)) = (place(conn, head)?, place(conn, node)?) else {
+    if node > head {
+        return Ok(false);
+    }
+    let Some(top) = place(conn, head)? else {
         return Ok(false);
     };
-    Ok(ancestor(conn, head, top.depth, below.depth)? == Some(node))
+    if node == head || top.parent == Some(node) {
+        return Ok(true);
+    }
+    let Some(below) = place(conn, node)? else {
+        return Ok(false);
+    };
+    if below.depth < 1 || below.depth >= top.depth - 1 {
+        return Ok(false);
+    }
+    Ok(ancestor_from(conn, head, top, below.depth)? == Some(node))
+}
+/// [`Database::all_in_lineage`]. Along any chain from root to `head`, node IDs
+/// strictly grow with depth, so sorting unique targets descending lets each
+/// node be checked from the one above it instead of walking from `head` again.
+fn all_in_lineage(
+    conn: &Connection,
+    head: Option<i64>,
+    mut nodes: impl ExactSizeIterator<Item = i64>,
+) -> Result<bool> {
+    match nodes.len() {
+        0 => return Ok(true),
+        1 => return in_lineage(conn, head, nodes.next().expect("exact size 1")),
+        _ => {}
+    }
+    let Some(head) = head else {
+        return Ok(false);
+    };
+    let mut sorted = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        if node > head {
+            return Ok(false);
+        }
+        sorted.push(node);
+    }
+    sorted.sort_unstable_by(|a, b| b.cmp(a));
+    sorted.dedup();
+    let Some(mut cur_place) = place(conn, head)? else {
+        return Ok(false);
+    };
+    let mut cur_id = head;
+    for (i, &node) in sorted.iter().enumerate() {
+        if node == cur_id {
+            continue;
+        }
+        if cur_place.parent == Some(node) {
+            if i + 1 == sorted.len() {
+                return Ok(true);
+            }
+            let Some(below) = place(conn, node)? else {
+                return Ok(false);
+            };
+            cur_id = node;
+            cur_place = below;
+            continue;
+        }
+        let Some(below) = place(conn, node)? else {
+            return Ok(false);
+        };
+        if below.depth < 1 || below.depth >= cur_place.depth - 1 {
+            return Ok(false);
+        }
+        if ancestor_from(conn, cur_id, cur_place, below.depth)? != Some(node) {
+            return Ok(false);
+        }
+        cur_id = node;
+        cur_place = below;
+    }
+    Ok(true)
 }
 fn place(conn: &Connection, node: i64) -> Result<Option<Place>> {
     Ok(conn
@@ -29836,6 +29918,20 @@ fn ancestor(conn: &Connection, node: i64, depth: i64, target: i64) -> Result<Opt
         },
         node,
         depth,
+        target,
+    )
+}
+fn ancestor_from(conn: &Connection, node: i64, known: Place, target: i64) -> Result<Option<i64>> {
+    ancestor_by(
+        |id| {
+            if id == node {
+                return Ok((known.parent, known.skip));
+            }
+            let place = place(conn, id)?.ok_or_else(|| Error::new("storage_error"))?;
+            Ok((place.parent, place.skip))
+        },
+        node,
+        known.depth,
         target,
     )
 }
@@ -31451,5 +31547,306 @@ mod tests {
                 "due {due}: {few} steps with 200 held, {many} with 10,000"
             );
         }
+    }
+
+    #[test]
+    fn all_in_lineage_handles_forks_orderings_duplicates_and_bounds() {
+        let mut db = Database::initialize(Connection::open_in_memory().unwrap()).unwrap();
+        let item = br#"{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}"#;
+        let append = |conn: &Connection, parent: Option<i64>| {
+            insert_node(
+                conn,
+                parent,
+                item,
+                None,
+                None,
+                None,
+                0,
+                Pictured::default(),
+                Some(1),
+            )
+            .unwrap()
+        };
+
+        // Empty history (`head = None`).
+        assert!(all_in_lineage(&db.conn, None, std::iter::empty()).unwrap());
+        assert!(!all_in_lineage(&db.conn, None, [1].into_iter()).unwrap());
+        assert!(!all_in_lineage(&db.conn, None, [1, 2].into_iter()).unwrap());
+
+        // Single-node root (`depth = 1`).
+        let root = append(&db.conn, None);
+        assert!(all_in_lineage(&db.conn, Some(root), [root].into_iter()).unwrap());
+        assert!(all_in_lineage(&db.conn, Some(root), [root, root].into_iter()).unwrap());
+        assert!(!all_in_lineage(&db.conn, Some(root), [0].into_iter()).unwrap());
+        assert!(!all_in_lineage(&db.conn, Some(root), [root, 0].into_iter()).unwrap());
+        assert!(!all_in_lineage(&db.conn, Some(root), [root, root + 1].into_iter()).unwrap());
+
+        // Unrelated root at depth 1 (lower ID than second bot's root).
+        let other_root = append(&db.conn, None);
+        assert!(!all_in_lineage(&db.conn, Some(other_root), [root].into_iter()).unwrap());
+        assert!(
+            !all_in_lineage(&db.conn, Some(other_root), [other_root, root].into_iter()).unwrap()
+        );
+
+        // Main chain with a sibling fork that has nodes both smaller and larger than
+        // later main-chain nodes, and at equal / parent-1 / shallower depths.
+        let mut main = vec![root];
+        let mut cur = root;
+        for _ in 0..8 {
+            cur = append(&db.conn, Some(cur));
+            main.push(cur);
+        }
+        // Fork from main[3] (depth 4) with 6 nodes (depths 5..10).
+        let mut fork = Vec::new();
+        let mut fcur = main[3];
+        for _ in 0..6 {
+            fcur = append(&db.conn, Some(fcur));
+            fork.push(fcur);
+        }
+        // Extend main past the fork so main has nodes with IDs > fork nodes.
+        for _ in 0..6 {
+            cur = append(&db.conn, Some(cur));
+            main.push(cur);
+        }
+        // Extend fork past main's head so fork also has nodes with IDs > main head.
+        let fork_above_head = append(&db.conn, Some(fcur));
+        let head = *main.last().unwrap();
+
+        // Valid subsets in ascending, descending, unsorted, duplicate, and sparse order.
+        let ascending = main.clone();
+        let descending: Vec<i64> = main.iter().rev().copied().collect();
+        let unsorted = vec![main[10], main[0], head, main[4], main[12], main[1], main[7]];
+        let with_dups = vec![main[5], head, main[5], main[2], main[2], head];
+        let sparse = vec![main[0], main[7], head];
+        for case in [&ascending, &descending, &unsorted, &with_dups, &sparse] {
+            assert!(
+                all_in_lineage(&db.conn, Some(head), case.iter().copied()).unwrap(),
+                "expected valid batch: {case:?}"
+            );
+        }
+
+        // Invalid batches: foreign fork node (< n_1, > n_1, > head, same depth, depth-1)
+        // placed at start, middle, and end of input.
+        let bad_nodes = [
+            fork[0],         // depth 5, id < later main nodes
+            fork[3],         // depth 8, same depth as main[7]
+            fork[5],         // depth 10, id between main[8] and main[9]
+            fork_above_head, // id > head
+            other_root,      // unrelated root
+            0,               // missing
+            -5,              // negative
+            i64::MAX,        // extreme
+        ];
+        for bad in bad_nodes {
+            assert!(!in_lineage(&db.conn, Some(head), bad).unwrap());
+            for batch in [
+                vec![bad, main[2], main[6], head],
+                vec![main[2], bad, main[6], head],
+                vec![main[2], main[6], head, bad],
+                vec![bad, bad],
+            ] {
+                assert!(
+                    !all_in_lineage(&db.conn, Some(head), batch.iter().copied()).unwrap(),
+                    "expected invalid batch with bad={bad}: {batch:?}"
+                );
+            }
+        }
+        let _ = &mut db;
+    }
+
+    #[test]
+    fn batch_lineage_checks_scale_linearly_on_deep_history() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicU64, Ordering},
+        };
+
+        let mut db = Database::initialize(Connection::open_in_memory().unwrap()).unwrap();
+        let binding = Binding {
+            provider: "openai",
+            family: Family::Responses,
+            model: "synthetic",
+            instructions: "test",
+            effort: None,
+            budget_tokens: None,
+            budget_counts: Default::default(),
+            tools: &[],
+            created_by: None,
+            created_by_id: None,
+            compaction_instructions: None,
+            compaction_model: None,
+            fallback: None,
+            gate: None,
+            settings: Default::default(),
+            declared: None,
+            sets: None,
+            select: None,
+            request_id: None,
+            starts_line: false,
+            profile: None,
+            metadata: None,
+        };
+        db.create("deep", None, binding).unwrap();
+        let item = br#"{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}"#;
+        let depth = 4_096usize;
+        let mut nodes = Vec::with_capacity(depth);
+        {
+            let tx = db.conn.unchecked_transaction().unwrap();
+            let mut parent = None;
+            for _ in 0..depth {
+                let id = insert_node(
+                    &tx,
+                    parent,
+                    item,
+                    None,
+                    None,
+                    None,
+                    0,
+                    Pictured::default(),
+                    Some(1),
+                )
+                .unwrap();
+                nodes.push(id);
+                parent = Some(id);
+            }
+            tx.execute(
+                "UPDATE bots SET head=?1 WHERE name='deep'",
+                [nodes.last().copied()],
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+
+        let lineage_sql = "SELECT parent,depth,skip,start FROM lineage WHERE node=?";
+        let total_vm = Arc::new(AtomicU64::new(0));
+        let counter = Arc::clone(&total_vm);
+        db.conn
+            .progress_handler(
+                1,
+                Some(move || {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    false
+                }),
+            )
+            .unwrap();
+
+        let measure_items = |ids: &[i64]| -> (i32, u64) {
+            let l_before = db
+                .conn
+                .prepare_cached(lineage_sql)
+                .unwrap()
+                .get_status(rusqlite::StatementStatus::VmStep);
+            let t_before = total_vm.load(Ordering::Relaxed);
+            let res = db.history_items("deep", ids).unwrap();
+            assert_eq!(res["items"].as_array().unwrap().len(), ids.len());
+            let l_after = db
+                .conn
+                .prepare_cached(lineage_sql)
+                .unwrap()
+                .get_status(rusqlite::StatementStatus::VmStep);
+            let t_after = total_vm.load(Ordering::Relaxed);
+            (l_after - l_before, t_after - t_before)
+        };
+
+        // Contiguous pages anchored at the same top node (depth 2,400 in a 4,096-node chain):
+        // K = 1, 50, 100, 200, 400 (N, 2N, 4N). Anchoring the top makes the initial
+        // head -> top skip walk identical across all K so the per-node slope is exact.
+        let top = 2_400usize;
+        let (l1, t1) = measure_items(&nodes[top - 1..top]);
+        let (l50, t50) = measure_items(&nodes[top - 50..top]);
+        let (l100, t100) = measure_items(&nodes[top - 100..top]);
+        let (l200, t200) = measure_items(&nodes[top - 200..top]);
+        let (l400, t400) = measure_items(&nodes[top - 400..top]);
+
+        // Linear scaling O(log D + K): each extra contiguous node costs 1 `place()` lookup,
+        // NOT O(log D) lookups from `head`.
+        let delta_50 = l100 - l50;
+        let delta_100 = l200 - l100;
+        let delta_200 = l400 - l200;
+        assert_eq!(
+            delta_100,
+            2 * delta_50,
+            "expected exact linear VM-step slope for contiguous pages: l50={l50}, l100={l100}, l200={l200}, l400={l400}"
+        );
+        assert_eq!(
+            delta_200,
+            2 * delta_100,
+            "expected exact linear VM-step slope for contiguous pages: l50={l50}, l100={l100}, l200={l200}, l400={l400}"
+        );
+        // Must be dramatically less than independent per-node walks (`400 * l1`).
+        assert!(
+            l400 * 5 < 400 * l1,
+            "expected >5x lineage VM-step reduction at K=400 vs 400*K=1: l1={l1}, l400={l400}"
+        );
+        // Total VM steps must also grow linearly (no shifted SQLite work).
+        assert!(
+            t400 < 400 * t1,
+            "total VM steps at K=400 should stay strictly below 400*t1: t1={t1}, t50={t50}, t100={t100}, t200={t200}, t400={t400}"
+        );
+
+        // Scattered counter-workload: 100, 200, 400 evenly spaced nodes across 4,096 depth.
+        let scattered = |k: usize| -> Vec<i64> {
+            let stride = depth / k;
+            (0..k).map(|i| nodes[i * stride]).collect()
+        };
+        let (ls100, ts100) = measure_items(&scattered(100));
+        let (ls200, ts200) = measure_items(&scattered(200));
+        let (ls400, ts400) = measure_items(&scattered(400));
+        assert!(
+            ls400 * 2 < 400 * l1,
+            "even maximally scattered K=400 should beat independent walks by >2x: l1={l1}, ls100={ls100}, ls200={ls200}, ls400={ls400}"
+        );
+
+        // `calls_steps` scaling: K = 1, 50, 100, 200, 400 consecutive nodes + 400 duplicate calls on 1 node.
+        let measure_calls = |calls: &[(i64, String)]| -> (i32, u64) {
+            let l_before = db
+                .conn
+                .prepare_cached(lineage_sql)
+                .unwrap()
+                .get_status(rusqlite::StatementStatus::VmStep);
+            let t_before = total_vm.load(Ordering::Relaxed);
+            let res = db.calls_steps("deep", calls, None, 10).unwrap();
+            assert_eq!(res["calls"].as_array().unwrap().len(), calls.len());
+            let l_after = db
+                .conn
+                .prepare_cached(lineage_sql)
+                .unwrap()
+                .get_status(rusqlite::StatementStatus::VmStep);
+            let t_after = total_vm.load(Ordering::Relaxed);
+            (l_after - l_before, t_after - t_before)
+        };
+        let make_calls = |ids: &[i64]| -> Vec<(i64, String)> {
+            ids.iter()
+                .enumerate()
+                .map(|(i, &id)| (id, format!("c{i}")))
+                .collect()
+        };
+        let (c1, tc1) = measure_calls(&make_calls(&nodes[top - 1..top]));
+        let (c50, tc50) = measure_calls(&make_calls(&nodes[top - 50..top]));
+        let (c100, tc100) = measure_calls(&make_calls(&nodes[top - 100..top]));
+        let (c200, tc200) = measure_calls(&make_calls(&nodes[top - 200..top]));
+        let (c400, tc400) = measure_calls(&make_calls(&nodes[top - 400..top]));
+        assert_eq!(c200 - c100, 2 * (c100 - c50));
+        assert_eq!(c400 - c200, 2 * (c200 - c100));
+        assert!(
+            c400 * 5 < 400 * c1,
+            "expected >5x lineage VM-step reduction in calls_steps at K=400: c1={c1}, c400={c400}"
+        );
+        assert!(
+            tc400 < 400 * tc1,
+            "total calls_steps VM steps should stay strictly below 400*tc1: tc1={tc1}, tc50={tc50}, tc100={tc100}, tc200={tc200}, tc400={tc400}"
+        );
+
+        // 400 calls on the SAME node: dedup reduces lineage check to a single walk (~c1).
+        let same_node_calls: Vec<(i64, String)> = (0..400)
+            .map(|i| (nodes[top - 1], format!("dup-{i}")))
+            .collect();
+        let (c_dup, tc_dup) = measure_calls(&same_node_calls);
+        assert_eq!(
+            c_dup, c1,
+            "400 calls on the same node should execute identical lineage VM steps to 1 call: c1={c1}, c_dup={c_dup}"
+        );
+        assert!(tc_dup < tc400);
+        let _ = (ts100, ts200, ts400);
     }
 }
