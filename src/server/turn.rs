@@ -3278,16 +3278,18 @@ impl Turn {
         let reference = summarizer(record);
         let name = split_model(&reference)?.0.to_owned();
         for (node, bytes) in plan.digests.clone() {
-            // Its pieces are cut and their requests written on the storage
-            // thread: they grow with the result.
-            let prompts = plan.prompts.clone();
+            // Its pieces are cut, and each request written, on the storage
+            // thread from the stored result: they grow with it, and only
+            // the request being sent is held.
+            let prompts: Arc<[(i64, String)]> = plan.prompts.clone().into();
+            let shared = prompts.clone();
             let work = self
                 .store
                 .read("digest_source", move |db| {
                     digest_work(
                         db.digest_source(node, setup, bytes)?,
                         family,
-                        &prompts,
+                        &shared,
                         room,
                         bytes,
                     )
@@ -3297,12 +3299,12 @@ impl Turn {
                 len,
                 mut done,
                 share,
-                requests,
+                pieces,
             }) = work
             else {
                 continue;
             };
-            if requests.is_empty() {
+            if pieces.is_empty() {
                 let error = Error::with(
                     "compaction_span_limit",
                     "a tool result's digest has no room in its request or in the summary request",
@@ -3311,7 +3313,7 @@ impl Turn {
                 self.compaction_failed(turn, &error).await?;
                 return Ok(Err(Summary::Skipped));
             }
-            for (to, items) in requests {
+            for (from, to) in pieces {
                 // Each is a call, checked as each is, with a round left
                 // for the summary after it.
                 if let Some(error) = record.exhausted().or_else(|| {
@@ -3325,6 +3327,14 @@ impl Turn {
                     self.compaction_failed(turn, &error).await?;
                     return Ok(Err(Summary::Skipped));
                 }
+                let prompts = prompts.clone();
+                let items = self
+                    .store
+                    .read("digest_piece", move |db| {
+                        let source = db.digest_source(node, setup, bytes)?;
+                        digest_piece(&source, family, &prompts, (from, to), share)
+                    })
+                    .await?;
                 let completion = match self
                     .call_with(
                         provider,
@@ -3428,6 +3438,7 @@ impl Turn {
                 .binary_search(node)
                 .map_err(|_| Error::new("storage_error"))?;
             plan.sizes[index] = item.len() as u32;
+            plan.pictured[index] = 0;
         }
         Ok(Ok(items.into()))
     }
@@ -10407,15 +10418,15 @@ struct Capped {
 /// more than their bills do.
 const CACHED_SHARE: usize = 10;
 
-/// What is left to write of a tool result's digest: the request for each
-/// piece not digested yet, with the byte of the output it reaches, each
-/// digest's share, and the digests of the pieces written so far. None when
-/// the digest is kept; no requests when a piece or its digest has no room.
+/// What is left to write of a tool result's digest: the pieces of its
+/// output not digested yet, as byte ranges, each digest's share, and the
+/// digests of the pieces written so far. None when the digest is kept; no
+/// pieces when a piece or its digest has no room.
 struct DigestWork {
     len: usize,
     done: String,
     share: usize,
-    requests: Vec<(usize, Bytes)>,
+    pieces: Vec<(usize, usize)>,
 }
 
 /// [`DigestWork`] for `source`, in requests of at most `room` bytes,
@@ -10459,30 +10470,40 @@ fn digest_work(
     // Each piece's digest takes an even share of what is left, beside the
     // line break that joins it to the next.
     let share = (left / pieces.len().max(1)).saturating_sub(1);
-    let requests = match share {
+    let pieces = match share {
         0 => Vec::new(),
-        _ => pieces
-            .into_iter()
-            .map(|(from, to)| {
-                let (from, to) = (start + from, start + to);
-                let request = CompactionPlan::digest_request(
-                    family,
-                    prompts,
-                    &source.call,
-                    &output[from..to],
-                    (from, to, len),
-                    share,
-                )?;
-                Ok((to, Bytes::from(request)))
-            })
-            .collect::<Result<_>>()?,
+        _ => (pieces.into_iter())
+            .map(|(from, to)| (start + from, start + to))
+            .collect(),
     };
     Ok(Some(DigestWork {
         len,
         done,
         share,
-        requests,
+        pieces,
     }))
+}
+
+/// The request for the digest of the bytes `from` to `to` of `source`'s
+/// output, within `share` bytes.
+fn digest_piece(
+    source: &agent_runtime::store::DigestSource,
+    family: agent_runtime::codec::Family,
+    prompts: &[(i64, String)],
+    (from, to): (usize, usize),
+    share: usize,
+) -> Result<Bytes> {
+    let output = &source.output;
+    let piece = output.get(from..to).ok_or(Error::new("storage_error"))?;
+    let request = agent_runtime::store::CompactionPlan::digest_request(
+        family,
+        prompts,
+        &source.call,
+        piece,
+        (from, to, output.len()),
+        share,
+    )?;
+    Ok(Bytes::from(request))
 }
 
 /// The pieces of a tool result's `output` a digest is written from, as
@@ -10903,9 +10924,9 @@ mod tests {
         let fresh = super::digest_work(source(None), family, &[], 2000, 4100)
             .unwrap()
             .unwrap();
-        assert!(fresh.requests.len() > 2 && fresh.done.is_empty());
-        assert_eq!(fresh.requests.last().unwrap().0, output.len());
-        let first = fresh.requests[0].0;
+        assert!(fresh.pieces.len() > 2 && fresh.done.is_empty());
+        assert_eq!(fresh.pieces.last().unwrap().1, output.len());
+        let first = fresh.pieces[0].1;
         let rest = super::digest_work(
             source(Some((first, "x".repeat(500)))),
             family,
@@ -10916,14 +10937,17 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(rest.done.len(), 500);
-        assert_eq!(rest.requests.len(), fresh.requests.len() - 1);
+        assert_eq!(rest.pieces.len(), fresh.pieces.len() - 1);
+        assert_eq!(rest.pieces[0].0, first);
+        let request =
+            super::digest_piece(&source(None), family, &[], rest.pieces[0], rest.share).unwrap();
         assert!(
-            std::str::from_utf8(&rest.requests[0].1)
+            std::str::from_utf8(&request)
                 .unwrap()
                 .contains(&format!("bytes {first} to"))
         );
         // Every digest at its share, joined, fits beside what was written.
-        let n = rest.requests.len();
+        let n = rest.pieces.len();
         assert!(500 + 1 + n * rest.share + (n - 1) <= 4000);
         // Written pieces that leave no room are written again.
         let over = super::digest_work(
@@ -10935,7 +10959,7 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        assert!(over.done.is_empty() && over.requests.len() == fresh.requests.len());
+        assert!(over.done.is_empty() && over.pieces.len() == fresh.pieces.len());
         // A kept digest leaves nothing to write.
         let kept = DigestSource {
             kept: Some("kept".into()),

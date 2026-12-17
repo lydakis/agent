@@ -17793,6 +17793,7 @@ fn a_round_larger_than_a_catch_up_step_goes_with_its_largest_results_as_digests(
         assert!(bytes >= CompactionPlan::DIGEST_LEAST && bytes <= plan.summary_bytes);
         let index = plan.ids.iter().position(|id| *id == node).unwrap();
         assert_eq!(plan.sizes[index] as usize, bytes);
+        assert_eq!(plan.pictured[index], 0);
         // Written from the whole result, with the call it answers.
         let source = db.digest_source(node, setup, bytes).unwrap();
         assert_eq!(source.output, lines(1, 400));
@@ -17809,6 +17810,13 @@ fn a_round_larger_than_a_catch_up_step_goes_with_its_largest_results_as_digests(
         db.put_digest(node, setup, &text, None).unwrap();
         let whole = db.digest_source(node, setup, bytes).unwrap();
         assert!(whole.kept.is_some() && whole.begun.is_none());
+        // Pieces another branch writes later never replace a whole digest.
+        db.put_digest(node, setup, "a late piece", Some(50))
+            .unwrap();
+        assert_eq!(
+            db.digest_source(node, setup, bytes).unwrap().kept,
+            whole.kept
+        );
         // Kept for that summarizer only, and only where it fits.
         assert!(
             db.digest_source(node, setup ^ 1, bytes)

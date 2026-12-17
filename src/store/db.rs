@@ -10101,7 +10101,9 @@ impl Database {
         );
         plan.keep_bytes = keep_bytes;
         for &(index, bytes) in &digests {
+            // Sent as text: its pictures go with its output.
             plan.sizes[index] = bytes as u32;
+            plan.pictured[index] = 0;
             plan.digests.push((plan.ids[index], bytes as usize));
         }
         if let Some((_, turn)) = partial {
@@ -10264,7 +10266,8 @@ impl Database {
     /// Keep a digest of the tool result `node` the summarizer `setup` wrote,
     /// in place of any it wrote before: the whole digest, or with `until`,
     /// the digests of its pieces so far, which reach that byte of the
-    /// output ([`DigestSource::begun`]).
+    /// output ([`DigestSource::begun`]); those never replace a whole one,
+    /// which another branch summarizing the same history may have written.
     pub fn put_digest(
         &mut self,
         node: i64,
@@ -10274,7 +10277,9 @@ impl Database {
     ) -> Result<()> {
         self.conn
             .prepare_cached(
-                "INSERT OR REPLACE INTO digests(node,setup,text,until) VALUES (?,?,?,?)",
+                "INSERT INTO digests(node,setup,text,until) VALUES (?1,?2,?3,?4)
+                 ON CONFLICT(node,setup) DO UPDATE SET text=?3,until=?4
+                 WHERE ?4 IS NULL OR until IS NOT NULL",
             )?
             .execute(params![node, setup as i64, text, until.map(|at| at as i64)])?;
         Ok(())
