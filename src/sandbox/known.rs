@@ -65,6 +65,14 @@ pub fn record(folder: &Path, known: &Known) -> std::io::Result<()> {
         "{:016x}.json",
         fnv(known.store.as_os_str().as_encoded_bytes())
     );
+    // One too long to read back would leave the daemon unlisted.
+    let text = serde_json::to_vec(known).map_err(std::io::Error::other)?;
+    if text.len() as u64 > ENTRY_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("its entry is over {ENTRY_BYTES} bytes"),
+        ));
+    }
     let partial = folder.join(format!(".{name}.{}", std::process::id()));
     let mut file = std::fs::OpenOptions::new()
         .write(true)
@@ -72,7 +80,7 @@ pub fn record(folder: &Path, known: &Known) -> std::io::Result<()> {
         .truncate(true)
         .mode(0o600)
         .open(&partial)?;
-    file.write_all(&serde_json::to_vec(known).map_err(std::io::Error::other)?)?;
+    file.write_all(&text)?;
     file.sync_all()?;
     std::fs::rename(&partial, folder.join(name))
 }
@@ -192,6 +200,13 @@ mod tests {
             *others(&folder, Some(&two)).unwrap(),
             std::slice::from_ref(&first)
         );
+        // One too long to read back is refused, not written.
+        let long = Known {
+            unreadable: vec![base.join("x".repeat(200)); 100],
+            ..second.clone()
+        };
+        assert!(record(&folder, &long).is_err());
+        assert_eq!(list(&folder), [first.clone(), second.clone()]);
         // A store that is gone is dropped by the next daemon to list itself.
         std::fs::remove_file(&two).unwrap();
         record(&folder, &first).unwrap();
