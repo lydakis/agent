@@ -702,17 +702,9 @@ mod tests {
                 input_tokens: 10,
                 output_tokens: 2,
                 cached_input_tokens: 4,
-                cache_write_tokens: 0,
-                cache_write_1h_tokens: 0,
-                sent_ms: 0,
-                models: Vec::new(),
                 served_model: "gpt-test-2026-09-26".to_owned(),
-                context_window: 0,
-                model_ms: 0,
-                first_token_ms: 0,
-                daemon_ms: 0,
                 speed: Some(Speed::Standard),
-                tier: Default::default(),
+                ..Usage::default()
             })
         );
         // A response that failed after billing still names what ran.

@@ -636,16 +636,9 @@ mod tests {
                 output_tokens: 7,
                 cached_input_tokens: 3,
                 cache_write_tokens: 5,
-                cache_write_1h_tokens: 0,
-                sent_ms: 0,
-                models: Vec::new(),
                 served_model: "claude-test-20260926".to_owned(),
-                context_window: 0,
-                model_ms: 0,
-                first_token_ms: 0,
-                daemon_ms: 0,
                 speed: Some(super::Speed::Fast),
-                tier: Default::default(),
+                ..Usage::default()
             })
         );
     }

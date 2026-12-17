@@ -31,6 +31,7 @@ class WaitTests(ModelFixture):
         outcome = self.tool_output(client, 'Bob', 'wait-1')
         self.assertEqual(outcome['pending'], [slow['handle']])
         self.assertEqual(outcome['results'][quick['handle']]['text'], 'reply:hi')
+        self.assertEqual(self.metrics(client, 'Bob', 'wait-1'), {'procs': 0, 'messages': 2, 'ended': 'timeout'})
         self.assertEqual(client.request('stats')['result']['handles'], {'waiters': 0, 'retained': 0})
         client.request('interrupt', bot='Alice', turn=slow['message'])
 
@@ -370,6 +371,10 @@ class WaitTests(ModelFixture):
         except ValueError:
             return output
 
+    def metrics(self, client, bot, call_id):
+        events = client.request('events', bot=bot, after=0, limit=256)['result']['events']
+        return [e for e in events if e['event'] == 'tool_completed' and e['data']['call_id'] == call_id][-1]['data']['metrics']
+
     def kinds(self, client, bot, turn):
         events = client.request('events', bot=bot, after=0, limit=256)['result']['events']
         return [e['event'] for e in events if e.get('turn') == turn]
@@ -490,6 +495,7 @@ class WaitTests(ModelFixture):
         outcome = self.tool_output(client, 'Bob', 'wait-1')
         self.assertEqual(outcome['pending'], [alice['handle']])
         self.assertTrue(outcome['results'][alice['handle']]['pending'])
+        self.assertEqual(self.metrics(client, 'Bob', 'wait-1'), {'procs': 0, 'messages': 1, 'ended': 'timeout'})
         carol = client.request('submit', bot='Carol', request_id='c', prompt='wait:' + alice['handle'])['result']['message']
         client.receive(lambda m: m.get('event') == 'turn_waiting' and m.get('turn') == carol)
         self.assertEqual(client.request('inspect', bot='Carol')['result']['status'], 'waiting')
@@ -573,6 +579,10 @@ class WaitTests(ModelFixture):
         self.assertEqual(steer['status'], 'queued')
         done = client.finished(steer['message'])['data']
         self.assertEqual((done['status'], done['turn']), ('taken', turn))
+        # The steer says why it was not taken at once: the bot was parked.
+        events = client.request('events', bot='Bob', after=0, limit=256)['result']['events']
+        queued = [e for e in events if e['event'] == 'queued' and e['data'].get('request_id') == 's']
+        self.assertEqual(queued[-1]['data']['behind'], 'waiting', queued)
         # The steer reached the bot before the command ended: the wait
         # returned with its handle still pending.
         early = self.tool_output(client, 'Bob', 'wait-1')
@@ -582,6 +592,8 @@ class WaitTests(ModelFixture):
         later = self.tool_output(client, 'Bob', 'wait-2')
         self.assertEqual((later['pending'], later['results'][handle]['stdout']), ([], 'done'))
         self.assertNotIn('steered', later)
+        self.assertEqual(self.metrics(client, 'Bob', 'wait-1'), {'procs': 1, 'messages': 0, 'ended': 'steer'})
+        self.assertEqual(self.metrics(client, 'Bob', 'wait-2'), {'procs': 1, 'messages': 0, 'ended': 'resolved'})
         woken = [r for r in self.model_inputs() if any(i.get('call_id') == 'wait-2' for i in r['input'])][0]
         tail = [i for i in woken['input'] if i.get('call_id') == 'wait-1' or i.get('role') == 'user'][-2:]
         self.assertEqual(tail[0]['type'], 'function_call_output')
@@ -875,6 +887,7 @@ class WaitTests(ModelFixture):
         outcome = self.tool_output(client, 'Bob', 'wait-1')
         self.assertEqual(outcome['pending'], [slow['handle']])
         self.assertEqual(outcome['results'][quick['handle']]['text'], 'reply:hi')
+        self.assertEqual(self.metrics(client, 'Bob', 'wait-1'), {'procs': 0, 'messages': 2, 'ended': 'first'})
         # The pending handle stays valid: an all-mode wait still gets it. The
         # fixture holds this turn for five seconds, so read past the helper's
         # default deadline.
