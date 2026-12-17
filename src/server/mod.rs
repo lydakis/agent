@@ -3606,8 +3606,10 @@ pub async fn run(config: Configuration) -> Result<()> {
     // its sandboxes as this one keeps theirs. One that cannot list itself,
     // as one inside a sandbox cannot write the list, doesn't start: no
     // other daemon's sandbox would keep it. The list is walled off from
-    // every sandbox, made before it is read.
-    if let (Some(folder), Some(store)) = (&daemon.known, &daemon.store) {
+    // every sandbox, made before it is read, and kept and read by the real
+    // path its wall names: by another, a link above it that a bot may swap
+    // would point the reads at a list of the bot's own.
+    if let (Some(folder), Some(store)) = (daemon.known.clone(), &daemon.store) {
         let known = agent_runtime::sandbox::known::Known {
             store: store.clone(),
             socket: daemon.socket.clone(),
@@ -3615,10 +3617,13 @@ pub async fn run(config: Configuration) -> Result<()> {
             walled: daemon.walled.clone(),
             protected: daemon.protected_paths.clone(),
         };
-        let listed = agent_runtime::sandbox::known::record(folder, &known)
-            .and_then(|()| std::fs::canonicalize(folder));
+        let listed = agent_runtime::sandbox::known::record(&folder, &known)
+            .and_then(|()| std::fs::canonicalize(&folder));
         match listed {
-            Ok(folder) => daemon.walled.push(folder),
+            Ok(real) => {
+                daemon.walled.push(real.clone());
+                daemon.known = Some(real);
+            }
             Err(error) => {
                 return fail_with(
                     "daemon_not_listed",
