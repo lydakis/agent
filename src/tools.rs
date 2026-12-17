@@ -5915,8 +5915,8 @@ async fn watch_detached(
 /// Stop detached command `pid`: SIGTERM to its group, or the group its
 /// `namespace`'s init leads, then, once its leader has exited, when this
 /// daemon started it, its `child`, or `STOP_GRACE` has passed, SIGKILL to
-/// what is left of its group and, `sandboxed` on Linux, all of its
-/// namespace, through its init.
+/// its namespace's init, which ends all of it, or else to what is left of
+/// its group and, `sandboxed` on Linux, the namespace bubblewrap runs.
 #[cfg(unix)]
 async fn end_detached(
     pid: u32,
@@ -5935,10 +5935,14 @@ async fn end_detached(
         }
         None => tokio::time::sleep(STOP_GRACE).await,
     }
-    match namespace {
-        Some(namespace) => namespace.signal(libc::SIGKILL, false).await,
-        None if sandboxed => end_namespace(pid).await,
-        None => {}
+    // With its namespace known, killing the init ends all of it, and
+    // bubblewrap, the one process of its own group outside, exits with the
+    // init; that group may be gone by then and its id another's.
+    if let Some(namespace) = namespace {
+        return namespace.signal(libc::SIGKILL, false).await;
+    }
+    if sandboxed {
+        end_namespace(pid).await;
     }
     // SAFETY: kill with a negative pid signals the process group setsid
     // made this command lead; it touches no memory.
