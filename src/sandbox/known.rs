@@ -1,30 +1,40 @@
 //! The daemons the person runs on this machine, as each lists itself in
-//! one folder (`~/.agent/run/daemons`, which no sandbox may write): its
-//! store and its socket, a file each. A daemon keeps its own store
-//! read-only and its own socket out of reach of every command it
-//! sandboxes; with this list it does the same for every other daemon's, so
-//! a second daemon is no way out of the first one's sandbox, nor the first
-//! out of the second's. A daemon lists itself as it opens its store, and
-//! the entry stays while the store does, so an idle store is kept too;
-//! entries whose store is gone are dropped by the next daemon to list
-//! itself. A daemon that cannot write the folder, as one started inside a
-//! sandbox cannot, refuses to start.
+//! one folder per person, whatever home each runs from
+//! ([`agent_client::config::daemons`], which every sandbox walls off): a
+//! file each, with its store, its socket and the folders it keeps from its
+//! sandboxes. A daemon keeps its own store read-only, its own socket out
+//! of reach and its own keys unread by every command it sandboxes; with
+//! this list it does the same for every other daemon's, so a second
+//! daemon is no way out of the first one's sandbox, nor the first out of
+//! the second's. A daemon lists itself as it opens its store, and the
+//! entry stays while the store does, so an idle store is kept too; entries
+//! whose store is gone are dropped by the next daemon to list itself. A
+//! daemon that cannot write the folder, as one started inside a sandbox
+//! cannot, refuses to start. Each daemon makes the folder before it lists
+//! itself, so one that is not there is no list to trust, not an empty one.
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
-/// One daemon: its store and, when it listens on one, its socket, each by
-/// its real path.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// One daemon: its store, its socket when it listens on one, and what it
+/// keeps from its sandboxes, each by its real path.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Known {
     pub store: PathBuf,
-    #[serde(default)]
     pub socket: Option<PathBuf>,
+    /// Its [`super::Daemon::unreadable`]: its keys among them.
+    pub unreadable: Vec<PathBuf>,
+    /// Its [`super::Daemon::walled`]: the sockets of the programs its
+    /// clients run as the person.
+    pub walled: Vec<PathBuf>,
+    /// Its [`super::Daemon::protected_paths`]: its home, whose settings it
+    /// reads as the person's.
+    pub protected: Vec<PathBuf>,
 }
 
-/// The most an entry may hold: a store's path and a socket's.
+/// The most an entry may hold: a handful of paths.
 const ENTRY_BYTES: u64 = 16 * 1024;
 
 /// A folder changed this recently may change again within its timestamp's
@@ -69,13 +79,11 @@ pub fn record(folder: &Path, known: &Known) -> std::io::Result<()> {
 
 /// The daemons listed in `folder`, its own (`store`) left out: read again
 /// only when the folder changed, so each command's sandbox costs one
-/// `stat` while no daemon starts.
-pub fn others(folder: &Path, store: Option<&Path>) -> Arc<Vec<Known>> {
+/// `stat` while no daemon starts. An error when the folder is not there.
+pub fn others(folder: &Path, store: Option<&Path>) -> std::io::Result<Arc<Vec<Known>>> {
     type Cache = Option<(PathBuf, SystemTime, Arc<Vec<Known>>)>;
     static CACHE: Mutex<Cache> = Mutex::new(None);
-    let Ok(changed) = std::fs::metadata(folder).and_then(|meta| meta.modified()) else {
-        return Arc::default();
-    };
+    let changed = std::fs::metadata(folder)?.modified()?;
     let settled = SystemTime::now()
         .duration_since(changed)
         .is_ok_and(|age| age >= SETTLE);
@@ -91,7 +99,7 @@ pub fn others(folder: &Path, store: Option<&Path>) -> Arc<Vec<Known>> {
         }
     };
     drop(cache);
-    match store {
+    Ok(match store {
         Some(store) if listed.iter().any(|known| known.store == store) => Arc::new(
             (listed.iter())
                 .filter(|known| known.store != store)
@@ -99,7 +107,7 @@ pub fn others(folder: &Path, store: Option<&Path>) -> Arc<Vec<Known>> {
                 .collect(),
         ),
         _ => listed,
-    }
+    })
 }
 
 fn list(folder: &Path) -> Vec<Known> {
@@ -129,8 +137,13 @@ fn read(path: &Path) -> Option<Known> {
     let mut text = Vec::new();
     file.take(ENTRY_BYTES).read_to_end(&mut text).ok()?;
     let known: Known = serde_json::from_slice(&text).ok()?;
-    (known.store.is_absolute() && known.socket.as_deref().is_none_or(Path::is_absolute))
-        .then_some(known)
+    (known.store.is_absolute()
+        && (known.socket.iter())
+            .chain(&known.unreadable)
+            .chain(&known.walled)
+            .chain(&known.protected)
+            .all(|path| path.is_absolute()))
+    .then_some(known)
 }
 
 /// FNV-1a, 64 bits: an entry's name from its store's path, the same in
@@ -160,27 +173,37 @@ mod tests {
         let first = Known {
             store: one.clone(),
             socket: Some(base.join("one.sock")),
+            unreadable: vec![base.join("one-keys")],
+            ..Known::default()
         };
         let second = Known {
             store: two.clone(),
-            socket: None,
+            ..Known::default()
         };
         record(&folder, &first).unwrap();
         record(&folder, &first).unwrap();
         record(&folder, &second).unwrap();
         assert_eq!(list(&folder), [first.clone(), second.clone()]);
-        assert_eq!(*others(&folder, Some(&one)), std::slice::from_ref(&second));
-        assert_eq!(*others(&folder, Some(&two)), std::slice::from_ref(&first));
+        assert_eq!(
+            *others(&folder, Some(&one)).unwrap(),
+            std::slice::from_ref(&second)
+        );
+        assert_eq!(
+            *others(&folder, Some(&two)).unwrap(),
+            std::slice::from_ref(&first)
+        );
         // A store that is gone is dropped by the next daemon to list itself.
         std::fs::remove_file(&two).unwrap();
         record(&folder, &first).unwrap();
         assert_eq!(list(&folder), [first]);
         // What is no entry is skipped: another file, a relative path.
-        std::fs::write(folder.join("x.json"), r#"{"store": "rel.sqlite"}"#).unwrap();
+        let relative =
+            r#"{"store": "/a.sqlite", "unreadable": ["keys"], "walled": [], "protected": []}"#;
+        std::fs::write(folder.join("x.json"), relative).unwrap();
         std::fs::write(folder.join("note.txt"), "{}").unwrap();
         assert_eq!(list(&folder).len(), 1);
-        // No folder, no others.
-        assert!(others(&base.join("none"), None).is_empty());
+        // No folder is no list to trust, not an empty one.
+        assert!(others(&base.join("none"), None).is_err());
         std::fs::remove_dir_all(base).unwrap();
     }
 }

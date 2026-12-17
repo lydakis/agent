@@ -5994,8 +5994,10 @@ impl Turn {
                 // A sandboxed bot's read, which the daemon does outside any
                 // sandbox, keeps out of the folders no sandboxed bot reads.
                 Ok(prepared @ Prepared::Read { .. }) if record.sandboxed() => {
-                    sandbox = Some(Arc::new(Policy::reads(self.registry.daemon())));
-                    Ok(prepared)
+                    (self.registry.daemon().with_others()).map(|(daemon, _)| {
+                        sandbox = Some(Arc::new(Policy::reads(&daemon)));
+                        prepared
+                    })
                 }
                 Ok(prepared @ Prepared::WebFetch(_)) => {
                     sandbox = fetch_sandbox(&record.settings, self.registry.daemon());
@@ -6469,12 +6471,13 @@ impl Turn {
         };
         // Its reads, done in the daemon, keep out of what no sandboxed bot
         // reads, the batch's command sandbox or none.
-        let reads = record
-            .sandboxed()
-            .then(|| Arc::new(Policy::reads(self.registry.daemon())));
+        let reads = record.sandboxed().then(|| {
+            (self.registry.daemon().with_others())
+                .map(|(daemon, _)| Arc::new(Policy::reads(&daemon)))
+        });
         let runs = batch.into_iter().map(|(call, prepared)| {
             let sandbox = match (&prepared, &sandbox) {
-                (Prepared::Read { .. }, _) if reads.is_some() => Ok(reads.clone()),
+                (Prepared::Read { .. }, _) if reads.is_some() => reads.clone().transpose(),
                 _ if allowed(&call) => Ok(None),
                 (Prepared::Shell { .. }, Err(error)) => Err(error.clone()),
                 (_, sandbox) => Ok(sandbox.clone().unwrap_or_default()),
@@ -7723,7 +7726,7 @@ impl AgentCall<'_> {
                 let folder = workspace.clone();
                 // None of the folders kept from its sandbox is read for it,
                 // through a link its folder holds.
-                let hidden = self.registry.daemon().unreadable.clone();
+                let hidden = self.registry.daemon().with_others()?.0.unreadable;
                 self.on_folder(&workspace, move || agent_client::policy::hiding(&hidden, || {
                     let folder = std::path::Path::new(&folder);
                     let failed = |error: agent_client::policy::Failure| {
@@ -8630,12 +8633,20 @@ impl Lifts {
             Some(Err(error)) => Err(error),
             _ => Ok(prepared),
         });
-        let sandbox = match (&prepared, confined) {
-            // A sandboxed bot's read, which the daemon does outside any
-            // sandbox, keeps out of the folders no sandboxed bot reads.
-            (Ok(Prepared::Read { .. }), _) if bot.sandboxed() => {
-                Some(Arc::new(Policy::reads(self.registry.daemon())))
+        // A sandboxed bot's read, which the daemon does outside any
+        // sandbox, keeps out of the folders no sandboxed bot reads.
+        let mut reads = None;
+        let prepared = prepared.and_then(|prepared| match prepared {
+            Prepared::Read { .. } if bot.sandboxed() => {
+                (self.registry.daemon().with_others()).map(|(daemon, _)| {
+                    reads = Some(Arc::new(Policy::reads(&daemon)));
+                    prepared
+                })
             }
+            prepared => Ok(prepared),
+        });
+        let sandbox = match (&prepared, confined) {
+            (Ok(Prepared::Read { .. }), _) if bot.sandboxed() => reads,
             (Ok(Prepared::WebFetch(_)), _) => fetch_sandbox(&bot.settings, self.registry.daemon()),
             (Ok(_), true) => {
                 let (settings, daemon, id, root) = (

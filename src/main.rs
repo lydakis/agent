@@ -286,6 +286,17 @@ fn own_daemon() -> Result<agent_runtime::sandbox::Daemon> {
         Some((code, detail)) => Error::with(code, detail),
         None => Error::with("config_invalid", error),
     })?;
+    // Each made first, as the daemon makes it, to be known by its real path.
+    let made = |folder: std::path::PathBuf| {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&folder)
+            .and_then(|()| std::fs::canonicalize(&folder))
+            .map_err(|error| Error::with("io_error", format!("{}: {error}", folder.display())))
+    };
+    let known = agent_client::config::daemons().map(made).transpose()?;
     Ok(agent_runtime::sandbox::Daemon {
         protected: names(&agent_client::PROTECTED),
         protected_existing: names(&agent_client::PROTECTED_EXISTING),
@@ -304,33 +315,24 @@ fn own_daemon() -> Result<agent_runtime::sandbox::Daemon> {
             .into_iter()
             .collect(),
         // And hides what a daemon this CLI starts hides from its bots: the
-        // keys and the person's `[sandbox] unreadable` folders. Each made
-        // first, as the daemon makes it, to be known by its real path.
+        // keys and the person's `[sandbox] unreadable` folders.
         unreadable: (agent_client::hidden::folders(&listed).into_iter())
-            .map(|folder| {
-                use std::os::unix::fs::DirBuilderExt;
-                std::fs::DirBuilder::new()
-                    .recursive(true)
-                    .mode(0o700)
-                    .create(&folder)
-                    .and_then(|()| std::fs::canonicalize(&folder))
-                    .map_err(|error| {
-                        Error::with("io_error", format!("{}: {error}", folder.display()))
-                    })
-            })
+            .map(made)
             .collect::<Result<_>>()?,
-        // And what the daemon walls off, as it would for a bot.
+        // And what the daemon walls off, as it would for a bot: the
+        // sockets of its clients' programs, and the daemons' list.
         walled: (agent_client::config::run())
             .and_then(|run| std::fs::canonicalize(run).ok())
             .into_iter()
+            .chain(known.clone())
             .collect(),
         // And shows the folders a daemon this CLI starts shows from copies.
         owned: agent_client::OWN_COPIES
             .map(std::path::PathBuf::from)
             .to_vec(),
         copied_files: agent_client::own_copy_files(),
-        // And reaches no daemon's socket and writes no daemon's store.
-        known: agent_client::config::daemons(),
+        // And keeps every daemon's store, socket and kept folders.
+        known,
         // And writes through this program, as a daemon's bots write.
         helper: std::env::current_exe().ok(),
         ..agent_runtime::sandbox::Daemon::default()
@@ -475,7 +477,7 @@ fn tool(args: &[String]) -> Result<i32> {
             let sandbox = match &prepared {
                 // A read happens here, outside any sandbox, kept out of
                 // what no sandboxed bot reads.
-                Prepared::Read { .. } => Policy::reads(&daemon),
+                Prepared::Read { .. } => Policy::reads(&daemon.with_others()?.0),
                 _ => {
                     let mode = match writable.is_empty() {
                         true => Mode::ReadOnly,
