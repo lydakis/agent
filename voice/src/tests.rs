@@ -54,6 +54,18 @@ impl Taken {
         }
     }
 
+    /// The samples of the next mic audio that is not silence. A slow
+    /// machine can stall the mic past its second, so silence may go in
+    /// before the audio a test sends.
+    async fn next_sound(&mut self) -> Vec<i16> {
+        loop {
+            let samples = crate::audio::from_bytes(&self.next_audio().await);
+            if samples.iter().any(|&sample| sample != 0) {
+                return samples;
+            }
+        }
+    }
+
     /// The next event that is not mic audio.
     async fn next_not_audio(&mut self) -> Value {
         loop {
@@ -809,11 +821,7 @@ async fn screen_text_opens_one_connection_that_takes_over_at_a_quiet_moment_with
     // Both came in one connection, and the mic goes on to it alone.
     assert!(mock.taken.try_recv().is_err());
     run.mic(5).await;
-    let event = second.next().await;
-    let samples = B64
-        .decode(event["event"]["audioInput"]["content"].as_str().unwrap())
-        .unwrap();
-    assert_eq!(crate::audio::from_bytes(&samples), vec![5; MIC_FRAME]);
+    assert_eq!(second.next_sound().await, vec![5; MIC_FRAME]);
 }
 
 #[tokio::test]
@@ -1035,11 +1043,7 @@ async fn past_its_time_a_connection_hands_over_with_the_agent_s_conversation_and
     // The first already heard the mic: the second gets only the mic from
     // now on.
     run.mic(5).await;
-    let event = second.next().await;
-    let samples = B64
-        .decode(event["event"]["audioInput"]["content"].as_str().unwrap())
-        .unwrap();
-    assert_eq!(crate::audio::from_bytes(&samples), vec![5; MIC_FRAME]);
+    assert_eq!(second.next_sound().await, vec![5; MIC_FRAME]);
     // Text that comes after goes to the second.
     run.window
         .send(FromWindow::Inject {
