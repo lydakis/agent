@@ -351,7 +351,14 @@ output item (OpenAI's `response.output_item.added`, Claude's
 daemon's own time before the send since the turn's segment began or its
 last call answered, less the calls it ran, the summaries that held the
 turn, pacing, and failed attempts with their waits; a summary's call counts
-only its own preparing), and the store keeps running
+only its own preparing). Three parts of `daemon_ms` follow it, each left
+out at zero: `after_calls_ms`, from the last result of the round before
+landing to the call's start (steers taken, compaction checked, the context
+read); `build_ms`, from the attempt's start to its request handed to the
+provider; and `send_ms`, from then to the send, less pacing. What they
+leave of `daemon_ms` ran from the model's last answer to its calls
+starting. `instance` names the account a call went to, `NAME@ACCOUNT`,
+when its provider has several. The store keeps running
 totals: per turn (`input_tokens`, `output_tokens`, `cached_input_tokens`,
 `model_rounds`, `started_ms`, `finished_ms`) and per bot (`tokens_used`,
 `input_tokens`, `cached_input_tokens`). Each bot also keeps how full its
@@ -449,7 +456,8 @@ kept by tokio as it runs. `hub` counts the events published (`durable`,
 `live`), the copies `delivered` to followers' queues (replayed ones too),
 and the followers `dropped` for falling behind. Each provider pool adds what it did to its
 calls: `admitted`, `waited` (admitted after waiting in the gate) with
-`waited_ms`, `parked`, `closed` (a refusal closed the pool) and `overloads`.
+`waited_ms`, `parked`, `closed` (a refusal closed the pool), `overloads`,
+and `stalls` (calls the model sent nothing on for the stall bound).
 
 A budget counts one of two measures, named by `budget_counts`: `tokens`, the
 default, is the provider's usage, every call's input and output, the history
@@ -726,7 +734,7 @@ keeps what it started with; the next start takes a change.
 | `--max-readers` | Most store reader connections, each on its own thread and opened as reads wait for one, for the reads clients ask for that decide nothing ([observation reads](#observation-reads)), whose bots' reads take all but one, and for turns' own reads; a person's reads may open one more. At least 1. | one per logical CPU |
 | `--max-load` | The 1-minute load average at which new foreground and background commands wait while one of the daemon's is running, as make's `-l`: never while none is, so a loaded machine slows the fleet and never stops it, and `--max-processes` stays the bound behind it. One thread reads the load each second; waiters hold no slot, go in the order they came, and take a freed slot only if the gate still admits them. A call that would be refused (forbidden, asked about with no gate, an escape no gate allows) is answered at once, never held; a gated one waits for its verdict instead, so a denial comes back as soon as it is given, and one allowed starts then. A round's calls that run together are let in or held whole. A foreground command held past 1.5 s parks its turn before the call (or the batch it starts with) starts: one commit, `turn_waiting` with `{call_id, load: true, deadline_ms}` (also its view's `waiting_on`), no task, no active slot, and it survives restart. The gate's next admitting reading wakes every parked turn once the load falls, or the oldest alone on a loaded machine where none of the daemon's commands runs; a turn whose round has a later gated call is woken at that call's lapse too. A fraction is kept. Zero is no gate. Reported in `ready` as `limits.load`, `null` for none (protocol 44). | none (the agent CLI passes `cpus * 2`) |
 | `--max-connecting` | Provider requests awaiting response headers, a Bedrock Runtime call's body digest included. Established streams are not capped. Both providers hold headers until the first token, so a permit is held for the whole time to first token; a bound of N caps throughput at N calls per first-token latency. | none |
-| `--stall-timeout` | How long an established provider stream may go without the model's output (text, thinking or a tool call's arguments) before the attempt fails as `provider_stream_stalled` and is retried. Keepalives, status and metadata do not count; a connection that sends no bytes at all, keepalives included, fails sooner, after 2 minutes. Whole seconds, `1s` to `24h`. `[daemon] stall_timeout` in `~/.agent/config.toml` sets it, as a duration such as `"15m"`. | `10m` |
+| `--stall-timeout` | How long an established provider stream may go without the model's output (text, thinking or a tool call's arguments) before the attempt fails as `provider_stream_stalled` and is retried. Keepalives, status and metadata do not count; a connection that sends no bytes at all, keepalives included, fails sooner, after 2 minutes. Whole seconds, `1s` to `24h`. `[daemon] stall_timeout` in `~/.agent/config.toml` sets it, as a duration such as `"15m"`. | `5m` |
 | `--max-depth` | How many generations below the bot that starts its line `create` and `fork` may make a bot (Codex's `agents.max_depth`). A bot made with no creator, or with `starts_line`, is at 0; one another bot creates is one below its creator; a fork its source makes stands where its source does, and one another bot makes is one below that bot. Each bot keeps its `depth`, so the check reads only its creator's row. Past the bound, `depth_limit`, with `depth` and `max_depth`, and nothing made; a resend of a keyed creation still answers with the bot it made. Zero is unbounded. Reported in `ready` as `limits.depth`, `null` for none (protocol 52). | none (the agent CLI passes `[daemon] depth`, 2 by default) |
 | `--restarts` | How many times in a row the daemon's process may end unplanned while a turn runs, with nothing recorded for it between, before the next start ends that turn `process_interrupted` rather than continuing it, for a bot that sets no `max_restarts` of its own ([Durable state and recovery](#durable-state-and-recovery)); Pi Durable's `restartLimit`. Zero continues it always. `[daemon] restarts` sets it. Reported in `ready` as `limits.restarts`, `null` for none. | 5 |
 | `--durability` | How far each commit is on the disk when it is answered: `full` syncs it first, `normal` syncs at checkpoints, faster on a busy disk, and a crash of the machine or its power can lose the last commits ([Durable state and recovery](#durable-state-and-recovery)). `[daemon] durability` sets it. Reported in `ready` as `durability`. | `full` |
@@ -1095,7 +1103,18 @@ discards provider-specific state such as thinking signatures.
 Anthropic requests carry a `cache_control` breakpoint after the instructions
 and top-level automatic caching for the growing history, so repeated prefixes
 are read from the provider cache once they exceed the model's minimum; the
-[live run](ANTHROPIC_SMOKE.md) records the effect. Anthropic caches any
+[live run](ANTHROPIC_SMOKE.md) records the effect. The cache keeps entries
+only at breakpoints, and a request looks for one only about 20 blocks back
+from each of its own; every thinking block, tool call and tool result is a
+block, so a round of ten or more parallel calls would put the last request's
+entry out of reach and write the whole history again. Each request therefore
+also marks where the last one ended: the last block of the window item
+before the newest reply (none when that block is thinking, blank text or
+already marked). On a synthetic endpoint that caches this way, a 20-round
+turn of 10 and 20 parallel calls read 5.7% and 3.0% of its input from cache
+without the mark and 90.8% and 90.6% with it, as calls of 4 did either way.
+With the instructions and a compaction summary that makes four breakpoints,
+the most the API takes. Anthropic caches any
 byte-identical prefix, so a fork reads its source's cache with no key.
 Responses requests carry a `prompt_cache_key`, also sent as the `session-id`
 header that the ChatGPT backend routes on: the store's identity plus the id
@@ -1128,9 +1147,11 @@ changed. A signature is also only valid for the model that wrote it, on the
 endpoint that holds its key. Anthropic requests therefore send a block only
 while the context in front of the window, the model, and the endpoint are the
 ones it was written under. Each request fingerprints all three (the encoded
-pinned prefix, the window's first item, the provider's URL, and the model);
+pinned prefix, the tools as sent, the window's first item, the provider's URL,
+and the model);
 when the fingerprint differs from the bot's last, the window slid, a
-compaction or note landed, a turn or fork runs on another model, or the
+compaction or note landed, the tools changed between turns, a turn or fork
+runs on another model, or the
 provider name now points at another endpoint, and
 every node written before that request is sent without its thinking from
 then on. Other harnesses do the same by recording the producer on each
@@ -1397,11 +1418,11 @@ timeout restarts on any byte, so a provider that sends only keepalives (Anthropi
 `ping` events or SSE comments) would hold a turn indefinitely. An established
 stream therefore also fails with `provider_stream_stalled` when none of the
 model's output (text, thinking or a tool call's arguments) arrives within
-`--stall-timeout` (10 minutes by default), over HTTP and WebSocket alike;
+`--stall-timeout` (5 minutes by default), over HTTP and WebSocket alike;
 keepalives, status, metadata and events of unknown types never renew that
 bound, and time spent publishing deltas to followers does not count against
 it. Its `detail` says what the stream sent meanwhile: `no model output for
-600 s (other events: 4)`, or `nothing came for 600 s`; an idle read that
+300 s (other events: 4)`, or `nothing came for 300 s`; an idle read that
 waited out its 120 seconds mid-stream is the same stall, `nothing came for
 120 s`. Provider error bodies are reduced to a bounded `detail` string; codes never contain URLs or keys.
 Tests exercise provider behavior through synthetic endpoints; the live runs
@@ -2252,7 +2273,13 @@ written once as it closes), `queued` (a submission waiting its turn), `accepted`
 (with a 2 KiB argument preview, and `approvals` and the planning `node`
 for a gated call), `tool_completed` (with retained artifact names; `failed`
 for a call that failed, `denied` for a denied one, which also carries
-the refused call's `name` and argument preview as `tool_started` would),
+the refused call's `name` and argument preview as `tool_started` would;
+`metrics`, what the daemon measured of it: for a command run in the
+foreground, `queued_ms` waiting for a process slot, `start_ms` its spawn
+and cleanup around the run, `run_ms`, and `write_ms` its result reaching
+the store; for a `wait`, its handles' `procs` and `messages` and what
+`ended` it: `resolved`, `first`, `terminate`, `steer`, `timeout`, or
+`yield`),
 `approval_requested` (a round's gated calls, see [tool approval](#tool-approval)),
 `turn_waiting` and `turn_resumed` (a parked turn's handles, the call whose
 verdict it waits for, or with `load: true` the command the load gate holds, and its wake-up), `turn_paced` (a turn parked at its model-call boundary because its
@@ -2619,7 +2646,10 @@ the message's number and handle at once, and `wait`, `messages`, and
   requests interleave with a long backlog. `--max-pending` and
   `--max-pending-bytes` bound the waiting work; past either, a submission
   that would wait answers `pending_limit`. A `queued` event records the
-  submission; the `accepted` event comes when the turn actually starts, with
+  submission, with `behind`, what it waits on: the running turn in its
+  model call (`model`) or its calls (`calls`), parked (the bot's status,
+  such as `waiting` or `paced`), the bot's earlier work (`line`), or a free
+  active slot (`slot`); the `accepted` event comes when the turn actually starts, with
   the node its prompt became. Queued turns survive restart: recovery ends
   the interrupted running turn and the line moves at once.
 - `steer`: a queued turn the bot's running turn may absorb. At the running
@@ -4769,7 +4799,8 @@ turn's refused calls; it counts toward the bot's denial counts as a call
 does. A step its gates allowed is among the turn's calls a judge of a
 later call sees, as running until its client reports how it ended:
 `{"op":"step_result","bot","turn","call_id","step","failed"}` records
-`step_completed` (`call_id`, `step_of`, and `failed` when it did), so the
+`step_completed` (`call_id`, `step_of`, and `failed` when it did; a
+daemon step's carries `metrics` as its call's `tool_completed` would), so the
 step counts as done; told twice it keeps the first, and a step no gate
 allowed is `no_allowed_step`. While any step of a
 call waits, the call's time stops: it cannot run out, its parked turn has
@@ -6006,8 +6037,8 @@ The request begins with one user item `[compaction summary, version N,
 covering turns A to B]` with the summary and verbatim prompts, the
 omission notice, then the window from the cut.
 The stable summary block precedes the changing omission notice; Anthropic
-gets explicit cache breakpoints on these blocks, alongside the existing system
-and automatic tail breakpoints (at most four in total). The summary prefix stays
+gets explicit cache breakpoints on these blocks, alongside the existing system,
+last-call and automatic tail breakpoints (at most four in total). The summary prefix stays
 fixed until the next compaction; moving the window can still invalidate the
 later suffix. A summarizer failure leaves the
 context view unchanged, preserves any billable usage, is kept as a durable

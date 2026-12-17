@@ -619,14 +619,15 @@ pub const BOARD: &str = "sonny.board";
 /// while it is idle, it moves to a fresh worktree on a new branch from
 /// the last commit, `BOT@TASK`, its old folder and branch left as they
 /// are, and takes the brief, with the task's title and board kept on it,
-/// in one message. Outside git, or where the project's tasks share its
-/// folder, it stays where it is.
+/// in one message, `earlier` kept as the titles of its tasks before. Outside
+/// git, or where the project's tasks share its folder, it stays where it is.
 pub fn give(
     here: &Path,
     project: &str,
     bot: &str,
     task: &str,
     start: &Start,
+    earlier: &[String],
 ) -> Result<String, String> {
     let agent = crate::agent_bin_or_missing()?;
     let Some(record) = bot_record(&agent, &start.env, bot).filter(|record| record["name"] == bot)
@@ -727,6 +728,9 @@ pub fn give(
     if start.board.is_none() {
         kept[BOARD] = Value::Null;
     }
+    if !earlier.is_empty() {
+        kept[crate::title::EARLIER] = json!(earlier);
+    }
     command.args(["--metadata", &kept.to_string(), "--", "-"]);
     let ran = agent_client::process::spawn(
         command
@@ -755,6 +759,9 @@ pub fn give(
             });
         }
     };
+    if let Some(store) = &store {
+        crate::board::left(store, bot, start.board.as_deref());
+    }
     if let (Some(store), Some(board)) = (&store, &start.board) {
         let follow = crate::board::works_from(board, record["bot_id"].as_i64());
         let _ = crate::lookout::subs::ensure(store, bot, follow);

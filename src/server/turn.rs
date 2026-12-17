@@ -25,11 +25,11 @@ use agent_runtime::{
         AfterTurn, Answer, ArtifactLines, Bot, CallAnswer, Charge, ContextPrefix, ContextUsage,
         Database, DetachedRow, ElisionPlan, Gated, Halt, Halted, Joined, Lifted, LiftedRun, Limit,
         LostRow, ProcessKind, Retained, Settings, Slot, Spend, Store, Strip, TURN_VIEW_ACCOUNTING,
-        Waiting, Window, listed_command, unserved,
+        WaitEnd, Waiting, Window, listed_command, unserved,
     },
     tools::{
-        Agents, Cord, Files, HISTORY_PAGE_BYTES, MAX_FOREGROUND_MS, Outcome, POLL_YIELD_MS, Place,
-        Prepared, ReadSource, Registry, Spill, Stopper,
+        Agents, Cord, Files, HISTORY_PAGE_BYTES, MAX_FOREGROUND_MS, Metrics, Outcome,
+        POLL_YIELD_MS, Place, Prepared, ReadSource, Registry, Spill, Stopper,
     },
 };
 use bytes::Bytes;
@@ -104,6 +104,9 @@ struct Span<'a> {
     /// Effort changes, each an item sent ahead of the item whose id it
     /// names ([`effort_marks`]); those for items outside `ids` are unsent.
     marks: &'a [(i64, Bytes)],
+    /// The item that takes a cache breakpoint, with the breakpoint's bytes
+    /// ([`Provider::cache_mark`]); `None` when no item does.
+    anchor: Option<&'a (i64, Bytes)>,
 }
 impl Span<'_> {
     const EMPTY: Span<'static> = Span {
@@ -114,19 +117,23 @@ impl Span<'_> {
         elided: 0,
         reasoning: false,
         marks: &[],
+        anchor: None,
     };
 }
 
 /// A stable fingerprint of what a window's thinking is bound to: the
-/// encoded prefix in front of it, its first item, and the endpoint and model
-/// that read it back. A signature is only valid for the model that wrote it,
-/// on the endpoint that holds its key. FNV-1a, so it survives restarts and
+/// encoded prefix in front of it, the tools sent with it, its first item,
+/// and the endpoint and model that read it back. A signature is only valid
+/// for the model that wrote it, on the endpoint that holds its key, behind
+/// the same tools and instructions. FNV-1a, so it survives restarts and
 /// upgrades.
-fn fingerprint(prefix: &[u8], first: i64, url: &str, model: &str) -> i64 {
+fn fingerprint(prefix: &[u8], tools: &[u8], first: i64, url: &str, model: &str) -> i64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     let reader = [url, model].map(|part| (part.len() as u64).to_le_bytes());
     for byte in prefix
         .iter()
+        .chain(&(tools.len() as u64).to_le_bytes())
+        .chain(tools)
         .chain(&first.to_le_bytes())
         .chain(&reader[0])
         .chain(url.as_bytes())
@@ -286,9 +293,11 @@ fn item_chunks(
     reasoning: bool,
     elided: i64,
     marks: Arc<[(i64, Bytes)]>,
+    anchor: Option<(i64, Bytes)>,
 ) -> impl futures_util::Stream<Item = std::io::Result<Bytes>> + Send + 'static {
     stream::unfold((0, Joined::default()), move |(index, joined)| {
         let (store, chunks, marks) = (store.clone(), chunks.clone(), marks.clone());
+        let anchor = anchor.clone();
         async move {
             let count = chunks.len();
             if index == count {
@@ -303,6 +312,7 @@ fn item_chunks(
                         reasoning,
                         elided,
                         &marks,
+                        anchor.as_ref().map(|(id, mark)| (*id, &mark[..])),
                         &mut joined,
                     )?;
                     Ok((bytes, joined))
@@ -809,6 +819,9 @@ struct Accounting {
     /// that went to the calls it ran, and what summaries had held the turn
     /// when it began. A summary's own accounting keeps none.
     since: Option<(tokio::time::Instant, std::time::Duration, u64)>,
+    /// When the calls since the model's last answer ended, their last
+    /// result landed, and what summaries had held the turn by then.
+    calls_ended: Option<(tokio::time::Instant, u64)>,
 }
 impl Accounting {
     /// Where a refusal's recovery was as the turn parked: a refusal still
@@ -860,12 +873,15 @@ impl Accounting {
             std::time::Duration::ZERO,
             held_ms,
         ));
+        self.calls_ended = None;
     }
-    /// Time from `started` went to calls the daemon ran, not to itself.
-    fn ran_calls(&mut self, started: tokio::time::Instant) {
+    /// Time from `started` went to calls the daemon ran, not to itself;
+    /// they ended now, with summaries having held the turn `held_ms`.
+    fn ran_calls(&mut self, started: tokio::time::Instant, held_ms: u64) {
         if let Some((_, aside, _)) = &mut self.since {
             *aside += started.elapsed();
         }
+        self.calls_ended = Some((tokio::time::Instant::now(), held_ms));
     }
     fn begin(&mut self, retrying: bool) {
         (self.retries, self.paced_ms) = self.totals();
@@ -1565,6 +1581,7 @@ impl Turn {
         strip: Strip,
         reasoning: Option<&[u32]>,
         marks: &[(i64, Bytes)],
+        anchor: Option<&(i64, Bytes)>,
         tail: &Bytes,
     ) -> Items {
         match &context.window {
@@ -1578,6 +1595,7 @@ impl Turn {
                     elided: w.elided,
                     reasoning: reasoning.is_some(),
                     marks,
+                    anchor,
                 },
                 strip,
                 tail.clone(),
@@ -1625,22 +1643,30 @@ impl Turn {
         &self,
         record: &mut agent_runtime::store::Bot,
         context: &mut Context,
+        tools: &serde_json::value::RawValue,
         (provider, model): (&Provider, &str),
     ) -> Result<()> {
         if let Some(window) = &context.window {
             context.thinking = self
-                .bound(record, &context.prefix.bytes, window, (provider, model))
+                .bound(
+                    record,
+                    &context.prefix.bytes,
+                    tools,
+                    window,
+                    (provider, model),
+                )
                 .await?;
         }
         Ok(())
     }
 
-    /// The strip for `window` sent behind `prefix` to `model` on `provider`,
-    /// recorded on the bot as what its next request sends.
+    /// The strip for `window` sent behind `prefix` and `tools` to `model`
+    /// on `provider`, recorded on the bot as what its next request sends.
     async fn bound(
         &self,
         record: &mut agent_runtime::store::Bot,
         prefix: &[u8],
+        tools: &serde_json::value::RawValue,
         window: &Window,
         (provider, model): (&Provider, &str),
     ) -> Result<Strip> {
@@ -1654,7 +1680,13 @@ impl Turn {
             // per call.
             return Ok(record.thinking);
         }
-        let prefix = fingerprint(prefix, window.ids[0], provider.url().as_str(), model);
+        let prefix = fingerprint(
+            prefix,
+            tools.get().as_bytes(),
+            window.ids[0],
+            provider.url().as_str(),
+            model,
+        );
         let (next, elided) = (window.ids[window.ids.len() - 1] + 1, window.elided);
         let mut strip = record.thinking;
         if record.thinking_prefix != Some(prefix) || elided < record.thinking_elided {
@@ -1721,6 +1753,7 @@ impl Turn {
             elided: window.elided,
             reasoning: reasoning.is_some(),
             marks,
+            anchor: None,
         };
         self.framed_items(
             copy.prefix.clone(),
@@ -1741,6 +1774,7 @@ impl Turn {
             elided,
             reasoning,
             marks,
+            anchor,
         } = span;
         let stripped: usize = ids
             .iter()
@@ -1755,6 +1789,11 @@ impl Turn {
             .cloned()
             .collect();
         let marked: usize = marks.iter().map(|(_, mark)| mark.len() + 1).sum();
+        // The anchor's mark goes into its item, which counts it.
+        let anchor = anchor
+            .filter(|(id, _)| ids.binary_search(id).is_ok())
+            .cloned();
+        let marked = marked + anchor.as_ref().map_or(0, |(_, mark)| mark.len());
         let weight = (prefix.len()
             + sizes.iter().map(|&size| size as usize).sum::<usize>()
             + ids.len().saturating_sub(1)
@@ -1772,6 +1811,7 @@ impl Turn {
                 reasoning,
                 elided,
                 marks.clone(),
+                anchor.clone(),
             ));
             if tail.is_empty() {
                 items.boxed()
@@ -3362,7 +3402,13 @@ impl Turn {
             plan.summary_bytes,
         )?);
         let thinking = self
-            .bound(record, &view.prefix.bytes, window, (summarizer, model))
+            .bound(
+                record,
+                &view.prefix.bytes,
+                tools,
+                window,
+                (summarizer, model),
+            )
             .await?;
         let sent = if whole { window.ids.len() } else { span.end };
         let marks = self.mark_sizes(window);
@@ -3667,6 +3713,7 @@ impl Turn {
                         reasoning.is_some(),
                         elided,
                         Arc::from([]),
+                        None,
                     ))
                     .chain(stream::iter([Ok(tail.clone())]))
                     .boxed()
@@ -3822,7 +3869,7 @@ impl Turn {
                             accounting.summary_retry(),
                         )
                         .await;
-                    accounting.ran_calls(ran);
+                    accounting.ran_calls(ran, self.side.summary_ms.load(Relaxed));
                     self.set_ruled(None);
                     if let Some(stop) = stop? {
                         return Ok(stop.round());
@@ -3955,6 +4002,13 @@ impl Turn {
                             .await
                             .unwrap_or(false)
                     };
+                    let metrics = waited_metrics(
+                        &waiting.handles,
+                        &results,
+                        waiting.any,
+                        steered,
+                        waiting.ends,
+                    );
                     let mut results = for_model(results);
                     // Pictures run to megabytes, and a result another
                     // waiter shares is copied to take them: off the
@@ -3978,6 +4032,7 @@ impl Turn {
                     }
                     let mut outcome = Outcome::text(result.to_string());
                     outcome.parts = parts;
+                    outcome.metrics = Some(metrics);
                     let id = waiting.call_id.clone();
                     self.store
                         .op("tool_finish", move |db| {
@@ -4007,7 +4062,7 @@ impl Turn {
                         accounting.summary_retry(),
                     )
                     .await;
-                accounting.ran_calls(ran);
+                accounting.ran_calls(ran, self.side.summary_ms.load(Relaxed));
                 self.set_ruled(None);
                 if let Some(stop) = stop? {
                     return Ok(stop.round());
@@ -4404,7 +4459,7 @@ impl Turn {
             if self.stopping.load(Relaxed) {
                 return Ok(Round::Drained);
             }
-            self.bind_thinking(&mut record, &mut context, (provider, model))
+            self.bind_thinking(&mut record, &mut context, &tools, (provider, model))
                 .await?;
             // This call's view replaces the last one's, which goes before
             // the call streams.
@@ -4824,7 +4879,7 @@ impl Turn {
                     summary_retry,
                 )
                 .await;
-            accounting.ran_calls(ran);
+            accounting.ran_calls(ran, self.side.summary_ms.load(Relaxed));
             if let Some(stop) = stop? {
                 return Ok(stop.round());
             }
@@ -5018,13 +5073,19 @@ impl Turn {
         // turn. A summary's call counts its own preparing alone: the
         // turn's next call counts the time around it.
         let held_ms = self.side.summary_ms.load(Relaxed);
-        let before = (accounting.since).filter(|_| !summary).map_or(
-            std::time::Duration::ZERO,
-            |(since, aside, held)| {
-                let held = std::time::Duration::from_millis(held_ms.saturating_sub(held));
-                since.elapsed().saturating_sub(aside + held)
-            },
-        );
+        let since = |(at, held): (tokio::time::Instant, u64)| {
+            let held = std::time::Duration::from_millis(held_ms.saturating_sub(held));
+            at.elapsed().saturating_sub(held)
+        };
+        let before = (accounting.since)
+            .filter(|_| !summary)
+            .map_or(std::time::Duration::ZERO, |(at, aside, held)| {
+                since((at, held)).saturating_sub(aside)
+            });
+        let after_calls = (accounting.calls_ended)
+            .filter(|_| !summary)
+            .map_or(std::time::Duration::ZERO, since)
+            .min(before);
         let mut attempt = std::mem::take(&mut accounting.call_attempts);
         let prior_spent =
             std::time::Duration::from_millis(std::mem::take(&mut accounting.call_spent_ms));
@@ -5209,10 +5270,31 @@ impl Turn {
                 _ => None,
             }
             .unwrap_or_default();
+            // On Claude, a breakpoint where the last call ended: the
+            // window item before the newest the model wrote. The API looks
+            // back only about 20 blocks from a breakpoint for a cached
+            // prefix, so a round of many parallel calls would otherwise
+            // leave the last call's cache out of reach and write it all
+            // again (Anthropic's prompt-caching guide, read 2026-12-17).
+            let anchor = match body {
+                Body::Window(Context {
+                    window: Some(window),
+                    ..
+                }) => provider.cache_mark(model).and_then(|mark| {
+                    let newest = window.ids.binary_search(&record.work.read?).ok()?;
+                    Some((window.ids[newest.checked_sub(1)?], mark))
+                }),
+                _ => None,
+            };
             let items = match body {
-                Body::Window(context) => {
-                    self.items(context, strip, reasoning.as_deref(), &marks, &tail)
-                }
+                Body::Window(context) => self.items(
+                    context,
+                    strip,
+                    reasoning.as_deref(),
+                    &marks,
+                    anchor.as_ref(),
+                    &tail,
+                ),
                 Body::Copied(copy) => self.copied_items(copy, reasoning.as_deref(), &marks),
                 Body::Span(plan, stripped) => self.span_items(plan, stripped).await?,
             };
@@ -5232,6 +5314,7 @@ impl Turn {
                 true => agent_runtime::provider::Sent::default(),
                 false => agent_runtime::provider::Sent::watched(self.trace.progress.clone()),
             };
+            let built = tokio::time::Instant::now();
             let call = provider.complete_accounted(
                     ModelRequest {
                         model,
@@ -5327,10 +5410,15 @@ impl Turn {
                     if let Some(usage) = &mut completion.usage {
                         usage.sent_ms = sent_ms;
                         usage.context_window = self.window.get().copied().unwrap_or(0);
+                        usage.instance = provider.instance_name().map(Into::into);
                         if let Some((took, began)) = sent.timing() {
+                            let build = built.saturating_duration_since(prepared).min(preparing);
                             usage.model_ms = took.as_millis() as u64;
                             usage.first_token_ms = began.map_or(0, |b| b.as_millis() as u64);
                             usage.daemon_ms = (before + preparing).as_millis() as u64;
+                            usage.after_calls_ms = after_calls.as_millis() as u64;
+                            usage.build_ms = build.as_millis() as u64;
+                            usage.send_ms = (preparing - build).as_millis() as u64;
                         }
                         self.tokens.add(usage);
                     }
@@ -5419,6 +5507,9 @@ impl Turn {
                 accounting.report.usage = Some(priced_at(usage, &to.name, &to.model));
             }
             let paced_ms = accounting.totals().1 - paced_before;
+            if error.code == "provider_stream_stalled" {
+                provider.stalled(model);
+            }
             if silence(&error.code)
                 && let Some(sent_at) = sent.get()
             {
@@ -5444,6 +5535,7 @@ impl Turn {
             let mut failed = Charge::Aside;
             if let Some(usage) = &mut accounting.report.usage {
                 usage.sent_ms = sent_ms;
+                usage.instance = provider.instance_name().map(Into::into);
                 self.tokens.add(usage);
                 *model_rounds += 1;
                 let charge = match body {
@@ -5692,6 +5784,7 @@ impl Turn {
                         elided: window.elided,
                         reasoning: reasoning.is_some(),
                         marks,
+                        anchor: None,
                     };
                     let strip = if reasoning.is_some() {
                         strip
@@ -7987,6 +8080,33 @@ pub(super) async fn wait_checked(
     Ok(Ok(()))
 }
 
+/// What a wait on `handles` measured, given their `results`: what
+/// ended it, a steer or `ends` before its results, then them all
+/// resolved, or the first with `any`, else its time running out.
+pub(super) fn waited_metrics(
+    handles: &[String],
+    results: &BTreeMap<String, Arc<Value>>,
+    any: bool,
+    steered: bool,
+    ends: Option<WaitEnd>,
+) -> Metrics {
+    let procs = handles.iter().filter(|h| h.starts_with("proc:")).count();
+    let pending = results.values().filter(|r| r["pending"] == true).count();
+    let ended = match ends {
+        _ if steered => "steer",
+        Some(WaitEnd::Terminate) => "terminate",
+        _ if pending == 0 => "resolved",
+        _ if any && pending < results.len() => "first",
+        Some(WaitEnd::Yield) => "yield",
+        None => "timeout",
+    };
+    Metrics::Wait {
+        procs,
+        messages: handles.len() - procs,
+        ended,
+    }
+}
+
 /// What a script's wait step reads once its handles resolved or its time
 /// ran out: each handle's result as a turn's wait tells it, pictures
 /// among its parts. Off the runtime thread: pictures run to megabytes.
@@ -8154,6 +8274,10 @@ impl Turn {
                     .read("yielded_calls", move |db| db.yielded_calls(&handles))
                     .await?
             };
+        let ends = match terminate {
+            true => Some(WaitEnd::Terminate),
+            false => (yielded && timeout_ms.is_none()).then_some(WaitEnd::Yield),
+        };
         let timeout_ms = if person || anyone && !yielded {
             Some(0)
         } else if yielded {
@@ -8180,6 +8304,7 @@ impl Turn {
                     &pending,
                     route.as_deref(),
                     summary_retry_ms,
+                    ends,
                 )?;
                 db.next_lapse(turn)
             })
@@ -8229,6 +8354,7 @@ impl Turn {
                     route.as_deref(),
                     summary_retry_ms,
                     true,
+                    None,
                 )?;
                 db.next_lapse(turn)
             })
@@ -10352,13 +10478,8 @@ pub(super) fn commands_environment(
 
 fn failure(error: Error) -> Outcome {
     Outcome {
-        output: json!({"error":error.code,"detail":error.detail}).to_string(),
-        artifacts: Vec::new(),
-        files: Files::default(),
-        parts: Vec::new(),
         failed: true,
-        dropped: Vec::new(),
-        ends_turn: false,
+        ..Outcome::text(json!({"error":error.code,"detail":error.detail}).to_string())
     }
 }
 

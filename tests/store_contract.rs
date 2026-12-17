@@ -139,6 +139,7 @@ fn result(output: &str) -> Outcome {
         files: Default::default(),
         dropped: Vec::new(),
         ends_turn: false,
+        metrics: None,
     }
 }
 
@@ -5985,6 +5986,7 @@ fn schema_40_gives_every_existing_bot_the_defaults_and_completes_parked_turns() 
             &[],
             None,
             None,
+            None,
         )
         .unwrap();
         turn
@@ -7151,6 +7153,7 @@ fn artifacts_are_scoped_to_the_owning_bot_and_lineage_checks_use_depth() {
         files: Default::default(),
         dropped: Vec::new(),
         ends_turn: false,
+        metrics: None,
     };
     let (_, entry) = db.tool_finish(turn, "c1", &outcome).unwrap();
     assert_eq!(entry["data"]["artifacts"][0], "stdout");
@@ -8615,6 +8618,7 @@ fn usage(input: u64, output: u64, model: &str) -> Usage {
         daemon_ms: 0,
         speed: None,
         tier: Default::default(),
+        ..Default::default()
     }
 }
 /// A model round whose request sent `added` input tokens new.
@@ -10341,6 +10345,7 @@ fn a_running_turn_forks_at_its_newest_finished_round() {
         &[],
         None,
         None,
+        None,
     )
     .unwrap();
     assert_eq!(fork_point(&mut db, "Bob", "f5").unwrap(), answered);
@@ -10626,6 +10631,7 @@ fn schema_36_ends_a_turn_in_flight_and_keeps_its_history() {
             None,
             false,
             &[],
+            None,
             None,
             None,
         )
@@ -13994,6 +14000,7 @@ fn cached_input_tokens_are_kept_per_turn_and_per_bot_with_their_ratio() {
         daemon_ms: 0,
         speed: None,
         tier: Default::default(),
+        ..Default::default()
     };
     let warm = Usage {
         input_tokens: 300,
@@ -14010,6 +14017,7 @@ fn cached_input_tokens_are_kept_per_turn_and_per_bot_with_their_ratio() {
         daemon_ms: 0,
         speed: None,
         tier: Default::default(),
+        ..Default::default()
     };
     db.append(turn, vec![assistant("one")], &[], Some(&cold))
         .unwrap();
@@ -14076,6 +14084,7 @@ fn cache_migration_rebuilds_retained_usage_or_rolls_back_when_pruned() {
                         daemon_ms: 0,
                         speed: None,
                         tier: Default::default(),
+                        ..Default::default()
                     }),
                 )
                 .unwrap();
@@ -14118,6 +14127,7 @@ fn cache_migration_rebuilds_retained_usage_or_rolls_back_when_pruned() {
                     daemon_ms: 0,
                     speed: None,
                     tier: Default::default(),
+                    ..Default::default()
                 },
                 100,
                 None,
@@ -14532,6 +14542,7 @@ fn schema_47_turns_take_their_own_token_cap() {
         daemon_ms: 0,
         speed: None,
         tier: Default::default(),
+        ..Default::default()
     };
     {
         let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
@@ -18145,17 +18156,61 @@ fn requests_leave_out_blank_text_at_the_length_the_store_counted() {
         for at in 1..window.ids.len() {
             let mut joined = Joined::default();
             let mut batches = db
-                .items_sent(&window.ids[..at], strip.into(), false, 0, &[], &mut joined)
+                .items_sent(
+                    &window.ids[..at],
+                    strip.into(),
+                    false,
+                    0,
+                    &[],
+                    None,
+                    &mut joined,
+                )
                 .unwrap();
             batches.extend(
-                db.items_sent(&window.ids[at..], strip.into(), false, 0, &[], &mut joined)
-                    .unwrap(),
+                db.items_sent(
+                    &window.ids[at..],
+                    strip.into(),
+                    false,
+                    0,
+                    &[],
+                    None,
+                    &mut joined,
+                )
+                .unwrap(),
             );
             assert_eq!(
                 batches,
                 db.items_by_ids(&window.ids, strip, 0).unwrap(),
                 "{at}"
             );
+        }
+        // A cache breakpoint on any one item makes the request the mark
+        // longer, whether the item takes it or goes with spaces instead.
+        let mark = br#","cache_control":{"type":"ephemeral"}"#;
+        for &id in &window.ids {
+            let anchor = Some((id, &mark[..]));
+            let sent = db
+                .items_sent(
+                    &window.ids,
+                    strip.into(),
+                    false,
+                    0,
+                    &[],
+                    anchor,
+                    &mut Joined::default(),
+                )
+                .unwrap();
+            assert_eq!(sent.len(), counted + mark.len(), "{id}");
+            let sent: Vec<Value> =
+                serde_json::from_slice(&[b"[", &sent[..], b"]"].concat()).unwrap();
+            assert_eq!(sent[1..].iter().map(text).collect::<Vec<_>>(), expected);
+            if id == window.ids[0] {
+                let blocks = sent[0]["content"].as_array().unwrap();
+                assert_eq!(
+                    blocks[blocks.len() - 1]["cache_control"]["type"],
+                    "ephemeral"
+                );
+            }
         }
         let tail = db.items_by_ids(&window.ids[1..], strip, 0).unwrap();
         assert_eq!(tail.len(), counted - window.sizes[0] as usize - 1);
@@ -21953,6 +22008,7 @@ fn usage_sums_turns_by_bot_model_and_bucket_from_where_each_started() {
         daemon_ms: 0,
         speed: None,
         tier: Default::default(),
+        ..Default::default()
     };
     let hour = 3_600_000;
     let now = std::time::SystemTime::now()

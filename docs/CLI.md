@@ -285,7 +285,7 @@ The daemon's [limits](RUST_PROTOTYPE.md#limits) come from `[daemon]` in `~/.agen
 | Key (flag) | Default | Meaning |
 | --- | --- | --- |
 | `load` (`--max-load`) | `"cpus * 2"` | While the machine's 1-minute load average is over it, new commands wait for one of the daemon's to end, as `make -l` does, a turn held long parking until then. |
-| `stall_timeout` (`--stall-timeout`) | `"10m"` | How long a provider stream may send no content before it is retried. |
+| `stall_timeout` (`--stall-timeout`) | `"5m"` | How long a provider stream may send no content before it is retried. |
 | `durability` (`--durability`) | `"full"` | `"full"` syncs the store's log before answering each commit. `"normal"` syncs only at checkpoints: faster on a busy disk, and a crash of the machine or its power can lose the last commits, never a crash of the daemon alone. |
 | `depth` (`--max-depth`) | `2` | How many generations below the bot that starts its line a new bot may be, as Codex's `agents.max_depth`: a bot run with no `AGENT_BOT` starts one, its children are at 1 and theirs at 2, and a `run --new` or `fork` deeper is refused as `depth_limit`. `0` is no end. |
 | `restarts` (`--restarts`) | `5` | How many times in a row the daemon may stop unplanned (a crash, a kill, a fatal error) while a turn runs, with nothing recorded for it between, before the next start ends that turn `process_interrupted` rather than continuing it, as Pi Durable's `restartLimit`. `0` continues it always. A bot's own `max_restarts` (`--max-restarts` on `run --new`) takes its place for that bot. |
