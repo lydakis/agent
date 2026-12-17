@@ -14,6 +14,8 @@ pub struct Settings {
     /// The widest the conversation is written; 0 for the window's whole
     /// width.
     pub text_width: u64,
+    /// Whether a drag on the line beside the conversation sets its width.
+    pub drag_width: bool,
     /// When a note opens the margin; `/config` changes it.
     pub margin_opens: agent_client::config::MarginOpens,
     /// Where a click on an agent's name takes the person.
@@ -59,6 +61,7 @@ impl Settings {
             chime: sonny.chime,
             view: sonny.view,
             text_width: sonny.text_width,
+            drag_width: sonny.drag_width,
             margin_opens: sonny.margin_opens,
             agent_opens: sonny.agent_opens,
             margin_notes: sonny.margin_notes,
