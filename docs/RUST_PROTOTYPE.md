@@ -6046,8 +6046,15 @@ behind it until the steps reach the tail. The `compacted` event says `catch_up`.
 turns means walking the lineage back from the head, since nodes only point
 to their parents and forks give a node several children. That walk reads
 metadata in pieces of 1,024 nodes, so other bots' reads interleave with it,
-and only rows inside the budget leave SQLite. A
-round larger than the whole budget cannot be summarized and answers `compaction_span_limit`. Catch-up
+and only rows inside the item budget leave SQLite. A
+round larger than the whole budget goes with its largest tool results as
+digests: the summarizer first reads each such result on its own, in pieces
+as large as its requests where the result is larger, and what it writes of
+it takes the result's place in the summary request, each digest an even
+share of the room the rest of the round leaves (schema 135 keeps them by
+result and summarizer, so a summary asked for again reuses them). Only a
+round whose other items do not fit beside a digest of each result answers
+`compaction_span_limit`, with the sizes that did not fit. Catch-up
 converges while a step covers more than one round adds. The complete
 summarizer input is byte-bounded including its previous summary and request
 marker and the item count, and the final marker gives the summarizer its

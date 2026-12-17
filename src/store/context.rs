@@ -680,6 +680,44 @@ pub fn tool_result(item: &[u8]) -> Option<(Family, String, String)> {
         .then_some((Family::Anthropic, block.tool_use_id, block.content.text()))
 }
 
+/// A stored tool result with `text` in place of its output, as sent for
+/// it in a summary request ([`super::CompactionPlan::digests`]); `None` for
+/// any other item.
+pub fn with_output(item: &[u8], text: &str) -> Option<Vec<u8>> {
+    let mut value: serde_json::Value = serde_json::from_slice(item).ok()?;
+    let output = match tool_result(item)?.0 {
+        Family::Responses => value.get_mut("output")?,
+        Family::Anthropic => value
+            .get_mut("content")?
+            .as_array_mut()?
+            .last_mut()?
+            .get_mut("content")?,
+    };
+    *output = text.into();
+    serde_json::to_vec(&value).ok()
+}
+
+/// The call `call_id` names in a stored item of the model's output, as its
+/// tool's name and arguments; `None` when the item makes no such call.
+pub fn call_text(item: &[u8], call_id: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_slice(item).ok()?;
+    let text = |name: &serde_json::Value, input: &serde_json::Value| {
+        let input = input
+            .as_str()
+            .map_or_else(|| input.to_string(), str::to_owned);
+        format!("{} {input}", name.as_str().unwrap_or_default())
+    };
+    if value["call_id"] == call_id {
+        let input = value.get("arguments").or(value.get("input"))?;
+        return Some(text(&value["name"], input));
+    }
+    value["content"]
+        .as_array()?
+        .iter()
+        .find(|block| block["type"] == "tool_use" && block["id"] == call_id)
+        .map(|block| text(&block["name"], &block["input"]))
+}
+
 /// The Responses items that answer a call: a function's, or a custom
 /// tool's.
 pub const RESULT_KINDS: [&str; 2] = ["function_call_output", "custom_tool_call_output"];

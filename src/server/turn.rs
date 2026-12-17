@@ -286,9 +286,15 @@ fn item_chunks(
     reasoning: bool,
     elided: i64,
     marks: Arc<[(i64, Bytes)]>,
+    replaced: Arc<[(i64, Bytes)]>,
 ) -> impl futures_util::Stream<Item = std::io::Result<Bytes>> + Send + 'static {
     stream::unfold((0, Joined::default()), move |(index, joined)| {
-        let (store, chunks, marks) = (store.clone(), chunks.clone(), marks.clone());
+        let (store, chunks, marks, replaced) = (
+            store.clone(),
+            chunks.clone(),
+            marks.clone(),
+            replaced.clone(),
+        );
         async move {
             let count = chunks.len();
             if index == count {
@@ -303,6 +309,7 @@ fn item_chunks(
                         reasoning,
                         elided,
                         &marks,
+                        &replaced,
                         &mut joined,
                     )?;
                     Ok((bytes, joined))
@@ -1772,6 +1779,7 @@ impl Turn {
                 reasoning,
                 elided,
                 marks.clone(),
+                Arc::from([]),
             ));
             if tail.is_empty() {
                 items.boxed()
@@ -3033,6 +3041,23 @@ impl Turn {
             mut choice,
         } = planned;
         let (name, model) = split_model(&reference)?;
+        // Tool results too large for the request whole go as the digests
+        // the summarizer writes of them first.
+        let digests = match self
+            .digests(
+                &mut plan,
+                (&summarizer, model),
+                record,
+                model_rounds,
+                turn,
+                accounting,
+                tools,
+            )
+            .await?
+        {
+            Ok(digests) => digests,
+            Err(ended) => return Ok(ended),
+        };
         // The most a summary may take, whatever a retry asks for, and the
         // shortest one refused as longer.
         let (limit, mut shortest) = (plan.summary_bytes, usize::MAX);
@@ -3087,7 +3112,9 @@ impl Turn {
                     (Body::Copied(copied), tools)
                 }
                 None => match summarizer.family() {
-                    agent_runtime::codec::Family::Anthropic => (Body::Span(&plan, stripped), tools),
+                    agent_runtime::codec::Family::Anthropic => {
+                        (Body::Span(&plan, stripped, &digests), tools)
+                    }
                     agent_runtime::codec::Family::Responses => {
                         empty = self.registry.encoded(
                             summarizer.family(),
@@ -3097,7 +3124,7 @@ impl Turn {
                             &[],
                             false,
                         )?;
-                        (Body::Span(&plan, stripped), &*empty)
+                        (Body::Span(&plan, stripped, &digests), &*empty)
                     }
                 },
             };
@@ -3206,6 +3233,180 @@ impl Turn {
             usage,
             request,
         })))
+    }
+
+    /// Write the digests `plan` sends that the summarizer has not written
+    /// already ([`agent_runtime::store::CompactionPlan::digests`]): a
+    /// request for each piece of each result, as large as a request of the
+    /// summarizer's may be, which each digest's share is split between.
+    /// Gives the results as the summary request sends them, `plan` sized
+    /// to them, or how the summary ended when a digest was not written,
+    /// reported live as a summary's failure is.
+    #[allow(clippy::too_many_arguments)]
+    async fn digests(
+        &self,
+        plan: &mut agent_runtime::store::CompactionPlan,
+        (provider, model): (&Provider, &str),
+        record: &mut agent_runtime::store::Bot,
+        model_rounds: &mut usize,
+        turn: i64,
+        accounting: &mut Accounting,
+        tools: &serde_json::value::RawValue,
+    ) -> Result<std::result::Result<Arc<[(i64, Bytes)]>, Summary>> {
+        if plan.digests.is_empty() {
+            return Ok(Ok(Arc::from([])));
+        }
+        let family = provider.family();
+        let instructions = record.compaction_instructions.clone().unwrap_or_default();
+        let room = self
+            .summary_limit(family, &instructions, &summarizer(record))?
+            .bytes;
+        let empty = self
+            .registry
+            .encoded(family, false, &[], &Default::default(), &[], false)?;
+        let tools = match family {
+            agent_runtime::codec::Family::Anthropic => tools,
+            agent_runtime::codec::Family::Responses => &*empty,
+        };
+        let setup = record.summary_setup();
+        let reference = summarizer(record);
+        let name = split_model(&reference)?.0.to_owned();
+        for (node, bytes) in plan.digests.clone() {
+            let source = self
+                .store
+                .read("digest_source", move |db| {
+                    db.digest_source(node, setup, bytes)
+                })
+                .await?;
+            if source.kept.is_some() {
+                continue;
+            }
+            let output = &source.output;
+            let len = output.len();
+            // What a request takes beside its piece, the piece's label and
+            // the number asked for at their longest.
+            let beside = agent_runtime::store::CompactionPlan::digest_request(
+                family,
+                &plan.prompts,
+                &source.call,
+                "",
+                (len, len, len),
+                usize::MAX,
+            )?
+            .len();
+            let pieces = digest_pieces(output, room.saturating_sub(beside));
+            // Each piece's digest takes an even share, beside the line
+            // break that joins it to the next.
+            let share =
+                (bytes.saturating_sub(source.frame) / pieces.len().max(1)).saturating_sub(1);
+            if pieces.is_empty() || share == 0 {
+                let error = Error::with(
+                    "compaction_span_limit",
+                    "a tool result's digest has no room in its request or in the summary request",
+                )
+                .facts(json!({"result_bytes":len,"request_bytes":room,"digest_bytes":bytes}));
+                self.compaction_failed(turn, &error).await?;
+                return Ok(Err(Summary::Skipped));
+            }
+            let mut written = Vec::with_capacity(pieces.len());
+            for (from, to) in pieces {
+                let items = Bytes::from(agent_runtime::store::CompactionPlan::digest_request(
+                    family,
+                    &plan.prompts,
+                    &source.call,
+                    &output[from..to],
+                    (from, to, len),
+                    share,
+                )?);
+                let completion = match self
+                    .call_with(
+                        provider,
+                        model,
+                        &instructions,
+                        tools,
+                        Body::Digest(&items),
+                        true,
+                        record,
+                        model_rounds,
+                        turn,
+                        accounting,
+                    )
+                    .await
+                {
+                    Ok(Some(completion)) => completion,
+                    Ok(None) => return Ok(Err(Summary::Parked(accounting.parked_until))),
+                    Err(error) if error.code == SHUTDOWN => {
+                        return match accounting.beside {
+                            true => Ok(Err(Summary::Skipped)),
+                            false => Err(error),
+                        };
+                    }
+                    Err(mut error) => {
+                        if error.code == "provider_refusal" {
+                            let facts = error.facts.get_or_insert_default();
+                            facts.insert("base".into(), json!(record.compaction));
+                            facts.insert("setup".into(), json!(setup));
+                            facts.insert("fallback_model".into(), json!(record.fallback));
+                        }
+                        self.compaction_failed(turn, &error).await?;
+                        return Ok(Err(Summary::Skipped));
+                    }
+                };
+                *model_rounds += 1;
+                if let Some(usage) = &completion.usage {
+                    record.charge(usage, Charge::Aside);
+                }
+                let usage = completion.usage.map(|usage| priced_at(usage, &name, model));
+                self.summary_usage(turn, usage).await?;
+                let text = completion_text(&completion.items);
+                let invalid = if !completion.calls.is_empty() {
+                    Error::new("compaction_tool_call")
+                } else if text.len() > share {
+                    Error::with(
+                        "compaction_digest_limit",
+                        format!(
+                            "{} bytes, asked for {} characters ({share} bytes)",
+                            text.len(),
+                            agent_runtime::store::CompactionPlan::characters(share)
+                        ),
+                    )
+                } else if text.trim().is_empty() {
+                    Error::new("empty_summary")
+                } else {
+                    written.push(text);
+                    continue;
+                };
+                self.compaction_failed(turn, &invalid).await?;
+                return Ok(Err(Summary::Skipped));
+            }
+            let text = agent_runtime::store::CompactionPlan::digest_text(len, &written);
+            self.store
+                .op("put_digest", move |db| db.put_digest(node, setup, &text))
+                .await?;
+        }
+        let nodes: Vec<i64> = plan.digests.iter().map(|&(node, _)| node).collect();
+        let items = self
+            .store
+            .read("digest_items", move |db| db.digest_items(&nodes, setup))
+            .await?;
+        for ((node, item), &(_, bytes)) in items.iter().zip(&plan.digests) {
+            // A digest that keeps to its share fits it, but for the
+            // escapes its text may take.
+            if item.len() > bytes {
+                let error = Error::with(
+                    "compaction_digest_limit",
+                    format!("{} bytes sent for a share of {bytes}", item.len()),
+                );
+                self.compaction_failed(turn, &error).await?;
+                return Ok(Err(Summary::Skipped));
+            }
+            let index = plan
+                .ids
+                .binary_search(node)
+                .map_err(|_| Error::new("storage_error"))?;
+            plan.sizes[index] = item.len() as u32;
+        }
+        Ok(Ok(items.into()))
     }
 
     /// The summary that ran beside the call, once the call is recorded:
@@ -3343,11 +3544,11 @@ impl Turn {
         accounting: &mut Accounting,
     ) -> Result<(Choice, Option<(&'a Window, usize, Strip, Bytes)>)> {
         let family = summarizer.family();
-        // A copy could not say that a part goes unread.
+        // A copy sends results whole, not the digests a plan sends.
         let span = view
             .window
             .as_ref()
-            .filter(|_| !plan.unread)
+            .filter(|_| plan.digests.is_empty())
             .and_then(|window| {
                 let at = window.ids.binary_search(plan.ids.first()?).ok()?;
                 let span = at..at + plan.ids.len();
@@ -3477,41 +3678,31 @@ impl Turn {
         again: bool,
     ) -> Result<Option<agent_runtime::store::CompactionPlan>> {
         use agent_runtime::store::Planning;
-        // A step that fits no other way is planned again with every tool
-        // result as its stub.
-        let mut stubbed = false;
-        loop {
-            let bot = self.bot.clone();
-            let planning = self
+        let bot = self.bot.clone();
+        let planning = self
+            .store
+            .read("compaction_plan", move |db| {
+                db.compaction_plan(&bot, keep, keep_items, max_bytes, max_items, again)
+            })
+            .await?;
+        let mut walk = match planning {
+            None => return Ok(None),
+            Some(Planning::Plan(plan)) => return Ok(Some(plan)),
+            Some(Planning::CatchUp(walk)) => walk,
+        };
+        while !walk.done() {
+            walk = self
                 .store
-                .read("compaction_plan", move |db| {
-                    db.compaction_plan(&bot, keep, keep_items, max_bytes, max_items, again, stubbed)
+                .read("catch_up_piece", move |db| {
+                    db.catch_up_piece(&mut walk, CATCH_UP_PIECE_NODES)?;
+                    Ok(walk)
                 })
                 .await?;
-            let mut walk = match planning {
-                None => return Ok(None),
-                Some(Planning::Plan(plan)) => return Ok(Some(plan)),
-                Some(Planning::CatchUp(walk)) => walk,
-            };
-            while !walk.done() {
-                walk = self
-                    .store
-                    .read("catch_up_piece", move |db| {
-                        db.catch_up_piece(&mut walk, CATCH_UP_PIECE_NODES)?;
-                        Ok(walk)
-                    })
-                    .await?;
-            }
-            let bot = self.bot.clone();
-            match self
-                .store
-                .read("catch_up_plan", move |db| db.catch_up_plan(&bot, walk))
-                .await
-            {
-                Err(error) if error.code == "compaction_span_limit" && !stubbed => stubbed = true,
-                planned => return planned,
-            }
         }
+        let bot = self.bot.clone();
+        self.store
+            .read("catch_up_plan", move |db| db.catch_up_plan(&bot, walk))
+            .await
     }
 
     /// Whether the bot's newest failed summary was refused on the summary
@@ -3599,12 +3790,14 @@ impl Turn {
     }
 
     /// The summarizer's request body: the previous summary, if any, then
-    /// the span's items in store-read batches, then the request to write.
-    /// `stripped` is the span's thinking, which the body leaves out.
+    /// the span's items in store-read batches, with `digests` in place of
+    /// their results, then the request to write. `stripped` is the span's
+    /// thinking, which the body leaves out.
     async fn span_items(
         &self,
         plan: &agent_runtime::store::CompactionPlan,
         stripped: usize,
+        digests: &Arc<[(i64, Bytes)]>,
     ) -> Result<Items> {
         let bot = self.bot.clone();
         let (family, refused, instructions, reference) = self
@@ -3638,7 +3831,6 @@ impl Turn {
             family,
             plan.previous_summary.as_deref(),
             plan.summary_bytes,
-            plan.unread,
         )?;
         let total = own_items(family, plan)?.saturating_sub(stripped);
         let limit = self.summary_limit(family, &instructions, &reference)?;
@@ -3655,6 +3847,7 @@ impl Turn {
         let pictures: i64 = plan.pictured.iter().map(|&bytes| i64::from(bytes)).sum();
         // Elided results go as the stubs the model last saw.
         let elided = plan.elided;
+        let digests = digests.clone();
         Ok(Items::weighing(
             (total as i64 + pictures) as usize,
             total,
@@ -3667,6 +3860,7 @@ impl Turn {
                         reasoning.is_some(),
                         elided,
                         Arc::from([]),
+                        digests.clone(),
                     ))
                     .chain(stream::iter([Ok(tail.clone())]))
                     .boxed()
@@ -5029,16 +5223,12 @@ impl Turn {
         let prior_spent =
             std::time::Duration::from_millis(std::mem::take(&mut accounting.call_spent_ms));
         let paced_before = accounting.totals().1;
-        let cache_key = cache_key(
-            self.identity,
-            record.cache_bot(),
-            matches!(body, Body::Span(..)),
-        );
+        let cache_key = cache_key(self.identity, record.cache_bot(), body.own());
         // What ranks the provider's instances for this bot: its own cache's
         // key, so its summaries go where its calls do.
-        let home = match body {
-            Body::Span(..) => self::cache_key(self.identity, record.cache_bot(), false),
-            _ => cache_key.clone(),
+        let home = match body.own() {
+            true => self::cache_key(self.identity, record.cache_bot(), false),
+            false => cache_key.clone(),
         };
         // Replayed thinking a 400 may have come from, withheld from this
         // call's later attempts.
@@ -5099,7 +5289,7 @@ impl Turn {
                     let reasoning = self.reasoning(Some(copy.window), copy.thinking).await?;
                     (copy.thinking, reasoning)
                 }
-                Body::Span(..) => (Strip::default(), None),
+                Body::Span(..) | Body::Digest(_) => (Strip::default(), None),
             };
             // The call's own provider and model, and where this attempt goes.
             let (own_provider, own_model) = (provider, model);
@@ -5152,7 +5342,7 @@ impl Turn {
             let window = match body {
                 Body::Window(context) => context.window.as_ref(),
                 Body::Copied(copy) => Some(copy.window),
-                Body::Span(..) => None,
+                Body::Span(..) | Body::Digest(_) => None,
             };
             // Only where the window kept room for them: on the turn's own
             // model, and on a fallback when the turn's model takes them too.
@@ -5214,7 +5404,15 @@ impl Turn {
                     self.items(context, strip, reasoning.as_deref(), &marks, &tail)
                 }
                 Body::Copied(copy) => self.copied_items(copy, reasoning.as_deref(), &marks),
-                Body::Span(plan, stripped) => self.span_items(plan, stripped).await?,
+                Body::Span(plan, stripped, digests) => {
+                    self.span_items(plan, stripped, digests).await?
+                }
+                Body::Digest(items) => {
+                    let items = items.clone();
+                    Items::new(items.len(), move || {
+                        stream::iter([Ok(items.clone())]).boxed()
+                    })
+                }
             };
             accounting.begin(attempt > 0);
             // Deltas name their item past the last node the call sends, so
@@ -5238,7 +5436,7 @@ impl Turn {
                         instructions,
                         reasoning: own.or(effort),
                         tools,
-                        allow_tool_calls: tool_calls && !matches!(body, Body::Span(..)),
+                        allow_tool_calls: tool_calls && !body.own(),
                         // The turn's own reply; a summary is free text.
                         output_schema: record.output_schema.as_deref().filter(|_| !summary),
                         // A summary offers it too, so its request reads
@@ -5263,7 +5461,7 @@ impl Turn {
                             .then(|| self.chain(body, strip, reasoning.as_deref(), &marks)),
                         // A summary of its own goes off the turn's route; a
                         // copy follows it to the server that holds its cache.
-                        route: (!matches!(body, Body::Span(..))).then_some(&accounting.route),
+                        route: (!body.own()).then_some(&accounting.route),
                         sent: Some(&sent),
                     },
                     |delta| {
@@ -10019,13 +10217,25 @@ enum Overflow {
 }
 
 /// What a model call sends: the bot's window, a copy of the bot's call
-/// asking for a summary, or a summary request of its own over a span,
-/// with the bytes of the span's thinking it leaves out.
+/// asking for a summary, a summary request of its own over a span, with
+/// the bytes of the span's thinking it leaves out and the digests it sends
+/// in place of results, or the items of a request for a digest.
 #[derive(Clone, Copy)]
 enum Body<'a> {
     Window(&'a Context),
     Copied(Copied<'a>),
-    Span(&'a agent_runtime::store::CompactionPlan, usize),
+    Span(
+        &'a agent_runtime::store::CompactionPlan,
+        usize,
+        &'a Arc<[(i64, Bytes)]>,
+    ),
+    Digest(&'a Bytes),
+}
+impl Body<'_> {
+    /// Whether it is a request of the summarizer's own, off the bot's view.
+    fn own(&self) -> bool {
+        matches!(self, Body::Span(..) | Body::Digest(_))
+    }
 }
 
 /// A summary request sent as a copy of the bot's call: what went ahead of
@@ -10117,6 +10327,38 @@ struct Capped {
 /// more than their bills do.
 const CACHED_SHARE: usize = 10;
 
+/// The pieces of a tool result's `output` a digest is written from, as
+/// byte ranges that take at most `room` in a request, where JSON escapes
+/// some characters, each ending at a line break where one falls inside it;
+/// none when `room` holds no character.
+fn digest_pieces(output: &str, room: usize) -> Vec<(usize, usize)> {
+    let escaped = |c: char| match c {
+        '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+        c if (c as u32) < 0x20 => 6,
+        c => c.len_utf8(),
+    };
+    let (mut pieces, mut from, mut taken, mut line) = (Vec::new(), 0, 0, None);
+    for (at, c) in output.char_indices() {
+        if taken + escaped(c) > room {
+            let to = line.filter(|&line| line > from).unwrap_or(at);
+            if to == from {
+                return Vec::new();
+            }
+            pieces.push((from, to));
+            taken = output[to..at].chars().map(escaped).sum();
+            (from, line) = (to, None);
+        }
+        taken += escaped(c);
+        if c == '\n' {
+            line = Some(at + 1);
+        }
+    }
+    if from < output.len() {
+        pieces.push((from, output.len()));
+    }
+    pieces
+}
+
 /// The items of a request of its own for the span, framed, with its
 /// thinking still in.
 fn own_items(
@@ -10127,7 +10369,6 @@ fn own_items(
         family,
         plan.previous_summary.as_deref(),
         plan.summary_bytes,
-        plan.unread,
     )?;
     Ok(head.len()
         + plan.sizes.iter().map(|&size| size as usize).sum::<usize>()
@@ -10470,6 +10711,30 @@ pub(super) fn fetch_sandbox(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn digest_pieces_fit_their_room_as_sent_and_end_at_line_breaks() {
+        let output: String = (0..400).map(|n| format!("line \"{n}\" é\n")).collect();
+        let pieces = super::digest_pieces(&output, 1000);
+        assert!(pieces.len() > 1);
+        let mut from = 0;
+        for &(start, end) in &pieces {
+            assert_eq!(start, from);
+            let piece = &output[start..end];
+            assert!(serde_json::to_string(piece).unwrap().len() - 2 <= 1000);
+            assert!(piece.ends_with('\n'));
+            from = end;
+        }
+        assert_eq!(from, output.len());
+        // No line break inside the room: cut at the room, on a character.
+        let long = "é".repeat(1000);
+        let pieces = super::digest_pieces(&long, 101);
+        assert!(pieces.iter().all(|&(start, end)| end - start == 100));
+        assert_eq!(pieces.last().unwrap().1, long.len());
+        // Room for no character, or nothing to read: no pieces.
+        assert!(super::digest_pieces("é", 1).is_empty());
+        assert!(super::digest_pieces("", 10).is_empty());
+    }
+
     /// A window of `turns` one-item turns, each with the effort it asked
     /// for and when it started.
     fn turns(turns: &[(Option<&str>, i64)]) -> agent_runtime::store::Window {

@@ -8,7 +8,7 @@ import sqlite3
 import threading
 import time
 from unittest import skipUnless
-from tests.test_runtime import AnthropicModel, ModelFixture, is_summary
+from tests.test_runtime import AnthropicModel, ModelFixture, is_digest, is_summary
 from tests.test_elision import drain, encoded
 from bench.runtime_client import Client, node_item
 from bench.targets import clean_env
@@ -30,8 +30,52 @@ def all_events(client, bot):
         after = page[-1]['cursor']
 
 
+def digested_round(test, client, bot):
+    """A round of three tool results of about 59 KB, admitted whole, then a
+    budget smaller than one of them: each result goes as a digest the
+    summarizer writes first, in pieces, and every summary applies."""
+    # The model's reply repeats the last result: a short one.
+    calls = json.dumps([['shell', {'command': f'seq {k} {k + 10000}'}] for k in range(3)]
+                       + [['echo', {'text': 'ok'}]])
+    turn = client.request('submit', bot=bot, request_id='wide', prompt=f'calls:{calls}')['result']['message']
+    test.assertEqual(client.finished(turn)['data']['status'], 'completed')
+    # The bot's budget shrinks below a result, as a smaller model's would.
+    test.assertIn('result', client.request('configure', bot=bot, settings={'context_bytes': 32768}))
+    for n in range(6):
+        turn = client.request('submit', bot=bot, request_id=f'n{n}', prompt=f'next {n}:' + 'x' * 400)['result']['message']
+        test.assertEqual(client.finished(turn)['data']['status'], 'completed')
+    requests = []
+    while not test.model.requests.empty():
+        requests.append(test.model.requests.get())
+    events = all_events(client, bot)
+    test.assertEqual([e['data'] for e in events if e['event'] == 'compaction_failed'], [])
+    # Each result is read whole, in pieces no larger than a request.
+    digests = [(r.get('input') or r.get('messages'))[0]['content'][-1]['text']
+               for r in requests if is_digest(r)]
+    test.assertGreater(len(digests), 3, digests and digests[0][:300])
+    for text in digests:
+        test.assertIn('[tool call] shell ', text)
+        test.assertIn('seq ', text)
+        test.assertLessEqual(len(text), 32768)
+    test.assertTrue(any(re.search(r'bytes 0 to [0-9]+ of it\]', text) for text in digests))
+    # Shell's output, its lines escaped in it, read through to the end.
+    test.assertTrue(any('\\n10000\\n' in text for text in digests))
+    # The summary that covers the round reads the digests in its place.
+    covering = [r for r in requests if is_summary(r) and not is_digest(r)
+                and '[digest of this tool result' in json.dumps(r)]
+    test.assertTrue(covering)
+    test.assertNotIn('\\n5000\\n', json.dumps(covering[0]))
+    compacted = [e['data'] for e in events if e['event'] == 'compacted']
+    test.assertTrue(any(c['covered_turns'] == [1, 1] for c in compacted), compacted)
+
+
 @skipUnless(os.environ.get('AGENT_TEST_RUNTIME') == '1', 'requires release binary')
 class TurnCompactionTests(ModelFixture):
+    def test_a_round_larger_than_a_summary_request_goes_as_digests(self):
+        client = self.client(tools='echo,shell', settings={'context_bytes': 262144})
+        client.request('create', bot='Bob', workspace=str(self.path), compaction_instructions='Summarize.')
+        digested_round(self, client, 'Bob')
+
     def test_one_long_turn_crosses_several_compactions_and_finishes(self):
         # Forty rounds in 24 KiB: even as stubs, the turn's own calls and
         # stubs outgrow the budget several times over.

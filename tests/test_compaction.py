@@ -87,6 +87,18 @@ class AnthropicCompactionTests(ModelFixture):
         compacted = [m['data'] for m in client.saved if m.get('event') == 'compacted']
         self.assertTrue(any(c['covered_turns'][1] >= 3 for c in compacted))
 
+    def test_a_round_larger_than_a_summary_request_goes_as_digests(self):
+        from tests.test_turn_compaction import digested_round
+        client = Client(self.binary, self.path / 'state.sqlite', self.url,
+                        tools='echo,shell', provider='anthropic', family='anthropic',
+                        model='synthetic-claude', key_env='ANTHROPIC_TEST_KEY',
+                        env={**clean_env(), 'ANTHROPIC_TEST_KEY': 'synthetic-anthropic-key'},
+                        settings={'context_bytes': 262144})
+        self.addCleanup(client.close)
+        self.assertIn('result', client.request('create', bot='Bob', workspace=str(self.path),
+                                               compaction_instructions='Summarize.', effort='low'))
+        digested_round(self, client, 'Bob')
+
     def refusing_client(self, **create):
         """A bot whose summaries the classifier declines on its own model."""
         self.model.refuse_summaries = {'synthetic-claude'}
