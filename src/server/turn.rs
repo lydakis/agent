@@ -6534,7 +6534,10 @@ impl Turn {
         };
         // Its reads, done in the daemon, keep out of what no sandboxed bot
         // reads, the batch's command sandbox or none.
-        let reads = match record.sandboxed() {
+        let read = batch
+            .iter()
+            .any(|(_, prepared)| matches!(prepared, Prepared::Read { .. }));
+        let reads = match read && record.sandboxed() {
             true => Some(read_sandbox(self.registry.daemon()).await),
             false => None,
         };
