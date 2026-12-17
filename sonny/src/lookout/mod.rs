@@ -816,6 +816,9 @@ async fn serve(settings: Settings) -> Result<(), String> {
         in_flight: HashMap::new(),
         bouncing: HashMap::new(),
         watchers: HashMap::new(),
+        source_watchers: HashMap::new(),
+        #[cfg(test)]
+        source_dispatches: 0,
         rewriting: HashSet::new(),
         early: Vec::new(),
         agents_kept: Some(activity::Kept::read(&beside(&settings.store, ".sources"))),
@@ -1088,6 +1091,11 @@ struct Service {
     /// Which lookouts hear each bot's events, by bot: its own, and those
     /// that watch it.
     watchers: HashMap<String, Vec<String>>,
+    /// Which lookouts hear each source's events, by source name: those that
+    /// watch the whole source, and those that watch a single topic of it.
+    source_watchers: HashMap<String, SourceWatchers>,
+    #[cfg(test)]
+    source_dispatches: usize,
     /// The `follows` and `commons` calls under way, by bot, turn and
     /// ID, whose end means the files the lookout reads changed.
     rewriting: HashSet<(String, i64, String)>,
@@ -1099,6 +1107,83 @@ struct Service {
     /// What the lookouts heard of agents lately, kept by the agent source
     /// to test a follow on; none keeps nothing.
     agents_kept: Option<activity::Kept>,
+}
+
+/// Lookouts watching one source: those naming the whole source (`SOURCE`),
+/// and those naming a single topic of it (`SOURCE:TOPIC`).
+#[derive(Debug, Default)]
+struct SourceWatchers {
+    whole: HashSet<String>,
+    by_topic: HashMap<String, HashSet<String>>,
+}
+
+impl SourceWatchers {
+    fn insert(&mut self, topic: Option<&str>, lookout: &str) {
+        let watchers = match topic {
+            None => &mut self.whole,
+            Some(topic) => match self.by_topic.get_mut(topic) {
+                Some(watchers) => watchers,
+                None => self.by_topic.entry(topic.to_owned()).or_default(),
+            },
+        };
+        if !watchers.contains(lookout) {
+            watchers.insert(lookout.to_owned());
+        }
+    }
+
+    fn remove(&mut self, topic: Option<&str>, lookout: &str) {
+        match topic {
+            None => {
+                self.whole.remove(lookout);
+            }
+            Some(topic) => {
+                if let Some(watchers) = self.by_topic.get_mut(topic) {
+                    watchers.remove(lookout);
+                    if watchers.is_empty() {
+                        self.by_topic.remove(topic);
+                    }
+                }
+            }
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.whole.is_empty() && self.by_topic.is_empty()
+    }
+}
+
+fn index_sources_of(
+    source_watchers: &mut HashMap<String, SourceWatchers>,
+    lookout: &str,
+    subs: &[subs::Sub],
+) {
+    for named in subs.iter().flat_map(|sub| &sub.sources) {
+        let (source, topic) = sources::named(named);
+        match source_watchers.get_mut(source) {
+            Some(entry) => entry.insert(topic, lookout),
+            None => {
+                let mut entry = SourceWatchers::default();
+                entry.insert(topic, lookout);
+                source_watchers.insert(source.to_owned(), entry);
+            }
+        }
+    }
+}
+
+fn unindex_sources_of(
+    source_watchers: &mut HashMap<String, SourceWatchers>,
+    lookout: &str,
+    subs: &[subs::Sub],
+) {
+    for named in subs.iter().flat_map(|sub| &sub.sources) {
+        let (source, topic) = sources::named(named);
+        if let Some(watchers) = source_watchers.get_mut(source) {
+            watchers.remove(topic, lookout);
+            if watchers.is_empty() {
+                source_watchers.remove(source);
+            }
+        }
+    }
 }
 
 /// Who made whom among the bots the daemon lists, kept as the listing
@@ -1501,8 +1586,8 @@ impl Service {
                             self.made.remove(name, had);
                         }
                         if let Some(lookout) = self.lookouts.remove(name) {
+                            self.unindex_lookout(name, &lookout);
                             lookout.unheld();
-                            self.index();
                         }
                         // Only as news: what the replay shows from before the
                         // lookout last watched it saw then.
@@ -1599,10 +1684,13 @@ impl Service {
                 // lookout keeps waiting (`sonny.lookout_waiting`, 0 for no
                 // limit), past which sources wait on the channel again.
                 Some(said) = from_sources.recv(), if self.reads_sources() => {
-                    match self.live {
+                    touched = Some(match self.live {
                         true => self.said(said),
-                        false => self.early.push(said),
-                    }
+                        false => {
+                            self.early.push(said);
+                            Vec::new()
+                        }
+                    });
                 }
                 Some((lead, id, started, pending, read)) = results.recv() => {
                     self.changed = true;
@@ -1902,20 +1990,30 @@ impl Service {
         }
     }
 
-    /// Which lookouts hear each bot: those that watch it.
+    /// Which lookouts hear each bot and each source: those that watch it.
     fn index(&mut self) {
         let mut watchers: HashMap<String, Vec<String>> = HashMap::new();
+        let mut source_watchers: HashMap<String, SourceWatchers> = HashMap::new();
         for (name, lookout) in &self.lookouts {
             for bot in &lookout.watched {
                 watchers.entry(bot.clone()).or_default().push(name.clone());
             }
+            index_sources_of(&mut source_watchers, name, &lookout.subs);
         }
         self.watchers = watchers;
+        self.source_watchers = source_watchers;
     }
 
-    /// One lookout added to the index, the bots it watches, without going
-    /// through every other lookout again.
+    /// One lookout added to the index, the bots and sources it watches,
+    /// without going through every other lookout again.
     fn index_lookout(&mut self, name: &str) {
+        self.index_bots(name);
+        if let Some(lookout) = self.lookouts.get(name) {
+            index_sources_of(&mut self.source_watchers, name, &lookout.subs);
+        }
+    }
+
+    fn index_bots(&mut self, name: &str) {
         let Some(lookout) = self.lookouts.get(name) else {
             return;
         };
@@ -2085,7 +2183,7 @@ impl Service {
                 // One no longer subscribed to anything drops what waited
                 // for it, so subscribing again does not bring it back.
                 if let Some(lookout) = self.lookouts.remove(name) {
-                    self.unindex(name, &lookout.watched);
+                    self.unindex_lookout(name, &lookout);
                     lookout.unheld();
                 }
                 continue;
@@ -2098,16 +2196,31 @@ impl Service {
                 continue;
             }
             let before = lookout.watched.clone();
+            let sources_changed = !lookout
+                .subs
+                .iter()
+                .flat_map(|sub| &sub.sources)
+                .eq(subs.iter().flat_map(|sub| &sub.sources));
+            if sources_changed {
+                unindex_sources_of(&mut self.source_watchers, name, &lookout.subs);
+            }
             lookout.resubscribed(subs);
             lookout.roots(&self.records, &self.made);
             lookout.rehear();
-            self.unindex(name, &before);
-            self.index_lookout(name);
+            if sources_changed {
+                index_sources_of(&mut self.source_watchers, name, &lookout.subs);
+            }
+            self.unindex_bots(name, &before);
+            self.index_bots(name);
         }
     }
 
-    /// One lookout taken out of the index, for the bots it watched.
-    fn unindex(&mut self, name: &str, watched: &HashSet<String>) {
+    fn unindex_lookout(&mut self, name: &str, lookout: &Lookout) {
+        self.unindex_bots(name, &lookout.watched);
+        unindex_sources_of(&mut self.source_watchers, name, &lookout.subs);
+    }
+
+    fn unindex_bots(&mut self, name: &str, watched: &HashSet<String>) {
         for bot in watched {
             if let Some(watchers) = self.watchers.get_mut(bot) {
                 watchers.retain(|watcher| watcher != name);
@@ -2252,12 +2365,109 @@ impl Service {
     /// a question answered once what every lookout holds is on disk. What
     /// lookouts hold is written now for it, not on the next tick, so a
     /// source that waits on the answer waits no longer than the writes.
-    fn said(&mut self, said: sources::Said) {
+    /// Returns the subscribers whose held or sampled events changed.
+    fn said(&mut self, said: sources::Said) -> Vec<String> {
         match said {
             sources::Said::Event(event) => {
-                for lookout in self.lookouts.values_mut() {
-                    lookout.heard_from(&event);
+                let mut touched = Vec::new();
+                // The agent source is matched by task rules and sampled
+                // unconditionally; config forbids external sources from using
+                // its name, so this branch is a safety fallback only.
+                if event.source == activity::SOURCE && !event.lookout {
+                    for (name, lookout) in &mut self.lookouts {
+                        #[cfg(test)]
+                        {
+                            self.source_dispatches += 1;
+                        }
+                        if lookout.heard_from(&event) {
+                            touched.push(name.clone());
+                        }
+                    }
+                    return touched;
                 }
+                let Some(watchers) = self.source_watchers.get(&event.source) else {
+                    return touched;
+                };
+                let topic_watchers = (!event.lookout)
+                    .then(|| {
+                        event
+                            .topic
+                            .as_deref()
+                            .and_then(|topic| watchers.by_topic.get(topic))
+                    })
+                    .flatten();
+                // When most lookouts watch this source/topic, scanning
+                // `self.lookouts` sequentially avoids random hash-table jumps
+                // across the full `Lookout` table.
+                let dense = watchers.whole.len() * 2 >= self.lookouts.len()
+                    || topic_watchers.is_some_and(|w| w.len() * 2 >= self.lookouts.len());
+                if dense {
+                    let all_matched = watchers.whole.len() == self.lookouts.len()
+                        || topic_watchers.is_some_and(|w| w.len() == self.lookouts.len());
+                    for (name, lookout) in &mut self.lookouts {
+                        let watches = all_matched
+                            || watchers.whole.contains(name)
+                            || topic_watchers.is_some_and(|w| w.contains(name))
+                            || (event.lookout
+                                && watchers.by_topic.values().any(|w| w.contains(name)));
+                        if !watches {
+                            continue;
+                        }
+                        #[cfg(test)]
+                        {
+                            self.source_dispatches += 1;
+                        }
+                        if lookout.heard_from(&event) {
+                            touched.push(name.clone());
+                        }
+                    }
+                    return touched;
+                }
+                for name in &watchers.whole {
+                    if let Some(lookout) = self.lookouts.get_mut(name) {
+                        #[cfg(test)]
+                        {
+                            self.source_dispatches += 1;
+                        }
+                        if lookout.heard_from(&event) {
+                            touched.push(name.clone());
+                        }
+                    }
+                }
+                if event.lookout {
+                    let mut seen: HashSet<&str> = HashSet::new();
+                    for name in watchers.by_topic.values().flatten() {
+                        if watchers.whole.contains(name) || !seen.insert(name.as_str()) {
+                            continue;
+                        }
+                        if let Some(lookout) = self.lookouts.get_mut(name) {
+                            #[cfg(test)]
+                            {
+                                self.source_dispatches += 1;
+                            }
+                            if lookout.heard_from(&event) {
+                                touched.push(name.clone());
+                            }
+                        }
+                    }
+                } else if let Some(topic_watchers) = topic_watchers {
+                    let check_whole = !watchers.whole.is_empty();
+                    for name in topic_watchers {
+                        if check_whole && watchers.whole.contains(name) {
+                            continue;
+                        }
+                        if let Some(lookout) = self.lookouts.get_mut(name) {
+                            #[cfg(test)]
+                            {
+                                self.source_dispatches += 1;
+                            }
+                            if lookout.heard_from(&event) {
+                                touched.push(name.clone());
+                            }
+                        }
+                    }
+                }
+                touched
             }
             sources::Said::Kept(kept) => {
                 for lookout in self.lookouts.values_mut() {
@@ -2266,6 +2476,7 @@ impl Service {
                 held::then(self.store.clone(), move |written| {
                     let _ = kept.send(written);
                 });
+                Vec::new()
             }
         }
     }
@@ -2285,6 +2496,7 @@ impl Service {
         if (self.lookouts.get(lead)).is_some_and(|had| replaced(&had.record, record))
             && let Some(had) = self.lookouts.remove(lead)
         {
+            self.unindex_lookout(lead, &had);
             had.unheld();
         }
         if self.lookouts.contains_key(lead) {
@@ -2329,11 +2541,11 @@ impl Service {
         let Some(lead) = record["name"].as_str() else {
             return;
         };
-        let fresh = !self.lookouts.contains_key(lead);
+        let had = self.lookouts.get(lead).map(|lookout| lookout.id);
         if !self.place(record) {
             return;
         }
-        if fresh {
+        if self.lookouts.get(lead).map(|lookout| lookout.id) != had {
             self.index_lookout(lead);
         }
     }
@@ -3523,23 +3735,39 @@ impl Lookout {
     }
 
     /// A source's event, held for the next note when a subscription
-    /// hears that source.
-    fn heard_from(&mut self, event: &sources::Event) {
-        self.hear(event.clone(), 0);
+    /// hears that source. Returns whether held or sampled events changed.
+    fn heard_from(&mut self, event: &sources::Event) -> bool {
+        let sampled = self.sample_and_quiet(event);
+        let subs = self.hearing(event);
+        if subs.is_empty() || self.holds(event) {
+            return sampled;
+        }
+        self.keep_heard(event.clone(), subs, 0);
+        true
     }
 
     /// An event held for the next note when a subscription hears it, at
     /// `order` in the stream for the agent source's: after what its task
     /// said before.
-    fn hear(&mut self, mut event: sources::Event, order: i64) {
-        if event.source == activity::SOURCE && !event.lookout {
-            self.sampled.push(event.clone());
-        }
-        self.not_quiet(&event);
+    fn hear(&mut self, event: sources::Event, order: i64) {
+        self.sample_and_quiet(&event);
         let subs = self.hearing(&event);
         if subs.is_empty() || self.holds(&event) {
             return;
         }
+        self.keep_heard(event, subs, order);
+    }
+
+    fn sample_and_quiet(&mut self, event: &sources::Event) -> bool {
+        let sampled = event.source == activity::SOURCE && !event.lookout;
+        if sampled {
+            self.sampled.push(event.clone());
+        }
+        self.not_quiet(event);
+        sampled
+    }
+
+    fn keep_heard(&mut self, mut event: sources::Event, subs: Vec<String>, order: i64) {
         self.annotate(&mut event, &subs);
         // What a subscription that hears it marks as a steer is one, as if
         // its source had.
@@ -6505,6 +6733,8 @@ mod tests {
             in_flight: HashMap::new(),
             bouncing: HashMap::new(),
             watchers: HashMap::new(),
+            source_watchers: HashMap::new(),
+            source_dispatches: 0,
             rewriting: HashSet::new(),
             early: Vec::new(),
             agents_kept: None,
@@ -9000,6 +9230,7 @@ mod tests {
         fn service(&self) -> Service {
             let mut service = service(self.store.clone(), &[]);
             service.lookouts.insert("calc.lead".into(), self.lookout());
+            service.index();
             service
         }
     }
@@ -9046,7 +9277,9 @@ mod tests {
                     service.said(said);
                     std::process::abort();
                 }
-                (said @ sources::Said::Event(_), _) => service.said(said),
+                (said @ sources::Said::Event(_), _) => {
+                    service.said(said);
+                }
                 // Every event in the lookout's memory, none on disk.
                 (sources::Said::Kept(_), "kept") => std::process::abort(),
                 // On disk, the cursor not moved yet.
@@ -9217,5 +9450,457 @@ mod tests {
         }
         let failed = in_line("worker", 2, "message_ended", json!({"status":"failed"}));
         assert_eq!(service.sent(&failed, true)[0].from, "caller");
+    }
+
+    fn source_sub(name: &str, sources: &[&str]) -> subs::Sub {
+        let mut s = sub(name, &[], &[]);
+        s.sources = sources.iter().map(|s| (*s).to_owned()).collect();
+        s
+    }
+
+    fn source_event(
+        source: &str,
+        topic: Option<&str>,
+        id: &str,
+        from: Option<&str>,
+    ) -> sources::Event {
+        sources::Event {
+            source: source.into(),
+            id: Some(id.into()),
+            topic: topic.map(str::to_owned),
+            text: format!("event {id}"),
+            from: from.map(str::to_owned),
+            details: None,
+            quote: None,
+            steer: false,
+            steer_by: None,
+            digest: None,
+            fields: Arc::new(json!({"text": format!("event {id}"), "tag": id})),
+            lookout: false,
+            at_ms: 1,
+            seq: 0,
+        }
+    }
+
+    /// Dispatching a non-agent source event touches only lookouts matching its
+    /// source (and topic when topic-scoped), staying constant as unrelated
+    /// lookouts double from N -> 2N -> 4N -> 8N.
+    #[test]
+    fn source_event_dispatch_stays_constant_as_unrelated_lookouts_double() {
+        for lookouts in [100usize, 200, 400, 800] {
+            let mut records = Vec::with_capacity(lookouts);
+            for i in 0..lookouts {
+                records.push(json!({"name": format!("bot{i}.lead"), "bot_id": i as i64 + 1}));
+            }
+            let mut svc = service(PathBuf::new(), &records);
+            for (i, record) in records.iter().enumerate() {
+                let name = record["name"].as_str().unwrap().to_owned();
+                let mut subs = Vec::new();
+                // Exactly 1 lookout watches src0; exactly 4 watch src1; the
+                // rest are spread across 23 other sources (25 total).
+                if i == 0 {
+                    subs.push(source_sub("s0", &["src0"]));
+                } else if i <= 4 {
+                    subs.push(source_sub("s1", &["src1"]));
+                } else {
+                    let src = format!("src{}", 2 + (i % 23));
+                    subs.push(source_sub("other", &[&src]));
+                }
+                // Every lookout also watches a commons topic: 2 share t0, the
+                // rest each watch a distinct topic.
+                let topic = if i < 2 {
+                    "commons:t0".to_owned()
+                } else {
+                    format!("commons:t{i}")
+                };
+                subs.push(source_sub("thread", &[&topic]));
+                svc.subscribers.insert(name, subs);
+                svc.seat(record);
+            }
+
+            // 1 matching lookout on whole source src0.
+            svc.source_dispatches = 0;
+            let touched = svc.said(sources::Said::Event(Box::new(source_event(
+                "src0",
+                None,
+                "e-src0",
+                Some("ext"),
+            ))));
+            assert_eq!(svc.source_dispatches, 1, "L={lookouts}");
+            assert_eq!(touched, ["bot0.lead"], "L={lookouts}");
+
+            // 4 matching lookouts on whole source src1.
+            svc.source_dispatches = 0;
+            let touched = svc.said(sources::Said::Event(Box::new(source_event(
+                "src1",
+                None,
+                "e-src1",
+                Some("ext"),
+            ))));
+            assert_eq!(svc.source_dispatches, 4, "L={lookouts}");
+            assert_eq!(touched.len(), 4, "L={lookouts}");
+
+            // 0 matching lookouts on unknown source.
+            svc.source_dispatches = 0;
+            let touched = svc.said(sources::Said::Event(Box::new(source_event(
+                "unwatched",
+                None,
+                "e-none",
+                Some("ext"),
+            ))));
+            assert_eq!(svc.source_dispatches, 0, "L={lookouts}");
+            assert!(touched.is_empty(), "L={lookouts}");
+
+            // 2 matching lookouts on commons:t0 even though all L watch commons.
+            svc.source_dispatches = 0;
+            let touched = svc.said(sources::Said::Event(Box::new(source_event(
+                "commons",
+                Some("t0"),
+                "e-t0",
+                Some("ext"),
+            ))));
+            assert_eq!(svc.source_dispatches, 2, "L={lookouts}");
+            assert_eq!(touched.len(), 2, "L={lookouts}");
+
+            // 0 matching lookouts on unmatched commons topic.
+            svc.source_dispatches = 0;
+            let touched = svc.said(sources::Said::Event(Box::new(source_event(
+                "commons",
+                Some("t-missing"),
+                "e-tmiss",
+                Some("ext"),
+            ))));
+            assert_eq!(svc.source_dispatches, 0, "L={lookouts}");
+            assert!(touched.is_empty(), "L={lookouts}");
+        }
+    }
+
+    /// `source_watchers` stays exact across seat, bot replacement,
+    /// resubscribe_some, full resubscribe, quiet reset on self-originated
+    /// events, lookout health notices, and activity::SOURCE fallback.
+    #[test]
+    fn source_index_tracks_every_lifecycle_transition() {
+        let records = vec![
+            json!({"name": "a.lead", "bot_id": 1}),
+            json!({"name": "b.lead", "bot_id": 2}),
+            json!({"name": "c.lead", "bot_id": 3}),
+            json!({"name": "a.task", "bot_id": 4, "created_by": "a.lead"}),
+        ];
+        let mut svc = service(PathBuf::new(), &records);
+
+        // 1. seat() with quiet follow + topic + owner-scoped sub.
+        let mut quiet_sub = source_sub("eng", &["slack:eng"]);
+        quiet_sub.quiet = Some("15m".into());
+        let mut owned_sub = source_sub("owned", &["ci"]);
+        owned_sub.owner = Some(1);
+        svc.subscribers
+            .insert("a.lead".into(), vec![quiet_sub, owned_sub]);
+        svc.subscribers.insert(
+            "b.lead".into(),
+            vec![
+                source_sub("all_slack", &["slack"]),
+                source_sub("eng_too", &["slack:eng"]),
+            ],
+        );
+        svc.subscribers.insert(
+            "c.lead".into(),
+            vec![source_sub("two_topics", &["slack:eng", "slack:ops"])],
+        );
+        for record in &records[..3] {
+            svc.seat(record);
+        }
+
+        // 2. Self-originated event resets quiet without adding to heard or
+        //    returning the self-originated subscriber in `touched`.
+        let old = Instant::now() - Duration::from_secs(20 * 60);
+        for entry in svc.lookouts.get_mut("a.lead").unwrap().quiet.values_mut() {
+            *entry = (old, true);
+        }
+        let touched = svc.said(sources::Said::Event(Box::new(source_event(
+            "slack",
+            Some("eng"),
+            "self-1",
+            Some("a.lead"),
+        ))));
+        assert!(svc.lookouts["a.lead"].heard.is_empty());
+        assert!(!touched.contains(&"a.lead".to_owned()));
+        assert!(touched.contains(&"b.lead".to_owned()));
+        assert!(touched.contains(&"c.lead".to_owned()));
+        // b.lead watches both "slack" and "slack:eng", yet hears the event once.
+        assert_eq!(svc.lookouts["b.lead"].heard.len(), 1);
+        assert_eq!(svc.lookouts["c.lead"].heard.len(), 1);
+        // a.lead's quiet state was refreshed (no longer told, recent timestamp).
+        assert!(
+            svc.lookouts["a.lead"]
+                .quiet
+                .values()
+                .all(|(at, told)| !*told && *at > old)
+        );
+
+        // 3. Lookout health event (event.lookout == true) reaches every slack
+        //    subscriber (whole and multi-topic) once each, and no others.
+        let slack_src = agent_client::config::Source {
+            name: "slack".into(),
+            command: "true".into(),
+            every: None,
+            digest: None,
+            steer: None,
+            watch: Vec::new(),
+            icon: None,
+            wants: None,
+        };
+        let down = sources::Event::of_lookout(&slack_src, "down", "down".into(), json!({}));
+        svc.source_dispatches = 0;
+        let touched = svc.said(sources::Said::Event(Box::new(down)));
+        assert_eq!(svc.source_dispatches, 3);
+        assert_eq!(touched.len(), 3);
+        assert_eq!(svc.lookouts["a.lead"].heard.len(), 1);
+        assert_eq!(svc.lookouts["b.lead"].heard.len(), 2);
+        assert_eq!(svc.lookouts["c.lead"].heard.len(), 2);
+
+        // 4. Bot replacement via seat(): new bot_id=99 drops owner=1 sub ("ci").
+        let replacement = json!({"name": "a.lead", "bot_id": 99});
+        svc.records.insert("a.lead".into(), replacement.clone());
+        svc.seat(&replacement);
+        svc.source_dispatches = 0;
+        let touched = svc.said(sources::Said::Event(Box::new(source_event(
+            "ci",
+            None,
+            "ci-1",
+            Some("ext"),
+        ))));
+        assert_eq!(svc.source_dispatches, 0);
+        assert!(touched.is_empty());
+        assert!(!svc.source_watchers.contains_key("ci"));
+
+        // 5. resubscribe_some() moves b.lead from slack to github and removes c.lead.
+        svc.subscribers.insert(
+            "b.lead".into(),
+            vec![source_sub("gh", &["github:org/repo"])],
+        );
+        svc.subscribers.remove("c.lead");
+        svc.resubscribe_some(&["b.lead".into(), "c.lead".into()]);
+        assert!(!svc.lookouts.contains_key("c.lead"));
+        svc.source_dispatches = 0;
+        let touched = svc.said(sources::Said::Event(Box::new(source_event(
+            "slack",
+            Some("ops"),
+            "ops-1",
+            Some("ext"),
+        ))));
+        assert_eq!(svc.source_dispatches, 0);
+        assert!(touched.is_empty());
+        svc.source_dispatches = 0;
+        let touched = svc.said(sources::Said::Event(Box::new(source_event(
+            "github",
+            Some("org/repo"),
+            "gh-1",
+            Some("ext"),
+        ))));
+        assert_eq!(svc.source_dispatches, 1);
+        assert_eq!(touched, ["b.lead"]);
+
+        // 6. activity::SOURCE fallback preserves sampled and task-sub matching.
+        svc.subscribers
+            .insert("a.lead".into(), vec![subs::Sub::lead("a.lead", "a")]);
+        svc.resubscribe(true);
+        let task_ev = source_event(activity::SOURCE, Some("a.task"), "act-1", Some("a.task"));
+        let touched = svc.said(sources::Said::Event(Box::new(task_ev)));
+        assert!(touched.contains(&"a.lead".to_owned()));
+        assert_eq!(svc.lookouts["a.lead"].sampled.len(), 1);
+        assert_eq!(svc.lookouts["a.lead"].heard.len(), 1);
+
+        // 7. Removing all subscribers leaves source_watchers completely empty.
+        svc.subscribers.clear();
+        svc.resubscribe(true);
+        assert!(svc.lookouts.is_empty());
+        assert!(svc.source_watchers.is_empty());
+    }
+
+    /// Real `Service::watch` path: a `Said::Event` immediately wakes only the
+    /// matching subscriber via `touched`, and a streamed `deleted` event
+    /// unindexes the deleted lookout's sources without rebuilding the fleet.
+    #[tokio::test]
+    async fn source_index_handles_real_watch_loop_and_deleted_bot() {
+        let dir = test_dir("source-index-watch");
+        let store = dir.join("state.sqlite");
+        subs::put(&store, "a.lead", source_sub("eng", &["slack:eng"])).unwrap();
+        subs::put(&store, "b.lead", source_sub("gh", &["github"])).unwrap();
+        subs::put(&store, "c.lead", source_sub("eng", &["slack:eng"])).unwrap();
+        let deleted_file = subs::dir(&store).join("c.lead.json");
+        let mut svc = service(store, &[]);
+        svc.socket = dir.join("agent.sock");
+        (svc.live, svc.replay_over) = (false, false);
+        (svc.resume, svc.replay) = (Some(100), Some(100));
+
+        let bots = json!([
+            {"name": "a.lead", "bot_id": 1},
+            {"name": "b.lead", "bot_id": 2},
+            {"name": "c.lead", "bot_id": 3},
+        ]);
+        let (seen, mut asked) = tokio::sync::mpsc::unbounded_channel();
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        standing(&svc.socket, seen, gate, |_| Answer::Now(json!({})));
+        let stream = dir.join("stream.sock");
+        let (close, closed) = tokio::sync::oneshot::channel();
+        let events = vec![
+            json!({"event": "follow_live"}),
+            json!({"event": "deleted", "bot": "c.lead"}),
+        ];
+        streaming(&stream, bots, events, closed);
+        let (client, events_rx) = Client::connect_paced(&stream).await.unwrap();
+        let (sent, mut from_sources) = tokio::sync::mpsc::channel(8);
+
+        let watch = tokio::spawn(async move {
+            svc.watch(client, events_rx, &mut from_sources).await;
+            svc
+        });
+
+        // Wait deterministically for the streamed `deleted` event to forget
+        // c.lead's subscriptions before sending the source event.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while deleted_file.exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("timed out waiting for streamed deleted event to process");
+        sent.send(sources::Said::Event(Box::new(source_event(
+            "slack",
+            Some("eng"),
+            "watch-1",
+            Some("ext"),
+        ))))
+        .await
+        .unwrap();
+
+        let (_, req) = tokio::time::timeout(Duration::from_secs(5), asked.recv())
+            .await
+            .expect("timed out waiting for submit")
+            .expect("channel closed");
+        assert_eq!(req["op"], "submit");
+        assert_eq!(req["bot"], "a.lead");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), asked.recv())
+                .await
+                .is_err(),
+            "unrelated or deleted subscribers must not be woken"
+        );
+
+        let _ = close.send(());
+        let svc = tokio::time::timeout(Duration::from_secs(5), watch)
+            .await
+            .expect("watch did not exit")
+            .unwrap();
+        assert!(!svc.lookouts.contains_key("c.lead"));
+        let eng_watchers = &svc.source_watchers["slack"].by_topic["eng"];
+        assert!(eng_watchers.contains("a.lead"));
+        assert!(!eng_watchers.contains("c.lead"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Counter-workloads: 100% fanout (all-match and filter-narrowed) and
+    /// high-churn resubscribes leave `source_watchers` accurate and leak-free.
+    #[test]
+    fn source_index_inverse_workloads_full_fanout_and_high_churn() {
+        let n = 200usize;
+        let records: Vec<Value> = (0..n)
+            .map(|i| json!({"name": format!("bot{i}.lead"), "bot_id": i as i64 + 1}))
+            .collect();
+        let mut svc = service(PathBuf::new(), &records);
+
+        // 1. 100% fanout (all match): all N lookouts watch whole "slack".
+        for record in &records {
+            let name = record["name"].as_str().unwrap().to_owned();
+            svc.subscribers
+                .insert(name, vec![source_sub("all", &["slack"])]);
+            svc.seat(record);
+        }
+        svc.source_dispatches = 0;
+        let touched = svc.said(sources::Said::Event(Box::new(source_event(
+            "slack",
+            None,
+            "fanout-all",
+            Some("ext"),
+        ))));
+        assert_eq!(svc.source_dispatches, n);
+        assert_eq!(touched.len(), n);
+        assert!(svc.lookouts.values().all(|l| l.heard.len() == 1));
+
+        // 2. 100% source fanout narrowed by filter: only 1 of N matches.
+        let names: Vec<String> = records
+            .iter()
+            .map(|r| r["name"].as_str().unwrap().to_owned())
+            .collect();
+        for (i, name) in names.iter().enumerate() {
+            let mut s = source_sub("filtered", &["slack"]);
+            s.filter = Some(json!({"tag": [format!("only-{i}")]}));
+            svc.subscribers.insert(name.clone(), vec![s]);
+        }
+        svc.resubscribe_some(&names);
+        svc.source_dispatches = 0;
+        let touched = svc.said(sources::Said::Event(Box::new(source_event(
+            "slack",
+            None,
+            "only-42",
+            Some("ext"),
+        ))));
+        assert_eq!(svc.source_dispatches, n);
+        assert_eq!(touched, ["bot42.lead"]);
+        assert_eq!(svc.lookouts["bot42.lead"].heard.len(), 1);
+
+        // 2b. Dense partial fanout (75% match whole source, 25% watch another):
+        //     sequential scan still dispatches only to matching lookouts.
+        for (i, name) in names.iter().enumerate() {
+            let src = if i < 150 { "slack" } else { "github" };
+            svc.subscribers
+                .insert(name.clone(), vec![source_sub("dense", &[src])]);
+        }
+        svc.resubscribe_some(&names);
+        for lookout in svc.lookouts.values_mut() {
+            lookout.heard.clear();
+        }
+        svc.source_dispatches = 0;
+        let touched = svc.said(sources::Said::Event(Box::new(source_event(
+            "slack",
+            None,
+            "dense-75",
+            Some("ext"),
+        ))));
+        assert_eq!(svc.source_dispatches, 150);
+        assert_eq!(touched.len(), 150);
+        for (i, name) in names.iter().enumerate() {
+            assert_eq!(svc.lookouts[name].heard.len(), usize::from(i < 150));
+        }
+
+        // 3. High churn: rapidly switch sources/topics across all N lookouts,
+        //    then unsubscribe all and verify zero leaked entries.
+        for round in 0..5usize {
+            for (i, name) in names.iter().enumerate() {
+                let src = format!("src{}:t{}", (i + round) % 5, (i + round) % 7);
+                let shared = if round % 2 == 0 {
+                    "shared"
+                } else {
+                    "shared:room"
+                };
+                svc.subscribers
+                    .insert(name.clone(), vec![source_sub("churn", &[&src, shared])]);
+            }
+            svc.resubscribe_some(&names);
+            let expected_shared = svc.source_watchers.get("shared").unwrap();
+            if round % 2 == 0 {
+                assert_eq!(expected_shared.whole.len(), n);
+                assert!(expected_shared.by_topic.is_empty());
+            } else {
+                assert!(expected_shared.whole.is_empty());
+                assert_eq!(expected_shared.by_topic["room"].len(), n);
+            }
+        }
+        for name in &names {
+            svc.subscribers.remove(name);
+        }
+        svc.resubscribe_some(&names);
+        assert!(svc.lookouts.is_empty());
+        assert!(svc.source_watchers.is_empty());
     }
 }
