@@ -5294,21 +5294,11 @@ impl Turn {
                         };
                         let item = after + index as u64 + 1;
                         async move {
-                            if !self.hub.wants_live(&self.bot, kind) {
-                                let count = if text.len() <= DELTA_PIECE {
-                                    1
-                                } else {
-                                    pieces(&text, DELTA_PIECE).count() as u64
-                                };
-                                self.hub.note_live(count);
-                                return Ok(());
-                            }
                             for text in pieces(&text, DELTA_PIECE) {
                                 self.hub
-                                    .live(
-                                        &self.bot,
-                                        json!({"event":kind,"bot":self.bot,"turn":turn,"durable":false,"item":item,"text":text}),
-                                    )
+                                    .live_with(&self.bot, kind, || {
+                                        json!({"event":kind,"bot":self.bot,"turn":turn,"durable":false,"item":item,"text":text})
+                                    })
                                     .await?;
                             }
                             Ok(())

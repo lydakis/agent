@@ -126,14 +126,28 @@ fn encode_followed(event: &Encoding, pattern: &str) -> Result<Frame> {
     bytes.push(b'\n');
     Frame::line(bytes)
 }
+#[cfg(not(test))]
+#[inline]
+fn match_glob(pattern: &str, bot: &str) -> bool {
+    glob(pattern, bot)
+}
+#[cfg(test)]
+thread_local! {
+    static GLOB_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+#[cfg(test)]
+fn match_glob(pattern: &str, bot: &str) -> bool {
+    GLOB_CALLS.with(|calls| calls.set(calls.get() + 1));
+    glob(pattern, bot)
+}
 /// Whether `bot` names bots by a GLOB pattern other than every bot's: no
 /// name holds `*`, `?` or `[`.
 pub fn is_pattern(bot: &str) -> bool {
     bot != ALL && bot.contains(['*', '?', '['])
 }
 /// One subscription stored in `HubInner::subs`, carrying its immutable `kinds`
-/// filter so `fan_out` and `wants_live` skip unwanted events without cloning
-/// `Sub` or locking its mutex.
+/// filter so live fan-out skips unwanted events without cloning `Sub` or
+/// locking its mutex.
 struct Entry {
     session: u64,
     sub: Sub,
@@ -147,8 +161,8 @@ impl Entry {
     }
 }
 /// Exact union of event kinds wanted across a group of subscriptions (`*` or
-/// all patterns), so `fan_out` and `wants_live` skip scanning subscribers and
-/// running `glob` when none of them want an event's kind.
+/// all patterns), so live fan-out skips scanning subscribers and running
+/// `glob` when none of them want an event's kind.
 #[derive(Default)]
 struct KindInterest {
     any: usize,
@@ -459,6 +473,35 @@ struct HubInner {
     next_lease: u64,
 }
 impl HubInner {
+    /// Collect followers matching `bot` (exact, `*`, and matching patterns).
+    /// Live events pass `filter_kinds = true` so unwanted kinds skip cloning
+    /// `Sub`, locking subscriptions, and running `glob` when no pattern wants
+    /// `kind`. Durable events carry a cursor and pass `filter_kinds = false` so
+    /// live followers still advance `last_cursor` past filtered durable events.
+    fn collect(&self, bot: &str, kind: Option<&str>, filter_kinds: bool) -> Matched {
+        let mut subs = Matched::None;
+        let mut push_bucket = |name: &str| {
+            if let Some(entries) = self.subs.get(name) {
+                for (idx, entry) in entries.iter().enumerate() {
+                    if !filter_kinds || entry.wants(kind) {
+                        subs.push(entry.sub.clone(), entries.len() - idx);
+                    }
+                }
+            }
+        };
+        push_bucket(bot);
+        if bot != ALL && (!filter_kinds || self.all_kinds.wants(kind)) {
+            push_bucket(ALL);
+        }
+        if !self.patterns.is_empty() && (!filter_kinds || self.pattern_kinds.wants(kind)) {
+            for pattern in &self.patterns {
+                if match_glob(pattern, bot) {
+                    push_bucket(pattern);
+                }
+            }
+        }
+        subs
+    }
     /// Keep `bot`'s subscriptions other than `session`'s, cancelling that
     /// session's and updating kind interest. The session is read without
     /// locking another follower's subscription.
@@ -888,79 +931,45 @@ impl Hub {
             .map(|(_, o)| o.clone())
             .collect()
     }
-    /// Whether any firehose or follower would receive a live `kind` event for
-    /// `bot`, so hot live emitters can skip building JSON nobody hears.
-    pub fn wants_live(&self, bot: &str, kind: &str) -> bool {
-        if self.counts.firehose.load(Ordering::Acquire) > 0 {
-            return true;
-        }
-        if self.counts.subs.load(Ordering::Acquire) == 0 {
-            return false;
-        }
-        let inner = self.inner.lock().unwrap();
-        if !inner.firehose.is_empty() || inner.all_kinds.wants(Some(kind)) {
-            return true;
-        }
-        if inner
-            .subs
-            .get(bot)
-            .is_some_and(|subs| subs.iter().any(|e| e.wants(Some(kind))))
+    /// Collect live followers wanting `(bot, kind)` and firehose outputs under
+    /// one lock, returning immediately without locking when neither exists.
+    fn collect_live(
+        &self,
+        bot: &str,
+        kind: Option<&str>,
+    ) -> (Matched, Vec<Output>, Option<Instant>) {
+        if self.counts.subs.load(Ordering::Acquire) == 0
+            && self.counts.firehose.load(Ordering::Acquire) == 0
         {
-            return true;
-        }
-        if inner.pattern_kinds.wants(Some(kind)) {
-            for pattern in &inner.patterns {
-                if glob(pattern, bot)
-                    && inner
-                        .subs
-                        .get(pattern)
-                        .is_some_and(|subs| subs.iter().any(|e| e.wants(Some(kind))))
-                {
-                    return true;
-                }
-            }
-        }
-        false
-    }
-    /// Count `n` live events skipped after `wants_live` returned `false`, so
-    /// `stats` still counts every live event produced.
-    pub fn note_live(&self, n: u64) {
-        self.counts.live.fetch_add(n, Ordering::Relaxed);
-    }
-    /// Deliver to followers; `cursor` orders durable entries after replay.
-    /// The event is encoded on its first delivery, and every follower
-    /// after queues the same bytes: an event nobody follows is never
-    /// encoded, and one many follow is encoded once.
-    fn fan_out(&self, bot: &str, event: &mut Encoding, cursor: Option<i64>, through: i64) {
-        if self.counts.subs.load(Ordering::Acquire) == 0 {
-            return;
+            return (Matched::None, Vec::new(), None);
         }
         let started = Instant::now();
-        let kind = event.event["event"].as_str();
-        let mut subs = Matched::None;
-        {
-            let inner = self.inner.lock().unwrap();
-            let mut collect = |name: &str| {
-                if let Some(entries) = inner.subs.get(name) {
-                    for (idx, entry) in entries.iter().enumerate() {
-                        if entry.wants(kind) {
-                            subs.push(entry.sub.clone(), entries.len() - idx);
-                        }
-                    }
-                }
-            };
-            collect(bot);
-            if bot != ALL && inner.all_kinds.wants(kind) {
-                collect(ALL);
-            }
-            if !inner.patterns.is_empty() && inner.pattern_kinds.wants(kind) {
-                for pattern in &inner.patterns {
-                    if glob(pattern, bot) {
-                        collect(pattern);
-                    }
-                }
-            }
-        }
+        let inner = self.inner.lock().unwrap();
+        let (subs, started) = if inner.subs.is_empty() {
+            (Matched::None, None)
+        } else {
+            (inner.collect(bot, kind, true), Some(started))
+        };
+        let firehose = if inner.firehose.is_empty() {
+            Vec::new()
+        } else {
+            inner.firehose.iter().map(|(_, o)| o.clone()).collect()
+        };
+        (subs, firehose, started)
+    }
+    /// Deliver to already-collected followers; `cursor` orders durable entries
+    /// after replay. The event is encoded on its first delivery, and every
+    /// follower after queues the same bytes: an event nobody follows is never
+    /// encoded, and one many follow is encoded once.
+    fn deliver_matched(
+        &self,
+        subs: Matched,
+        event: &mut Encoding,
+        kind: Option<&str>,
+        cursor: Option<i64>,
+        through: i64,
+        started: Instant,
+    ) {
         if subs.is_empty() {
             self.counts.fan_out.record(started.elapsed());
             return;
@@ -978,6 +987,13 @@ impl Hub {
                 }
                 if let Some(c) = cursor {
                     s.last_cursor = c;
+                    if !s
+                        .kinds
+                        .as_ref()
+                        .is_none_or(|kinds| kind.is_some_and(|k| kinds.contains(k)))
+                    {
+                        continue;
+                    }
                 }
                 (s.session, s.output.clone(), s.pattern.clone())
             };
@@ -1007,6 +1023,41 @@ impl Hub {
             }
         }
         self.counts.fan_out.record(started.elapsed());
+    }
+    /// Deliver to followers; `cursor` orders durable entries after replay.
+    fn fan_out(&self, bot: &str, event: &mut Encoding, cursor: Option<i64>, through: i64) {
+        if self.counts.subs.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let started = Instant::now();
+        let kind = event.event["event"].as_str();
+        // Live events (no cursor) filter by kind before cloning `Sub` or
+        // running `glob`. Durable events carry a cursor and keep every
+        // bot-matching follower so live subscriptions still advance
+        // `last_cursor` past filtered durable events.
+        let subs = self
+            .inner
+            .lock()
+            .unwrap()
+            .collect(bot, kind, cursor.is_none());
+        self.deliver_matched(subs, event, kind, cursor, through, started);
+    }
+    async fn deliver_live(
+        &self,
+        subs: Matched,
+        firehose: Vec<Output>,
+        event: &mut Encoding<'_>,
+        through: i64,
+        started: Option<Instant>,
+    ) -> Result<()> {
+        if let Some(started) = started {
+            self.deliver_matched(subs, event, None, None, through, started);
+        }
+        for output in firehose {
+            output.send_frame(event.frame()?).await?;
+            self.counts.delivered(&output);
+        }
+        Ok(())
     }
     /// Events delivered, by the program of the session each went to.
     pub fn delivered_to(&self, program: usize) -> u64 {
@@ -1079,18 +1130,44 @@ impl Hub {
     pub async fn live(&self, bot: &str, event: Value) -> Result<()> {
         self.live_through(bot, event, i64::MAX).await
     }
+    /// Deliver a live `kind` event for `bot`, building its JSON only if at
+    /// least one follower or firehose wants it. Still counts skipped events in
+    /// `stats.live`.
+    pub async fn live_with(
+        &self,
+        bot: &str,
+        kind: &str,
+        build: impl FnOnce() -> Value,
+    ) -> Result<()> {
+        self.counts.live.fetch_add(1, Ordering::Relaxed);
+        let (subs, firehose, started) = self.collect_live(bot, Some(kind));
+        if subs.is_empty() && firehose.is_empty() {
+            if let Some(started) = started {
+                self.counts.fan_out.record(started.elapsed());
+            }
+            return Ok(());
+        }
+        let entry = build();
+        debug_assert_eq!(entry["event"].as_str(), Some(kind));
+        let mut event = Encoding::of(&entry);
+        self.deliver_live(subs, firehose, &mut event, i64::MAX, started)
+            .await
+    }
     /// A deletion reaches only followers still at or before the cursor
     /// where its name was freed. A replay may already have delivered a
     /// replacement's creation before the publisher caught up.
     pub(super) async fn live_through(&self, bot: &str, event: Value, through: i64) -> Result<()> {
         self.counts.live.fetch_add(1, Ordering::Relaxed);
-        let mut event = Encoding::of(&event);
-        self.fan_out(bot, &mut event, None, through);
-        for output in self.firehose() {
-            output.send_frame(event.frame()?).await?;
-            self.counts.delivered(&output);
+        let (subs, firehose, started) = self.collect_live(bot, event["event"].as_str());
+        if subs.is_empty() && firehose.is_empty() {
+            if let Some(started) = started {
+                self.counts.fan_out.record(started.elapsed());
+            }
+            return Ok(());
         }
-        Ok(())
+        let mut event = Encoding::of(&event);
+        self.deliver_live(subs, firehose, &mut event, through, started)
+            .await
     }
 }
 
@@ -1839,61 +1916,187 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wants_live_tracks_firehose_exact_wildcard_pattern_and_kinds() {
+    async fn live_with_tracks_firehose_exact_wildcard_pattern_and_kinds() {
         let hub = Hub::default();
         let output = || Output::writer(tokio::io::sink());
+        let mut expected_live = 0u64;
+        let mut built_for = async |bot: &str, kind: &str| {
+            let mut built = 0usize;
+            hub.live_with(bot, kind, || {
+                built += 1;
+                json!({"bot": bot, "event": kind, "durable": false})
+            })
+            .await
+            .unwrap();
+            expected_live += 1;
+            assert_eq!(hub.stats()["live"], expected_live);
+            built > 0
+        };
 
         // Zero subscribers and no firehose.
-        assert!(!hub.wants_live("shop.a", "text_delta"));
-        assert!(!hub.wants_live("shop.a", "thinking_delta"));
+        assert!(!built_for("shop.a", "text_delta").await);
+        assert!(!built_for("shop.a", "thinking_delta").await);
 
-        // Filtered `*` subscriber: wants only listed kinds.
+        // Filtered `*` subscriber: builds only for listed kinds.
         let fleet: HashSet<String> = ["turn_finished".to_owned()].into();
         hub.subscribe(ALL, 1, output(), 0, Some(fleet));
-        assert!(!hub.wants_live("shop.a", "text_delta"));
-        assert!(hub.wants_live("shop.a", "turn_finished"));
+        assert!(!built_for("shop.a", "text_delta").await);
+        assert!(built_for("shop.a", "turn_finished").await);
 
         // Exact bot subscriber with no `kinds` filter wants deltas only for its bot.
         hub.subscribe("shop.lead", 2, output(), 0, None);
-        assert!(hub.wants_live("shop.lead", "text_delta"));
-        assert!(hub.wants_live("shop.lead", "thinking_delta"));
-        assert!(!hub.wants_live("shop.a", "text_delta"));
+        assert!(built_for("shop.lead", "text_delta").await);
+        assert!(built_for("shop.lead", "thinking_delta").await);
+        assert!(!built_for("shop.a", "text_delta").await);
 
         // Pattern subscriber filtered to `turn_finished` does not want deltas.
         let standing: HashSet<String> = ["turn_finished".to_owned()].into();
         hub.subscribe("shop.*", 3, output(), 0, Some(standing));
-        assert!(!hub.wants_live("shop.a", "text_delta"));
+        assert!(!built_for("shop.a", "text_delta").await);
 
         // Replacing session 3's pattern follow with `text_delta` updates pattern interest.
         let deltas: HashSet<String> = ["text_delta".to_owned()].into();
         hub.subscribe("shop.*", 3, output(), 0, Some(deltas));
-        assert!(hub.wants_live("shop.a", "text_delta"));
-        assert!(!hub.wants_live("shop.a", "thinking_delta"));
-        assert!(!hub.wants_live("web.a", "text_delta"));
+        assert!(built_for("shop.a", "text_delta").await);
+        assert!(!built_for("shop.a", "thinking_delta").await);
+        assert!(!built_for("web.a", "text_delta").await);
 
         // Unsubscribing session 3 clears pattern delta interest.
         hub.unsubscribe("shop.*", 3);
-        assert!(!hub.wants_live("shop.a", "text_delta"));
+        assert!(!built_for("shop.a", "text_delta").await);
 
         // Unfiltered `*` subscriber wants every live kind for every bot.
         hub.subscribe(ALL, 4, output(), 0, None);
-        assert!(hub.wants_live("shop.a", "text_delta"));
-        assert!(hub.wants_live("web.a", "thinking_delta"));
+        assert!(built_for("shop.a", "text_delta").await);
+        assert!(built_for("web.a", "thinking_delta").await);
         hub.close_session(4);
-        assert!(!hub.wants_live("shop.a", "text_delta"));
+        assert!(!built_for("shop.a", "text_delta").await);
 
         // Firehose wants every live kind until its session closes.
         hub.add_firehose(5, output());
-        assert!(hub.wants_live("web.a", "text_delta"));
+        assert!(built_for("web.a", "text_delta").await);
         hub.close_session(5);
-        assert!(!hub.wants_live("web.a", "text_delta"));
-        assert!(hub.wants_live("shop.lead", "text_delta"));
+        assert!(!built_for("web.a", "text_delta").await);
+        assert!(built_for("shop.lead", "text_delta").await);
 
         hub.close_session(1);
         hub.close_session(2);
-        assert!(!hub.wants_live("shop.lead", "text_delta"));
+        assert!(!built_for("shop.lead", "text_delta").await);
         assert_eq!(hub.counts.subs.load(Ordering::Relaxed), 0);
         assert_eq!(hub.counts.firehose.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn live_with_scans_patterns_once_per_delta() {
+        let hub = Hub::default();
+        let deltas: HashSet<String> = ["text_delta".to_owned()].into();
+        let mut matched_lines = None;
+        for i in 0..1_024u64 {
+            let pattern = format!("team{i:04}.*");
+            let (out, lines) = Output::in_process();
+            hub.subscribe(&pattern, i + 1, out, 0, Some(deltas.clone()))
+                .lock()
+                .unwrap()
+                .live = true;
+            if i == 512 {
+                matched_lines = Some(lines);
+            }
+        }
+        let mut matched_lines = matched_lines.unwrap();
+
+        // Matching bot: scans the 1,024 patterns once and builds JSON once.
+        GLOB_CALLS.with(|c| c.set(0));
+        let mut built = 0usize;
+        hub.live_with("team0512.bot", "text_delta", || {
+            built += 1;
+            json!({"bot": "team0512.bot", "event": "text_delta", "text": "hi"})
+        })
+        .await
+        .unwrap();
+        assert_eq!(GLOB_CALLS.with(|c| c.get()), 1_024);
+        assert_eq!(built, 1);
+        let got: Value = serde_json::from_slice(&matched_lines.next().await.unwrap()).unwrap();
+        assert_eq!(got["following"], "team0512.*");
+        assert_eq!(got["text"], "hi");
+
+        // Non-matching bot: scans once and skips building JSON.
+        GLOB_CALLS.with(|c| c.set(0));
+        let mut built = 0usize;
+        hub.live_with("other.bot", "text_delta", || {
+            built += 1;
+            json!({"bot": "other.bot", "event": "text_delta", "text": "nope"})
+        })
+        .await
+        .unwrap();
+        assert_eq!(GLOB_CALLS.with(|c| c.get()), 1_024);
+        assert_eq!(built, 0);
+
+        // Unwanted kind: skips pattern scanning and JSON building altogether.
+        GLOB_CALLS.with(|c| c.set(0));
+        let mut built = 0usize;
+        hub.live_with("team0512.bot", "thinking_delta", || {
+            built += 1;
+            json!({"bot": "team0512.bot", "event": "thinking_delta", "text": "skip"})
+        })
+        .await
+        .unwrap();
+        assert_eq!(GLOB_CALLS.with(|c| c.get()), 0);
+        assert_eq!(built, 0);
+        assert_eq!(hub.stats()["live"], 3);
+    }
+
+    #[tokio::test]
+    async fn filtered_durable_event_advances_last_cursor_for_live_through() {
+        let hub = Hub::default();
+        let kinds: HashSet<String> = ["deleted".to_owned()].into();
+        let (exact_out, mut exact_lines) = Output::in_process();
+        let (all_out, mut all_lines) = Output::in_process();
+        let (pat_out, mut pat_lines) = Output::in_process();
+        let exact = hub.subscribe("team.1", 1, exact_out, 0, Some(kinds.clone()));
+        let all = hub.subscribe(ALL, 2, all_out, 0, Some(kinds.clone()));
+        let pat = hub.subscribe("team.*", 3, pat_out, 0, Some(kinds));
+        for sub in [&exact, &all, &pat] {
+            sub.lock().unwrap().live = true;
+        }
+
+        // A filtered-out durable event at cursor 5 still advances `last_cursor`.
+        hub.durable(
+            "team.1",
+            json!({"cursor": 5, "bot": "team.1", "event": "accepted"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(hub.stats()["delivered"], 0);
+        assert_eq!(exact.lock().unwrap().last_cursor, 5);
+        assert_eq!(all.lock().unwrap().last_cursor, 5);
+        assert_eq!(pat.lock().unwrap().last_cursor, 5);
+
+        // A stale deletion cutoff at 4 is suppressed because all followers are at 5.
+        hub.live_through(
+            "team.1",
+            json!({"bot": "team.1", "event": "deleted", "bot_id": "old", "durable": false}),
+            4,
+        )
+        .await
+        .unwrap();
+        assert_eq!(hub.stats()["delivered"], 0);
+
+        // A deletion at cutoff 5 still reaches followers at cursor 5.
+        hub.live_through(
+            "team.1",
+            json!({"bot": "team.1", "event": "deleted", "bot_id": "cur", "durable": false}),
+            5,
+        )
+        .await
+        .unwrap();
+        assert_eq!(hub.stats()["delivered"], 3);
+        let exact_got: Value = serde_json::from_slice(&exact_lines.next().await.unwrap()).unwrap();
+        let all_got: Value = serde_json::from_slice(&all_lines.next().await.unwrap()).unwrap();
+        let pat_got: Value = serde_json::from_slice(&pat_lines.next().await.unwrap()).unwrap();
+        assert_eq!(exact_got["bot_id"], "cur");
+        assert_eq!(all_got["bot_id"], "cur");
+        assert_eq!(pat_got["bot_id"], "cur");
+        assert_eq!(pat_got["following"], "team.*");
     }
 
     #[test]
@@ -1903,13 +2106,34 @@ mod tests {
         let kinds: HashSet<String> = ["turn_finished".to_owned()].into();
         let sub = hub.subscribe(ALL, 1, output, 0, Some(kinds));
         sub.lock().unwrap().live = true;
-        // Hold the unwanted subscriber's lock across `fan_out`; if `fan_out`
-        // tried to lock it for `text_delta`, this would deadlock.
-        let _held = sub.lock().unwrap();
-        let entry = json!({"bot": "B", "event": "text_delta", "text": "hi"});
-        let mut event = Encoding::of(&entry);
-        hub.fan_out("B", &mut event, None, i64::MAX);
-        assert_eq!(hub.stats()["delivered"], 0);
+
+        // Hold the unwanted subscriber's lock on a helper thread so a
+        // regression times out instead of deadlocking the test process.
+        let (locked, inside) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _held = sub.lock().unwrap();
+            locked.send(()).unwrap();
+            released.recv().ok();
+        });
+        inside.recv().unwrap();
+
+        let (done_tx, done_rx) = mpsc::channel();
+        let publisher = hub.clone();
+        let fan_out = std::thread::spawn(move || {
+            let entry = json!({"bot": "B", "event": "text_delta", "text": "hi"});
+            let mut event = Encoding::of(&entry);
+            publisher.fan_out("B", &mut event, None, i64::MAX);
+            done_tx
+                .send(publisher.stats()["delivered"].clone())
+                .unwrap();
+        });
+
+        let delivered = done_rx.recv_timeout(Duration::from_secs(1));
+        release.send(()).unwrap();
+        holder.join().unwrap();
+        fan_out.join().unwrap();
+        assert_eq!(delivered, Ok(json!(0)));
     }
 
     #[tokio::test]
