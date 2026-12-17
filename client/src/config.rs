@@ -17,7 +17,7 @@
 //! processes = "cpus * 64"       # commands running at once, the default
 //! load = "cpus * 2"             # new commands wait while the load average is this, the default; 0 no gate
 //! input_bytes = "memory / 16"   # also lasting, active, connecting, pending, pending_bytes, readers
-//! stall_timeout = "10m"         # a provider stream with no content this long is retried, the default
+//! stall_timeout = "5m"          # a provider stream with no content this long is retried, the default
 //! depth = 3                     # generations a new agent may be below the one that starts its line, 2 by default; 0 no end
 //! durability = "normal"         # commits sync at checkpoints, faster on a busy disk; a machine crash can lose the last ones; "full", the default, syncs each
 //! restarts = 3                  # times in a row the daemon may stop unplanned under a turn, nothing recorded between, before it ends that turn rather than going on; 5 by default, 0 no end

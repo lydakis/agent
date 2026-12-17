@@ -307,12 +307,10 @@ pub const STREAMS_PER_CONNECTION: usize = 64;
 /// established stream: text, thinking, or a tool call's arguments.
 /// Keepalives, status and metadata do not count: a provider that sends only
 /// those is stalled once this passes. A stream that sends no bytes at all
-/// fails sooner, on the transport's read bound (`IDLE_READ`). Ten minutes is about where
-/// Claude Code ends a stream of pings alone (its 5-minute event watchdog plus
-/// up to 7.5 more on pings); Anthropic and Bedrock document no gap bound and
-/// say thinking streams can pause, and Claude at high effort on long context
-/// was seen silent for most of a 9-minute call.
-pub const STALL_TIMEOUT: Duration = Duration::from_secs(600);
+/// fails sooner, on the transport's read bound (`IDLE_READ`). Five minutes,
+/// as Codex bounds a stream with nothing arriving and Pi an HTTP body that
+/// sends nothing.
+pub const STALL_TIMEOUT: Duration = Duration::from_secs(300);
 /// How long an established connection may send nothing at all, keepalives
 /// included, before the read fails: a dead connection is found well inside
 /// the stall bound, since both Anthropic and Bedrock ping every few seconds.
