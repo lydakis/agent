@@ -3181,6 +3181,10 @@ fn split(line: Line<'static>, columns: usize) -> (Line<'static>, Vec<Span<'stati
     for span in line.spans {
         let style = line.style.patch(span.style);
         if span.content.is_empty() {
+            // A link's words drawn alone end where it is put.
+            if left == 0 && crate::links::is_words_end(&span) {
+                text.push(span);
+            }
             continue;
         }
         if left == 0 {
