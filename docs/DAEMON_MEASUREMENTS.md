@@ -19615,6 +19615,34 @@ the first):
 | new agent, second | 246-265 | 217-261 |
 | finished agent, new task in a fresh worktree | none | 57-63 |
 
+## A migration's sort spills to disk, 2026-12-17
+
+0.12.16's step to schema 132 builds `events_kind_bot_cursor` over every
+event. With `temp_store=MEMORY`, SQLite's sorter never writes a run to
+disk and holds every index entry in memory, one allocation each: 4.1 GB
+on a 114 GB store of about 45 million events (an upgrade on 2026-12-16).
+A migration now runs with `temp_store=FILE`, so the sort goes in runs to
+SQLite's temporary folder, and memory goes back to `MEMORY` once the
+migration commits.
+
+The real daemon opening a 0.12.15 store (`bench.store_gen`, `--lead-turns
+400 --agents 64`) until it says `ready`, release builds of main e27bc586
+and this change in one target folder, Linux x86_64; warm is the store in
+the page cache, cold after dropping it; medians of the rounds:
+
+| Store | Events | Measure | Main | Change |
+| --- | ---: | --- | ---: | ---: |
+| `--times 200`, 1.5 GB | 2.3M | warm, s (3 rounds) | 2.30 | 1.63 |
+| | | cold, s (3 rounds) | 3.63 | 2.90 |
+| | | peak RSS, MB | 222 | 21 |
+| `--times 800`, 6.1 GB | 9.2M | warm, s (2 rounds) | 10.4 | 7.3 |
+| | | cold, s (1 round) | 15.5 | 11.8 |
+| | | peak RSS, MB | 850 | 20 |
+
+Sorting runs read back in order beats sorting millions of separate
+allocations, so the change is faster at both sizes; memory stays flat
+where main's grows with the events.
+
 ## Release 0.12.16 against 0.12.15
 
 0.12.16 is a patch release, cut on 12-16. It holds every pull request merged since 0.12.15 up to #1995, the release commit 48241e67, including the native Mac app (#1986, #1988, #1994) and agent metadata (#1978, #1995). The protocol moves from 139 to 142 (#1976, #1989, #1978), and the schema from 131 to 134 (#1778, #1976, #1978).

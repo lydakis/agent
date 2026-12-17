@@ -5412,7 +5412,11 @@ impl Database {
             // A migration that rebuilds a table others point at runs with
             // foreign keys off, as SQLite's rebuild steps ask, and checks
             // them itself before it commits. Off only outside a transaction.
-            conn.execute_batch("PRAGMA foreign_keys=OFF;")?;
+            // A step that sorts every row of a large table, as building an
+            // index does, sorts in runs on disk (SQLite's temporary folder)
+            // rather than holding the whole sort in memory, which on a
+            // large store could be more than the machine has.
+            conn.execute_batch("PRAGMA foreign_keys=OFF; PRAGMA temp_store=FILE;")?;
         }
         // Initialize a fresh store atomically; existing stores must match.
         let tx = conn.unchecked_transaction()?;
@@ -5719,7 +5723,7 @@ impl Database {
             tx.pragma_update(None, "user_version", Self::SCHEMA)?;
         }
         tx.commit()?;
-        conn.execute_batch("PRAGMA foreign_keys=ON;")?;
+        conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA temp_store=MEMORY;")?;
         // A new store is INCREMENTAL from its first byte (above).
         if version != 0 {
             incremental(&conn)?;
@@ -30409,6 +30413,28 @@ mod tests {
             }
         }
         drop((reader, writer));
+    }
+
+    #[test]
+    fn a_migrated_store_keeps_its_temporary_work_in_memory_again() {
+        let dir = std::env::temp_dir().join(format!("agent-temp-store-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.sqlite");
+        drop(Database::initialize(Connection::open(&path).unwrap()).unwrap());
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("DROP INDEX events_kind_bot_cursor; PRAGMA user_version=131;")
+            .unwrap();
+        // The step sorted on disk; what follows sorts in memory as before.
+        let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+        let mode: i64 = db
+            .connection()
+            .query_row("PRAGMA temp_store", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode, 2);
+        drop(db);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
