@@ -19545,7 +19545,6 @@ impl App {
             }
         }
         if self.behind.is_some()
-            || self.place_job.is_some()
             || self
                 .behind_read
                 .is_some_and(|at| at.elapsed() < Duration::from_secs(10))
@@ -46767,6 +46766,30 @@ mod tests {
         assert!(!app.moving());
         assert!(!app.clocked());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn quiet_window_background_poll_runs_beside_place_read() {
+        let (client, _events) = daemon_with_events(json!({}), |_| json!({})).await;
+        let mut app = app(client);
+        app.workspace = "/tmp".into();
+        app.place_read = None;
+        app.behind_read = Some(Instant::now() - Duration::from_secs(11));
+        // On a 3s quiet tick App::run calls follow_place(ticked) right before count_behind();
+        // an in-flight place_job must not suppress the 10s background poll.
+        app.follow_place(Instant::now()).await;
+        assert!(app.place_job.is_some());
+        let _ = app.count_behind().await;
+        assert!(
+            app.behind.is_some(),
+            "count_behind must start a background poll even when place_job is in flight"
+        );
+        if let Some((_, job)) = app.place_job.take() {
+            let _ = job.await;
+        }
+        if let Some(job) = app.behind.take() {
+            let _ = job.await;
+        }
     }
 
     #[tokio::test]
