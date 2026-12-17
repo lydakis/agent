@@ -760,6 +760,7 @@ Settings live in `~/.sonny/config.toml` (editable via `/config`) and can be over
 | Reviewer timeout | `[reviewer] timeout_ms` | — | `90000` ms (`0` = unlimited) |
 | Default permissions row | `[sonny] default_permissions` | — | `"auto"` (or custom `[sonny.permissions.NAME]`) |
 | Code mode | `[sonny] code_mode` | — | `true` |
+| Agent tools in scripts | `[sonny] agent_tools_in_scripts` | — | `false`: in code mode, `send_message`, `spawn_agent`, `start_task` and the other agent and task tools stay direct calls; `true` keeps them for `exec` scripts too |
 | Side chat mode | `[sonny] side_chat` | — | `"work"` (full tools) or `"answer"` (no tools) |
 | Conversation view & chime | `[sonny] view`, `chime` | — | `"words"` (`steps`, `verbose`); `chime = false` |
 | Conversation width | `[sonny] text_width` | — | `100` (min `40`; `0` = full window width) |

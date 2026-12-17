@@ -643,6 +643,27 @@ fn named_home(given: &std::ffi::OsStr, home: Option<&Path>) -> Option<PathBuf> {
     }
 }
 
+/// The agent's home, then the other of `~/.agent` and `~/.sonny` where it
+/// is there: a person who runs agent alone and Sonny too has both, and no
+/// agent of either reaches into the other's, whichever daemon runs.
+pub fn homes() -> Vec<PathBuf> {
+    match std::env::var_os("HOME").filter(|home| !home.is_empty()) {
+        Some(person) => homes_in(Path::new(&person)),
+        None => home().into_iter().collect(),
+    }
+}
+
+/// [`homes`] for a person whose `$HOME` is `person`.
+pub fn homes_in(person: &Path) -> Vec<PathBuf> {
+    let mut homes = vec![home_in(person)];
+    for other in [".agent", ".sonny"].map(|name| person.join(name)) {
+        if !homes.contains(&other) && other.is_dir() {
+            homes.push(other);
+        }
+    }
+    homes
+}
+
 /// Where Sonny installs the pinned programs its tool host runs as the
 /// person, outside every sandbox, `programs` in the agent's home:
 /// kept from agents ([`crate::hidden`]), so no bot, even one given the

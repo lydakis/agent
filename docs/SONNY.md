@@ -1715,7 +1715,7 @@ approval_mode = "approve"
 Instead of dumping dozens of individual MCP tool schemas into every model prompt, Sonny gives agents **one `exec` tool** running JavaScript in sandboxed QuickJS (no filesystem, network, or timers):
 
 - Call MCP tools via `await tools.mcp__SERVER__TOOL(args)`, filter/transform in JS, and return only what matters via `text(...)` and `image(...)` (up to 20 images / 5 MiB; PNG/JPEG/GIF/WebP auto-scaled to 1568px).
-- **Code mode (`[sonny] code_mode = true`, default):** Exposes the agent's built-in tools (`tools.shell`, `tools.read`, `tools.write`, `tools.edit`, `tools.apply_patch`, `tools.web_fetch`) inside `exec` as well, hiding raw tool schemas via `steps_only`, and the agent tools (`tools.send_message`, `tools.list_agents`, `tools.pause_agents`, `tools.spawn_agent`, `tools.close_agent`), which stay direct calls too.
+- **Code mode (`[sonny] code_mode = true`, default):** Exposes the agent's built-in tools (`tools.shell`, `tools.read`, `tools.write`, `tools.edit`, `tools.apply_patch`, `tools.web_fetch`) inside `exec` as well, hiding raw tool schemas via `steps_only`, and Sonny's own tools that keep, find and do things beside the conversation (`memory`, `follows`, `automations`, `commons`, `browser`, `desktop`, `live`, `margin`, `react`, `plan`, `report_problem`, `show_agent`), as Codex nests a client's tools. The agent tools (`tools.send_message`, `tools.list_agents`, `tools.pause_agents`, `tools.spawn_agent`, `tools.close_agent`, `tools.interrupt_agent`) are on `tools` too and stay direct calls, with `ask`, `close_ask`, `start_task`, `remove_task`, `workflow`, `new_project`, `end_turn`, `wait`, `history` and the provider's web search, as Codex keeps its multi-agent tools and `request_user_input`. **`[sonny] agent_tools_in_scripts = true`** (off by default, as Codex's `multi_agent_tools_in_code_mode`) keeps the agent and task tools and `close_ask` for scripts too.
 - **Tool discovery & limits:** `ALL_TOOLS` and `tools.tool_search(query)` find tools beyond the 3,000-token TypeScript header; `store`/`load` persist small values between scripts. Limits: 256 MiB heap, 10m timeout (overridable with `// @exec: {"max_output_tokens": 1000, "timeout_ms": 60000}`), 10k-token return (full output saved to disk up to 1 GiB for 7 days), 8 concurrent in-script calls, 16 MiB per call result.
 - **Shared server pool:** `sonny-tool-host` maintains one connection per server across all agents (started on first call, stopped after 10 idle minutes) and caches tool schemas in `~/.sonny/mcp`. A script's tools come from those listings: a server is started to list it only when it has none, and one whose last start on its config failed is known by that failure, so scripts do not wait on it again; a call of one of its tools, `sonny mcp list` or `sonny mcp add`, or a changed config starts it again. A stdio server stopped gets 2 s after its stdin closes, then is killed.
 - **Outside agents (`sonny mcp exec SCRIPT`, or `-` for stdin):** Runs one such script as the person, each `text()` a line on stdout as it is said, every call on one connection to each server for the whole script, so a lookout source pages a server that keeps cursors per session ([Lookout](LOOKOUT.md#sources-that-call-mcp-tools)). Its servers run in the command's process group, so whatever stops the command stops them, and the command, ending, stops every one it started, all at once.
@@ -1869,9 +1869,19 @@ script the agent's own tools too: `tools.shell`, `tools.read`,
 `tools.write`, `tools.edit`, `tools.apply_patch` and `tools.web_fetch`, as
 far as the agent has them, and its model is shown `exec` in their place
 (the daemon's `steps_only` setting, `"*"`, on every agent Sonny makes or
-opens). Its agent tools are on `tools` as well, `tools.send_message`,
-`tools.list_agents`, `tools.pause_agents`, `tools.spawn_agent` and
-`tools.close_agent`, and stay direct calls too. The daemon runs each such call as a step of the `exec` call, decided
+opens). So are Sonny's tools that keep, find and do things beside the
+conversation (`memory`, `follows`, `automations`, `commons`, `browser`,
+`desktop`, `live`, `margin`, `react`, `plan`, `report_problem`,
+`show_agent`), named in the same setting: `exec`'s description has a
+line for each, and the full declarations of the small ones called most
+while 6,500 bytes hold them, the rest in `ALL_TOOLS`, so `exec` with its
+sandbox copy stays inside the daemon's 64 KiB a tool set. Its agent tools
+are on `tools` as well, `tools.send_message`, `tools.list_agents`,
+`tools.pause_agents`, `tools.spawn_agent`, `tools.close_agent` and
+`tools.interrupt_agent`, and stay direct calls too, as do `ask`,
+`close_ask`, `start_task`, `remove_task`, `workflow`, `new_project` and
+`end_turn`; `[sonny] agent_tools_in_scripts = true` (off by default, in
+`/config`) keeps all of those but `ask` and `end_turn` for scripts too. The daemon runs each such call as a step of the `exec` call, decided
 as the same call from the model would be: the agent's rules, sandbox and
 approvals, its audit row and its stop. A command runs in the foreground,
 and one of them runs at a time. The tools Sonny answers for the agent are

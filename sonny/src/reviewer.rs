@@ -925,14 +925,19 @@ fn own_home(given: &[String]) -> Option<policy::Home> {
 fn own_home_in(home: PathBuf, given: &[String]) -> policy::Home {
     // Each kept place as `$HOME` spells it, and its real path where that
     // differs.
+    // The agent's home is each of the person's (the other one too, where
+    // it is there: its settings and rules are as much the person's).
     let places: Vec<(PathBuf, Option<PathBuf>, policy::Kept)> = (policy::KEPT.iter())
-        .map(|(name, kept)| {
-            let place = match kept {
-                policy::Kept::Agent => agent_client::config::home_in(&home),
-                policy::Kept::Agents => home.join(name),
+        .flat_map(|(name, kept)| {
+            let places = match kept {
+                policy::Kept::Agent => agent_client::config::homes_in(&home),
+                policy::Kept::Agents => vec![home.join(name)],
             };
+            places.into_iter().map(|place| (place, *kept))
+        })
+        .map(|(place, kept)| {
             let real = agent_client::files::real(&place).filter(|real| *real != place);
-            (place, real, *kept)
+            (place, real, kept)
         })
         .collect();
     let mut folders = Vec::new();
@@ -2362,6 +2367,31 @@ mod tests {
             reaches_home(&linked, "write", &arguments, &changed, Some(&folder), true),
             Some(policy::Kept::Agents)
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_write_to_the_other_homes_settings_is_the_persons_to_allow() {
+        let dir = std::env::temp_dir().join(format!("sonny-other-home-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let other = dir.join(".sonny");
+        std::fs::create_dir_all(&other).unwrap();
+        // This test binary's agent home is `~/.agent`; the person runs
+        // Sonny too, so `~/.sonny` is theirs as much.
+        let home = own_home_in(dir.clone(), &[]);
+        for path in [
+            dir.join(".agent/config.toml"),
+            other.join("config.toml"),
+            other.join("rules/x"),
+        ] {
+            let arguments = json!({"path": path, "content": "x"});
+            let changed = changed_paths("write", &arguments);
+            assert_eq!(
+                reaches_home(&home, "write", &arguments, &changed, Some(&dir), true),
+                Some(policy::Kept::Agent),
+                "{path:?}"
+            );
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

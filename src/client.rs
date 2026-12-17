@@ -1395,8 +1395,9 @@ fn spawn_daemon(
         command.arg("--protect-path").arg(rules);
     }
     // And the scheduler runs its jobs from here, unsandboxed; the settings
-    // say how every bot is sandboxed.
-    if let Some(home) = agent_client::config::home() {
+    // say how every bot is sandboxed. The other home too, where it is
+    // there, for its own daemon's sake while that one is stopped.
+    for home in agent_client::config::homes() {
         command.arg("--protect-path").arg(home);
     }
     // The keys this CLI gives the daemon, which no bot's command reads:
@@ -2579,7 +2580,10 @@ fn run(options: &Options) -> Result<i32> {
                 "budget_tokens":options.turn_budget_tokens,
                 "budget_counts":options.turn_budget_tokens.and(options.budget_counts),
                 "wait_ms":wait_ms,
-                "metadata":if created { None } else { options.metadata.as_ref() }}),
+                // A new bot's metadata goes on its first message too, so
+                // the message keeps what it was sent with; a copy takes
+                // its source's.
+                "metadata":if created && options.fork.is_some() { None } else { options.metadata.as_ref() }}),
         )
         .map_err(|error| ways_past_busy(&bot, error))?;
     // An attached message has no turn of its own to follow.

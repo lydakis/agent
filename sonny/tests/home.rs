@@ -35,12 +35,16 @@ fn sonny(home: &Path, agent: &Path) -> std::process::Command {
     command
 }
 
+/// The two variables `agent` got, in name order: `env` lists them in no
+/// order of its own (macOS and Linux differ).
 fn seen(dir: &Path) -> Vec<String> {
     let seen = std::fs::read_to_string(dir.join("seen")).unwrap();
-    (seen.lines())
+    let mut seen: Vec<String> = (seen.lines())
         .filter(|line| line.starts_with("AGENT_HOME=") || line.starts_with("AGENT_CLIENT_TABLE="))
         .map(str::to_owned)
-        .collect()
+        .collect();
+    seen.sort();
+    seen
 }
 
 #[test]
@@ -60,8 +64,8 @@ fn sonny_agent_runs_agent_on_sonnys_home_whatever_the_shell_set() {
     assert_eq!(
         seen(&dir),
         [
-            format!("AGENT_HOME={home}"),
-            "AGENT_CLIENT_TABLE=sonny".into()
+            "AGENT_CLIENT_TABLE=sonny".into(),
+            format!("AGENT_HOME={home}")
         ]
     );
     assert!(!dir.join("home/.agent").exists());
@@ -85,8 +89,8 @@ fn a_process_a_daemon_started_keeps_its_daemons_home() {
     assert_eq!(
         seen(&dir),
         [
-            format!("AGENT_HOME={given}"),
-            "AGENT_CLIENT_TABLE=sonny".into()
+            "AGENT_CLIENT_TABLE=sonny".into(),
+            format!("AGENT_HOME={given}")
         ]
     );
     std::fs::remove_dir_all(dir).unwrap();
@@ -112,8 +116,8 @@ fn a_daemon_started_with_the_login_environment_gets_sonnys_home() {
     assert_eq!(
         seen(&dir),
         [
-            format!("AGENT_HOME={}", home.display()),
-            "AGENT_CLIENT_TABLE=sonny".into()
+            "AGENT_CLIENT_TABLE=sonny".into(),
+            format!("AGENT_HOME={}", home.display())
         ]
     );
     assert!(!dir.join("home/.agent").exists());
