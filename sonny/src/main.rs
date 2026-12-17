@@ -11271,7 +11271,7 @@ impl App {
             self.tell_keeps();
             self.settle_kept();
             self.side_closed();
-            self.suggested_now().await;
+            changed |= self.suggested_now().await;
             self.shell_ran().await;
             self.listed();
             changed |= self.parts_came();
@@ -11282,9 +11282,9 @@ impl App {
             changed |= self.repaint_came().await;
             self.reached();
             self.switch_asked();
-            changed |= self.follow_place().await;
+            changed |= self.follow_place(ticked).await;
             self.follow_tab().await;
-            self.follow_turn().await;
+            changed |= self.follow_turn().await;
             changed |= self.count_behind().await;
             self.read_tasks().await;
             self.done_elsewhere();
@@ -11300,7 +11300,7 @@ impl App {
                     self.sounds.alert(alert, &what);
                 }
             }
-            self.verdicts_came();
+            changed |= self.verdicts_came();
             self.pin_task_asks();
             changed |= self.list_questions();
             self.raise_approvals().await;
@@ -11308,13 +11308,13 @@ impl App {
             self.recheck_task_answers().await;
             self.reread_own_asks();
             self.settle_task_asks().await;
-            self.count_agents().await;
+            changed |= self.count_agents().await;
             changed |= self.pins_tick();
             changed |= self.projects_tick().await;
             self.elsewhere_tick();
             changed |= self.problems_reported();
             self.read_references().await;
-            self.read_names().await;
+            changed |= self.read_names().await;
             self.warm_reads().await;
             for what in std::mem::take(&mut self.pressed) {
                 self.press(&what).await;
@@ -11520,7 +11520,7 @@ impl App {
 
     /// Take the workspace's place once read, and read it again every few
     /// seconds, or at once when the bot moved. Returns whether it changed.
-    async fn follow_place(&mut self) -> bool {
+    async fn follow_place(&mut self, ticked: Instant) -> bool {
         let mut changed = false;
         if let Some((dir, job)) = &self.place_job
             && job.is_finished()
@@ -11549,7 +11549,7 @@ impl App {
                 self.place = place::Place::default();
                 changed = true;
             }
-            self.place_read = Some((dir.clone(), Instant::now()));
+            self.place_read = Some((dir.clone(), ticked));
             let prev = self.place.clone();
             let woken = self.woken.clone();
             let job = tokio::task::spawn_blocking({
@@ -15530,10 +15530,10 @@ impl App {
     /// The words drawn that may name agents, asked about off the loop
     /// that draws and reads keys, a batch at a time: once one does, the
     /// links on screen are found again, so its name opens it.
-    async fn read_names(&mut self) {
+    async fn read_names(&mut self) -> bool {
+        let mut found = false;
         if self.naming.as_ref().is_some_and(|job| job.is_finished()) {
             let job = self.naming.take().expect("a lookup");
-            let mut found = false;
             for (word, agent) in job.await.unwrap_or_default() {
                 let agent = agent && word != self.bot;
                 found |= agent;
@@ -15547,11 +15547,11 @@ impl App {
             }
         }
         if self.naming.is_some() {
-            return;
+            return found;
         }
         let wanted = self.names.get_mut().wanted();
         if wanted.is_empty() {
-            return;
+            return found;
         }
         let (client, woken) = (self.client.clone(), self.woken.clone());
         self.naming = Some(tokio::spawn(async move {
@@ -15568,6 +15568,7 @@ impl App {
             woken.notify_one();
             known
         }));
+        found
     }
 
     /// The tasks as `/status` read them now, for template notes'
@@ -15697,7 +15698,8 @@ impl App {
     /// with the others running, as its history (a question asked partway)
     /// moves without a change of state; and a task closed, done, moves its
     /// row. While `/status` is open, its own reads count them.
-    async fn count_agents(&mut self) {
+    async fn count_agents(&mut self) -> bool {
+        let mut changed = false;
         if let Some(job) = self.counting.take_if(|job| job.is_finished()) {
             // The next count waits its seconds from this one's end, so a
             // window whose count runs long never counts back to back.
@@ -15705,7 +15707,7 @@ impl App {
             let Ok(Some(counted)) = job.await else {
                 // The listing went with it: start over.
                 self.follower = None;
-                return;
+                return false;
             };
             self.counted_mark = counted.mark;
             // A count a read left unfinished counts again, idle or not.
@@ -15722,27 +15724,32 @@ impl App {
                 None => self.follower = None,
             }
             if let Some(tasks) = counted.tasks {
+                let before = self.blanks.tasks_read;
                 self.tasks_read(tasks);
+                changed |= self.blanks.tasks_read != before;
             }
             if let Some(agents) = counted.agents {
                 self.margin.set_agents(agents, &self.bot);
+                changed = true;
             }
             self.kept_rows = counted.kept.unwrap_or_default();
             if let Some((latest, seen)) = counted.reads {
                 self.reads_came(latest, seen);
             }
             if let Some((counts, open, bots)) = counted.read {
+                changed |= self.counts != Some(counts) || self.status_open != open;
                 self.counts = Some(counts);
                 self.status_open = open;
                 if let Some(bots) = bots {
                     self.status_counted(bots);
+                    changed = true;
                 }
             }
         }
         if self.counting.is_some()
             || (self.counted_at).is_some_and(|at| at.elapsed() < Duration::from_secs(3))
         {
-            return;
+            return changed;
         }
         let scope = self.scope();
         // Started again on a new pattern, or on the connection a window that
@@ -15782,7 +15789,7 @@ impl App {
             None => match self.listed.take() {
                 Some(listed) => listed,
                 // No snapshot yet: nothing to count from.
-                None => return,
+                None => return changed,
             },
         };
         let moved = changes.moved;
@@ -15801,7 +15808,7 @@ impl App {
             && self.counted_needs == needs_at
         {
             self.listed = Some(listed);
-            return;
+            return changed;
         }
         // The count holds the listing, and the rows it built last, until it
         // gives them back. Every row is built again from a new snapshot, or
@@ -16013,6 +16020,7 @@ impl App {
             woken.notify_one();
             counted
         }));
+        changed
     }
 
     /// [`App::items`], each with the node it is kept at.
@@ -19497,6 +19505,7 @@ impl App {
             }
         }
         if self.behind.is_some()
+            || self.place_job.is_some()
             || self
                 .behind_read
                 .is_some_and(|at| at.elapsed() < Duration::from_secs(10))
@@ -26434,14 +26443,20 @@ impl App {
 
     /// The agent of a turn to open looked for: opened in the pane on the
     /// turn, or said to be gone.
-    async fn follow_turn(&mut self) {
+    async fn follow_turn(&mut self) -> bool {
         let Some(job) = self.turn_look.take_if(|job| job.is_finished()) else {
-            return;
+            return false;
         };
         match job.await {
-            Ok(Ok((bot, turn))) => self.open_task_at(&bot, false, Some(turn)),
-            Ok(Err(error)) => self.notice = Some(error),
-            Err(_) => {}
+            Ok(Ok((bot, turn))) => {
+                self.open_task_at(&bot, false, Some(turn));
+                true
+            }
+            Ok(Err(error)) => {
+                self.notice = Some(error);
+                true
+            }
+            Err(_) => false,
         }
     }
 
@@ -26857,7 +26872,7 @@ impl App {
 
     /// Background activity alone changes nothing, even for a guess still
     /// being made. Replace a valid suggestion only once another is ready.
-    async fn suggested_now(&mut self) {
+    async fn suggested_now(&mut self) -> bool {
         if self
             .suggesting
             .as_ref()
@@ -26865,10 +26880,10 @@ impl App {
         {
             let job = self.suggesting.take().unwrap();
             let Some(guess) = job.await.ok().flatten() else {
-                return;
+                return false;
             };
             if self.prediction_stale && guess.prediction() {
-                return;
+                return false;
             }
             // A tip shows each command or key once in a window.
             if guess.cue == Some(suggest::Cue::Tip)
@@ -26881,7 +26896,9 @@ impl App {
                 self.names.get_mut().learn(name.clone(), true);
             }
             self.suggestion = Some(guess);
+            return true;
         }
+        false
     }
 
     /// The guess, while the composer shows it: empty, with nothing open
@@ -28122,7 +28139,7 @@ impl App {
     }
 
     /// The verdicts read beside the loop that came.
-    fn verdicts_came(&mut self) {
+    fn verdicts_came(&mut self) -> bool {
         let mut came = Vec::new();
         let mut ended = Vec::new();
         self.verdicting.retain_mut(|(keys, reading)| {
@@ -28137,7 +28154,9 @@ impl App {
         for key in &ended {
             self.verdicts_out.remove(key);
         }
+        let changed = !came.is_empty();
         self.verdicts_read(came);
+        changed
     }
 
     /// Those of `gone` written out here whose verdict was not heard yet,
@@ -29673,7 +29692,11 @@ impl App {
     /// and the cursor's row in the full laid-out prompt when non-empty. A
     /// list or picker open over the composer keeps it to the cursor's row,
     /// and none shows more than `room` rows.
-    fn composer(&self, width: usize, room: usize) -> (Vec<Line<'static>>, (usize, usize), Option<usize>) {
+    fn composer(
+        &self,
+        width: usize,
+        room: usize,
+    ) -> (Vec<Line<'static>>, (usize, usize), Option<usize>) {
         // What is typed wraps at the conversation's edge, as it will read
         // once sent; the cursor at a full row's end goes in the band's
         // column past it ([`typed`]).
@@ -46222,6 +46245,314 @@ mod tests {
             assert!(app.eyes.is_none());
             assert_eq!(app.eyes_due, None);
         }
+    }
+
+    /// A [`Shot`] wrapper that exposes the latest rendered frame to a test
+    /// driver driving `App::run` asynchronously.
+    struct ScreenProbe {
+        shot: Shot,
+        last: Arc<std::sync::Mutex<String>>,
+    }
+
+    impl ScreenProbe {
+        fn new(width: u16, height: u16) -> (Terminal<Self>, Arc<std::sync::Mutex<String>>) {
+            let last = Arc::new(std::sync::Mutex::new(String::new()));
+            let terminal = Terminal::new(ScreenProbe {
+                shot: Shot(ratatui::backend::TestBackend::new(width, height)),
+                last: last.clone(),
+            })
+            .unwrap();
+            (terminal, last)
+        }
+    }
+
+    impl Backend for ScreenProbe {
+        type Error = std::io::Error;
+        fn draw<'a, I>(&mut self, content: I) -> std::io::Result<()>
+        where
+            I: Iterator<Item = (u16, u16, &'a ratatui::buffer::Cell)>,
+        {
+            self.shot.draw(content)
+        }
+        fn hide_cursor(&mut self) -> std::io::Result<()> {
+            self.shot.hide_cursor()
+        }
+        fn show_cursor(&mut self) -> std::io::Result<()> {
+            self.shot.show_cursor()
+        }
+        fn get_cursor_position(&mut self) -> std::io::Result<ratatui::layout::Position> {
+            self.shot.get_cursor_position()
+        }
+        fn set_cursor_position<P: Into<ratatui::layout::Position>>(
+            &mut self,
+            position: P,
+        ) -> std::io::Result<()> {
+            self.shot.set_cursor_position(position)
+        }
+        fn clear(&mut self) -> std::io::Result<()> {
+            self.shot.clear()
+        }
+        fn clear_region(&mut self, clear_type: ratatui::backend::ClearType) -> std::io::Result<()> {
+            self.shot.clear_region(clear_type)
+        }
+        fn size(&self) -> std::io::Result<ratatui::layout::Size> {
+            self.shot.size()
+        }
+        fn window_size(&mut self) -> std::io::Result<ratatui::backend::WindowSize> {
+            self.shot.window_size()
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.shot.flush()?;
+            let buf = self.shot.0.buffer();
+            let screen: String = (0..buf.area.height)
+                .map(|y| {
+                    (0..buf.area.width)
+                        .map(|x| buf[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            *self.last.lock().unwrap() = screen;
+            Ok(())
+        }
+        fn scroll_region_up(
+            &mut self,
+            region: std::ops::Range<u16>,
+            lines: u16,
+        ) -> std::io::Result<()> {
+            self.shot.scroll_region_up(region, lines)
+        }
+        fn scroll_region_down(
+            &mut self,
+            region: std::ops::Range<u16>,
+            lines: u16,
+        ) -> std::io::Result<()> {
+            self.shot.scroll_region_down(region, lines)
+        }
+    }
+
+    impl std::io::Write for ScreenProbe {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.shot.write(bytes)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            std::io::Write::flush(&mut self.shot)
+        }
+    }
+
+    #[tokio::test]
+    async fn quiet_window_clocks_and_ages_redraw_on_one_second_cadence() {
+        let press = |code| Event::Key(event::KeyEvent::new(code, KeyModifiers::NONE));
+        let quit = |keys: &tokio::sync::mpsc::UnboundedSender<Event>| {
+            for c in "/quit".chars() {
+                keys.send(press(KeyCode::Char(c))).unwrap();
+            }
+            keys.send(press(KeyCode::Enter)).unwrap();
+        };
+
+        // 1. Status clock (queued message) advances on the 1s clocked cadence,
+        // well before the 3s quiet housekeeping tick.
+        let (client, mut events) = daemon_with_events(json!({}), |_| json!({})).await;
+        let mut window = app(client);
+        window.eyes = None;
+        window.in_line.push(1);
+        window.in_line_since = Some(Instant::now());
+        let (mut terminal, last) = ScreenProbe::new(100, 24);
+        let (keys, taken) = tokio::sync::mpsc::unbounded_channel();
+        let last_in_drive = last.clone();
+        let drive = async move {
+            let began = Instant::now();
+            while !last_in_drive.lock().unwrap().contains("Queued (1s)")
+                && began.elapsed() < PLACE_EVERY - Duration::from_millis(500)
+            {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert!(
+                last_in_drive.lock().unwrap().contains("Queued (1s)"),
+                "queued clock did not tick to 1s within {:?}:\n{}",
+                began.elapsed(),
+                last_in_drive.lock().unwrap()
+            );
+            quit(&keys);
+        };
+        let (ran, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(window.run(&mut terminal, &mut events, taken), drive)
+        })
+        .await
+        .expect("clock window quit");
+        ran.unwrap();
+
+        // 2. Ages on the Projects page advance on the 1s clocked cadence: a project
+        // 1.2s shy of IDLE_AFTER_MS rolls into "1 idle project" before PLACE_EVERY.
+        let (client, mut events) = daemon_with_events(json!({}), |_| json!({})).await;
+        let mut app = app(client);
+        app.eyes = None;
+        app.open_projects().await;
+        let open = app.projects.as_mut().unwrap();
+        open.read_at = Some(Instant::now() + Duration::from_secs(60));
+        let now = now_ms();
+        let project = projects::Project {
+            lead: "shop.lead".into(),
+            name: "shop".into(),
+            title: String::new(),
+            folder: "/tmp/shop".into(),
+            role: project::LeadLabel::default(),
+            counts: status::Counts::default(),
+            state: "idle".into(),
+            last: now.saturating_sub(projects::IDLE_AFTER_MS - 1_200),
+            agents: status::Agents::default(),
+            pinned: Vec::new(),
+        };
+        open.base = vec![project.clone()];
+        open.view.set(vec![project], now);
+        let (mut terminal, last) = ScreenProbe::new(100, 24);
+        let (keys, taken) = tokio::sync::mpsc::unbounded_channel();
+        let last_in_drive = last.clone();
+        let drive = async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(
+                !last_in_drive.lock().unwrap().contains("1 idle project"),
+                "project should start active before crossing IDLE_AFTER_MS"
+            );
+            let began = Instant::now();
+            while !last_in_drive.lock().unwrap().contains("1 idle project")
+                && began.elapsed() < PLACE_EVERY - Duration::from_millis(300)
+            {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert!(
+                last_in_drive.lock().unwrap().contains("1 idle project"),
+                "projects age did not roll over to idle within {:?}:\n{}",
+                began.elapsed(),
+                last_in_drive.lock().unwrap()
+            );
+            // Esc closes Projects so /quit runs in the composer.
+            keys.send(press(KeyCode::Esc)).unwrap();
+            quit(&keys);
+        };
+        let (ran, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(app.run(&mut terminal, &mut events, taken), drive)
+        })
+        .await
+        .expect("projects window quit");
+        ran.unwrap();
+    }
+
+    #[tokio::test]
+    async fn quiet_window_redraws_when_workspace_branch_changes() {
+        let dir = std::env::temp_dir().join(format!("sonny-quiet-branch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        let head = dir.join(".git/HEAD");
+        std::fs::write(&head, "ref: refs/heads/main\n").unwrap();
+
+        let (client, mut events) = daemon_with_events(json!({}), |_| json!({})).await;
+        let mut app = app(client);
+        app.workspace = dir.display().to_string();
+        let (mut terminal, last) = ScreenProbe::new(120, 24);
+        let (keys, taken) = tokio::sync::mpsc::unbounded_channel();
+        let press = |code| Event::Key(event::KeyEvent::new(code, KeyModifiers::NONE));
+        let last_in_drive = last.clone();
+        let head_in_drive = head.clone();
+        let drive = async move {
+            // Dismiss welcome eyes with an ordinary key so the window is quiet.
+            keys.send(press(KeyCode::Char('a'))).unwrap();
+            keys.send(press(KeyCode::Backspace)).unwrap();
+            let began = Instant::now();
+            while !last_in_drive.lock().unwrap().contains("on main")
+                && began.elapsed() < Duration::from_secs(2)
+            {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert!(
+                last_in_drive.lock().unwrap().contains("on main"),
+                "initial branch did not appear in footer:\n{}",
+                last_in_drive.lock().unwrap()
+            );
+            // Switch branch while quiet: the next PLACE_EVERY (3s) tick must
+            // detect it and wake the loop without skipping a tick to 6s.
+            std::fs::write(&head_in_drive, "ref: refs/heads/next-branch\n").unwrap();
+            let switched = Instant::now();
+            while !last_in_drive.lock().unwrap().contains("on next-branch")
+                && switched.elapsed() < PLACE_EVERY + Duration::from_millis(1500)
+            {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert!(
+                last_in_drive.lock().unwrap().contains("on next-branch"),
+                "quiet window did not redraw branch change within {:?}:\n{}",
+                switched.elapsed(),
+                last_in_drive.lock().unwrap()
+            );
+            for c in "/quit".chars() {
+                keys.send(press(KeyCode::Char(c))).unwrap();
+            }
+            keys.send(press(KeyCode::Enter)).unwrap();
+        };
+        let (ran, ()) = tokio::time::timeout(Duration::from_secs(12), async {
+            tokio::join!(app.run(&mut terminal, &mut events, taken), drive)
+        })
+        .await
+        .expect("branch window quit");
+        ran.unwrap();
+        assert!(app.eyes.is_none());
+        assert!(!app.moving());
+        assert!(!app.clocked());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn quiet_window_redraws_when_auto_update_stages_a_release() {
+        let dir = std::env::temp_dir().join(format!("sonny-quiet-update-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = dir.join("auto-update.json");
+
+        let (client, mut events) = daemon_with_events(json!({}), |_| json!({})).await;
+        let mut app = app(client);
+        app.auto_update = Some(auto_update::Watch::for_test(state.clone()));
+        let (mut terminal, last) = ScreenProbe::new(120, 24);
+        let (keys, taken) = tokio::sync::mpsc::unbounded_channel();
+        let press = |code| Event::Key(event::KeyEvent::new(code, KeyModifiers::NONE));
+        let last_in_drive = last.clone();
+        let state_in_drive = state.clone();
+        let drive = async move {
+            // Dismiss welcome eyes with an ordinary key so the window is quiet.
+            keys.send(press(KeyCode::Char('a'))).unwrap();
+            keys.send(press(KeyCode::Backspace)).unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(
+                !last_in_drive.lock().unwrap().contains("9.9.9 ready"),
+                "update notice should not show before state file is written"
+            );
+            std::fs::write(&state_in_drive, r#"{"staged":"9.9.9"}"#).unwrap();
+            let staged = Instant::now();
+            while !last_in_drive.lock().unwrap().contains("9.9.9 ready")
+                && staged.elapsed() < PLACE_EVERY + Duration::from_millis(1500)
+            {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert!(
+                last_in_drive.lock().unwrap().contains("9.9.9 ready"),
+                "quiet window did not redraw staged auto-update notice within {:?}:\n{}",
+                staged.elapsed(),
+                last_in_drive.lock().unwrap()
+            );
+            for c in "/quit".chars() {
+                keys.send(press(KeyCode::Char(c))).unwrap();
+            }
+            keys.send(press(KeyCode::Enter)).unwrap();
+        };
+        let (ran, ()) = tokio::time::timeout(Duration::from_secs(12), async {
+            tokio::join!(app.run(&mut terminal, &mut events, taken), drive)
+        })
+        .await
+        .expect("update window quit");
+        ran.unwrap();
+        assert!(app.eyes.is_none());
+        assert!(!app.moving());
+        assert!(!app.clocked());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

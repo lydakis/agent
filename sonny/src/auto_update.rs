@@ -374,6 +374,8 @@ struct WatchState {
     looked: Option<Instant>,
     /// The check this window started, until it ends.
     check: Option<std::process::Child>,
+    #[cfg(test)]
+    state_path: Option<PathBuf>,
 }
 
 impl Watch {
@@ -397,6 +399,29 @@ impl Watch {
                 state: State::default(),
                 looked: None,
                 check: None,
+                #[cfg(test)]
+                state_path: None,
+            }),
+            shown: None,
+            pending: None,
+        }
+    }
+
+    /// A watch backed by `state_path` instead of `~/.agent/sonny/auto-update.json`,
+    /// with auto-update enabled and the 60s stamp check deferred so tests can
+    /// exercise the real off-thread poll and footer wakeup path.
+    #[cfg(test)]
+    pub fn for_test(state_path: PathBuf) -> Watch {
+        Watch {
+            inner: Some(WatchState {
+                program: PathBuf::new(),
+                enabled: Some(true),
+                config_read: None,
+                read: None,
+                state: State::default(),
+                looked: Some(Instant::now()),
+                check: None,
+                state_path: Some(state_path),
             }),
             shown: None,
             pending: None,
@@ -454,6 +479,14 @@ impl Watch {
 }
 
 impl WatchState {
+    fn state_path(&self) -> Option<PathBuf> {
+        #[cfg(test)]
+        if let Some(path) = &self.state_path {
+            return Some(path.clone());
+        }
+        state_file()
+    }
+
     /// Done off the UI thread: one look at the state file's time, read
     /// again when it changed, and once a minute one at the config's (the
     /// setting read again when it changed) and the stamp's. Whether what
@@ -476,13 +509,18 @@ impl WatchState {
         if self.enabled != Some(true) {
             return changed;
         }
-        let modified = state_file()
+        let path = self.state_path();
+        let modified = path
+            .as_ref()
             .and_then(|file| std::fs::metadata(file).ok())
             .and_then(|m| m.modified().ok());
         if modified != self.read {
             self.read = modified;
             let before = shown(&self.state, VERSION);
-            self.state = State::read();
+            self.state = path
+                .and_then(|file| std::fs::read(file).ok())
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                .unwrap_or_default();
             changed |= shown(&self.state, VERSION) != before;
         }
         if let Some(check) = &mut self.check
