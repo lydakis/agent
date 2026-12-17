@@ -307,7 +307,8 @@ every = "{every}s"
 [context_windows]
 "{model}" = {window}
 ''')
-    env = {'HOME': str(home), 'AGENT_HOME': str(home / '.sonny'), 'PATH': f'{own}:/usr/bin:/bin:/usr/sbin:/sbin',
+    env = {'HOME': str(home), 'AGENT_HOME': str(home / role_eval.build_home(own / 'sonny')),
+           'PATH': f'{own}:/usr/bin:/bin:/usr/sbin:/sbin',
            'GIT_CONFIG_GLOBAL': str(root / 'gitconfig'), 'AGENT_BIN': str(own / 'agent'),
            'LANG': 'en_US.UTF-8', 'TERM': 'dumb'}
     for path, text in role_eval.FILES.items():

@@ -436,7 +436,8 @@ def run_bot(binary, app, model, env, out_dir, condition, scenario, trial, budget
         **{key: turn.get(key) for key in ('model_rounds', 'input_tokens', 'cached_input_tokens', 'output_tokens')},
         'wall_s': wall,
         'check': check(worktree, scenario), 'visible_tests_pass': visible_tests(worktree),
-        'memory_commands': [c for c in commands if '.agent/memory' in c or '.agents/memory' in c],
+        'memory_commands': [c for c in commands
+                            if any(f'{folder}/memory' in c for folder in ('.agent', '.sonny', '.agents'))],
         'shell_calls': len(commands),
         'memory_saved': sorted(k for k in after if before.get(k) != after[k]),
         'memory_removed': sorted(k for k in before if k not in after),

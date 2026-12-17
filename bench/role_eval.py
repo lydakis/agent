@@ -449,6 +449,9 @@ def setup(root, bin_dir, model, spec=None, settings=None):
     # Builds before 0.9.1 named the reviewer's table [judge], and each
     # build refuses the other's, so an arm of one still compares.
     reviewer = 'reviewer' if b'[reviewer]' in (own / 'sonny').read_bytes() else 'judge'
+    # The daemon this starts runs on the home the build's Sonny runs agent
+    # on, where its skills name its scripts.
+    folder = build_home(own / 'sonny')
     # The run's own settings, each once, an arm's over the defaults.
     sonny = {'task_effort': 'high', 'suggest': False, 'default_permissions': 'eval', **SETTINGS, **(settings or {})}
     sonny_settings(home, f'''model = "{model}"
@@ -484,9 +487,7 @@ command = "{py} {root}/source.py {root} ci"
 every = "15s"
 ''' + CONFIG)
     env = {
-        # The agent's home Sonny runs agent on, for the daemon this starts
-        # too; a build from before Sonny had a home of its own reads neither.
-        'HOME': str(home), 'AGENT_HOME': str(home / '.sonny'),
+        'HOME': str(home), 'AGENT_HOME': str(home / folder),
         'PATH': f'{bin_dir}:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin',
         'AGENT_CHATGPT_LOGIN': str(LOGIN), 'GIT_CONFIG_GLOBAL': str(root / 'gitconfig'),
         'AGENT_BIN': str(Path(bin_dir) / 'agent'), 'LANG': 'en_US.UTF-8', 'TERM': 'dumb',
@@ -688,6 +689,13 @@ def determinable(home, request):
 
 # The label Sonny's scheduler job takes, before its HOME's tag.
 SCHEDULER = 'sonny.scheduler.'
+
+
+def build_home(sonny):
+    """The agent's home, in HOME, that the build of `sonny` runs agent on:
+    `.sonny`, or `.agent` for one from before Sonny had a home of its own,
+    known by where its skills name the memory script."""
+    return '.sonny' if b'/.sonny/memory' in Path(sonny).read_bytes() else '.agent'
 
 
 def agent_home(home):
