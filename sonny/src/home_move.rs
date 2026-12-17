@@ -419,9 +419,11 @@ fn move_now(homes: &Homes, outside: &Outside, mine: Option<(u64, u64)>) -> Resul
     // A daemon of an earlier release elsewhere reads the old list of
     // daemons to keep the others' stores from its sandbox, and would find
     // none once it moved. Asked of first, so nothing is stopped for it.
-    let running = |inside: bool| {
-        (listed.iter()).find(|(store, _)| store.starts_with(&homes.old) == inside && held(store))
-    };
+    // In the home by either spelling of it: a daemon names its store by
+    // its real path.
+    let within = |store: &Path| relocated(store, &homes.pairs).is_some();
+    let running =
+        |inside: bool| (listed.iter()).find(|(store, _)| within(store) == inside && held(store));
     let still = |store: &Path| {
         not_moved(format!(
             "a daemon still runs on {}; shut it down (agent shutdown --store {}) and start \
@@ -436,7 +438,7 @@ fn move_now(homes: &Homes, outside: &Outside, mine: Option<(u64, u64)>) -> Resul
     // A detached command outlives its daemon, walled off by the old
     // paths alone: it would reach the daemon started again at the new.
     for (store, socket) in &listed {
-        if store.starts_with(&homes.old) && held(store) {
+        if within(store) && held(store) {
             let detached = (outside.detached)(store, socket).map_err(&not_moved)?;
             if let Some(first) = detached.first() {
                 return Err(not_moved(format!(
@@ -454,7 +456,7 @@ fn move_now(homes: &Homes, outside: &Outside, mine: Option<(u64, u64)>) -> Resul
     }
     let mut stopped = Vec::new();
     for (store, socket) in &listed {
-        if store.starts_with(&homes.old) && held(store) {
+        if within(store) && held(store) {
             (outside.stop)(store, socket).map_err(|e| {
                 not_moved(format!(
                     "shutting down the daemon on {} failed ({e}); shut it down (agent shutdown \
@@ -662,6 +664,7 @@ fn relocated_text(text: &str, pairs: &[(String, String)]) -> String {
 /// home (one an upgrade started there already), by its store and socket;
 /// and the home's own store's when it has one and is not listed.
 fn daemons(home: &Path) -> Vec<(PathBuf, PathBuf)> {
+    let real = std::fs::canonicalize(home).unwrap_or_else(|_| home.to_owned());
     let lists = [(home.join("run/daemons"), false)]
         .into_iter()
         .chain(agent_client::config::daemons().map(|list| (list, true)));
@@ -675,7 +678,7 @@ fn daemons(home: &Path) -> Vec<(PathBuf, PathBuf)> {
             let known: serde_json::Value =
                 serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
             let store = PathBuf::from(known["store"].as_str()?);
-            if shared && !store.starts_with(home) {
+            if shared && !(store.starts_with(home) || store.starts_with(&real)) {
                 return None;
             }
             let socket = match known["socket"].as_str() {
@@ -1476,6 +1479,46 @@ mod tests {
                     new.display(),
                     home.new_home().join("run/mine.sock").display()
                 )
+            ]
+        );
+    }
+
+    #[test]
+    fn a_daemon_named_by_the_home_s_real_path_is_the_home_s() {
+        let home = Home::new("real");
+        home.shared_install();
+        // HOME is a link to the real folder, where the daemon names its store.
+        let link = home.0.with_extension("link");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&home.0, &link).unwrap();
+        let store = home.old().join("state.sqlite");
+        let lock = std::fs::File::create(home.0.join(".agent/state.sqlite.owner-lock")).unwrap();
+        lock.lock().unwrap();
+        let asked = Asked::default();
+        let say = |line: String| asked.said.borrow_mut().push(line);
+        let outside = Outside {
+            detached: &|_, _| Ok(Vec::new()),
+            stop: &|store, _| {
+                lock.unlock().unwrap();
+                say(format!("stop {}", store.display()));
+                Ok(())
+            },
+            start: &|store, _| {
+                say(format!("start {}", store.display()));
+                Ok(())
+            },
+            rehome: &|_, _| Ok(()),
+            let_go: &|| {},
+            schedule: &|| {},
+        };
+        move_in(&link, &outside, None).unwrap();
+        let _ = std::fs::remove_file(&link);
+        let new = home.new_home().join("state.sqlite");
+        assert_eq!(
+            *asked.said.borrow(),
+            [
+                format!("stop {}", store.display()),
+                format!("start {}", new.display())
             ]
         );
     }
