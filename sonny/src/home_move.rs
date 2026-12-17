@@ -52,8 +52,11 @@ pub(crate) struct Outside<'a> {
 
 /// Move this HOME's install, when it has one to move. A process a daemon
 /// started (its companions, its agents' shells, the tool calls they make)
-/// never moves it: the move would stop that daemon under it.
-pub fn at_start() -> Result<(), String> {
+/// never moves it: the move would stop that daemon under it. The scheduler
+/// moves it before it fires anything, so it keeps its own job through the
+/// move; when the move fails it lets go of that job too, which its system
+/// would otherwise start again and again.
+pub fn at_start(scheduler: bool) -> Result<(), String> {
     let under_daemon = ["AGENT_COMPANION", "AGENT_BOT_ID"]
         .iter()
         .any(|name| std::env::var_os(name).is_some());
@@ -69,10 +72,20 @@ pub fn at_start() -> Result<(), String> {
             crate::start_daemon(store, socket, false).map_err(|e| e.to_string())
         },
         rehome: &|store, from, to| rehome(store, from, to),
-        let_go: &|| crate::scheduler::let_go_here(&home),
+        let_go: &|| {
+            if !scheduler {
+                crate::scheduler::let_go_here(&home)
+            }
+        },
         schedule: &crate::scheduler::at_start,
     };
-    move_in(&home, &outside, own_fire())
+    move_in(&home, &outside, own_fire()).inspect_err(|error| {
+        if scheduler {
+            // Said before the system stops this process.
+            eprintln!("sonny: {error}");
+            crate::scheduler::let_go_here(&home);
+        }
+    })
 }
 
 /// What a window says once after the move, the first to ask.
@@ -184,7 +197,7 @@ pub(crate) fn move_in(
     let lock = std::fs::File::open(home).map_err(|e| format!("{}: {e}", home.display()))?;
     lock.lock()
         .map_err(|e| format!("{}: {e}", home.display()))?;
-    match found(home, &homes)? {
+    let moved = found(home, &homes).and_then(|found| match found {
         Found::Nothing => Ok(()),
         Found::Resume => {
             finish(&homes, outside, &[])?;
@@ -194,7 +207,13 @@ pub(crate) fn move_in(
             Ok(())
         }
         Found::Move => move_now(&homes, outside, mine),
+    });
+    // Automations stop until a start moves the home: each fire would try
+    // the move again, and none could run on the home not moved.
+    if moved.is_err() {
+        (outside.let_go)();
     }
+    moved
 }
 
 fn found(home: &Path, homes: &Homes) -> Result<Found, String> {
@@ -259,31 +278,57 @@ fn sonnys(old: &Path) -> bool {
 /// error says what it waits for.
 fn move_now(homes: &Homes, outside: &Outside, mine: Option<(u64, u64)>) -> Result<(), String> {
     let listed = daemons(&homes.old);
+    let not_moved = |why: String| {
+        format!(
+            "Sonny's home was not moved to {}: {why}",
+            homes.new.display()
+        )
+    };
+    // A daemon of an earlier release elsewhere reads the old list of
+    // daemons to keep the others' stores from its sandbox, and would find
+    // none once it moved. Asked of first, so nothing is stopped for it.
+    let running = |inside: bool| {
+        (listed.iter()).find(|(store, _)| store.starts_with(&homes.old) == inside && held(store))
+    };
+    let still = |store: &Path| {
+        not_moved(format!(
+            "a daemon still runs on {}; shut it down (agent shutdown --store {}) and start \
+             Sonny again",
+            store.display(),
+            store.display()
+        ))
+    };
+    if let Some((store, _)) = running(false) {
+        return Err(still(store));
+    }
     let mut stopped = Vec::new();
     for (store, socket) in &listed {
         if store.starts_with(&homes.old) && held(store) {
-            (outside.stop)(store, socket)?;
+            (outside.stop)(store, socket).map_err(|e| {
+                not_moved(format!(
+                    "shutting down the daemon on {} failed ({e}); shut it down (agent shutdown \
+                     --store {}) and start Sonny again",
+                    store.display(),
+                    store.display()
+                ))
+            })?;
             stopped.push(store);
         }
     }
-    // A daemon of an earlier release elsewhere reads the old list of
-    // daemons to keep the others' stores from its sandbox, and would find
-    // none once it moved.
-    if let Some((store, _)) = listed.iter().find(|(store, _)| held(store)) {
-        return Err(format!(
-            "a daemon still runs on {}; shut it down (agent shutdown --store {}) and start Sonny \
-             again",
-            store.display(),
-            store.display()
-        ));
+    if let Some((store, _)) = running(true) {
+        return Err(still(store));
     }
     (outside.let_go)();
-    fires(&homes.old, mine)?;
+    fires(&homes.old, mine).map_err(not_moved)?;
     let marker = homes.old.join(MARKER);
-    std::fs::write(&marker, "").map_err(|e| format!("{}: {e}", marker.display()))?;
+    std::fs::write(&marker, "")
+        .map_err(|e| not_moved(format!("{}: {e}; start Sonny again", marker.display())))?;
     std::fs::rename(&homes.old, &homes.new).map_err(|e| {
         let _ = std::fs::remove_file(&marker);
-        format!("{} to {}: {e}", homes.old.display(), homes.new.display())
+        not_moved(format!(
+            "renaming {}: {e}; start Sonny again",
+            homes.old.display()
+        ))
     })?;
     finish(homes, outside, &listed)?;
     // What it stopped starts again where it is now, on its store's socket.
@@ -321,9 +366,15 @@ fn finish(homes: &Homes, outside: &Outside, listed: &[(PathBuf, PathBuf)]) -> Re
         .filter_map(|store| Some(store.strip_prefix(&homes.new).ok()?.to_owned()))
         .collect();
     let steps: [Step; 6] = [
-        ("fold", &|_| fold(&homes.new, &marker)),
-        ("worktrees", &|_| repair(&homes.new.join("worktrees"))),
-        ("stores", &|pairs| {
+        ("fold", "folding sonny/ into it", &|_| {
+            fold(&homes.new, &marker)
+        }),
+        (
+            "worktrees",
+            "repairing the task worktrees' git links",
+            &|_| repair(&homes.new.join("worktrees")),
+        ),
+        ("stores", "rewriting the paths the stores keep", &|pairs| {
             for store in &stores {
                 for (from, to) in Homes::paths(pairs) {
                     (outside.rehome)(store, from, to)?;
@@ -331,28 +382,32 @@ fn finish(homes: &Homes, outside: &Outside, listed: &[(PathBuf, PathBuf)]) -> Re
             }
             Ok(())
         }),
-        ("config", &|pairs| {
+        ("config", "rewriting the paths in config.toml", &|pairs| {
             config(&homes.new.join("config.toml"), pairs)
         }),
-        ("automations", &|pairs| {
+        ("automations", "rewriting the automations", &|pairs| {
             automations(&homes.new.join("automations/jobs"), pairs)
         }),
-        ("records", &|pairs| records(&homes.new, &inside, pairs)),
+        ("records", "rewriting Sonny's records", &|pairs| {
+            records(&homes.new, &inside, pairs)
+        }),
     ];
     let done = crate::upgrade::lines(&marker);
-    for (at, (name, step)) in steps.iter().enumerate() {
+    for (at, (name, words, step)) in steps.iter().enumerate() {
         if done.iter().any(|line| line == name) {
             continue;
         }
         if let Err(error) = step(&homes.pairs) {
             return Err(match undo(homes, &steps[..at]) {
                 Ok(()) => format!(
-                    "Sonny's home was not moved to {}: {error}",
-                    homes.new.display()
+                    "Sonny's home was not moved to {}: {words} failed ({error}), and all is \
+                     back in {}; fix that and start Sonny again",
+                    homes.new.display(),
+                    homes.old.display()
                 ),
                 Err(undone) => format!(
-                    "Sonny's home was moved to {} but not finished ({error}), nor moved back \
-                     ({undone}); start Sonny again to finish it",
+                    "Sonny's home was moved to {}, but {words} failed ({error}) and moving it \
+                     back failed too ({undone}); start Sonny again to finish the move",
                     homes.new.display()
                 ),
             });
@@ -364,7 +419,10 @@ fn finish(homes: &Homes, outside: &Outside, listed: &[(PathBuf, PathBuf)]) -> Re
     std::fs::remove_file(&marker).map_err(|e| format!("{}: {e}", marker.display()))
 }
 
+/// A step after the rename: its name in the marker, what it does in the
+/// person's words, and the step itself, given the (from, to) of the paths.
 type Step<'a> = (
+    &'a str,
     &'a str,
     &'a dyn Fn(&[(String, String)]) -> Result<(), String>,
 );
@@ -375,7 +433,7 @@ fn undo(homes: &Homes, steps: &[Step]) -> Result<(), String> {
     let marker = homes.new.join(MARKER);
     let done = crate::upgrade::lines(&marker);
     let back = homes.back();
-    for (name, step) in steps.iter().rev() {
+    for (name, _, step) in steps.iter().rev() {
         match *name {
             "fold" => unfold(&homes.new, &marker)?,
             "worktrees" => {}
@@ -1029,7 +1087,9 @@ mod tests {
         std::os::unix::fs::symlink(home.0.join("elsewhere"), home.old()).unwrap();
         let link = moved(&home, &asked).unwrap_err();
         assert!(link.contains("is a link"), "{link}");
-        assert!(asked.said.borrow().is_empty() && !home.new_home().exists());
+        assert!(!home.new_home().exists());
+        // Each time the automations stop, rather than each fire try again.
+        assert_eq!(*asked.said.borrow(), ["let go", "let go"]);
     }
 
     #[test]
@@ -1080,6 +1140,8 @@ mod tests {
         let error = moved(&home, &asked).unwrap_err();
         assert!(error.contains(&other.display().to_string()), "{error}");
         assert!(home.old().join("sonny").exists() && !home.new_home().exists());
+        // Nothing was stopped for it.
+        assert_eq!(*asked.said.borrow(), ["let go"]);
         // Once it stops, the move goes on, and that store's paths are
         // rewritten too.
         drop(lock);
@@ -1110,9 +1172,20 @@ mod tests {
         let asked = Asked::default();
         asked.refuse.set(true);
         let error = moved(&home, &asked).unwrap_err();
+        // What failed, and what to do, in the words the person sees.
         assert!(
-            error.contains("was not moved") && error.contains("store_busy"),
+            error.contains("was not moved")
+                && error.contains("rewriting the paths the stores keep failed (store_busy)")
+                && error.ends_with("fix that and start Sonny again"),
             "{error}"
+        );
+        // The automations stay stopped, and nothing is started again.
+        let said = asked.said.take();
+        assert_eq!(said.iter().filter(|line| *line == "let go").count(), 2);
+        assert!(
+            !said
+                .iter()
+                .any(|line| line.starts_with("start") || line == "schedule")
         );
         assert!(!home.new_home().exists() && !home.old().join(MARKER).exists());
         assert_eq!(before(&home), kept);

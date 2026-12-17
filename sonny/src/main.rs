@@ -4114,7 +4114,13 @@ fn main() -> std::process::ExitCode {
     agent_client::memory::fill_with(&template::Live);
     let args: Vec<String> = std::env::args().skip(1).collect();
     // Before anything reads a setting or starts a daemon.
-    if let Err(error) = home_move::at_start() {
+    let scheduler = matches!(args.as_slice(), [verb] if verb == scheduler::VERB);
+    if let Err(error) = home_move::at_start(scheduler) {
+        // A scheduler that failed has said so and let go of its own job,
+        // which its system would start again were it to fail.
+        if scheduler {
+            return std::process::ExitCode::SUCCESS;
+        }
         eprintln!("sonny: {error}");
         return std::process::ExitCode::FAILURE;
     }
