@@ -155,6 +155,51 @@ class QueryPlanTests(unittest.TestCase):
             'SEARCH forks USING PRIMARY KEY (bot_id=?)',
         ], steps)
 
+    def test_free_node_seeks_flags_by_node(self):
+        # Freeing a node must seek `flags(node)` via `flags_node` rather than
+        # scanning `flags_flag` on every freed node.
+        root = Path(__file__).resolve().parent.parent
+        source = (root / 'src/store/db.rs').read_text().split('#[cfg(test)]', 1)[0]
+        ddl = source.split('tx.execute_batch("', 1)[1].split('")?;', 1)[0]
+        queries = set(statements(source))
+        conn = connect(':memory:')
+        try:
+            conn.executescript(ddl)
+            for sql, args in [
+                ('UPDATE OR REPLACE flags SET node=?2 WHERE node=?1', (1, 2)),
+                ('DELETE FROM flags WHERE node=?', (1,)),
+            ]:
+                self.assertIn(sql, queries)
+                steps = [row[3] for row in conn.execute('EXPLAIN QUERY PLAN ' + sql, args)]
+                self.assertTrue(any('INDEX flags_node (node=?)' in step for step in steps), (sql, steps))
+                self.assertFalse(any('SCAN flags' in step for step in steps), (sql, steps))
+        finally:
+            conn.close()
+
+    def test_chunked_bot_deletion_seeks_by_bot(self):
+        # Bot deletion chunks events, turns, and messages through their per-bot
+        # indexes with no table scans or temporary B-trees.
+        root = Path(__file__).resolve().parent.parent
+        source = (root / 'src/store/db.rs').read_text().split('#[cfg(test)]', 1)[0]
+        ddl = source.split('tx.execute_batch("', 1)[1].split('")?;', 1)[0]
+        queries = set(statements(source))
+        conn = connect(':memory:')
+        try:
+            conn.executescript(ddl)
+            for table, index in [
+                ('events', 'events_bot_cursor'),
+                ('turns', 'turns_bot_id'),
+                ('messages', 'messages_bot_id'),
+            ]:
+                matches = [q for q in queries
+                           if q.startswith(f'DELETE FROM {table} WHERE id IN (SELECT id FROM {table} WHERE bot=?1 LIMIT ?2)')]
+                self.assertEqual(len(matches), 1, (table, matches))
+                steps = [row[3] for row in conn.execute('EXPLAIN QUERY PLAN ' + matches[0], ('Bob', 128))]
+                self.assertTrue(any(f'INDEX {index} (bot=?)' in step for step in steps), (table, steps))
+                self.assertFalse(any('SCAN ' in step or 'TEMP B-TREE' in step for step in steps), (table, steps))
+        finally:
+            conn.close()
+
     def test_current_schema_passes_and_missing_indexes_fail(self):
         root = Path(__file__).resolve().parent.parent
         source = (root / 'src/store/db.rs').read_text()

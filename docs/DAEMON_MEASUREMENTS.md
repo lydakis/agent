@@ -19752,3 +19752,68 @@ shell commands and 27k waits, as JSON in the events they join: about
 where a provider has several accounts, about 15 to 24 MB; about 70 bytes a
 command, 32 MB; about 55 bytes a wait, 1.5 MB; and about 17 bytes a
 queued message. Some 50 to 60 MB a day in all.
+
+## Index `flags(node)` and chunk bot deletion (schema 135), 2026-12-17
+
+Two SQLite writer-thread bottlenecks during bot deletion:
+
+1. `free_node()` ran `UPDATE OR REPLACE flags SET node=?2 WHERE node=?1`
+   and `DELETE FROM flags WHERE node=?` with no index on `flags(node)`,
+   scanning `flags_flag` on every freed node (up to 128 full scans per
+   deletion piece). Schema 135 (`ADDS_ONLY`) adds `flags_node` on
+   `flags(node)`, turning both statements into `SEARCH flags USING
+   COVERING INDEX flags_node (node=?)`.
+2. `delete_bot_piece_for()` ran `DELETE FROM events WHERE bot=?`,
+   `DELETE FROM turns WHERE bot=?`, and `DELETE FROM messages WHERE bot=?`
+   unbounded in one writer transaction. Each now runs in bounded chunks
+   using the existing `piece` multiples (`piece * 64` for events,
+   releasing only texts held by deleted rows via `DELETE ... RETURNING`;
+   `piece * 32` for turns, then `piece * 32` for messages, preserving
+   `turns.id -> messages.id` and `messages.node -> nodes.id` FK order
+   across interruptions).
+
+Matched ABBA daemon screen (`6e66a7b` base vs head, Linux 6.18.65 x86_64,
+2 CPUs, matched release `--bin agent` builds).
+
+### Targeted bot-deletion screen (4 ABBA rounds/side)
+
+Identical schema-134 seed stores copied fresh before each run; `delete`
+runs on `Victim` while a second socket connection sends `configure`
+metadata writes to an idle `Probe` bot every 2 ms. Medians and min..max
+ranges:
+
+| Scenario | Measure | Base (`6e66a7b`) | Head | Change |
+| --- | --- | ---: | ---: | ---: |
+| 2k turns, 10k events, 4k nodes, 10k flags | `delete_bot` writer CPU (`ran_ms`) | 2,250.5 (2,176..2,254) | 249.0 (241..288) | -88.9% (9.0× faster) |
+| 2k turns, 10k events, 4k nodes, 10k flags | max single-piece writer hold (`slowest_ms`) | 108.5 (98..112) | 7.5 (6..16) | -93.1% (14.5× lower) |
+| 2k turns, 10k events, 4k nodes, 10k flags | end-to-end `delete` wall, ms | 2,550.3 (2,454..2,921) | 1,128.4 (1,035..1,202) | -55.8% (2.3× faster) |
+| 2k turns, 10k events, 4k nodes, 10k flags | concurrent `Probe` write max, ms | 131.7 (113.8..149.8) | 48.5 (32.9..85.3) | -63.2% (2.7× lower) |
+| 4k nodes, 10k flags (isolates `flags_node`) | `delete_bot` writer CPU (`ran_ms`) | 2,483.0 (2,209..4,118) | 236.5 (205..251) | -90.5% (10.5× faster) |
+| 4k nodes, 10k flags (isolates `flags_node`) | max single-piece writer hold (`slowest_ms`) | 144.5 (114..258) | 14.5 (11..17) | -90.0% (10.0× lower) |
+| 4k nodes, 10k flags (isolates `flags_node`) | end-to-end `delete` wall, ms | 2,793.9 (2,476..4,851) | 573.9 (476..653) | -79.5% (4.9× faster) |
+| 2k turns, 10k events, 0 nodes/flags (isolates chunking) | pieces | 2 | 71 | bounded |
+| 2k turns, 10k events, 0 nodes/flags (isolates chunking) | max single-piece writer hold (`slowest_ms`) | 63.5 (58..67) | 3.0 (3..3) | -95.3% (21.2× lower) |
+| 2k turns, 10k events, 0 nodes/flags (isolates chunking) | concurrent `Probe` write max, ms | 76.6 (71.7..89.3) | 24.5 (22.8..37.6) | -68.1% (3.1× lower) |
+
+### Perf-gate daemon screen (3 alternating rounds/side)
+
+`bench.admission_burst`, `bench.completion_burst`, `bench.footprint`,
+and `bench.lifecycle` (32-bot socket echo) compared by `bench.perf_gate`:
+
+| Bench | Measure | Base (`6e66a7b`) | Head | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 73.19 | 77.99 | +6.6% |
+| admission | burst submit p99, ms | 28.75 | 33.13 | +15.3% |
+| completion | release to terminal p99, ms | 41.41 | 39.10 | -5.6% |
+| footprint | idle RSS, MiB | 18.26 | 18.46 | +1.1% |
+| footprint | per idle bot, KiB | 2.66 | 2.55 | -4.3% |
+| footprint | RSS after a turn each, MiB | 30.08 | 29.99 | -0.3% |
+| footprint | CPU per turn, ms | 1.39 | 1.32 | -4.9% |
+| footprint | written to disk per turn, KiB | 29.93 | 30.16 | +0.8% |
+| lifecycle | CPU, s | 1.29 | 1.15 | -10.9% |
+| lifecycle | p95 turn, ms | 878.4 | 683.5 | -22.2% |
+| lifecycle | peak RSS, MiB | 29.46 | 29.36 | -0.3% |
+
+`bench.perf_gate` reported 0 failures, 0 warnings, and 0 store-job rises
+(burst submit p99 ranges overlapped across runs).
+

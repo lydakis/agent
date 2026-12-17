@@ -8,6 +8,7 @@ The daemon brings a store forward by itself when it starts, one schema at a
 time. Each of those steps has its way back here, newest first, so a release
 that knows only SCHEMA opens the store with nothing lost that it can hold:
 
+    135 -> 134  the index of flags by node goes
     134 -> 133  bots no longer keep metadata: each bot's keys and values,
                 and every change of them, are written to
                 STORE.metadata.jsonl beside the store and leave it; the
@@ -119,7 +120,7 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 
 import store_lift_yields  # noqa: E402
 
-NEWEST = 134
+NEWEST = 135
 OLDEST = 106
 
 
@@ -173,6 +174,11 @@ def unpacked_file():
     except ImportError:
         return None
     return lambda path: zstandard.open(path, "rb")
+
+
+def back_135(conn):
+    """Remove only the index of flags by node."""
+    conn.execute("DROP INDEX flags_node")
 
 
 def back_134(conn):
@@ -681,7 +687,7 @@ def back_107(conn):
 
 
 # Each schema's way back to the one before it.
-BACK = {134: back_134, 133: back_133, 132: back_132, 131: back_131, 130: back_130, 129: back_129, 128: back_128, 127: back_127, 126: back_126, 125: back_125, 124: back_124, 123: back_123, 122: back_122, 121: back_121, 120: back_120, 119: back_119, 118: back_118, 117: back_117, 116: back_116, 115: back_115, 114: back_114, 113: back_113, 112: back_112, 111: back_111, 110: back_110, 109: back_109, 108: back_108, 107: back_107}
+BACK = {135: back_135, 134: back_134, 133: back_133, 132: back_132, 131: back_131, 130: back_130, 129: back_129, 128: back_128, 127: back_127, 126: back_126, 125: back_125, 124: back_124, 123: back_123, 122: back_122, 121: back_121, 120: back_120, 119: back_119, 118: back_118, 117: back_117, 116: back_116, 115: back_115, 114: back_114, 113: back_113, 112: back_112, 111: back_111, 110: back_110, 109: back_109, 108: back_108, 107: back_107}
 
 
 def back_up(conn, store, copy):

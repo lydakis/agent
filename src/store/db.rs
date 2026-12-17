@@ -4898,23 +4898,29 @@ fn spelled(conn: &Connection, kind: &str, mut data: Value) -> Result<Value> {
     }
     Ok(data)
 }
-/// The texts the kept `configure`s of `bot`'s events hold.
-fn held_by(conn: &Connection, bot: &str) -> Result<Vec<i64>> {
+/// Delete up to `limit` events of `bot`, letting go of the texts only those
+/// deleted events held; how many went. An event retention prunes keeps its
+/// texts counted: they stay, never the other way round.
+fn delete_events(conn: &Connection, bot: &str, limit: i64) -> Result<i64> {
     let mut statement = conn.prepare_cached(
-        "SELECT h.value FROM events e, json_each(e.data,'$.texts') h
-         WHERE e.kind IN ('configure_pending','configure_failed') AND e.bot=?",
+        "DELETE FROM events
+         WHERE id IN (SELECT id FROM events WHERE bot=?1 LIMIT ?2)
+         RETURNING CASE WHEN kind IN ('configure_pending','configure_failed')
+                        THEN json_extract(data,'$.texts') END",
     )?;
-    let held = statement
-        .query_map([bot], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
-    Ok(held)
-}
-/// Delete every event of `bot`, letting go of the texts only they held;
-/// how many went. An event retention prunes keeps its texts counted: they
-/// stay, never the other way round.
-fn delete_events(conn: &Connection, bot: &str) -> Result<i64> {
-    let held = held_by(conn, bot)?;
-    let events = conn.execute("DELETE FROM events WHERE bot=?", [bot])? as i64;
+    let mut events = 0i64;
+    let mut held = Vec::new();
+    let mut rows = statement.query(params![bot, limit])?;
+    while let Some(row) = rows.next()? {
+        events += 1;
+        if let Some(texts) = row.get::<_, Option<String>>(0)?
+            && let Value::Object(map) = serde_json::from_str(&texts)?
+        {
+            held.extend(map.values().filter_map(Value::as_i64));
+        }
+    }
+    drop(rows);
+    drop(statement);
     for id in held {
         conn.prepare_cached("UPDATE texts SET events=events-1 WHERE id=?")?
             .execute([id])?;
@@ -5160,7 +5166,7 @@ impl Database {
     /// before versioning, stores at versions 1 to 5 and stores from newer
     /// binaries are rejected; an older store from version 6 on is migrated
     /// forward, one version at a time, at open.
-    pub const SCHEMA: i32 = 134;
+    pub const SCHEMA: i32 = 135;
     /// The person's messages a compaction keeps verbatim, newest first:
     /// per-message text, and the total text plus `(ordinal, String)` entry
     /// metadata. Empty entries cost space too, so the retained list cannot
@@ -5577,6 +5583,7 @@ impl Database {
                 node INTEGER NOT NULL, call_id TEXT NOT NULL, relation INTEGER NOT NULL,
                 PRIMARY KEY(bot_id,flag,node,call_id)) WITHOUT ROWID;
             CREATE INDEX IF NOT EXISTS flags_flag ON flags(flag,relation,bot_id);
+            CREATE INDEX IF NOT EXISTS flags_node ON flags(node);
             CREATE TABLE IF NOT EXISTS forks(bot_id INTEGER NOT NULL, source INTEGER NOT NULL,
                 node INTEGER NOT NULL, upto INTEGER NOT NULL, PRIMARY KEY(bot_id,source))
                 WITHOUT ROWID;
@@ -21405,22 +21412,46 @@ impl Database {
             tx.commit()?;
             return Ok(out);
         }
-        // Then the turn rows, the messages they opened with, and what
-        // remains keyed by the bot alone.
-        let has_messages: bool = tx
-            .prepare_cached("SELECT EXISTS(SELECT 1 FROM messages WHERE bot=?)")?
-            .query_row([name], |r| r.get(0))?;
-        if has_messages {
-            let events = delete_events(&tx, name)?;
+        // Then any remaining events keyed by the bot alone, a few pieces'
+        // worth a job.
+        let events = delete_events(&tx, name, most)?;
+        if events > 0 {
             out["events"] = json!(out["events"].as_i64().unwrap_or(0) + events);
-            let turns = tx.execute("DELETE FROM turns WHERE bot=?", [name])?;
+        }
+        if events == most {
+            tx.commit()?;
+            return Ok(out);
+        }
+        // Then the turn rows and the messages they opened with, bounded per
+        // piece: turns go before messages because turns.id references
+        // messages.id, and messages go before nodes because messages.node
+        // references nodes.id.
+        let budget = piece * 32;
+        let turns = tx
+            .prepare_cached(
+                "DELETE FROM turns WHERE id IN (SELECT id FROM turns WHERE bot=?1 LIMIT ?2)",
+            )?
+            .execute(params![name, budget])? as i64;
+        if turns > 0 {
             out["turns"] = json!(turns);
-            tx.execute("DELETE FROM messages WHERE bot=?", [name])?;
-            // Its nodes in the same job only while it was small.
-            if turns as i64 >= piece {
-                tx.commit()?;
-                return Ok(out);
-            }
+        }
+        if turns == budget {
+            tx.commit()?;
+            return Ok(out);
+        }
+        let messages = tx
+            .prepare_cached(
+                "DELETE FROM messages WHERE id IN (SELECT id FROM messages WHERE bot=?1 LIMIT ?2)",
+            )?
+            .execute(params![name, budget])? as i64;
+        if messages == budget {
+            tx.commit()?;
+            return Ok(out);
+        }
+        // Its nodes in the same job only while it was small.
+        if turns >= piece || messages >= piece {
+            tx.commit()?;
+            return Ok(out);
         }
 
         // Walk back from the head, freeing nodes until one is still reached
@@ -21430,7 +21461,6 @@ impl Database {
         // ends where its history goes on, and again while either frees
         // more: a summary on one branch may hold a node of the other.
         // Nodes are small rows; a piece of them is a multiple of the turn piece.
-        let budget = piece * 32;
         let mut freed = 0;
         loop {
             let before = freed;
@@ -21477,7 +21507,6 @@ impl Database {
                 break;
             }
         }
-        delete_events(&tx, name)?;
         // The identity's name and creation key outlive it, so a resent
         // delete is told apart from a delete of some other identity, and a
         // resent creation never makes the bot again.
@@ -25499,7 +25528,7 @@ fn store_size(bytes: u64) -> String {
 /// copied before, as every step was.
 const ADDS_ONLY: &[i32] = &[
     110, 112, 115, 116, 117, 118, 119, 120, 121, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132,
-    133, 134,
+    133, 134, 135,
 ];
 
 /// Whether every step from `from` to [`Database::SCHEMA`] only adds.
@@ -27340,6 +27369,8 @@ fn migrate_since_73(conn: &Connection, from: i32) -> Result<()> {
     if from < 134 {
         migrate_metadata(conn)?;
     }
+    // 134 -> 135 adds only `flags_node` in the common DDL, so freeing a node
+    // moves or drops its flags without scanning every bot's flags.
     Ok(())
 }
 
@@ -31057,5 +31088,125 @@ mod tests {
                 "due {due}: {few} steps with 200 held, {many} with 10,000"
             );
         }
+    }
+
+    #[test]
+    fn schema_134_gets_flags_node_index() {
+        let db = Database::initialize(Connection::open_in_memory().unwrap()).unwrap();
+        let conn = db.conn;
+        conn.execute_batch(
+            "DROP INDEX IF EXISTS flags_node;
+             PRAGMA user_version=134;",
+        )
+        .unwrap();
+        let db = Database::initialize(conn).unwrap();
+        assert!(ADDS_ONLY.contains(&135));
+        let update_plan: String = db
+            .conn
+            .query_row(
+                "EXPLAIN QUERY PLAN UPDATE OR REPLACE flags SET node=?2 WHERE node=?1",
+                params![1, 2],
+                |r| r.get(3),
+            )
+            .unwrap();
+        assert!(
+            update_plan.contains("INDEX flags_node (node=?)"),
+            "{update_plan}"
+        );
+        let delete_plan: String = db
+            .conn
+            .query_row(
+                "EXPLAIN QUERY PLAN DELETE FROM flags WHERE node=?",
+                [1],
+                |r| r.get(3),
+            )
+            .unwrap();
+        assert!(
+            delete_plan.contains("INDEX flags_node (node=?)"),
+            "{delete_plan}"
+        );
+    }
+
+    #[test]
+    fn free_node_updates_and_deletes_flags_in_constant_steps() {
+        let steps = |total_flags: i64| {
+            let db = Database::initialize(Connection::open_in_memory().unwrap()).unwrap();
+            db.conn.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+            db.conn
+                .execute(
+                    "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<?1)
+                     INSERT INTO flags(bot_id,flag,node,call_id,relation)
+                     SELECT 1,'f',i+100,'c',i FROM n",
+                    [total_flags],
+                )
+                .unwrap();
+            // Node 1 has a translated heir (node 2), exercising UPDATE OR REPLACE flags;
+            // node 3 has no heir, exercising DELETE FROM flags.
+            db.conn
+                .execute_batch(
+                    "INSERT INTO nodes(id,parent,item,total_bytes,depth) VALUES
+                         (1,NULL,X'7b7d',2,1),
+                         (2,NULL,X'7b7d',2,1),
+                         (3,NULL,X'7b7d',2,1);
+                     INSERT INTO translated(node,source) VALUES (1,2);
+                     INSERT INTO flags(bot_id,flag,node,call_id,relation) VALUES
+                         (9,'moved',1,'c1',1),
+                         (9,'dropped',3,'c2',2);",
+                )
+                .unwrap();
+            let update_sql = "UPDATE OR REPLACE flags SET node=?2 WHERE node=?1";
+            let delete_sql = "DELETE FROM flags WHERE node=?";
+            let before_update = db
+                .conn
+                .prepare_cached(update_sql)
+                .unwrap()
+                .get_status(rusqlite::StatementStatus::VmStep);
+            let before_delete = db
+                .conn
+                .prepare_cached(delete_sql)
+                .unwrap()
+                .get_status(rusqlite::StatementStatus::VmStep);
+            assert_eq!(free_node(&db.conn, 1, "Bob").unwrap(), None);
+            assert_eq!(free_node(&db.conn, 3, "Bob").unwrap(), None);
+            let moved: i64 = db
+                .conn
+                .query_row(
+                    "SELECT node FROM flags WHERE bot_id=9 AND flag='moved'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(moved, 2);
+            let dropped: i64 = db
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM flags WHERE bot_id=9 AND flag='dropped'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(dropped, 0);
+            let after_update = db
+                .conn
+                .prepare_cached(update_sql)
+                .unwrap()
+                .get_status(rusqlite::StatementStatus::VmStep);
+            let after_delete = db
+                .conn
+                .prepare_cached(delete_sql)
+                .unwrap()
+                .get_status(rusqlite::StatementStatus::VmStep);
+            (after_update - before_update, after_delete - before_delete)
+        };
+        let (few_u, few_d) = steps(200);
+        let (many_u, many_d) = steps(10_000);
+        assert!(
+            many_u <= few_u + 32,
+            "UPDATE flags: {few_u} steps with 200 flags, {many_u} with 10,000"
+        );
+        assert!(
+            many_d <= few_d + 32,
+            "DELETE flags: {few_d} steps with 200 flags, {many_d} with 10,000"
+        );
     }
 }

@@ -30787,3 +30787,188 @@ fn a_store_from_133_takes_metadata_and_what_a_way_back_kept() {
         [(json!({"app.title":"Fix the login page"}), None)]
     );
 }
+
+#[test]
+fn deletion_chunks_events_turns_and_messages_and_resumes_cleanly() {
+    let (_root, path) = store_path();
+    let shared_text = "shared rule ".repeat(50);
+    let own_text = "bob only rule ".repeat(50);
+    let shared_cfg = json!({"instructions": shared_text});
+    let own_cfg = json!({"instructions": own_text});
+
+    {
+        let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+        let bob = db
+            .create("Bob", Some("/synthetic"), binding())
+            .unwrap()
+            .0
+            .bot_id;
+        let carol = db
+            .create("Carol", Some("/synthetic"), binding())
+            .unwrap()
+            .0
+            .bot_id;
+        // Give Carol a turn and a held configure text shared with Bob.
+        converse(&mut db, "Carol", 1);
+        db.keep_configure("Carol", carol, 1, &shared_cfg).unwrap();
+
+        // Give Bob 80 turns (so turns, turn_models, and messages all exceed a
+        // piece=1 chunk of 32), prune retained_turns so stage 1 is empty, and
+        // add 140 bot-level configure_pending events (exceeding a piece=1
+        // events chunk of 64) holding both shared and Bob-only texts.
+        for n in 1..=80 {
+            converse(&mut db, "Bob", n);
+        }
+        db.prune("Bob", 1).unwrap();
+        for n in 1..=70 {
+            db.keep_configure("Bob", bob, n, &shared_cfg).unwrap();
+            db.keep_configure("Bob", bob, n, &own_cfg).unwrap();
+        }
+        assert_eq!(
+            count(&path, "SELECT COUNT(*) FROM retained_turns WHERE bot='Bob'"),
+            1
+        );
+        assert!(count(&path, "SELECT COUNT(*) FROM events WHERE bot='Bob'") > 128);
+        assert_eq!(
+            count(&path, "SELECT COUNT(*) FROM turns WHERE bot='Bob'"),
+            80
+        );
+        assert_eq!(
+            count(&path, "SELECT COUNT(*) FROM messages WHERE bot='Bob'"),
+            80
+        );
+
+        // Piece 1 with piece=1 clears the single remaining retained_turn.
+        let (id, first) = db.start_delete_bot("Bob", 1).unwrap();
+        assert_eq!(id, bob);
+        assert_eq!(first["done"], false, "{first}");
+        assert_eq!(
+            count(&path, "SELECT COUNT(*) FROM retained_turns WHERE bot='Bob'"),
+            0
+        );
+
+        // Next piece hits the chunked events stage (limit piece*64 = 64).
+        let mut piece = db.delete_bot_piece("Bob", id, None, 1).unwrap();
+        assert_eq!(piece["done"], false, "{piece}");
+        assert_eq!(piece["events"], 64, "{piece}");
+        assert_eq!(piece["turns"], 0, "{piece}");
+        // Remaining Bob configure_pending events still hold their texts.
+        let own_events = count(
+            &path,
+            &format!(
+                "SELECT events FROM texts WHERE text='{}'",
+                own_text.replace('\'', "''")
+            ),
+        );
+        assert!(
+            own_events > 0,
+            "bob-only text must stay counted while events remain"
+        );
+        assert_eq!(
+            count(&path, "SELECT COUNT(*) FROM turns WHERE bot='Bob'"),
+            80
+        );
+        assert_eq!(
+            count(&path, "SELECT COUNT(*) FROM messages WHERE bot='Bob'"),
+            80
+        );
+
+        // Drain the rest of Bob's events until turns start chunking.
+        let mut turns_deleted = 0;
+        while turns_deleted == 0 {
+            piece = db.delete_bot_piece("Bob", id, None, 1).unwrap();
+            assert_eq!(piece["done"], false, "{piece}");
+            turns_deleted = piece["turns"].as_i64().unwrap();
+        }
+        assert_eq!(turns_deleted, 32, "{piece}");
+        assert_eq!(
+            count(&path, "SELECT COUNT(*) FROM events WHERE bot='Bob'"),
+            0
+        );
+        assert_eq!(
+            count(&path, "SELECT COUNT(*) FROM turns WHERE bot='Bob'"),
+            48
+        );
+        assert_eq!(
+            count(&path, "SELECT COUNT(*) FROM messages WHERE bot='Bob'"),
+            80
+        );
+
+        // Drain the rest of Bob's turns; once turns hit 0, messages chunk at 32.
+        let piece = db.delete_bot_piece("Bob", id, None, 1).unwrap();
+        assert_eq!(piece["done"], false, "{piece}");
+        assert_eq!(piece["turns"], 32, "{piece}");
+        assert_eq!(
+            count(&path, "SELECT COUNT(*) FROM turns WHERE bot='Bob'"),
+            16
+        );
+        assert_eq!(
+            count(&path, "SELECT COUNT(*) FROM messages WHERE bot='Bob'"),
+            80
+        );
+
+        // Next piece finishes the remaining 16 turns and deletes the first 32 messages.
+        let piece = db.delete_bot_piece("Bob", id, None, 1).unwrap();
+        assert_eq!(piece["done"], false, "{piece}");
+        assert_eq!(piece["turns"], 16, "{piece}");
+        assert_eq!(
+            count(&path, "SELECT COUNT(*) FROM turns WHERE bot='Bob'"),
+            0
+        );
+        assert_eq!(
+            count(&path, "SELECT COUNT(*) FROM messages WHERE bot='Bob'"),
+            48
+        );
+    }
+
+    // Reopen mid-messages deletion: startup finishes the interrupted deletion cleanly.
+    {
+        let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+        assert_eq!(db.inspect("Bob").unwrap_err().code, "bot_not_found");
+        // Carol's data and shared text survive intact.
+        assert_eq!(stored(&mut db, "Carol").len(), 2);
+        let carol_events = db.events("Carol", 0, 256).unwrap()["events"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert!(
+            carol_events
+                .iter()
+                .any(|e| e["event"] == "configure_pending"
+                    && e["data"]["configure_pending"] == shared_cfg)
+        );
+    }
+
+    // Everything belonging to Bob is gone, Bob-only text is dropped, and Carol's
+    // shared text still has exactly one event reference.
+    for table in ["events", "turns", "messages", "retained_turns"] {
+        assert_eq!(
+            count(
+                &path,
+                &format!("SELECT COUNT(*) FROM {table} WHERE bot='Bob'")
+            ),
+            0,
+            "{table}"
+        );
+    }
+    assert_eq!(
+        count(
+            &path,
+            &format!(
+                "SELECT COUNT(*) FROM texts WHERE text='{}'",
+                own_text.replace('\'', "''")
+            ),
+        ),
+        0
+    );
+    assert_eq!(
+        count(
+            &path,
+            &format!(
+                "SELECT events FROM texts WHERE text='{}'",
+                shared_text.replace('\'', "''")
+            ),
+        ),
+        1
+    );
+}
