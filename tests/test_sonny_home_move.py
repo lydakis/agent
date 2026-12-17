@@ -33,20 +33,23 @@ class SonnyHomeMoveTests(ModelFixture):
         self.addCleanup(self.shutdown)
 
     def shutdown(self):
-        for store in (self.new / 'state.sqlite', self.old / 'state.sqlite'):
-            if store.exists():
-                self.run_('agent', 'shutdown', '--store', str(store), check=False)
+        for home in (self.new, self.old):
+            if (home / 'state.sqlite').exists():
+                self.run_('agent', 'shutdown', '--store', str(home / 'state.sqlite'), check=False, home=home)
 
-    def run_(self, program, *args, cwd=None, check=True):
+    def run_(self, program, *args, cwd=None, check=True, home=None):
         binary = {'agent': self.binary, 'sonny': self.sonny, 'git': 'git'}[program]
-        done = subprocess.run([str(binary), *args], env=self.env, capture_output=True, text=True,
+        # Agent on Sonny's home, as Sonny runs it, when one is named.
+        env = {**self.env, 'AGENT_HOME': str(home)} if home else self.env
+        done = subprocess.run([str(binary), *args], env=env, capture_output=True, text=True,
                               timeout=120, cwd=cwd or self.path)
         if check:
             self.assertEqual(done.returncode, 0, done.stderr + done.stdout)
         return done
 
     def agent_run(self, store, prompt, *flags, cwd=None):
-        return self.run_('agent', 'run', '--store', str(store), *flags, '--bot', 'demo.fix', prompt, cwd=cwd)
+        return self.run_('agent', 'run', '--store', str(store), *flags, '--bot', 'demo.fix', prompt, cwd=cwd,
+                         home=store.parent)
 
     def test_a_shared_install_moves_once_and_its_agents_go_on_there(self):
         repo = self.path / 'repo'
@@ -68,10 +71,7 @@ class SonnyHomeMoveTests(ModelFixture):
         took = time.monotonic() - started
         print(f'\nmoved a shared install with its daemon running in {took:.2f} s')
 
-        # Until Sonny runs agent with its own home (step 5), the daemon it
-        # starts again makes ~/.agent's run folder anew; nothing of Sonny's.
-        self.assertFalse((self.old / 'state.sqlite').exists(), moved.stderr)
-        self.assertFalse((self.old / 'worktrees').exists())
+        self.assertFalse(self.old.exists(), moved.stderr)
         new_store = self.new / 'state.sqlite'
         self.assertEqual(new_store.stat().st_ino, inode, 'the store moved by the rename, not a copy')
         self.assertTrue((self.new / 'FEATURES.md').exists())
@@ -83,33 +83,33 @@ class SonnyHomeMoveTests(ModelFixture):
         listed = self.run_('git', 'worktree', 'list', '--porcelain', cwd=repo).stdout
         self.assertIn(f'worktree {new_worktree}', listed)
         # The daemon was started again on the moved store.
-        stats = self.run_('agent', 'stats', '--store', str(new_store), '--no-spawn')
+        stats = self.run_('agent', 'stats', '--store', str(new_store), '--no-spawn', home=self.new)
         self.assertTrue(stats.stdout)
 
         # The agent goes on, in its moved folder.
-        inspected = json.loads(self.run_('agent', 'inspect', '--store', str(new_store), '--bot', 'demo.fix').stdout)
+        inspected = json.loads(self.run_('agent', 'inspect', '--store', str(new_store), '--bot', 'demo.fix', home=self.new).stdout)
         self.assertIn(str(new_worktree), json.dumps(inspected))
         self.assertNotIn(str(self.old) + '/', json.dumps(inspected))
         self.agent_run(new_store, 'shell:printf here > marker')
         self.assertEqual((new_worktree / 'marker').read_text(), 'here')
-        turns = json.loads(self.run_('agent', 'turns', '--store', str(new_store), '--bot', 'demo.fix').stdout)
+        turns = json.loads(self.run_('agent', 'turns', '--store', str(new_store), '--bot', 'demo.fix', home=self.new).stdout)
         self.assertEqual(len(turns['turns'] if isinstance(turns, dict) else turns), 2)
         # And a fork of it starts where it is.
-        self.run_('agent', 'fork', '--store', str(new_store), '--source', 'demo.fix', '--bot', 'demo.copy')
-        fork = json.loads(self.run_('agent', 'inspect', '--store', str(new_store), '--bot', 'demo.copy').stdout)
+        self.run_('agent', 'fork', '--store', str(new_store), '--source', 'demo.fix', '--bot', 'demo.copy', home=self.new)
+        fork = json.loads(self.run_('agent', 'inspect', '--store', str(new_store), '--bot', 'demo.copy', home=self.new).stdout)
         self.assertIn(str(new_worktree), json.dumps(fork))
 
         # Once moved, a start does nothing more.
         self.run_('sonny', 'upgrade', '--help')
-        self.assertFalse((self.old / 'state.sqlite').exists())
+        self.assertFalse(self.old.exists())
 
     def test_a_standalone_agent_s_home_is_left_alone(self):
         (self.old / 'sonny' / 'FEATURES.md').unlink()
         (self.old / 'sonny').rmdir()
         store = self.old / 'state.sqlite'
         self.agent_run(store, 'hello', '--model', 'openai/synthetic-model', '--new')
-        # Where the daemon walls Sonny's programs off, as it did before.
-        self.assertTrue((self.old / 'sonny' / 'programs').is_dir())
+        # Where a daemon of an earlier release walled Sonny's programs off.
+        (self.old / 'sonny' / 'programs').mkdir(parents=True)
         self.run_('sonny', 'upgrade', '--help')
         self.assertTrue(store.exists())
         self.assertFalse(self.new.exists())
