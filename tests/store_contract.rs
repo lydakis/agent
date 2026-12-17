@@ -17765,6 +17765,70 @@ fn a_replacement_is_not_a_history_advance_or_the_owner_of_a_late_summary() {
 }
 
 #[test]
+fn a_result_sent_with_pictures_goes_whole_beside_digests() {
+    let mut db = db();
+    db.create("Bob", Some("/synthetic"), binding()).unwrap();
+    let turn = db
+        .begin(
+            "Bob",
+            "r1",
+            "wide task",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    let calls: Vec<ToolCall> = (0..6)
+        .map(|n| ToolCall {
+            custom: false,
+            name: "shell".into(),
+            call_id: format!("c{n}"),
+            arguments: "{}".into(),
+            links: Default::default(),
+        })
+        .collect();
+    let items = (calls.iter())
+        .map(|call| {
+            let item = json!({"type":"function_call","call_id":call.call_id,"name":"shell","arguments":"{}"});
+            Bytes::from(serde_json::to_vec(&item).unwrap())
+        })
+        .collect();
+    db.append(turn, items, &calls, None).unwrap();
+    for call in &calls {
+        db.tool_start(turn, call, false, false).unwrap();
+        // The first answers with a picture beside its text.
+        let outcome = match call.call_id.as_str() {
+            "c0" => Outcome {
+                parts: vec![agent_runtime::codec::Part::Image(
+                    agent_runtime::codec::Image {
+                        media_type: "image/png".into(),
+                        data: "A".repeat(4096),
+                    },
+                )],
+                ..result(&lines(1, 400))
+            },
+            _ => result(&lines(1, 400)),
+        };
+        db.tool_finish(turn, &call.call_id, &outcome).unwrap();
+    }
+    db.append(turn, vec![assistant("done")], &[], None).unwrap();
+    db.finish(turn, None).unwrap();
+    for n in 2..=21 {
+        converse(&mut db, "Bob", n);
+    }
+    let window = db.window("Bob", i64::MAX, i64::MAX).unwrap().unwrap();
+    assert_ne!(window.pictured[7], 0);
+    let round: i64 = window.sizes[..13].iter().map(|&s| i64::from(s)).sum();
+    let plan = compaction_plan(&db, "Bob", 1, round * 2 / 3, 256)
+        .unwrap()
+        .unwrap();
+    assert_eq!(plan.ids, window.ids[..13]);
+    assert!(!plan.digests.is_empty());
+    assert!(plan.digests.iter().all(|&(node, _)| node != window.ids[7]));
+}
+
+#[test]
 fn a_round_larger_than_a_catch_up_step_goes_with_its_largest_results_as_digests() {
     let mut db = db();
     wide_turn(&mut db, 20);

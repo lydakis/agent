@@ -10067,8 +10067,12 @@ impl Database {
                 };
                 let mut sent = before - thinking_before;
                 let mut results = Vec::new();
-                for (index, &(_, _, total, .., thinking, _)) in rows[..=index].iter().enumerate() {
-                    if kinds[index] == Part::Result {
+                for (index, &(_, _, total, .., thinking, pictured)) in
+                    rows[..=index].iter().enumerate()
+                {
+                    // A result sent with pictures goes whole: a digest is
+                    // written from text.
+                    if kinds[index] == Part::Result && pictured == 0 {
                         results.push((total - thinking - sent, index));
                     }
                     sent = total - thinking;

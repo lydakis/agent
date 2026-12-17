@@ -3409,7 +3409,6 @@ impl Turn {
                     record.charge(usage, Charge::Aside);
                 }
                 let usage = completion.usage.map(|usage| priced_at(usage, &name, model));
-                self.summary_usage(turn, usage).await?;
                 let text = completion_text(&completion.items);
                 let invalid = if !completion.calls.is_empty() {
                     Error::new("compaction_tool_call")
@@ -3441,13 +3440,16 @@ impl Turn {
                             None,
                         ),
                     };
-                    self.store
-                        .op("put_digest", move |db| {
-                            db.put_digest(node, setup, &text, until)
-                        })
-                        .await?;
+                    // Its usage and the piece commit together.
+                    let kept = self.store.op("put_digest", move |db| {
+                        db.put_digest(node, setup, &text, until)
+                    });
+                    let (counted, kept) = tokio::join!(self.summary_usage(turn, usage), kept);
+                    counted?;
+                    kept?;
                     continue;
                 };
+                self.summary_usage(turn, usage).await?;
                 self.compaction_failed(turn, &invalid).await?;
                 return Ok(Err(Summary::Skipped));
             }
