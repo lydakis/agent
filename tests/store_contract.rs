@@ -29631,6 +29631,62 @@ fn an_idle_bots_steps_are_packed_and_read_back_as_written() {
     drop(db);
 }
 
+/// A bot whose only message failed before its turn started has ended a
+/// turn but has no history: packing passes it, and the bots after it are
+/// packed.
+#[test]
+fn a_bot_whose_message_never_started_does_not_stop_packing() {
+    let (_root, path) = store_path();
+    let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+    db.create("Ann", Some("/synthetic"), binding()).unwrap();
+    db.create("Bob", Some("/synthetic"), binding()).unwrap();
+    let queued = db
+        .begin("Ann", "r1", "go", false, &queue(), allow_provider)
+        .unwrap()
+        .turn;
+    db.end_queued(queued, &Error::new("provider_unavailable"))
+        .unwrap();
+    let turn = db
+        .begin(
+            "Bob",
+            "r1",
+            "go",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    db.append(turn, vec![assistant("ran it")], &[], None)
+        .unwrap();
+    db.finish(turn, None).unwrap();
+    let conn = Connection::open(&path).unwrap();
+    conn.execute(
+        "INSERT INTO step_calls(turn,call_id,name,arguments,output,failed)
+         VALUES (?,'script-0/0','shell','{}',?,0)",
+        rusqlite::params![turn, "test ... ok\n".repeat(400)],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE bots SET last_finished_ms=last_finished_ms-?",
+        [PACK_IDLE_MS + 1_000],
+    )
+    .unwrap();
+    let count = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+    assert_eq!(
+        count(
+            "SELECT count(*) FROM bots WHERE name='Ann' AND head IS NULL AND last_turn IS NOT NULL"
+        ),
+        1
+    );
+    let now = epoch_now() as i64;
+    assert_eq!(pack_all(&mut db, now), 2);
+    assert_eq!(count("SELECT count(output_packed) FROM step_calls"), 1);
+    assert_eq!(pack_all(&mut db, now), 0);
+    drop(conn);
+    drop(db);
+}
+
 /// Schema 135: a store from 134 takes the columns packing a step's
 /// arguments and output needs, and how far a bot's steps are packed.
 #[test]

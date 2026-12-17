@@ -19696,7 +19696,7 @@ impl Database {
         let due: Option<Due> = self
             .conn
             .prepare_cached(&format!(
-                "SELECT id,name,COALESCE(packed_node,0),head,{WOKEN},COALESCE(last_turn,0),
+                "SELECT id,name,COALESCE(packed_node,0),COALESCE(head,0),{WOKEN},COALESCE(last_turn,0),
                      COALESCE(packed_turn,0),COALESCE(packed_step,'') FROM bots
                  WHERE id>=?2 AND status!='deleting' AND ({WOKEN} OR (?3 AND running_turn IS NULL
                    AND {PACK_DUE} AND last_finished_ms<=?1))
