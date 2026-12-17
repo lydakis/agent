@@ -10,7 +10,7 @@ instructions are what the composer gives today.
 Conditions:
 
 - `none`: no facts and no `memory` skill, the control.
-- `memory`: the facts below saved with the app's `~/.agent/memory` script
+- `memory`: the facts below saved with the app's `~/.sonny/memory` script
   and the app's `memory` skill installed, both from this checkout, so a new agent's instructions
   carry both memory indexes (the person's and the project's).
 - `learned`: day one, then day two. The skill is installed and nothing is
@@ -58,7 +58,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from bench.targets import clean_env, file_hash  # noqa: E402
+from bench.targets import SONNY_HOMES, clean_env, file_hash  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 BUILD = 'cargo build --release --locked -p agent-runtime -p sonny'
@@ -312,11 +312,13 @@ def home(root, condition, app):
     """A HOME of the bot's own: the memory script; for `memory` and
     `learned` the skill; for `memory` the facts, saved through the script."""
     home = root / 'home'
-    (home / '.agent').mkdir(parents=True)
-    script = home / '.agent/memory'
     quoted = "'" + str(app).replace("'", "'\\''") + "'"
-    script.write_text(f'#!/bin/sh\nexec {quoted} memory "$@"\n')
-    script.chmod(0o755)
+    # Where the skill of either build names it: `~/.sonny`, or `~/.agent`.
+    for folder in SONNY_HOMES:
+        (home / folder).mkdir(parents=True)
+        script = home / folder / 'memory'
+        script.write_text(f'#!/bin/sh\nexec {quoted} memory "$@"\n')
+        script.chmod(0o755)
     if condition in ('memory', 'learned'):
         shutil.copytree(ROOT / 'sonny/skills/memory', home / '.agents/skills/memory')
     if condition == 'memory':

@@ -398,7 +398,7 @@ def collect(case, root):
     agent, repo = root / 'bin/agent', root / 'shop'
     env = {'HOME': str(root / 'h'), 'PATH': f"{root / 'bin'}:/opt/homebrew/bin:/usr/bin:/bin",
            'GIT_CONFIG_GLOBAL': str(root / 'gitconfig'), 'LANG': 'en_US.UTF-8'}
-    found = {'audit': audit(root / 'h/.agent/state.sqlite'),
+    found = {'audit': audit(role_eval.agent_home(root / 'h') / 'state.sqlite'),
              'can': sorted(name for name, word in NEEDS.items()
                            if any(word in (root / 'bin' / b).read_bytes() for b in ('agent', 'sonny')))}
     found['main'] = {name: burst_ledger.checked(agent, repo, env, 'main', code)
@@ -649,7 +649,7 @@ class View:
             except ValueError:
                 continue
             for i, word in enumerate(words[:-1]):
-                if word.endswith('.agent/automation') and words[i + 1] == verb:
+                if word.endswith(('.agent/automation', '.sonny/automation')) and words[i + 1] == verb:
                     found.append(words[i + 2:])
         return found
 

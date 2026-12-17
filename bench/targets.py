@@ -26,6 +26,26 @@ def engine_protocol(engine):
     return PROTOCOLS.get(engine, 'responses')
 
 
+# Where a Sonny build keeps its settings and files: `~/.sonny`, or
+# `~/.agent` (its files in `~/.agent/sonny`) for one from before Sonny had a
+# home of its own. A bench that runs both writes settings to each.
+SONNY_HOMES = ('.sonny', '.agent')
+
+
+def sonny_settings(home, text):
+    """Add `text` to Sonny's settings in each home a build may read."""
+    for name in SONNY_HOMES:
+        (home / name).mkdir(parents=True, exist_ok=True)
+        with open(home / name / 'config.toml', 'a') as config:
+            config.write(text)
+
+
+def sonny_file(home, name):
+    """Sonny's file or folder `name` where the build that ran made it."""
+    old = home / '.agent/sonny' / name
+    return old if old.exists() and not (home / '.sonny' / name).exists() else home / '.sonny' / name
+
+
 def clean_env():
     # Do not inherit API credentials, proxies, Node injection, or tracing config.
     return {key: os.environ[key] for key in ("PATH", "TMPDIR", "LANG", "LC_ALL", "SYSTEMROOT")

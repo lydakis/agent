@@ -44,6 +44,7 @@ from bench.ends import need  # noqa: E402
 from bench.lookout_scale import cpu_seconds  # noqa: E402
 from bench.project_workspace import project_workspace  # noqa: E402
 from bench.ui_loads import WORK, Fleet, has, quiet  # noqa: E402
+from bench.targets import sonny_file, sonny_settings  # noqa: E402
 
 PAGE_UP = b'\x1b[5~'
 LEAD = 'p1.lead'
@@ -65,8 +66,7 @@ def turn(fleet, request_id, prompt, origin=None):
 def beside(fleet):
     """A conversation narrow enough for the margin to show beside it in
     the harness's 150 columns."""
-    config = fleet.home / '.agent/config.toml'
-    config.write_text(config.read_text() + 'text_width = 80\n')
+    sonny_settings(fleet.home, 'text_width = 80\n')
 
 
 def changes(gap):
@@ -128,7 +128,7 @@ def seeded(agent, size, args, case):
         for extra in ('', '-wal'):
             if Path(str(fleet.store) + extra).exists():
                 shutil.copy(str(fleet.store) + extra, kept / f'state.sqlite{extra}')
-        shutil.copytree(fleet.home / '.agent/margin', kept / 'margin')
+        shutil.copytree(sonny_file(fleet.home, 'margin'), kept / 'margin')
     finally:
         fleet.close()
     return kept
@@ -157,7 +157,7 @@ def run(build, size, case, args):
         # Once unmeasured: the window starts this build's companions,
         # which do their one-time work on the store (a build that keeps
         # the margin as relations writes the history's first).
-        margin = fleet.home / '.agent/margin'
+        margin = sonny_file(fleet.home, 'margin')
         shutil.copytree(kept / 'margin', margin, dirs_exist_ok=True)
         began = time.monotonic()
         window = fleet.window(LEAD, 1)
@@ -166,7 +166,7 @@ def run(build, size, case, args):
         result['first_open_s'] = round(time.monotonic() - began, 1)
         window.close()
         for lap in range(args.laps):
-            margin = fleet.home / '.agent/margin'
+            margin = sonny_file(fleet.home, 'margin')
             shutil.rmtree(margin, ignore_errors=True)
             shutil.copytree(kept / 'margin', margin)
             quiet([fleet.daemon.pid])
