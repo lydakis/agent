@@ -3130,6 +3130,66 @@ class RuntimeTests(ModelFixture):
         # Nothing in the sandbox runs on: the loop stopped writing.
         self.assertEqual(ticks.stat().st_size, before)
 
+    def sandboxed_detach(self):
+        """A daemon and a sandboxed bot, a detach that answers the command's
+        handle, and loops that leave the command's group, as `setsid` and
+        `timeout` do: each writes a tick to its file until it is ended or
+        its folder is gone."""
+        client = self.client('shell')
+        client.request('create', bot='Bob', workspace=str(self.path), tools=['shell'],
+                       settings={'sandbox': 'workspace-write'})
+
+        def detach(command, request_id):
+            turn = client.request('submit', bot='Bob', request_id=request_id,
+                                  prompt=f'detach:{command}')['result']['message']
+            self.assertEqual(client.finished(turn)['data']['status'], 'completed')
+            events = client.request('events', bot='Bob', after=0, limit=64)['result']['events']
+            completed = next(e for e in events if e['turn'] == turn and e['event'] == 'tool_completed')
+            return json.loads(node_item(client, 'Bob', completed['data']['node'])['result']['output'])['handle']
+
+        loops = [self.path / 'own', self.path / 'timed']
+        own, timed = (f"sh -c 'while echo x >> {path}; do sleep .05; done'" for path in loops)
+        return client, detach, f'setsid {own} & timeout 600 {timed} &', loops
+
+    def assert_ticking(self, loops, ticking):
+        deadline = time.monotonic() + 5
+        while not all(path.exists() for path in loops) and time.monotonic() < deadline:
+            time.sleep(.05)
+        time.sleep(.3)
+        before = [path.stat().st_size for path in loops]
+        time.sleep(.5)
+        after = [path.stat().st_size for path in loops]
+        self.assertEqual([a > b for a, b in zip(after, before)], [ticking] * len(loops), (before, after))
+
+    @unittest.skipUnless(shutil.which('bwrap'), 'pid namespaces need bubblewrap')
+    def test_a_sandboxed_detached_command_runs_until_its_namespace_is_empty_and_a_stop_ends_it(self):
+        # bubblewrap exits with the command's shell, but what the shell left
+        # in other groups still runs in its pid namespace: the command holds
+        # its place until that is empty, and a stop ends all of it.
+        client, detach, loops, files = self.sandboxed_detach()
+        self.addCleanup(lambda: client.close(kill=True))
+        handle = detach(f'{loops} exit 0', 'launcher')
+        self.assert_ticking(files, True)
+        waited = client.request('wait', handles=[handle], timeout_ms=1000)['result']
+        self.assertEqual(waited['pending'], [handle], waited)
+        client.request('stop_process', bot='Bob', handle=handle)
+        waited = client.request('wait', handles=[handle], timeout_ms=5000)['result']
+        self.assertEqual(waited['results'][handle]['error'], 'stopped', waited)
+        self.assert_ticking(files, False)
+
+    @unittest.skipUnless(shutil.which('bwrap'), 'pid namespaces need bubblewrap')
+    def test_a_stop_ends_the_namespace_of_a_sandboxed_detached_command_found_after_a_restart(self):
+        client, detach, loops, files = self.sandboxed_detach()
+        handle = detach(f'{loops} wait', 'waits')
+        client.close(kill=True)
+        client = self.client('shell')
+        self.addCleanup(lambda: client.close(kill=True))
+        self.assert_ticking(files, True)
+        client.request('stop_process', bot='Bob', handle=handle)
+        waited = client.request('wait', handles=[handle], timeout_ms=5000)['result']
+        self.assertEqual(waited['results'][handle]['error'], 'stopped', waited)
+        self.assert_ticking(files, False)
+
     def test_a_pause_ends_a_command_that_yielded_to_the_background(self):
         client = self.client('echo,shell,wait')
         self.addCleanup(lambda: client.close(kill=True))

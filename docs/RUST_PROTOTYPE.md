@@ -726,7 +726,7 @@ keeps what it started with; the next start takes a change.
 | Flag | Bounds | Default |
 | --- | --- | --- |
 | `--max-processes` | Child processes running at once, foreground or background. Waiting never counts. | 64 per logical CPU |
-| `--max-lasting` | Processes that outlive their call, still running, daemon-wide: terminals and detached shell commands together. A terminal holds its slot until its whole session is gone, a detached command until it and whatever it left running in its process group are gone. Zero is unbounded. | 4 per logical CPU |
+| `--max-lasting` | Processes that outlive their call, still running, daemon-wide: terminals and detached shell commands together. A terminal holds its slot until its whole session is gone, a detached command until it and whatever it left running in its process group (sandboxed on Linux, its pid namespace) are gone. Zero is unbounded. | 4 per logical CPU |
 | `--max-active` | Turns with a live task: a model call in flight or a foreground tool. Parked turns never count. | 4,096 |
 | `--max-pending` | Submissions waiting to start: queued behind a bot's own work or ready for a slot, daemon-wide. A submission that would wait past the bound answers `pending_limit` and writes nothing; one that starts at once is never refused by it. | none |
 | `--max-pending-bytes` | UTF-8 bytes of those waiting submissions: their prompts and the words they quote, which wait with them. | none |
@@ -2359,14 +2359,18 @@ holds. `submit` takes it too, made in the same commit as the message, and
 the message's event (`accepted`, `queued` or `attached`) carries the
 changes as sent; a keyed resend with other changes is an
 `idempotency_conflict`. `run --metadata JSON` sends it on `create` for a
-new bot, on `submit` for one that exists. A fork copies its source's, and
+new bot and on its first message too, on `submit` for one that exists. A fork copies its source's, and
 its `forked` event carries it. `inspect`, the record and `bots` pages
 carry what a bot holds, and leave it out when it holds none. `bots` takes
 `metadata`, one key and its value (`{"app.team": "billing"}`), and lists
 only the bots that hold it, read from the index first; anything else is
 `invalid_bot_filter`. Every change is kept in `metadata_changes`: one sent
 with a message by the message's id, one made alone, or a fork's copy, as a
-row of its own, with when it was written. A deleted bot's metadata and its
+row of its own, with when it was written. `history_items` lists a
+message's item, and `prompts` a message, with the changes it was sent with, as its event carried
+them, under `metadata`, so a client reads again what it kept on a message
+once the event is gone, as Pi keeps a custom message's `details` (protocol
+143). A deleted bot's metadata and its
 changes go with it. `list_agents` gives an agent the same: each agent's
 metadata, and `metadata` with one key and value to list only those holding
 it; `spawn_agent` takes `metadata` for a new agent, and a fork refuses it.
@@ -3951,10 +3955,14 @@ group kill at the call's end applies to it, so it outlives the turn and the daem
 `--max-processes`. Its handle is tracked as a background command's is
 (protocol 72, schema 97), as Codex tracks every command it leaves
 running: `write_stdin` with `kill: true` on it, or `stop_process`, ends
-its process group (and on Linux a sandboxed one's pid namespace), `wait`
-on it reports how it ended, and its end is told as a background command's
-once nothing it left in its group runs, `{exit_code, success,
-wall_time_ms}` by its leader's exit. Its row records its pid and when
+its process group (and on Linux a sandboxed one's whole pid namespace,
+through the namespace's init, whatever left the command's group or
+session, as Codex's sandbox ends with its command), `wait` on it reports
+how it ended, and its end is told as a background command's once nothing
+it left in its group runs, or, sandboxed on Linux, in its namespace:
+bubblewrap exits with the command's shell, but the namespace's init runs
+while anything in it does. `{exit_code, success, wall_time_ms}` is by its
+leader's exit. Its row records its pid and when
 that leader started (`/proc` `starttime` on Linux, `proc_pidinfo` on
 macOS), so a daemon started later watches it again and stops it by its
 handle when its leader still runs and started then. A group whose leader
@@ -3966,7 +3974,8 @@ place under `--max-lasting` even past a bound lowered meanwhile: no new
 one starts until enough end. What does bound it is
 `--max-lasting`, shared with terminals as a systemd slice holds a
 service's processes: each detached command retains a slot until its async
-waiter has reaped it and nothing it left in its process group runs (a
+waiter has reaped it and nothing it left in its process group, or its
+sandbox's pid namespace on Linux, runs (a
 launcher that starts a service with `cmd &` and exits keeps the slot while
 the service runs, looked for each second; on Linux a member that has
 exited but is not reaped, as under an init that does not reap orphans, does

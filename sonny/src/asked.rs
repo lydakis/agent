@@ -7,13 +7,15 @@
 //! The tree is the lead the calling agent's line leads to and every agent
 //! made under it (`--all`: every agent). Which of them asked what this week,
 //! and where each question stands, the store's ask relations say
-//! ([`crate::needs::taken_since`]), as the window reads them: one paged
-//! read back to the week's start, whatever the number of agents. Only the
-//! questions listed are read whole, each at its call. The tool, and
-//! `--open`, list every question of the week, or every one still open;
-//! `sonny ask list` alone lists the newest [`LISTED`]. One question read
-//! by its ID is read at its own call, whatever its age: the ID names the
-//! turn, so the agent, that asked it.
+//! ([`crate::needs::taken_since`]): one paged read back to the week's
+//! start, whatever the number of agents. Which hold a question open now,
+//! whatever its age, the flags that mark them open say, as the window
+//! reads them ([`crate::needs::flagged`]). Only the questions listed are
+//! read whole, each at its call. The tool lists every question of the
+//! week, `sonny ask list` alone the newest [`LISTED`], and both with
+//! `open` every one still open. One question read by its ID is read at
+//! its own call, whatever its age: the ID names the turn, so the agent,
+//! that asked it.
 use crate::asks::{Ask, State};
 use crate::needs::Taken;
 use agent_client::Client;
@@ -43,7 +45,7 @@ struct Asking {
     all: bool,
     before: Option<i64>,
     json: bool,
-    /// Only the questions still open, every one of them.
+    /// Only the questions still open, every one of them, whatever its age.
     open: bool,
 }
 
@@ -142,8 +144,8 @@ impl Kept {
 /// The answer to an `ask` call with no question, from `caller`: the
 /// questions its lead's agents asked this week, a line each, newest
 /// first, as every tool that lists pages them ([`crate::served::paged`]),
-/// `open` keeping those still open; `read` one whole, as `--json` gives
-/// it, whatever its age.
+/// or with `open` those still open, whatever their age; `read` one whole,
+/// as `--json` gives it, whatever its age.
 pub async fn served(client: &Client, caller: &str, arguments: &Value) -> Result<Value, String> {
     if let Some(id) = arguments["read"].as_str().map(str::trim) {
         let found = (read(client, caller, id).await?)
@@ -280,43 +282,32 @@ async fn tree(client: &Client, caller: &str) -> Result<HashSet<String>, String> 
 }
 
 /// The questions the agents `wanted` keeps put this week before node
-/// `before`, newest first, as `kept_as` keeps them, and where a next list
-/// starts when there may be more: from the store's ask relations, each
-/// question read whole at its call only when it is listed.
+/// `before`, newest first, as `kept_as` keeps them (those open, whatever
+/// their age), and where a next list starts when there may be more: from
+/// the store's ask relations, or its open flags, each question read whole
+/// at its call only when it is listed.
 async fn newest(
     client: &Client,
     wanted: impl Fn(&str) -> bool,
     before: Option<i64>,
     kept_as: Kept,
 ) -> Result<(Vec<Found>, Option<i64>), String> {
-    // Every question of the week has its `opened` relation written since;
-    // one written since about an older question (the store's raising of
-    // its flags, once) is left out by its call's own time ([`whole`]).
-    let since = now_ms() - LATELY_MS;
-    let taken = crate::needs::taken_since(client, "*", since)
-        .await
-        .ok_or("ask_list_unread: the store's ask relations could not be read")?;
-    // A question a fork shares with its source is its asker's, as answered
-    // there (a fork may hold it open still): its oldest `opened` relation,
-    // the asker's copy listed before its forks', though a fork may have one
-    // of its own written since.
-    let mut asked: HashMap<(i64, i64, String), Taken> = HashMap::new();
-    for taken in taken.into_iter().filter(|taken| wanted(&taken.bot)) {
-        match asked.entry((taken.node, taken.turn, taken.call.clone())) {
-            Entry::Occupied(mut kept) if taken.relation < kept.get().relation => {
-                kept.insert(taken);
-            }
-            Entry::Occupied(_) => {}
-            Entry::Vacant(new) => {
-                new.insert(taken);
-            }
+    let (taken, since) = match kept_as.open {
+        true => (open_now(client, &wanted).await?, i64::MIN),
+        false => {
+            let since = now_ms() - LATELY_MS;
+            (week(client, &wanted, since).await?, since)
         }
-    }
-    let mut taken: Vec<Taken> = (asked.into_values())
+    };
+    let mut taken: Vec<Taken> = (taken.into_iter())
         .filter(|taken| before.is_none_or(|before| taken.node < before))
         .filter(|taken| !kept_as.open || taken.settled.is_none())
         .collect();
-    taken.sort_by_key(|taken| (std::cmp::Reverse(taken.node), taken.relation));
+    taken.sort_by(|a, b| {
+        (b.node.cmp(&a.node))
+            .then(a.relation.cmp(&b.relation))
+            .then(a.call.cmp(&b.call))
+    });
     let mut kept: Vec<Found> = Vec::new();
     let mut rest = taken.as_slice();
     while !rest.is_empty() && kept_as.most.is_none_or(|most| kept.len() < most) {
@@ -352,6 +343,82 @@ async fn newest(
         .then(|| kept.last().map(|found| found.node))
         .flatten();
     Ok((kept, next))
+}
+
+/// The questions the agents `wanted` keeps put since `since`, each where
+/// its asker's relations say it stands.
+async fn week(
+    client: &Client,
+    wanted: impl Fn(&str) -> bool,
+    since: i64,
+) -> Result<Vec<Taken>, String> {
+    // Every question of the week has its `opened` relation written since;
+    // one written since about an older question (the store's raising of
+    // its flags, once) is left out by its call's own time ([`whole`]).
+    let taken = crate::needs::taken_since(client, "*", since)
+        .await
+        .ok_or("ask_list_unread: the store's ask relations could not be read")?;
+    // A question a fork shares with its source is its asker's, as answered
+    // there (a fork may hold it open still): its oldest `opened` relation,
+    // the asker's copy listed before its forks', though a fork may have one
+    // of its own written since.
+    let mut asked: HashMap<(i64, i64, String), Taken> = HashMap::new();
+    for taken in taken.into_iter().filter(|taken| wanted(&taken.bot)) {
+        match asked.entry((taken.node, taken.turn, taken.call.clone())) {
+            Entry::Occupied(mut kept) if taken.relation < kept.get().relation => {
+                kept.insert(taken);
+            }
+            Entry::Occupied(_) => {}
+            Entry::Vacant(new) => {
+                new.insert(taken);
+            }
+        }
+    }
+    Ok(asked.into_values().collect())
+}
+
+/// The questions the agents `wanted` keeps hold open now, whatever their
+/// age, by the flags that mark them open, as the window reads them
+/// ([`crate::needs::flagged`]). A fork's copy of a question it shares with
+/// its source stays flagged when the source settles it, so each is its
+/// asker's alone, as the week's list keeps it; one copy's when the list
+/// leaves its asker out.
+async fn open_now(client: &Client, wanted: impl Fn(&str) -> bool) -> Result<Vec<Taken>, String> {
+    let flagged = crate::needs::flagged(client, "*", &wanted)
+        .await
+        .ok_or("ask_list_unread: the store's open questions could not be read")?;
+    let mut held: HashMap<(i64, i64, String), Vec<String>> = HashMap::new();
+    for (bot, open) in flagged {
+        for (node, call, turn) in open {
+            held.entry((node, turn, call))
+                .or_default()
+                .push(bot.clone());
+        }
+    }
+    let held: Vec<_> = held.into_iter().collect();
+    let askers = crate::needs::together((held.iter()).map(|((_, turn, call), _)| async move {
+        crate::asks::asker(client, &crate::asks::id(*turn, call)).await
+    }))
+    .await;
+    let mut taken = Vec::new();
+    for (((node, turn, call), bots), asker) in held.into_iter().zip(askers) {
+        let asker = asker.map_err(|e| format!("ask_list_unread: {e}"))?;
+        let bot = match asker.filter(|asker| wanted(asker)) {
+            Some(asker) if bots.contains(&asker) => asker,
+            Some(_) => continue,
+            None => bots.into_iter().min().unwrap_or_default(),
+        };
+        taken.push(Taken {
+            bot,
+            relation: 0,
+            node,
+            call,
+            turn,
+            written_ms: None,
+            settled: None,
+        });
+    }
+    Ok(taken)
 }
 
 /// The questions `taken` put since `since`, each read whole at its call,
@@ -502,7 +569,7 @@ fn now_ms() -> i64 {
 /// where it stands, then the question and its options.
 fn text(found: &[Found], next: Option<i64>, asking: &Asking) -> String {
     if found.is_empty() && asking.open {
-        return "No open questions asked lately.\n".into();
+        return "No open questions.\n".into();
     }
     if found.is_empty() {
         return "No questions asked lately.\n".into();
@@ -718,7 +785,7 @@ mod tests {
         let relates = Relates::default();
         let kept = relates.clone();
         let relations = relations_of(&histories);
-        let client = crate::tests::daemon_answering(move |request| {
+        let answer = move |request: &Value| {
             let held = (histories.iter()).find(|(bot, _)| bot["name"] == request["bot"]);
             // An agent whose history the daemon refuses with `refuses`, as
             // one deleted after the list was read answers.
@@ -782,7 +849,11 @@ mod tests {
                     let opened = (histories.iter())
                         .filter(|(bot, _)| request["bot"] == "*" || bot["name"] == request["bot"])
                         .find_map(|(bot, held)| {
-                            let first = (held.iter()).filter(|(_, at, _)| *at == turn);
+                            // A fork's history shares its source's to
+                            // `upto`, whose messages are the source's.
+                            let shared = bot["upto"].as_i64().unwrap_or(i64::MIN);
+                            let first =
+                                (held.iter()).filter(|(node, at, _)| *at == turn && *node > shared);
                             let node = first.map(|(node, ..)| *node).min()?;
                             Some(json!({"message": turn, "bot": bot["name"], "node": node}))
                         });
@@ -834,6 +905,10 @@ mod tests {
                 }
                 _ => json!({}),
             }
+        };
+        // What is flagged open, as the daemon's flags keep the relations.
+        let client = crate::tests::daemon_answering(move |request| {
+            crate::needs::flags_of_relations(request, &answer)
         })
         .await;
         (client, relates)
@@ -1056,7 +1131,7 @@ mod tests {
     /// Past the newest 20, an old question still open is listed by a list
     /// of the open ones, all at once; those answered or withdrawn are not.
     #[tokio::test]
-    async fn open_lists_every_open_question_of_the_week_at_once() {
+    async fn open_lists_every_open_question_at_once() {
         let client = a_busy_tree().await;
         let (found, next) = newest(&client, |_| true, None, Kept::NEWEST).await.unwrap();
         assert_eq!((found.len(), next.is_some()), (20, true));
@@ -1077,7 +1152,7 @@ mod tests {
                     ..Asking::default()
                 }
             ),
-            "No open questions asked lately.\n"
+            "No open questions.\n"
         );
     }
 
@@ -1206,6 +1281,15 @@ mod tests {
             .map(|ask| &ask["id"])
             .collect();
         assert_eq!(ids, [&json!("ask:40/new"), &json!("ask:30/q")]);
+        // Still open, it is listed with the open ones, as the window
+        // shows it; the answered one is not.
+        let open = served(&client, "calc.lead", &json!({"open": true}))
+            .await
+            .unwrap();
+        let ids: Vec<&Value> = (open["asks"].as_array().unwrap().iter())
+            .map(|ask| &ask["id"])
+            .collect();
+        assert_eq!(ids, [&json!("ask:40/new"), &json!("ask:10/old")]);
         for caller in ["calc.lead", "calc.fix"] {
             let read = served(&client, caller, &json!({"read": "ask:10/old"}))
                 .await
