@@ -265,11 +265,12 @@ fn tick_every(moving: bool, clocked: bool) -> Duration {
     }
 }
 
-/// Whether looking round redraws the window: while something moves, while
-/// a 1-second clock or open card/pane is visible, or while the welcome
-/// banner's eyes may blink.
-fn tick_draws(moving: bool, clocked: bool, eyes: bool) -> bool {
-    moving || clocked || eyes
+/// Whether looking round redraws the window: while something moves or while
+/// a 1-second clock or open card/pane is visible. Welcome eyes and visible
+/// live blocks schedule their own wake deadlines instead of piggybacking on
+/// housekeeping ticks.
+fn tick_draws(moving: bool, clocked: bool) -> bool {
+    moving || clocked
 }
 /// How much history a window reads in its first batch: about a
 /// screenful, drawn at once; the pages above it are read beside the loop
@@ -7841,6 +7842,8 @@ struct App {
     /// Sonny's blinks and glances in the welcome, until the person types
     /// or scrolls.
     eyes: Option<banner::Eyes>,
+    /// When visible welcome eyes next change look.
+    eyes_due: Option<Instant>,
     width: usize,
     /// The terminal's rows, which bound how much of the bot's words is held.
     height: usize,
@@ -8388,6 +8391,8 @@ struct App {
     /// The live blocks as last filled, and when they were last looked at.
     live_watch: live::Watch,
     live_looked: Option<Instant>,
+    /// When the soonest live block near the viewport is next due a look.
+    live_due: Option<Instant>,
     /// Where a note was put, to show in the conversation once it is drawn
     /// back that far; and how many more older pages may be read for it.
     jump: Option<(screen::Tag, u8)>,
@@ -10535,6 +10540,7 @@ impl App {
             picked: reactions::Picked::default(),
             picked_read: Instant::now(),
             eyes: Some(banner::Eyes::new(Instant::now())),
+            eyes_due: None,
             answering: None,
             rows_drawn: 0,
             thought: String::new(),
@@ -10619,6 +10625,7 @@ impl App {
             live_count: 0,
             live_watch: live::Watch::default(),
             live_looked: None,
+            live_due: None,
             jump: None,
             pressed: Vec::new(),
             names: Default::default(),
@@ -10982,6 +10989,8 @@ impl App {
                 sign_due = Some(sign_due.map_or(at, |due| due.min(at)));
             }
             let meter_due = (self.voice.as_ref()).and_then(|voice| voice.meter.due());
+            let eyes_due = self.eyes.as_ref().and(self.eyes_due);
+            let live_due = (!self.blocks.is_empty()).then_some(self.live_due).flatten();
             tokio::select! {
                 // Keys first: whatever else is ready waits for them.
                 biased;
@@ -11120,11 +11129,25 @@ impl App {
                 }
                 _ = tokio::time::sleep_until(next_tick.into()) => {
                     ticked = Instant::now();
-                    changed |= tick_draws(moving, clocked, self.eyes.is_some());
+                    changed |= tick_draws(moving, clocked);
                 }
                 _ = tokio::time::sleep_until(sign_due.unwrap_or(next_tick).into()), if sign_due.is_some() => {
                     sign_due = None;
                     changed = true;
+                }
+                _ = tokio::time::sleep_until(eyes_due.unwrap_or(next_tick).into()), if eyes_due.is_some() => {
+                    self.eyes_due = None;
+                    changed = true;
+                }
+                _ = tokio::time::sleep_until(live_due.unwrap_or(next_tick).into()), if live_due.is_some() => {
+                    self.live_due = None;
+                    self.live_looked = None;
+                    self.read_sources();
+                    if self.fold_live() {
+                        changed = true;
+                    } else {
+                        self.live_due = self.next_live_due(Instant::now());
+                    }
                 }
                 _ = self.woken.notified() => {
                     changed = true;
@@ -14510,12 +14533,12 @@ impl App {
     /// The live blocks in view, or a view from it, filled again once what
     /// they read changed, each looked at no more than once a
     /// [`live::FRESH`], and drawn again where what they show did. Blocks
-    /// further away cost nothing until they come near.
-    fn fold_live(&mut self) {
+    /// further away cost nothing until they come near. Whether any changed.
+    fn fold_live(&mut self) -> bool {
         if self.blocks.is_empty()
             || (self.live_looked).is_some_and(|at| at.elapsed() < live::FRESH / 4)
         {
-            return;
+            return false;
         }
         self.live_looked = Some(Instant::now());
         // Those the conversation no longer keeps are forgotten, once
@@ -14530,6 +14553,7 @@ impl App {
         let near = self.screen.tags_near_view();
         let folder = std::path::PathBuf::from(&self.workspace);
         let width = self.prose();
+        let mut changed = false;
         for (at, (template, _)) in &self.blocks {
             let tag = screen::Tag::Live(*at);
             let key = at.to_string();
@@ -14539,8 +14563,27 @@ impl App {
             if (self.live_watch).fill(&key, (template, &folder), &self.blanks, None) {
                 let lines = live::block(self.live_watch.shown(&key), width, &folder);
                 self.screen.replace_tagged(tag, lines, Vec::new());
+                changed = true;
             }
         }
+        changed
+    }
+
+    /// When the soonest live block near the viewport is next due a look.
+    fn next_live_due(&self, now: Instant) -> Option<Instant> {
+        if self.blocks.is_empty() {
+            return None;
+        }
+        let near = self.screen.tags_near_view();
+        let folder = std::path::PathBuf::from(&self.workspace);
+        self.blocks
+            .iter()
+            .filter(|(at, _)| near.contains(&screen::Tag::Live(**at)))
+            .map(|(at, (template, _))| {
+                self.live_watch
+                    .next_due(&at.to_string(), template, &folder, now)
+            })
+            .min()
     }
 
     /// The notes drawn out in the conversation where they were put when
@@ -20183,6 +20226,7 @@ impl App {
             Event::Key(key) if key.kind != KeyEventKind::Release => {
                 self.to_first = false;
                 self.eyes = None;
+                self.eyes_due = None;
             }
             Event::Mouse(mouse)
                 if matches!(
@@ -20192,8 +20236,12 @@ impl App {
             {
                 self.to_first = false;
                 self.eyes = None;
+                self.eyes_due = None;
             }
-            Event::Paste(_) => self.eyes = None,
+            Event::Paste(_) => {
+                self.eyes = None;
+                self.eyes_due = None;
+            }
             _ => {}
         }
         let key = match event {
@@ -28118,6 +28166,8 @@ impl App {
     }
 
     fn frame(&mut self, terminal: &mut Terminal<impl Drawn>) -> std::io::Result<()> {
+        self.eyes_due = None;
+        self.live_due = None;
         // A question open here holds this window's place in its lead's
         // multiplexer, as the person still has it to answer.
         used::asking(&self.bot, !self.asks.is_empty());
@@ -28845,8 +28895,11 @@ impl App {
                 if let Some(eyes) = &mut self.eyes
                     && let Some(y) = self.screen.drawn_at(screen::Tag::Eyes)
                 {
-                    banner::draw_eyes(frame.buffer_mut(), history.x, y, eyes.look(Instant::now()));
+                    let now = Instant::now();
+                    banner::draw_eyes(frame.buffer_mut(), history.x, y, eyes.look(now));
+                    self.eyes_due = Some(eyes.next_change(now));
                 }
+                self.live_due = self.next_live_due(Instant::now());
                 linked.extend(self.screen.link_cells(frame.buffer_mut()));
             }
             let [live, status, gap, composer, pad, footer] = areas(view, live_rows);
@@ -45954,12 +46007,48 @@ mod tests {
         // Something moving on it (a running turn, a shell, a pulse) ticks at 10 Hz.
         assert_eq!(tick_every(true, false), LIVELY_TICK);
         assert_eq!(tick_every(true, true), LIVELY_TICK);
-        // Moving animations, clocked views, and welcome eyes redraw on ticks;
-        // an unclocked idle window without eyes skips empty redraws.
-        assert!(tick_draws(true, false, false));
-        assert!(tick_draws(false, true, false));
-        assert!(tick_draws(false, false, true));
-        assert!(!tick_draws(false, false, false));
+        // Moving animations and clocked views redraw on ticks; an unclocked idle
+        // window skips empty redraws (welcome eyes and visible live blocks wake
+        // on their own deadlines instead).
+        assert!(tick_draws(true, false));
+        assert!(tick_draws(false, true));
+        assert!(!tick_draws(false, false));
+    }
+
+    #[tokio::test]
+    async fn welcome_eyes_schedule_their_next_transition_when_visible() {
+        let mut app = app(daemon_answering(|_| json!({})).await);
+        let mut terminal =
+            Terminal::new(Shot(ratatui::backend::TestBackend::new(120, 30))).unwrap();
+        // Without the welcome banner drawn, eyes_due stays None.
+        app.draw(&mut terminal).unwrap();
+        assert_eq!(app.eyes_due, None);
+
+        // Once the welcome banner is committed and visible, eyes_due is armed for
+        // the first blink (~2.5s), before the 3s quiet housekeeping tick.
+        app.welcome = true;
+        app.width = 120;
+        app.commit_welcome();
+        let before = Instant::now();
+        app.draw(&mut terminal).unwrap();
+        if crate::look::no_color() {
+            assert_eq!(app.eyes_due, None);
+        } else {
+            let due = app.eyes_due.expect("eyes deadline scheduled");
+            assert!(
+                due < before + PLACE_EVERY,
+                "expected eyes_due before PLACE_EVERY, got {:?}",
+                due.saturating_duration_since(before)
+            );
+            // Dismissing the welcome eyes with a key clears the scheduled deadline.
+            app.key(Event::Key(event::KeyEvent::new(
+                KeyCode::Left,
+                KeyModifiers::NONE,
+            )))
+            .await;
+            assert!(app.eyes.is_none());
+            assert_eq!(app.eyes_due, None);
+        }
     }
 
     #[tokio::test]
@@ -56484,8 +56573,10 @@ mod tests {
     async fn a_live_block_shows_where_it_was_called_and_fills_again_as_its_file_changes() {
         let dir = std::env::temp_dir().join(format!("sonny-live-block-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("prs.txt"), "#41 open").unwrap();
-        let mut app = app(daemon_with(json!([])).await);
+        let file = dir.join("prs.txt");
+        std::fs::write(&file, "#41 open").unwrap();
+        let (client, mut events) = daemon_with_events(json!({}), |_| json!({})).await;
+        let mut app = app(client);
         app.any_history = true;
         app.workspace = dir.display().to_string();
         let texts = |app: &App| -> Vec<String> {
@@ -56508,12 +56599,153 @@ mod tests {
                 "One PR is open."
             ]
         );
-        // Looked at again a second on: what it read changed, so it shows
-        // that where it was, the reply under it as it was.
-        std::fs::write(dir.join("prs.txt"), "#41 merged, #42 open").unwrap();
-        app.live_watch.later();
-        app.live_looked = None;
-        app.fold_live();
+        // On a quiet window (no running turn, no pane/watch, welcome eyes
+        // dismissed by an ordinary key), changing the backing file refreshes
+        // the visible block at live::FRESH without calling fold_live() directly.
+        struct WatchFrame {
+            shot: Shot,
+            seen_updated: Arc<std::sync::atomic::AtomicBool>,
+            last_screen: Arc<std::sync::Mutex<String>>,
+            frames: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl Backend for WatchFrame {
+            type Error = std::io::Error;
+            fn draw<'a, I>(&mut self, content: I) -> std::io::Result<()>
+            where
+                I: Iterator<Item = (u16, u16, &'a ratatui::buffer::Cell)>,
+            {
+                self.shot.draw(content)
+            }
+            fn hide_cursor(&mut self) -> std::io::Result<()> {
+                self.shot.hide_cursor()
+            }
+            fn show_cursor(&mut self) -> std::io::Result<()> {
+                self.shot.show_cursor()
+            }
+            fn get_cursor_position(&mut self) -> std::io::Result<ratatui::layout::Position> {
+                self.shot.get_cursor_position()
+            }
+            fn set_cursor_position<P: Into<ratatui::layout::Position>>(
+                &mut self,
+                position: P,
+            ) -> std::io::Result<()> {
+                self.shot.set_cursor_position(position)
+            }
+            fn clear(&mut self) -> std::io::Result<()> {
+                self.shot.clear()
+            }
+            fn clear_region(
+                &mut self,
+                clear_type: ratatui::backend::ClearType,
+            ) -> std::io::Result<()> {
+                self.shot.clear_region(clear_type)
+            }
+            fn size(&self) -> std::io::Result<ratatui::layout::Size> {
+                self.shot.size()
+            }
+            fn window_size(&mut self) -> std::io::Result<ratatui::backend::WindowSize> {
+                self.shot.window_size()
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.shot.flush()?;
+                let buf = self.shot.0.buffer();
+                let screen: String = (0..buf.area.height)
+                    .map(|y| {
+                        (0..buf.area.width)
+                            .map(|x| buf[(x, y)].symbol())
+                            .collect::<String>()
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                self.frames
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if screen.contains("Open: #41 merged, #42 open") {
+                    self.seen_updated
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                *self.last_screen.lock().unwrap() = screen;
+                Ok(())
+            }
+            fn scroll_region_up(
+                &mut self,
+                region: std::ops::Range<u16>,
+                lines: u16,
+            ) -> std::io::Result<()> {
+                self.shot.scroll_region_up(region, lines)
+            }
+            fn scroll_region_down(
+                &mut self,
+                region: std::ops::Range<u16>,
+                lines: u16,
+            ) -> std::io::Result<()> {
+                self.shot.scroll_region_down(region, lines)
+            }
+        }
+        impl std::io::Write for WatchFrame {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.shot.write(bytes)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                std::io::Write::flush(&mut self.shot)
+            }
+        }
+        let seen_updated = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let last_screen = Arc::new(std::sync::Mutex::new(String::new()));
+        let frames = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut terminal = Terminal::new(WatchFrame {
+            shot: Shot(ratatui::backend::TestBackend::new(80, 24)),
+            seen_updated: seen_updated.clone(),
+            last_screen: last_screen.clone(),
+            frames: frames.clone(),
+        })
+        .unwrap();
+        let (keys, taken) = tokio::sync::mpsc::unbounded_channel();
+        let press = |code| Event::Key(event::KeyEvent::new(code, KeyModifiers::NONE));
+        let seen_in_drive = seen_updated.clone();
+        let last_in_drive = last_screen.clone();
+        let frames_in_drive = frames.clone();
+        let path = file.clone();
+        let drive = async move {
+            // Dismiss welcome eyes with an ordinary key (then backspace to keep
+            // the composer empty for /quit) so the conversation stays visible and quiet.
+            keys.send(press(KeyCode::Char('a'))).unwrap();
+            keys.send(press(KeyCode::Backspace)).unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(
+                !seen_in_drive.load(std::sync::atomic::Ordering::SeqCst),
+                "block should still show the initial file contents"
+            );
+            std::fs::write(&path, "#41 merged, #42 open").unwrap();
+            let began = Instant::now();
+            // Wait for the scheduler's live::FRESH wakeup (well before PLACE_EVERY = 3s)
+            // before sending /quit so quitting keys cannot mask a missing wakeup.
+            while !seen_in_drive.load(std::sync::atomic::Ordering::SeqCst)
+                && began.elapsed() < PLACE_EVERY - Duration::from_millis(500)
+            {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert!(
+                seen_in_drive.load(std::sync::atomic::Ordering::SeqCst),
+                "quiet scheduler did not refresh visible live block within {:?} (frames={}):\n{}",
+                began.elapsed(),
+                frames_in_drive.load(std::sync::atomic::Ordering::SeqCst),
+                last_in_drive.lock().unwrap()
+            );
+            for c in "/quit".chars() {
+                keys.send(press(KeyCode::Char(c))).unwrap();
+            }
+            keys.send(press(KeyCode::Enter)).unwrap();
+        };
+        let (ran, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(app.run(&mut terminal, &mut events, taken), drive)
+        })
+        .await
+        .expect("the window quit");
+        ran.unwrap();
+        assert!(app.projects.is_none());
+        assert!(app.eyes.is_none());
+        assert!(!app.moving());
+        assert!(!app.clocked());
         assert_eq!(
             texts(&app)[..],
             [
@@ -56535,6 +56767,7 @@ mod tests {
         app.live_looked = None;
         app.fold_live();
         assert!(app.blocks.is_empty());
+        assert_eq!(app.next_live_due(Instant::now()), None);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

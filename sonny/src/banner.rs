@@ -189,6 +189,23 @@ impl Eyes {
         self.next = now + rest(self.count);
         Look::Open
     }
+
+    /// When the eyes next change look, at or after `now`.
+    pub fn next_change(&self, now: Instant) -> Instant {
+        let mut at = self.next;
+        if now < at {
+            return at;
+        }
+        for (_, lasts) in gesture(self.count) {
+            at += *lasts;
+            if now < at {
+                return at;
+            }
+        }
+        // The gesture has already finished at or before `now`: due right away
+        // so the next draw returns the eyes to open and schedules the rest.
+        now
+    }
 }
 
 /// A number from 0 to 1 for `n`, the same each time: what varies the
@@ -527,5 +544,42 @@ mod tests {
         assert!(rests.iter().all(|r| (REST.0..REST.1).contains(r)));
         let (min, max) = (rests.iter().min().unwrap(), rests.iter().max().unwrap());
         assert!(*max - *min > Duration::from_secs(5));
+    }
+
+    #[test]
+    fn stepping_through_next_change_hits_the_blink_and_sleeps_between_gestures() {
+        let start = Instant::now();
+        let mut eyes = Eyes::new(start);
+        let mut at = start;
+        let mut seen = Vec::new();
+        let mut steps = Vec::new();
+        for _ in 0..5 {
+            seen.push(eyes.look(at));
+            let next = eyes.next_change(at);
+            steps.push(next.duration_since(at));
+            at = next;
+        }
+        assert_eq!(
+            seen,
+            [Look::Open, Look::Half, Look::Shut, Look::Half, Look::Open]
+        );
+        assert_eq!(steps[..4], [FIRST, ms(100), ms(150), ms(100)]);
+        // After the blink finishes, the next wakeup sleeps the full rest before the next gesture.
+        assert!(
+            (REST.0..REST.1).contains(&steps[4]),
+            "expected rest in {:?}, got {:?}",
+            REST,
+            steps[4]
+        );
+        assert_ne!(eyes.look(at), Look::Open);
+
+        // If a frame missed the end of a gesture, next_change is due immediately so
+        // the eyes return to open rather than staying stuck closed.
+        let mut late = Eyes::new(start);
+        assert_eq!(late.look(start + FIRST + ms(120)), Look::Shut);
+        let past = start + FIRST + ms(400);
+        assert_eq!(late.next_change(past), past);
+        assert_eq!(late.look(past), Look::Open);
+        assert!((REST.0..REST.1).contains(&late.next_change(past).duration_since(past)));
     }
 }

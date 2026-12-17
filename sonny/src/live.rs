@@ -143,6 +143,18 @@ impl Watch {
         })
     }
 
+    /// When `key` is next due a look, at or after `now`: right away if
+    /// never filled or filled from another template or folder, else a
+    /// [`FRESH`] after it was last looked at.
+    pub fn next_due(&self, key: &str, template: &str, folder: &Path, now: Instant) -> Instant {
+        match self.filled.get(key) {
+            Some(filled) if filled.template == template && filled.folder == folder => {
+                (filled.looked + FRESH).max(now)
+            }
+            _ => now,
+        }
+    }
+
     /// Only the keys `keep` says stay; whether any went.
     pub fn retain(&mut self, keep: impl Fn(&str) -> bool) -> bool {
         let was = self.filled.len();
@@ -374,12 +386,20 @@ mod tests {
         let template = "PR is {{ (file('state.json') | fromjson).state }}";
         let mut watch = Watch::default();
         let mut blanks = blanks();
+        let now = Instant::now();
         assert!(watch.due("a", template, &dir));
+        assert_eq!(watch.next_due("a", template, &dir, now), now);
         assert!(
             watch.fill("a", (template, &dir), &blanks, None),
             "a first fill"
         );
         assert!(!watch.due("a", template, &dir), "looked at once a second");
+        let after_fill = Instant::now();
+        let looked = watch.get("a").unwrap().looked;
+        assert_eq!(
+            watch.next_due("a", template, &dir, after_fill),
+            looked + FRESH
+        );
         let shown = |watch: &Watch| watch.get("a").and_then(|f| f.text.clone());
         assert_eq!(shown(&watch).as_deref(), Some("PR is open"));
         watch.later();
