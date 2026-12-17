@@ -128,7 +128,7 @@ def seeded(agent, size, args, case):
         for extra in ('', '-wal'):
             if Path(str(fleet.store) + extra).exists():
                 shutil.copy(str(fleet.store) + extra, kept / f'state.sqlite{extra}')
-        shutil.copytree(fleet.home / '.agent/sonny/margin', kept / 'margin')
+        shutil.copytree(fleet.home / '.agent/margin', kept / 'margin')
     finally:
         fleet.close()
     return kept
@@ -157,7 +157,7 @@ def run(build, size, case, args):
         # Once unmeasured: the window starts this build's companions,
         # which do their one-time work on the store (a build that keeps
         # the margin as relations writes the history's first).
-        margin = fleet.home / '.agent/sonny/margin'
+        margin = fleet.home / '.agent/margin'
         shutil.copytree(kept / 'margin', margin, dirs_exist_ok=True)
         began = time.monotonic()
         window = fleet.window(LEAD, 1)
@@ -166,7 +166,7 @@ def run(build, size, case, args):
         result['first_open_s'] = round(time.monotonic() - began, 1)
         window.close()
         for lap in range(args.laps):
-            margin = fleet.home / '.agent/sonny/margin'
+            margin = fleet.home / '.agent/margin'
             shutil.rmtree(margin, ignore_errors=True)
             shutil.copytree(kept / 'margin', margin)
             quiet([fleet.daemon.pid])

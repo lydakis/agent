@@ -75,7 +75,7 @@ class WorkflowTests(ModelFixture):
             's.connect(os.path.expanduser("~/.mcpx/mcpx.sock"))\n'
             'print(s.recv(16).decode())\n')
         (bin / 'mcpx').chmod(0o755)
-        self.zen = self.home / '.agent/sonny/zen'
+        self.zen = self.home / '.agent/zen'
         self.zen.mkdir(parents=True)
         env = {**clean_env(), 'HOME': str(self.home), 'PATH': f'{bin}:{os.environ["PATH"]}'}
         # The person's command rules, which the CLI keeps from every sandbox.

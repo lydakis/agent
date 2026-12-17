@@ -271,7 +271,7 @@ class TriggerFireTests(ModelFixture):
         self.assertEqual(sent['last']['outcome'], 'sent', sent)
         # A process list names it as it names the file it runs from:
         # Sonny's name for its daemon, the same program as Agent's.
-        name = self.home / '.agent/sonny/programs/names/sonny-daemon'
+        name = self.home / '.agent/programs/names/sonny-daemon'
         self.assertTrue(filecmp.cmp(name, self.binary, shallow=False))
         pid = json.loads(self.agent('start', '--store', str(self.store), '--socket', str(socket)).stdout)['pid']
         shown = subprocess.run(['ps', '-o', 'comm=', '-p', str(pid)], capture_output=True, text=True).stdout.strip()
