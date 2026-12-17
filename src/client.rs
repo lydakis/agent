@@ -112,11 +112,11 @@ struct Options {
     since_ms: Option<u64>,
     /// `--no-turn-since`, as an age in ms.
     no_turn_ms: Option<u64>,
-    /// `--from`: for messages, the kinds of sender listed, comma-separated;
-    /// for store rehome, the folder that moved.
-    from: Option<String>,
-    /// `store rehome --to`: where it moved.
-    to: Option<String>,
+    /// Each `--from`: for messages, the kinds of sender listed,
+    /// comma-separated; for store rehome, a folder that moved.
+    from: Vec<String>,
+    /// Each `store rehome --to`: where the `--from` in its place moved.
+    to: Vec<String>,
     /// `audit`'s filters, each one of the trail's words, and its bounds.
     audit: AuditFilters,
     bucket_ms: Option<u64>,
@@ -235,8 +235,8 @@ fn parse(args: &[String]) -> Result<Options> {
         grace_ms: 0,
         since_ms: None,
         no_turn_ms: None,
-        from: None,
-        to: None,
+        from: Vec::new(),
+        to: Vec::new(),
         audit: AuditFilters::default(),
         bucket_ms: None,
         budget_tokens: None,
@@ -434,8 +434,8 @@ fn parse(args: &[String]) -> Result<Options> {
                         options.no_turn_ms = Some(crate::cli::duration_ms(flag, &value)?)
                     }
                     "--bucket" => options.bucket_ms = Some(crate::cli::duration_ms(flag, &value)?),
-                    "--from" => options.from = Some(value),
-                    "--to" => options.to = Some(value),
+                    "--from" => options.from.push(value),
+                    "--to" => options.to.push(value),
                     "--timeout" => {
                         options.timeout_ms = Some(crate::cli::duration_ms(flag, &value)?)
                     }
@@ -3273,13 +3273,17 @@ fn whole_arguments(connection: &mut Connection, calls: &mut [Value]) -> Result<(
 /// `store shrink`: what a shrink would do and need, on stderr (with
 /// `--dry-run`, as JSON on stdout, and nothing else), then the shrink,
 /// whose result is printed once it is done. `store rehome`: the paths
-/// the store keeps in `--from` pointed under `--to`, with no daemon on
-/// it, and the rows rewritten by table.
+/// the store keeps in each `--from` pointed under its `--to`, with no
+/// daemon on it, and the rows rewritten by table.
 fn store(options: &Options) -> Result<i32> {
     if options.positional.iter().map(String::as_str).eq(["rehome"]) {
-        let path = |given: &Option<String>| PathBuf::from(given.as_deref().unwrap_or_default());
-        let rehomed =
-            agent_runtime::store::rehome(&options.store, &path(&options.from), &path(&options.to))?;
+        let moves: Vec<_> = options
+            .from
+            .iter()
+            .zip(&options.to)
+            .map(|(from, to)| (PathBuf::from(from), PathBuf::from(to)))
+            .collect();
+        let rehomed = agent_runtime::store::rehome(&options.store, &moves)?;
         print_json(&json!({ "rows": rehomed }), options.pretty)?;
         return Ok(0);
     }
@@ -3523,7 +3527,7 @@ fn pages(options: &Options, op: &str, row: impl Fn(&Value) -> String) -> Result<
             ask["from"] = json!(
                 options
                     .from
-                    .as_ref()
+                    .first()
                     .map(|kinds| kinds.split(',').collect::<Vec<_>>())
             );
         }

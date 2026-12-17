@@ -19840,3 +19840,11 @@ statement ends (its statement journal), in memory as the store sets
 same pass took as long and wrote that much to the temporary folder instead.
 Each row now goes in a statement of its own, read in one pass over the
 table: no journal, as fast, 25 MB.
+
+Several folders move in the same pass. On a 5.7 GB synthetic store (1,000,000
+messages and turns, 2,000,000 tool outputs, three quarters of each under
+`/h/.agent`, `/h/.agent/sonny` or `/h/.agent/sonny/links`), warm, the same
+release build: one pair moved 750,000 messages and turns and 500,000 outputs
+in 17.1 to 21.4 s over four runs, and the three nested pairs together moved
+the same rows in 20.8 s, both at 20 MB. Three runs of one pair each would
+read the tables three times.

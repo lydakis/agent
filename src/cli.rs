@@ -156,7 +156,7 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "store",
         about: "Shrink the store now, losslessly: pack every agent idle a week, then rewrite the file without its empty room; first says how long and how much disk. Or, with no daemon on it, point the paths it keeps at a folder that moved",
-        usage: "store shrink [--dry-run] | store rehome --from PATH --to PATH",
+        usage: "store shrink [--dry-run] | store rehome (--from PATH --to PATH)...",
         flags: "--dry-run --from --to --pretty --no-spawn",
         settings: "",
         startup: true,
@@ -718,11 +718,11 @@ fn print_flags(flags: &str) {
             ),
             "--from" => (
                 "KINDS|PATH",
-                "For messages, only messages from these senders, comma-separated: person, bot, client; for store rehome, the folder that moved, as an absolute path",
+                "For messages, only messages from these senders, comma-separated: person, bot, client; for store rehome, a folder that moved, as an absolute path; repeat with --to for more",
             ),
             "--to" => (
                 "PATH",
-                "For store rehome, where the folder moved to: each path the store keeps in --from goes to the same place under it",
+                "For store rehome, where the --from in its place moved to: each path the store keeps in that --from goes to the same place under it",
             ),
             "--bucket" => (
                 "DURATION",
@@ -896,7 +896,9 @@ pub fn prepare(args: Vec<String>) -> Result<Option<Vec<String>>> {
         if !allowed {
             return fail_with("usage", format!("{} does not accept {flag}", c.name));
         }
+        // `store rehome` takes a `--to` for each `--from`.
         if flags.iter().any(|f| f == flag)
+            && !(c.name == "store" && matches!(flag, "--from" | "--to"))
             && !matches!(
                 flag,
                 "--provider"
@@ -1057,8 +1059,12 @@ pub fn prepare(args: Vec<String>) -> Result<Option<Vec<String>>> {
             return fail_with("usage", "store needs one word: shrink or rehome");
         }
         // `rehome` runs with no daemon, so it takes nothing for one.
-        if rehome && !(has("--from") && has("--to")) {
-            return fail_with("usage", "store rehome needs --from PATH and --to PATH");
+        let count = |f: &str| flags.iter().filter(|seen| *seen == f).count();
+        if rehome && (count("--from") == 0 || count("--from") != count("--to")) {
+            return fail_with(
+                "usage",
+                "store rehome needs --from PATH and --to PATH, as many of each",
+            );
         }
         if let Some(flag) = flags.iter().find(|f| match rehome {
             true => !matches!(f.as_str(), "--from" | "--to" | "--store" | "--pretty"),
@@ -1262,8 +1268,20 @@ mod tests {
     fn store_rehome_takes_only_its_paths() {
         let prepared = |args: &[&str]| prepare(args.iter().map(|a| a.to_string()).collect());
         assert!(prepared(&["store", "rehome", "--from", "/a", "--to=/b", "--store", "s"]).is_ok());
+        assert!(
+            prepared(&[
+                "store",
+                "rehome",
+                "--from=/a",
+                "--to=/b",
+                "--from=/c",
+                "--to=/d"
+            ])
+            .is_ok()
+        );
         for refused in [
             &["store", "rehome", "--from", "/a"][..],
+            &["store", "rehome", "--from=/a", "--to=/b", "--from=/c"],
             &[
                 "store",
                 "rehome",
