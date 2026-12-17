@@ -1880,6 +1880,19 @@ impl Margin {
         self.changes != before
     }
 
+    /// Whether any margin note is a live template that refreshes on a
+    /// [`crate::live::FRESH`] cadence.
+    pub fn has_templates(&self) -> bool {
+        (self.blanks.notes.iter()).any(|(_, _, body)| matches!(body, Body::Template(_)))
+            || (self.kept.notes.iter()).any(|note| match &note.body {
+                Body::Template(_) => true,
+                Body::From {
+                    shown: Some(shown), ..
+                } => matches!(shown.as_ref(), Body::Template(_)),
+                _ => false,
+            })
+    }
+
     pub fn freshen(&mut self, workspace: &Path) {
         let files: Vec<PathBuf> = (self.kept.notes.iter())
             .filter_map(|note| match &note.body {

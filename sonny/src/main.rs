@@ -26467,6 +26467,7 @@ impl App {
             || self.watch.is_some()
             || self.projects.is_some()
             || self.pane.is_some()
+            || (!self.inline.is_empty() && self.margin.has_templates())
             || self.fleet.is_some()
             || self.retry.is_some()
             || self.repaint_at.is_some()
