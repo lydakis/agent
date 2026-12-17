@@ -762,6 +762,9 @@ pub fn give(
             });
         }
     };
+    if let Some(store) = &store {
+        crate::board::left(store, bot, start.board.as_deref());
+    }
     if let (Some(store), Some(board)) = (&store, &start.board) {
         let follow = crate::board::works_from(board, record["bot_id"].as_i64());
         let _ = crate::lookout::subs::ensure(store, bot, follow);

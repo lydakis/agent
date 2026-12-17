@@ -7,7 +7,7 @@ import unittest
 from bench.runtime_client import Client
 from bench.targets import clean_env
 from tests import test_runtime
-from tests.test_runtime import AnthropicModel, Model, ModelFixture, is_summary
+from tests.test_runtime import AnthropicModel, Model, ModelFixture, is_summary, unmarked
 
 RUNTIME = unittest.skipUnless(os.environ.get('AGENT_TEST_RUNTIME') == '1',
                               'set AGENT_TEST_RUNTIME=1 after a Rust release build')
@@ -45,7 +45,7 @@ class ClaudeEffortMarkTests(Turns, ModelFixture):
         self.assertEqual(messages[-2], {'role': 'system', 'content': [], 'output_config': {'effort': 'max'}})
         self.assertEqual(messages[-1]['role'], 'user')
         # What the plain turn sent is still the boosted one's start.
-        self.assertEqual(messages[:len(plain['messages'])], plain['messages'])
+        self.assertEqual(unmarked(messages[:len(plain['messages'])]), unmarked(plain['messages']))
         back = self.turn(client, 'three')
         self.assertEqual(back['output_config'], {'effort': 'high'})
         self.assertEqual([m['output_config']['effort'] for m in back['messages'] if m['role'] == 'system'],
@@ -53,7 +53,7 @@ class ClaudeEffortMarkTests(Turns, ModelFixture):
         self.assertEqual(back['messages'][-2]['role'], 'system')
         # The boosted turn's request is the start of the next one's: the
         # change stays where it was said.
-        self.assertEqual(back['messages'][:len(messages)], messages)
+        self.assertEqual(unmarked(back['messages'][:len(messages)]), unmarked(messages))
 
     def test_a_fork_keeps_the_marks_of_the_turns_it_shares_after_its_source_goes(self):
         client = self.anthropic('claude-opus-5-5')

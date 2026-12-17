@@ -820,6 +820,23 @@ The window's key-to-paint under the profile's busiest event rate is
 per key, the milliseconds to its paint, the events told between, the
 frames drawn and the cells they changed.
 
+## Turn ledger
+
+`python3 -m bench.turn_ledger STORE [--days 3]` reads a store read-only
+and says, for the turns that started in the window, who started each one
+(a person, another agent, or a message origin such as `lookout` or
+`automation`) and what it left behind: wrote files, ran commands, passed
+work to another agent, replied, only looked, or nothing. Shares are of
+tokens. Turns Lookout started are split by the sources that woke them,
+from the note's request ID in Lookout's log beside the store
+(`STORE.lookout.jsonl`); a source's yield is the share of those tokens
+that wrote, ran or passed work on. The module's docstring defines each
+label and what it can't see (a shell command's effect, a note steered
+into a running turn). It measures the organization, not the runtime: it
+ranks things for a person to look at, and never gates anything.
+On a synthetic copy of three days at the profile's scale (64,000 turns,
+435,000 audit rows) one read took about half a second.
+
 ## Long history probe
 
 `bench.long_history` seeds one bot with N stored items through a stdio daemon
