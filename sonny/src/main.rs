@@ -5383,15 +5383,6 @@ fn areas(area: ratatui::layout::Rect, live: u16) -> [ratatui::layout::Rect; 6] {
     [live, status, gap, composer, pad, footer]
 }
 
-/// At most `keep` of `rows`, as near the end as still shows `row`; and
-/// where `row` is among them.
-fn window<T>(mut rows: Vec<T>, row: usize, keep: usize) -> (Vec<T>, usize) {
-    let start = rows.len().saturating_sub(keep).min(row);
-    rows.drain(..start);
-    rows.truncate(keep);
-    (rows, row - start)
-}
-
 /// The title of the reasoning's latest part: models that summarize their
 /// reasoning open each part with a bold line, `**Checking the tests**`.
 fn heading(thought: &str) -> Option<&str> {
@@ -28131,7 +28122,6 @@ impl App {
             open_rows.clear();
         }
         let reply_rows = open_rows.len();
-        let (composer_rows, (cursor_row, cursor_col)) = self.composer(width.min(measure()));
         // What is typed to answer a question has the question over it,
         // as a reply in a chat has what it replies to.
         let heading = width.min(measure());
@@ -28143,12 +28133,11 @@ impl App {
         let heading_room = room.saturating_sub(1);
         headings.drain(..headings.len().saturating_sub(heading_room));
         let text_room = room - headings.len();
-        let cut = cursor_row;
-        let (mut composer_rows, mut cursor_row) =
-            window(composer_rows, cursor_row, text_room.max(1));
+        let (mut composer_rows, (mut cursor_row, cursor_col)) =
+            self.composer(width.min(measure()), text_room.max(1));
         // The first of the text's rows shown, for the mouse to find its spot.
         let first_row = (!self.input.is_empty() || self.composing.is_some())
-            .then(|| self.composer_scroll.get() + cut - cursor_row);
+            .then(|| self.composer_scroll.get());
         // Off the rows shown, where the wheel left them, the cursor is not
         // drawn.
         let caret = first_row.is_none_or(|first| {
@@ -29422,8 +29411,8 @@ impl App {
     /// will read once sent, and only the rows around the cursor when it
     /// is long; or the hint. Also the cursor's row among those and its
     /// column. A list or picker open over the composer keeps it to the
-    /// cursor's row.
-    fn composer(&self, width: usize) -> (Vec<Line<'static>>, (usize, usize)) {
+    /// cursor's row, and none shows more than `room` rows.
+    fn composer(&self, width: usize, room: usize) -> (Vec<Line<'static>>, (usize, usize)) {
         // What is typed wraps at the conversation's edge, as it will read
         // once sent; the cursor at a full row's end goes in the band's
         // column past it ([`typed`]).
@@ -29574,7 +29563,8 @@ impl App {
         {
             true => 1,
             false => COMPOSER_ROWS,
-        };
+        }
+        .min(room);
         let rows = layout.len();
         let first = match &self.composing {
             // While the mouse button is down the rows stay where the press
@@ -33636,7 +33626,7 @@ mod tests {
             app.answering_over(80).unwrap().to_string(),
             "  new reviewer in this folder · named from your words"
         );
-        let (rows, _) = app.composer(80);
+        let (rows, _) = app.composer(80, COMPOSER_ROWS);
         assert!(
             rows[0].to_string().contains("What should it do?"),
             "{rows:?}"
@@ -36399,7 +36389,7 @@ mod tests {
     async fn a_guess_from_news_says_where_from_after_the_key_and_tab_takes_only_its_words() {
         // The guess the copy makes, given what it says.
         let row = |app: &App, width| -> String {
-            let (rows, _) = app.composer(width);
+            let (rows, _) = app.composer(width, COMPOSER_ROWS);
             rows[0].spans.iter().map(|s| s.content.as_ref()).collect()
         };
         let mut app = guessed("check pricing's failing test\nshop.pricing").await;
@@ -36440,7 +36430,7 @@ mod tests {
     #[tokio::test]
     async fn an_idea_or_a_tip_says_so_in_a_word_kept_however_narrow() {
         let row = |app: &App, width| -> String {
-            let (rows, _) = app.composer(width);
+            let (rows, _) = app.composer(width, COMPOSER_ROWS);
             rows[0].spans.iter().map(|s| s.content.as_ref()).collect()
         };
         let tab = || {
@@ -36530,7 +36520,7 @@ mod tests {
             Some("run the tests")
         );
         assert_eq!(app.suggested().unwrap().cue, None);
-        let (rows, _) = app.composer(80);
+        let (rows, _) = app.composer(80, COMPOSER_ROWS);
         let row: String = rows[0].spans.iter().map(|s| s.content.as_ref()).collect();
         assert_eq!(row, "› run the tests  tab");
         // The copy forked from the bot, allowed no call, and was deleted.
@@ -43584,7 +43574,7 @@ mod tests {
             paced: None,
         });
         let hint = |app: &App| {
-            let (lines, _) = app.composer(100);
+            let (lines, _) = app.composer(100, COMPOSER_ROWS);
             lines.iter().map(ToString::to_string).collect::<String>()
         };
         let press = |code, modifiers| Event::Key(event::KeyEvent::new(code, modifiers));
@@ -48350,7 +48340,7 @@ mod tests {
         // The composer answers the question picked, its lead muted while
         // the pane has the keys.
         assert_eq!(app.focus.as_deref(), Some("@calc.notes/ask:2/q1"));
-        let lead = app.composer(80).0[0].spans[0].clone();
+        let lead = app.composer(80, COMPOSER_ROWS).0[0].spans[0].clone();
         assert_eq!(lead, Span::raw("? ").dim());
         let watch = app.watch.as_ref().unwrap();
         assert_eq!(
@@ -51916,7 +51906,7 @@ mod tests {
         }
         app.composer_at = Some((Rect::new(0, 10, 40, 8), 0, 40));
         assert!(app.composer_mouse(&mouse(down, prompt::LEAD, 12)));
-        let (rows, _) = app.composer(40);
+        let (rows, _) = app.composer(40, COMPOSER_ROWS);
         assert!(rows[0].to_string().ends_with("line 0"), "{}", rows[0]);
         assert!(app.composer_mouse(&mouse(drag, prompt::LEAD + 6, 13)));
         let line = |n: usize| lines[..n].iter().map(|l| l.len() + 1).sum::<usize>();
@@ -54799,7 +54789,7 @@ mod tests {
         let text =
             |line: &Line| -> String { line.spans.iter().map(|s| s.content.as_ref()).collect() };
         // Typed to its end, the composer shows its last rows.
-        let (rows, (row, _)) = app.composer(80);
+        let (rows, (row, _)) = app.composer(80, COMPOSER_ROWS);
         assert_eq!(rows.len(), COMPOSER_ROWS);
         assert!(
             text(&rows[row]).contains("line 20"),
@@ -54809,10 +54799,10 @@ mod tests {
         // Up walks back through every row, the shown ones following.
         for n in (1..20).rev() {
             app.key(key(KeyCode::Up)).await;
-            let (rows, (row, _)) = app.composer(80);
+            let (rows, (row, _)) = app.composer(80, COMPOSER_ROWS);
             assert!(text(&rows[row]).contains(&format!("line {n}")), "line {n}");
         }
-        let (rows, (row, _)) = app.composer(80);
+        let (rows, (row, _)) = app.composer(80, COMPOSER_ROWS);
         assert_eq!(row, 0);
         assert!(text(&rows[0]).ends_with("line 1"));
         assert_eq!(*app.input, long.join("\n"), "nothing recalled yet");
@@ -54821,7 +54811,7 @@ mod tests {
         for _ in 1..20 {
             app.key(key(KeyCode::Down)).await;
         }
-        let (rows, (row, _)) = app.composer(80);
+        let (rows, (row, _)) = app.composer(80, COMPOSER_ROWS);
         assert!(text(&rows[row]).contains("line 20"));
         for _ in 0..21 {
             app.key(key(KeyCode::Up)).await;
@@ -54882,6 +54872,24 @@ mod tests {
         .await;
         app.draw(&mut terminal).unwrap();
         assert!(drawn_at(&terminal, "line 20!").is_some());
+        // A short window shows fewer rows, and the wheel still reaches the
+        // first.
+        let mut short = Terminal::new(Shot(ratatui::backend::TestBackend::new(60, 12))).unwrap();
+        app.draw(&mut short).unwrap();
+        let (column, row) = drawn_at(&short, "line 20!").unwrap();
+        for _ in 0..7 {
+            let up = MouseEvent {
+                kind: MouseEventKind::ScrollUp,
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            };
+            app.key(Event::Mouse(up)).await;
+        }
+        app.draw(&mut short).unwrap();
+        assert!(shown(&short, 3) && drawn_at(&short, "line 20!").is_none());
+        app.input.set(&long.join("\n"));
+        app.draw(&mut terminal).unwrap();
         // Held with a key, or over a composer that shows it all, the wheel
         // is the conversation's.
         let at = |kind, modifiers| MouseEvent {
@@ -57419,7 +57427,7 @@ mod tests {
                         app.input.unselect();
                     }
                     // Laid out once, as the frame after a paste does.
-                    let _ = app.composer(100);
+                    let _ = app.composer(100, COMPOSER_ROWS);
                     let keys = 50;
                     let start = Instant::now();
                     for _ in 0..keys {
@@ -57428,7 +57436,7 @@ mod tests {
                             KeyModifiers::NONE,
                         )))
                         .await;
-                        let _ = app.composer(100);
+                        let _ = app.composer(100, COMPOSER_ROWS);
                         let layout = app.input.layout(100);
                         let _ = app.input.cursor(&layout);
                     }
