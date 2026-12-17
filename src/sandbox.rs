@@ -2875,6 +2875,57 @@ impl Ended {
     pub fn started(&mut self) -> Started {
         Started(self.1.take())
     }
+
+    /// What finds this sandbox's init later, even once its bubblewrap has
+    /// exited; none where nothing of the sandbox outlives its command.
+    pub fn init(&self) -> Option<Init> {
+        let (Some(end), Some(status)) = (&self.0, &self.1) else {
+            return None;
+        };
+        Some(Init(end.try_clone().ok()?, status.try_clone().ok()?))
+    }
+}
+
+/// A sandbox's init, on Linux: the first process of its pid namespace,
+/// which lives on while anything in the namespace runs, after the
+/// command's bubblewrap has exited. Held as its [`Ended`] pipe and the
+/// file bubblewrap reports the init's pid in.
+pub struct Init(std::os::fd::OwnedFd, std::os::fd::OwnedFd);
+
+impl Init {
+    /// The init's pid, as bubblewrap reported it once it made the init:
+    /// the init's own only while [`Init::runs`].
+    pub fn pid(&self) -> Option<u32> {
+        use std::os::unix::fs::FileExt;
+        let (status, mut said) = (std::fs::File::from(self.1.try_clone().ok()?), vec![0; 4096]);
+        let read = status.read_at(&mut said, 0).ok()?;
+        (said[..read].split(|byte| *byte == b'\n'))
+            .filter_map(|line| serde_json::from_slice::<serde_json::Value>(line).ok())
+            .find_map(|line| line.get("child-pid")?.as_u64()?.try_into().ok())
+    }
+
+    /// Whether the init still runs: its pipe not at its end.
+    pub fn runs(&self) -> bool {
+        !gone(&self.0)
+    }
+
+    /// Until the init has exited, its pipe at its end; a second where the
+    /// pipe can't be watched.
+    pub async fn exited(&self) {
+        let watched = self.0.try_clone().and_then(|end| {
+            // SAFETY: the OwnedFd is open, and it keeps the one descriptor
+            // until the AsyncFd that owns it drops.
+            unsafe {
+                tokio::io::unix::AsyncFd::register_with_interest(end, tokio::io::Interest::READABLE)
+            }
+            .map_err(std::io::Error::from)
+        });
+        match watched {
+            // Nothing is ever written: readable only at its end.
+            Ok(end) => drop(end.readable().await),
+            Err(_) => tokio::time::sleep(std::time::Duration::from_secs(1)).await,
+        }
+    }
 }
 
 /// Whether the sandbox `end` tells of is gone: its pipe at its end, as
