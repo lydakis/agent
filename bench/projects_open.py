@@ -92,7 +92,7 @@ def main():
 def run(args, work):
     agent, sonny = (str(Path(p).resolve()) for p in (args.agent, args.sonny))
     home, store, sock = work / 'home', work / 'state.sqlite', work / 'd.sock'
-    sonny_settings(home, '[sonny]\nchime = false\nsuggest = false\n')
+    sonny_settings(home, '[sonny]\nchime = false\nsuggest = false\n', sonny)
     server, url = start()
     env = {'PATH': os.environ['PATH'], 'HOME': str(home), 'TERM': 'xterm-256color',
            'LANG': 'en_US.UTF-8'}

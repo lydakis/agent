@@ -1,6 +1,8 @@
 """Resolve installed engines without reading personal provider configuration."""
 
+import functools
 import hashlib
+import mmap
 import os
 import json
 import platform
@@ -32,9 +34,19 @@ def engine_protocol(engine):
 SONNY_HOMES = ('.sonny', '.agent')
 
 
-def sonny_settings(home, text):
-    """Add `text` to Sonny's settings in each home a build may read."""
-    for name in SONNY_HOMES:
+@functools.cache
+def moves_home(sonny):
+    """Whether the Sonny build `sonny` moves an install in `~/.agent` to
+    `~/.sonny` (0.13.0 on): one that does refuses to start where both are,
+    known by the notice it gives once moved."""
+    with open(sonny, 'rb') as file, mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as text:
+        return text.find(b"Sonny's home moved from ~/.agent to ~/.sonny") >= 0
+
+
+def sonny_settings(home, text, sonny=None):
+    """Add `text` to Sonny's settings in each home the build `sonny` may
+    read: `~/.sonny` alone for one that moves `~/.agent` there, else each."""
+    for name in ('.sonny',) if sonny and moves_home(str(sonny)) else SONNY_HOMES:
         (home / name).mkdir(parents=True, exist_ok=True)
         with open(home / name / 'config.toml', 'a') as config:
             config.write(text)

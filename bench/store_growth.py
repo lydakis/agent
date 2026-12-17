@@ -388,7 +388,7 @@ def run(args, store, root, name):
     work = Path(args.scratch) / name
     work.mkdir()
     home = work / 'home'
-    sonny_settings(home, '[sonny]\nchime = false\nsuggest = false\n')
+    sonny_settings(home, '[sonny]\nchime = false\nsuggest = false\n', args.sonny)
     env = {'PATH': os.environ['PATH'], 'HOME': str(home), 'TERM': 'xterm-256color', 'LANG': 'en_US.UTF-8'}
     sock, counts, tapped = work / 'd.sock', work / 'counts.sock', work / 't.sock'
     server, url = start()
