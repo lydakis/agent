@@ -3278,9 +3278,10 @@ impl Turn {
         let reference = summarizer(record);
         let name = split_model(&reference)?.0.to_owned();
         for (node, bytes) in plan.digests.clone() {
-            // Its pieces are cut, and each request written, on the storage
-            // thread from the stored result: they grow with it, and only
-            // the request being sent is held.
+            // The result is read, and its pieces cut, once on the storage
+            // thread, and each request written off the runtime thread just
+            // before it is sent: they grow with the result, and only the
+            // request being sent is held beside it.
             let prompts: Arc<[(i64, String)]> = plan.prompts.clone().into();
             let shared = prompts.clone();
             let work = self
@@ -3296,6 +3297,7 @@ impl Turn {
                 })
                 .await?;
             let Some(DigestWork {
+                source,
                 len,
                 mut done,
                 share,
@@ -3327,14 +3329,12 @@ impl Turn {
                     self.compaction_failed(turn, &error).await?;
                     return Ok(Err(Summary::Skipped));
                 }
-                let prompts = prompts.clone();
-                let items = self
-                    .store
-                    .read("digest_piece", move |db| {
-                        let source = db.digest_source(node, setup, bytes)?;
-                        digest_piece(&source, family, &prompts, (from, to), share)
-                    })
-                    .await?;
+                let (source, prompts) = (source.clone(), prompts.clone());
+                let items = tokio::task::spawn_blocking(move || {
+                    digest_piece(&source, family, &prompts, (from, to), share)
+                })
+                .await
+                .map_err(|_| Error::new("turn_task_failed"))??;
                 let completion = match self
                     .call_with(
                         provider,
@@ -10418,11 +10418,12 @@ struct Capped {
 /// more than their bills do.
 const CACHED_SHARE: usize = 10;
 
-/// What is left to write of a tool result's digest: the pieces of its
-/// output not digested yet, as byte ranges, each digest's share, and the
-/// digests of the pieces written so far. None when the digest is kept; no
-/// pieces when a piece or its digest has no room.
+/// What is left to write of a tool result's digest: the result, read
+/// once, the pieces of its output not digested yet, as byte ranges, each
+/// digest's share, and the digests of the pieces written so far. None when
+/// the digest is kept; no pieces when a piece or its digest has no room.
 struct DigestWork {
+    source: Arc<agent_runtime::store::DigestSource>,
     len: usize,
     done: String,
     share: usize,
@@ -10432,7 +10433,7 @@ struct DigestWork {
 /// [`DigestWork`] for `source`, in requests of at most `room` bytes,
 /// whose digests go in `bytes` with the result.
 fn digest_work(
-    source: agent_runtime::store::DigestSource,
+    mut source: agent_runtime::store::DigestSource,
     family: agent_runtime::codec::Family,
     prompts: &[(i64, String)],
     room: usize,
@@ -10457,7 +10458,7 @@ fn digest_work(
     .len();
     let available = bytes.saturating_sub(source.frame);
     // The pieces written already stand while the rest has room beside them.
-    let (start, done) = match source.begun {
+    let (start, done) = match source.begun.take() {
         Some((until, done))
             if until < len && output.is_char_boundary(until) && done.len() + 1 < available =>
         {
@@ -10477,6 +10478,7 @@ fn digest_work(
             .collect(),
     };
     Ok(Some(DigestWork {
+        source: Arc::new(source),
         len,
         done,
         share,

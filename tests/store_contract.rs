@@ -17790,7 +17790,7 @@ fn a_round_larger_than_a_catch_up_step_goes_with_its_largest_results_as_digests(
     let setup = db.inspect("Bob").unwrap().summary_setup();
     for &(node, bytes) in &plan.digests {
         assert!(results.contains(&node), "{node} is a result");
-        assert!(bytes >= CompactionPlan::DIGEST_LEAST && bytes <= plan.summary_bytes);
+        assert!(bytes >= 2 && bytes <= plan.summary_bytes);
         let index = plan.ids.iter().position(|id| *id == node).unwrap();
         assert_eq!(plan.sizes[index] as usize, bytes);
         assert_eq!(plan.pictured[index], 0);

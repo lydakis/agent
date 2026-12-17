@@ -3047,9 +3047,6 @@ impl CompactionPlan {
     pub fn characters(bytes: usize) -> usize {
         bytes / 2
     }
-    /// The least a digest may take: a step digests more results rather
-    /// than ask for shorter digests.
-    pub const DIGEST_LEAST: usize = 4096;
     /// The summarizer request around the span's items: the previous summary
     /// to merge, if any, with its separating comma, and the request to
     /// write, with its leading comma.
@@ -10018,9 +10015,9 @@ impl Database {
             }
         }
         // No step fits whole: the shortest goes, with its largest tool
-        // results sent as digests, until the rest and a digest's least
-        // share each fit. Each digest then takes an even share of what is
-        // left, and no more than its result or a summary.
+        // results sent as digests until the rest fits and no result sent
+        // whole is larger than a digest. Each digest takes an even share of
+        // what is left, and no more than its result or a summary.
         let mut digests = Vec::new();
         if end.is_none() {
             // Each row's kind, oldest first, read once.
@@ -10047,16 +10044,20 @@ impl Database {
                 }
                 results.sort_unstable_by(|a, b| b.cmp(a));
                 let mut whole = sent - (before - thinking_before) + depth - depth_before;
-                let least = CompactionPlan::DIGEST_LEAST as i64;
+                // A digest's share; one for a character at least.
+                let share = |whole: i64, n: usize| match n {
+                    0 => 0,
+                    n => ((span_bytes - whole) / n as i64).min(summary_bytes as i64),
+                };
                 let mut chosen = Vec::new();
                 for &(bytes, index) in &results {
-                    if whole + least * chosen.len() as i64 <= span_bytes {
+                    if !chosen.is_empty() && share(whole, chosen.len()) >= bytes.max(2) {
                         break;
                     }
                     whole -= bytes;
                     chosen.push((bytes, index));
                 }
-                if chosen.is_empty() || whole + least * chosen.len() as i64 > span_bytes {
+                if share(whole, chosen.len()) < 2 {
                     return Err(Error::with(
                         "compaction_span_limit",
                         "the oldest unsummarized round exceeds the summary request even with its tool results as digests; original history remains available",
@@ -10064,7 +10065,7 @@ impl Database {
                     .facts(json!({"span_bytes":span_bytes,"round_bytes":sent - (before - thinking_before),
                         "whole_bytes":whole,"results":results.len()})));
                 }
-                let share = ((span_bytes - whole) / chosen.len() as i64).min(summary_bytes as i64);
+                let share = share(whole, chosen.len());
                 digests = chosen
                     .into_iter()
                     .map(|(bytes, index)| (index, share.min(bytes)))
