@@ -3690,7 +3690,8 @@ a shrink a person or a program asks for, as `git gc` or PostgreSQL's
 `{bytes, used_bytes, free_page_bytes, due_bots, due_bytes, needs, room, estimate_ms}`:
 the file's bytes and those of its pages that hold anything and that are
 free; the bots packing would pack now (no turn running, none ended in a
-week) and the bytes of their items still plain; `needs`, each file system
+week) and the bytes of their items still plain, the steps their scripts
+ran left out; `needs`, each file system
 the `VACUUM` writes as `{folder, bytes, free}`, with `room` whether each
 has that much free; and about how long it takes, from rates measured on
 synthetic stores ([DAEMON_MEASUREMENTS.md](DAEMON_MEASUREMENTS.md#shrinking-the-store-by-hand)).

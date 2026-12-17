@@ -275,6 +275,35 @@ All 200,157 items read back byte for byte against main's store, and all
 before anything ran. Turn latency, CPU and memory against main are in
 [DAEMON_MEASUREMENTS.md](DAEMON_MEASUREMENTS.md#texts-kept-once-idle-agents-packed-1349).
 
+## The steps of idle agents' scripts packed (schema 135)
+
+2026-12-17. What a script's steps ran with and printed (`step_calls`
+arguments and outputs) had become half of what a busy store grows by a day,
+as many bytes as the history itself. They are packed now under the same
+rule and by the same pass as an idle agent's history: a bot with no turn
+running whose last turn ended a week ago has each step argument and output
+of its turns kept as a zstd level 3 frame, only when that is smaller
+(`arguments_packed` and `output_packed` hold the plain length), in the
+same 1 MiB batches, while no turn runs. `bots.packed_turn` and
+`bots.packed_step` say how far its steps are packed, so a pass picks up
+where the last one stopped and a bot that works again has only its new
+turns packed a week later. A woken bot's steps stay packed; a read decodes
+them. `release/store_down.py` unpacks them byte for byte.
+
+At 40,000 agents (`bench/step_packing.py`: 122,656 steps over 40,220 turns,
+outputs from 100 bytes to 1 MiB shaped as the load profile's box keeps
+them), every agent idle eight days:
+
+| Measure | Main | Schema 135 |
+| --- | ---: | ---: |
+| Step bytes | 1,408 MB | 435 MB (3.24x smaller) |
+| File after the pass | 1,607 MB | 696 MB |
+| File after `store shrink` | 1,581 MB | 590 MB |
+| The pass, no turn running | 62 to 66 s | 79 to 87 s |
+
+Turn latency, CPU, memory and read times against main are in
+[DAEMON_MEASUREMENTS.md](DAEMON_MEASUREMENTS.md#the-steps-of-idle-agents-scripts-packed-schema-135-2026-12-17).
+
 ## Reproduction and provenance
 
 Commands are in [BENCHMARKS.md](BENCHMARKS.md#storage-attribution-and-codec-screen).
