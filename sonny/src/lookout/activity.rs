@@ -28,7 +28,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// The agent source's name, which no source in the settings may take.
-pub const SOURCE: &str = agent_client::config::TASKS_SOURCE;
+pub const SOURCE: &str = crate::config_file::TASKS_SOURCE;
 
 /// Who wrote a message with no sender, origin or person named.
 pub const PERSON: &str = "the person";

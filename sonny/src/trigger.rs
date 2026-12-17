@@ -2798,7 +2798,7 @@ fn parse_add(args: &[String], now: i64) -> Result<Add, String> {
     // As the CLI's other spans are written, and only for an `--if`.
     let gate_timeout = match take("--if-timeout") {
         Some(_) if gate.is_none() => return Err(bad("--if-timeout goes with --if".into())),
-        Some(limit) => match agent_client::config::span("--if-timeout", &limit).map_err(bad)? {
+        Some(limit) => match crate::config_file::span("--if-timeout", &limit).map_err(bad)? {
             0 => {
                 return Err(bad(format!(
                     "--if-timeout is more than none, not {limit:?}"

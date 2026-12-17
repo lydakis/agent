@@ -721,7 +721,7 @@ fn trigger_item(row: &Value, bots: Vec<String>) -> Item {
 pub fn source_icons() -> HashMap<String, String> {
     static KEPT: kept::Slot<HashMap<String, String>> = std::sync::Mutex::new(None);
     let load = || {
-        let icons = (agent_client::config::load().map(|config| {
+        let icons = (crate::config_file::load().map(|config| {
             (config.sonny.sources.into_iter())
                 .chain(config.sonny.own_sources)
                 .filter_map(|source| Some((source.name, source.icon?)))
@@ -984,7 +984,7 @@ fn output_fields(said: &Value) -> Vec<(&'static str, Vec<Field>)> {
 #[derive(Clone, Debug, Default)]
 struct SourcePage {
     /// As the settings have it: none for one not set up.
-    set: Option<agent_client::config::Source>,
+    set: Option<crate::config_file::Source>,
     /// Sonny's own, which has no command.
     own: bool,
     down: Option<lookout::sources::Down>,
@@ -1215,9 +1215,9 @@ const TOPIC_WIDTH: usize = 24;
 fn topic_target(source: &str, event: &lookout::sources::Event) -> Option<Target> {
     let topic = event.topic.clone().filter(|topic| !topic.is_empty())?;
     match source {
-        agent_client::config::TASKS_SOURCE => Some(Target::Agent(topic)),
-        agent_client::config::COMMONS_SOURCE => Some(Target::Thread(topic)),
-        agent_client::config::MEMORY_SOURCE if event.from.as_deref() != Some("removed") => {
+        crate::config_file::TASKS_SOURCE => Some(Target::Agent(topic)),
+        crate::config_file::COMMONS_SOURCE => Some(Target::Thread(topic)),
+        crate::config_file::MEMORY_SOURCE if event.from.as_deref() != Some("removed") => {
             let project = event.fields["project"].as_str().map(str::to_owned);
             Some(Target::Fact(project, topic))
         }
@@ -1571,7 +1571,7 @@ impl View {
             .unwrap_or_default()
             .into_iter())
         .find(|source| source.name == name);
-        let own = name == agent_client::config::TASKS_SOURCE
+        let own = name == crate::config_file::TASKS_SOURCE
             || set.as_ref().is_some_and(|source| source.command.is_empty());
         let hears = |sub: &lookout::subs::Sub| {
             (sub.sources.iter()).any(|s| lookout::sources::named(s).0 == name)
@@ -4086,7 +4086,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         let set = |name: &str, command: &str, every: Option<&str>, digest: Option<&str>| {
-            Some(agent_client::config::Source {
+            Some(crate::config_file::Source {
                 name: name.into(),
                 command: command.into(),
                 every: every.map(str::to_owned),

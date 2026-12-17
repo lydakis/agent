@@ -6,7 +6,7 @@
 //! known without starting it, with the events it offers, when it offers
 //! the MCP events extension: those are a lookout source, `mcp.NAME`,
 //! which `sonny mcp events NAME` reads ([`crate::mcp_events`]).
-use agent_client::config::McpServer;
+use crate::config_file::McpServer;
 use rmcp::model::{
     CallToolRequestParams, ClientConfig, ClientJsonRpcMessage, ClientRequest, CustomRequest,
     ErrorCode, ErrorData, JsonRpcMessage, ProtocolVersion, RequestId, ServerJsonRpcMessage,
@@ -206,7 +206,7 @@ impl Hub {
         if self.0.config.lock().unwrap().as_ref() == Some(&now) {
             return Ok(());
         }
-        let servers = agent_client::config::read(path)?.sonny.mcp_servers;
+        let servers = crate::config_file::read(path)?.sonny.mcp_servers;
         self.configure(&servers).await;
         *self.0.config.lock().unwrap() = Some(now);
         Ok(())
@@ -900,7 +900,7 @@ pub(crate) async fn list_events(peer: &rmcp::Peer<RoleClient>) -> Result<Vec<Val
 /// The lookout sources the person's servers make: `mcp.NAME` for each one
 /// on whose last listing events are offered, read by `sonny mcp events
 /// NAME`, which subscribes to what its follows name (`wants`).
-pub fn sources(servers: &Servers) -> Vec<agent_client::config::Source> {
+pub fn sources(servers: &Servers) -> Vec<crate::config_file::Source> {
     let Some(cache) = cache_dir() else {
         return Vec::new();
     };
@@ -914,7 +914,7 @@ pub fn sources(servers: &Servers) -> Vec<agent_client::config::Source> {
         })
         // The config it runs on is named in its command, so a server
         // configured anew is a changed source the lookout starts again.
-        .map(|(name, config)| agent_client::config::Source {
+        .map(|(name, config)| crate::config_file::Source {
             name: format!("{SOURCE}{name}"),
             command: format!(
                 "{} mcp events {name} {}",
@@ -1027,7 +1027,7 @@ struct Shown {
 }
 
 fn shown() -> Result<Vec<Shown>, String> {
-    let servers = agent_client::config::load()?.sonny.mcp_servers;
+    let servers = crate::config_file::load()?.sonny.mcp_servers;
     Ok(servers
         .iter()
         .map(|(name, config)| {
@@ -1151,7 +1151,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
                 [flag] if flag == "--json" => true,
                 _ => return Err(USAGE.into()),
             };
-            let servers = agent_client::config::read(&path)?.sonny.mcp_servers;
+            let servers = crate::config_file::read(&path)?.sonny.mcp_servers;
             let listed = listed(&servers)?;
             match json {
                 true => println!("{}", Value::Array(listed)),
@@ -1168,13 +1168,13 @@ pub fn cli(args: &[String]) -> Result<(), String> {
         }
         Some((verb, [name, rest @ ..])) if verb == "add" => {
             let keys = added(rest)?;
-            agent_client::config::set_table(
+            crate::config_file::set_table(
                 &path,
                 &format!("sonny.mcp_servers.{name}"),
                 Some(&keys),
             )?;
             // Listed now, so agents opened from here on are told its tools.
-            let mut servers = agent_client::config::read(&path)?.sonny.mcp_servers;
+            let mut servers = crate::config_file::read(&path)?.sonny.mcp_servers;
             servers.retain(|server, _| server == name);
             for server in listed(&servers)? {
                 println!("added {}", line(&server));
@@ -1197,7 +1197,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
                 println!("no MCP servers brought in from Claude Code, Codex, OpenCode or Kiro");
                 return Ok(());
             }
-            let mut servers = agent_client::config::read(&path)?.sonny.mcp_servers;
+            let mut servers = crate::config_file::read(&path)?.sonny.mcp_servers;
             servers.retain(|server, _| brought.contains(server));
             for server in listed(&servers)? {
                 println!("added {}", line(&server));
@@ -1228,11 +1228,11 @@ pub fn cli(args: &[String]) -> Result<(), String> {
             crate::mcp_events::cli(name, config.first().map(String::as_str))
         }
         Some((verb, [name])) if verb == "remove" => {
-            let servers = agent_client::config::read(&path)?.sonny.mcp_servers;
+            let servers = crate::config_file::read(&path)?.sonny.mcp_servers;
             if !servers.contains_key(name) {
                 return Err(format!("no MCP server {name}"));
             }
-            agent_client::config::set_table(&path, &format!("sonny.mcp_servers.{name}"), None)?;
+            crate::config_file::set_table(&path, &format!("sonny.mcp_servers.{name}"), None)?;
             println!("removed {name}");
             Ok(())
         }

@@ -131,18 +131,18 @@ pub fn run(args: &[String]) -> std::result::Result<(), String> {
         }
     }
     let (_, socket) = crate::daemon_paths(store, socket)?;
-    let config = agent_client::config::load()?;
+    let config = crate::config_file::load()?;
     let note = note.as_deref().map(read_note).transpose()?;
     let settings = Settings {
         socket,
         tag: tag.unwrap_or_else(|| "auto".into()),
-        model: model.or(config.reviewer.model),
+        model: model.or(config.agent.reviewer.model),
         caller: env("AGENT_MODEL"),
-        effort: effort.or(config.reviewer.effort),
-        speed: speed.or(config.reviewer.speed),
+        effort: effort.or(config.agent.reviewer.effort),
+        speed: speed.or(config.agent.reviewer.speed),
         note,
-        timeout_ms: config.reviewer.timeout_ms,
-        windows: config.context_windows,
+        timeout_ms: config.agent.reviewer.timeout_ms,
+        windows: config.agent.context_windows,
     };
     main(settings).map(drop).map_err(|error| {
         serde_json::json!({"error": error.code, "detail": error.detail}).to_string()

@@ -9,8 +9,8 @@
 //! `sonny.browser_confirm` come back from agent-browser as a confirmation,
 //! which the tool host puts to the agent's gate as one step, as `exec` puts
 //! an MCP call that asks first.
+use crate::config_file::BrowserSignins;
 use agent_client::Client;
-use agent_client::config::BrowserSignins;
 use serde_json::{Value, json};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -2846,7 +2846,7 @@ enum Kept {
 /// Chrome profile of that name, once, and again when the name changes.
 /// With `data`, Chrome's user-data folder, a stale one is copied now.
 fn kept_profile(key: &str, profile: &str, data: Option<&Path>) -> Kept {
-    if !agent_client::config::named(key) {
+    if !crate::config_file::named(key) {
         return Kept::Failed(format!("{key} is not a link's name"));
     }
     if is_folder(profile) {
@@ -3232,9 +3232,9 @@ async fn drive(
         .map(|line| checked(line, reach))
         .collect::<Result<_, _>>()
         .map_err(|e| ("browser_refused", e))?;
-    let confirm = match agent_client::config::load() {
+    let confirm = match crate::config_file::load() {
         Ok(config) => confirmed(&config.sonny.browser_confirm),
-        Err(_) => confirmed(&agent_client::config::BROWSER_CONFIRM.map(str::to_owned)),
+        Err(_) => confirmed(&crate::config_file::BROWSER_CONFIRM.map(str::to_owned)),
     };
     // One call at a time in a session, through its confirmations:
     // agent-browser holds one pending action a session and confirms it

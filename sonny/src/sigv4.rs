@@ -11,8 +11,8 @@
 //! are held in memory only, and are re-resolved before they expire. Tools
 //! and the events extension both travel this way, being requests to the
 //! same server.
+use crate::config_file::Sigv4;
 use agent_client::aws::{self, Aws};
-use agent_client::config::Sigv4;
 use reqwest::header::{HeaderName, HeaderValue};
 use rmcp::model::{ClientJsonRpcMessage, ClientRequest};
 use rmcp::transport::streamable_http_client::{

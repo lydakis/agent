@@ -21,7 +21,7 @@ struct Policy {
 }
 
 impl Policy {
-    fn read(config: &agent_client::config::Sonny) -> Result<Self, String> {
+    fn read(config: &crate::config_file::Sonny) -> Result<Self, String> {
         match &config.disk {
             None => Ok(Self::default()),
             Some(value) => Self::parse(value.as_table().ok_or("sonny.disk must be a table")?),
@@ -257,7 +257,7 @@ pub fn alerts(store: &Path, temp: Value) -> Vec<Alert> {
     alerts_for(store, temp, &config.sonny)
 }
 
-fn alerts_for(store: &Path, mut temp: Value, settings: &agent_client::config::Sonny) -> Vec<Alert> {
+fn alerts_for(store: &Path, mut temp: Value, settings: &crate::config_file::Sonny) -> Vec<Alert> {
     let Some(dir) = store.parent() else {
         return crate::status::temp_alerts(&temp);
     };
@@ -344,7 +344,7 @@ mod tests {
             "[sonny]\ndisk = false",
         ] {
             std::fs::write(&path, bad).unwrap();
-            let config = agent_client::config::read(&path).unwrap();
+            let config = crate::config_file::read(&path).unwrap();
             let alerts = alerts_for(&path, Value::Null, &config.sonny);
             assert_eq!(alerts.len(), 1);
             assert_eq!(alerts[0].said, "invalid disk settings");

@@ -59,7 +59,7 @@ pub const PROFILE: &str = "profile:";
 pub fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        commons::on() && agent_client::config::load().map_or(true, |config| config.sonny.boards)
+        commons::on() && crate::config_file::load().map_or(true, |config| config.sonny.boards)
     })
 }
 
@@ -113,7 +113,7 @@ pub fn follow(board: &str, owner: Option<i64>) -> Sub {
         name: Sub::bounded(format!("board.{}", board.replace('/', "."))),
         tasks_of: Vec::new(),
         agents: Vec::new(),
-        sources: vec![agent_client::config::COMMONS_SOURCE.to_owned()],
+        sources: vec![crate::config_file::COMMONS_SOURCE.to_owned()],
         filter: Some(json!({"board": [board], "event": EVENTS})),
         digest: None,
         steer: Some(every()),
@@ -2383,7 +2383,7 @@ mod tests {
         let heard: Vec<(String, String)> = (news.lines.iter())
             .filter_map(|line| {
                 let event = crate::lookout::sources::Event::parse(
-                    agent_client::config::COMMONS_SOURCE,
+                    crate::config_file::COMMONS_SOURCE,
                     line,
                     0,
                 )?;

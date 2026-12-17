@@ -228,7 +228,7 @@ pub fn quote() -> Color {
 }
 
 /// A project's bar as a cell holds it, a role as [`QUOTE`] is: one of
-/// six, by its place in [`agent_client::config::PROJECT_COLORS`], tinted
+/// six, by its place in [`crate::config_file::PROJECT_COLORS`], tinted
 /// [`project`] as each frame is finished.
 pub fn bar(slot: u8) -> Color {
     Color::Rgb(4, 1, slot % HUES.len() as u8)
@@ -252,7 +252,7 @@ fn bar_slot(color: Color) -> Option<u8> {
 }
 
 /// The six project colors' hues, in OKLCH degrees, in
-/// [`agent_client::config::PROJECT_COLORS`]' order: halfway between the
+/// [`crate::config_file::PROJECT_COLORS`]' order: halfway between the
 /// hues the terminal's six colors mean things in (red 29, yellow 95, green
 /// 142, cyan 195, blue 264, magenta 328), so a project never reads as an
 /// error, a warning or a link.

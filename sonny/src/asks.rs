@@ -1503,7 +1503,7 @@ pub fn served(
         .recommended
         .map(|at| ask.options[at].label.clone())
         .unwrap_or_default();
-    let minutes = agent_client::config::load()
+    let minutes = crate::config_file::load()
         .map(|config| config.sonny.ask_wait_minutes)
         .unwrap_or(60)
         .min(MAX_MINUTES);

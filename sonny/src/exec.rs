@@ -11,9 +11,9 @@
 //! its call again, as Pi Durable's code mode does (`journal`).
 pub mod journal;
 
+use crate::config_file::McpServer;
 use crate::mcp::{Hub, Known, Servers};
 use agent_client::Client;
-use agent_client::config::McpServer;
 use journal::{Claim, Given, Journal};
 use rquickjs::{Context, Function, Runtime};
 use serde_json::{Map, Value, json};
@@ -202,13 +202,13 @@ const SHELL_ESCALATING: &str = r#"shell(args: {
 /// Whether code mode is on: the agents' own tools reached only through
 /// `exec` (`[sonny] code_mode`, on unless the config says otherwise).
 pub fn code_mode() -> bool {
-    agent_client::config::load().map_or(true, |config| config.sonny.code_mode)
+    crate::config_file::load().map_or(true, |config| config.sonny.code_mode)
 }
 
 /// The `steps_only` setting `config` gives Sonny's agents: in code mode,
 /// the daemon's shell and file tools, kept for `exec`; otherwise none,
 /// so an agent made by one in code mode shows its tools again.
-pub fn steps_only(config: &agent_client::config::Config) -> Value {
+pub fn steps_only(config: &crate::config_file::Config) -> Value {
     match config.sonny.code_mode {
         true => json!(["*"]),
         false => json!([]),
@@ -237,7 +237,7 @@ type CallToolResult<TStructured = { [key: string]: unknown }> = {
 /// An agent that `escalates`, one in a sandbox, is shown `tools.shell`'s
 /// fields for leaving it, as its daemon shows them on a direct call.
 pub fn tool(escalates: bool) -> Option<Value> {
-    let servers = agent_client::config::load().ok()?.sonny.mcp_servers;
+    let servers = crate::config_file::load().ok()?.sonny.mcp_servers;
     let servers: Servers = servers.into_iter().filter(|(_, s)| s.enabled).collect();
     // The machines linked here that lend servers of their own.
     let machines: Vec<crate::link::Machine> = (crate::link::machines().into_iter())
@@ -323,7 +323,7 @@ fn description(
         ));
         let (servers, known): (Servers, BTreeMap<String, Known>) = (machine.servers.iter())
             .map(|(server, lent)| {
-                let config = agent_client::config::McpServer {
+                let config = crate::config_file::McpServer {
                     description: lent.description.clone(),
                     enabled: true,
                     ..Default::default()
@@ -898,7 +898,7 @@ const KINDS: [&str; 7] = [
 
 /// Where an MCP server's tools run: a server Sonny starts runs on this
 /// machine, one it reaches by address elsewhere.
-fn mcp_place(server: &agent_client::config::McpServer) -> &'static str {
+fn mcp_place(server: &crate::config_file::McpServer) -> &'static str {
     match server.url.is_some() {
         true => "external",
         false => "outside",
@@ -4738,7 +4738,7 @@ fn keep(file: &Path, key: &str, value: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agent_client::config::McpServer;
+    use crate::config_file::McpServer;
     use std::sync::atomic::AtomicUsize;
 
     #[test]
@@ -5338,7 +5338,7 @@ mod tests {
         let mut servers = hub.servers();
         let test = servers.get_mut("test").unwrap();
         test.tools
-            .insert("echo".into(), agent_client::config::ApprovalMode::Prompt);
+            .insert("echo".into(), crate::config_file::ApprovalMode::Prompt);
         hub.configure(&servers).await;
         hub.tools("test").await.unwrap();
         let go = Arc::new(tokio::sync::Semaphore::new(0));
@@ -5426,9 +5426,9 @@ text("sent 2 of 3");"#;
         // Under `writes`, only `echo`, marked read-only, asks nothing.
         let mut servers = hub.servers();
         let test = servers.get_mut("test").unwrap();
-        test.default_tools_approval_mode = agent_client::config::ApprovalMode::Writes;
+        test.default_tools_approval_mode = crate::config_file::ApprovalMode::Writes;
         test.tools
-            .insert("fail".into(), agent_client::config::ApprovalMode::Approve);
+            .insert("fail".into(), crate::config_file::ApprovalMode::Approve);
         hub.configure(&servers).await;
         // Started first, so its start does not spend the script's 300 ms.
         hub.tools("test").await.unwrap();
@@ -5991,7 +5991,7 @@ text(ALL_TOOLS.some(t => t.name === "wait"));"#;
         let hub = hub(&dir).await;
         let mut servers = hub.servers();
         servers.get_mut("test").unwrap().default_tools_approval_mode =
-            agent_client::config::ApprovalMode::Prompt;
+            crate::config_file::ApprovalMode::Prompt;
         hub.configure(&servers).await;
         let (client, _steps) = gate(&dir, Duration::from_secs(3), None).await;
         let waiting: Vec<_> = (0..32)
@@ -6046,9 +6046,9 @@ text(ALL_TOOLS.some(t => t.name === "wait"));"#;
         let hub = hub(&dir).await;
         let mut servers = hub.servers();
         let test = servers.get_mut("test").unwrap();
-        test.default_tools_approval_mode = agent_client::config::ApprovalMode::Prompt;
+        test.default_tools_approval_mode = crate::config_file::ApprovalMode::Prompt;
         test.tools
-            .insert("echo".into(), agent_client::config::ApprovalMode::Approve);
+            .insert("echo".into(), crate::config_file::ApprovalMode::Approve);
         hub.configure(&servers).await;
         // No verdict ever comes: only the time the spinning spends ends it.
         let go = Arc::new(tokio::sync::Semaphore::new(0));

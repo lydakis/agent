@@ -202,7 +202,7 @@ fn install_in(home: &Path, name: &str, text: &str) -> Option<()> {
 /// instead, as Codex runs it. `send` takes the request, as Codex's
 /// `prompt`; the agent gets it with the talk that led to it. There is no
 /// stop: Esc still stops a turn.
-pub fn tools(config: &agent_client::config::Voice) -> Value {
+pub fn tools(config: &crate::config_file::Voice) -> Value {
     if config.live() {
         return json!([]);
     }
@@ -663,7 +663,7 @@ fn cut_middle(text: &str, tokens: usize) -> String {
 /// `instructions`, in a window that shows the agent `name`, hearing and
 /// speaking through `audio` ([`crate::link::voice::audio`]).
 pub fn start_frame(
-    config: &agent_client::config::Voice,
+    config: &crate::config_file::Voice,
     instructions: &str,
     audio: &Value,
     name: &str,
@@ -776,7 +776,7 @@ impl Voice {
     /// The helper started, told how to start: refused when it can't be
     /// found or run.
     pub fn start(
-        config: &agent_client::config::Voice,
+        config: &crate::config_file::Voice,
         instructions: &str,
         audio: &Value,
         name: &str,
@@ -1402,7 +1402,7 @@ mod tests {
 
     #[test]
     fn the_start_frame_carries_the_config_the_profile_and_the_tools() {
-        let config = agent_client::config::Voice::default();
+        let config = crate::config_file::Voice::default();
         let lines = instructions_in(&temp("start"), None, config.profile()).unwrap();
         let start = start_frame(&config, &lines, &json!("local"), "shop.lead");
         assert_eq!(start["type"], "start");
@@ -1425,7 +1425,7 @@ mod tests {
             (&start["microphone"], &start["speaker"]),
             (&Value::Null, &Value::Null)
         );
-        let named = agent_client::config::Voice {
+        let named = crate::config_file::Voice {
             microphone: Some("USB Mic".into()),
             speaker: Some("Desk Speakers".into()),
             ..config
@@ -1438,9 +1438,9 @@ mod tests {
         // GPT-Live takes no tools and speaks in its own voice; its own
         // profile says the same as Nova Sonic's, as Codex tells both its
         // voice models the same.
-        let live = agent_client::config::Voice {
+        let live = crate::config_file::Voice {
             model: "openai/gpt-live-1.1".into(),
-            ..agent_client::config::Voice::default()
+            ..crate::config_file::Voice::default()
         };
         let lines = instructions_in(&temp("live"), None, live.profile()).unwrap();
         let start = start_frame(&live, &lines, &json!("local"), "shop.lead");
