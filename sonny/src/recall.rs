@@ -8,9 +8,11 @@
 //! meanwhile does not cut into the ones being walked.
 //!
 //! Up goes back from the composer's first row, Down forward from its
-//! last, and past the newest what was being written comes back. A
-//! recalled prompt once edited is a draft of its own, so Up goes back
-//! from it, newest first again.
+//! last, and past the newest what was being written comes back; only
+//! from an empty composer, or one still holding a recalled prompt as it
+//! came with the cursor at its start or end, as Codex's composer does. A
+//! draft being written never goes, nor a recalled prompt once edited,
+//! which is a draft of its own.
 //!
 //! What a prompt was sent with (its pictures) comes back with this
 //! window's own prompts, and the draft's with the draft; the file keeps
@@ -92,7 +94,7 @@ impl<A: Clone + Default + PartialEq> Recall<A> {
 
     /// Whether the composer holds `text` with `attached` as recalled,
     /// unchanged.
-    fn unchanged(&self, text: &str, attached: &A) -> bool {
+    pub fn unchanged(&self, text: &str, attached: &A) -> bool {
         (self.walk.as_ref()).is_some_and(|walk| walk.shown == text && walk.with == *attached)
     }
 

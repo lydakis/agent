@@ -8,7 +8,12 @@ The daemon brings a store forward by itself when it starts, one schema at a
 time. Each of those steps has its way back here, newest first, so a release
 that knows only SCHEMA opens the store with nothing lost that it can hold:
 
-    135 -> 134  the index of flags by node goes
+    136 -> 135  the digests the summarizer wrote of tool results too
+                large for a summary request go: the daemon writes them
+                again when a summary needs them
+    135 -> 134  the packed arguments and outputs of steps scripts ran
+                unpacked, byte for byte (needs Python 3.14+, or the
+                zstandard module, when any is packed)
     134 -> 133  bots no longer keep metadata: each bot's keys and values,
                 and every change of them, are written to
                 STORE.metadata.jsonl beside the store and leave it; the
@@ -120,7 +125,7 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 
 import store_lift_yields  # noqa: E402
 
-NEWEST = 135
+NEWEST = 136
 OLDEST = 106
 
 
@@ -176,9 +181,38 @@ def unpacked_file():
     return lambda path: zstandard.open(path, "rb")
 
 
+def back_136(conn):
+    """The digests the summarizer wrote of tool results go: a summary that
+    needs one again has it written again."""
+    run(conn, "DROP TABLE digests")
+
+
 def back_135(conn):
-    """Remove only the index of flags by node."""
-    conn.execute("DROP INDEX flags_node")
+    """Every packed argument and output of a step unpacked, byte for byte,
+    one at a time, back to the text it was; how far packing went through
+    each bot's steps goes."""
+    unpack = None
+    for column in ("arguments", "output"):
+        ids = [row[0] for row in conn.execute(
+            f"SELECT id FROM step_calls WHERE {column}_packed IS NOT NULL ORDER BY id")]
+        if ids and unpack is None:
+            unpack = unpacker()
+            if unpack is None:
+                raise SystemExit(f"{len(ids)} packed steps need Python 3.14 or later, or the zstandard module")
+        for step in ids:
+            packed, size = conn.execute(
+                f"SELECT {column},{column}_packed FROM step_calls WHERE id=?", (step,)).fetchone()
+            text = unpack(packed, size)
+            if len(text) != size:
+                raise SystemExit(f"step {step}'s {column} unpacks to {len(text)} bytes, not {size}")
+            conn.execute(f"UPDATE step_calls SET {column}=? WHERE id=?", (text.decode(), step))
+    run(
+        conn,
+        "ALTER TABLE step_calls DROP COLUMN arguments_packed;"
+        "ALTER TABLE step_calls DROP COLUMN output_packed;"
+        "ALTER TABLE bots DROP COLUMN packed_turn;"
+        "ALTER TABLE bots DROP COLUMN packed_step;"
+    )
 
 
 def back_134(conn):
@@ -687,7 +721,7 @@ def back_107(conn):
 
 
 # Each schema's way back to the one before it.
-BACK = {135: back_135, 134: back_134, 133: back_133, 132: back_132, 131: back_131, 130: back_130, 129: back_129, 128: back_128, 127: back_127, 126: back_126, 125: back_125, 124: back_124, 123: back_123, 122: back_122, 121: back_121, 120: back_120, 119: back_119, 118: back_118, 117: back_117, 116: back_116, 115: back_115, 114: back_114, 113: back_113, 112: back_112, 111: back_111, 110: back_110, 109: back_109, 108: back_108, 107: back_107}
+BACK = {136: back_136, 135: back_135, 134: back_134, 133: back_133, 132: back_132, 131: back_131, 130: back_130, 129: back_129, 128: back_128, 127: back_127, 126: back_126, 125: back_125, 124: back_124, 123: back_123, 122: back_122, 121: back_121, 120: back_120, 119: back_119, 118: back_118, 117: back_117, 116: back_116, 115: back_115, 114: back_114, 113: back_113, 112: back_112, 111: back_111, 110: back_110, 109: back_109, 108: back_108, 107: back_107}
 
 
 def back_up(conn, store, copy):

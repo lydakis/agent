@@ -8,7 +8,9 @@ The store is `bench.asks_at_once`'s: AGENTS agents, the lead and ASKERS of
 its tasks asking through a tool host that relates each question `opened`,
 every third task's answered; RELATIONS more settled ask relations on the
 other agents' newest entries, here written a month before the rest (a
-store's months of questions), and FORKS. Each side runs its own daemon on its own
+store's months of questions; with --busy-week, this week's), and FORKS. The
+lead's questions and those of its first AGED tasks are made 40 days old:
+still open, of no week. Each side runs its own daemon on its own
 copy of the store; each list runs once cold (the first after the daemon
 starts) and RUNS times warm. The lists both sides print must match.
 
@@ -108,6 +110,8 @@ def main():
     parser.add_argument('--deep', type=int, default=150)
     parser.add_argument('--relations', type=int, default=100000)
     parser.add_argument('--forks', type=int, default=1000)
+    parser.add_argument('--aged', type=int, default=0)
+    parser.add_argument('--busy-week', action='store_true')
     parser.add_argument('--seed')
     parser.add_argument('--out', required=True)
     args = parser.parse_args()
@@ -128,8 +132,16 @@ def main():
             db = sqlite3.connect(seeded)
             # Written a month before the questions of the week, as ids grow
             # with time.
-            db.execute("UPDATE relations SET id = id - ?, written_ms = written_ms - ? WHERE call_id GLOB 'old-*'",
-                       (10 * args.relations, MONTH_MS))
+            if not args.busy_week:
+                db.execute("UPDATE relations SET id = id - ?, written_ms = written_ms - ? WHERE call_id GLOB 'old-*'",
+                           (10 * args.relations, MONTH_MS))
+            if args.aged:
+                aged = ['p0.lead', *(f'p0.a{n}' for n in range(args.aged))]
+                marks = ','.join('?' * len(aged))
+                db.execute(f"UPDATE nodes SET written_ms = written_ms - ? WHERE turn IN "
+                           f"(SELECT id FROM messages WHERE bot IN ({marks}))", (40 * 86_400_000, *aged))
+                db.execute(f"UPDATE relations SET written_ms = written_ms - ? WHERE bot_id IN "
+                           f"(SELECT id FROM bots WHERE name IN ({marks}))", (40 * 86_400_000, *aged))
             db.commit()
             db.close()
             print(f'seeded {args.agents} agents in {time.monotonic() - made:.0f} s', file=sys.stderr)
@@ -137,6 +149,7 @@ def main():
         for side, agent, sonny in [('main', args.main_agent, args.main_sonny), ('branch', args.agent, args.sonny)]:
             sides[side] = run(side, resolve(agent), resolve(sonny), seeded, work, env)
         out = {'agents': args.agents, 'askers': args.askers, 'relations': args.relations, 'forks': args.forks,
+               'aged': args.aged, 'busy_week': args.busy_week,
                'main': sides['main'][0], 'branch': sides['branch'][0],
                'same_lists': same(sides['main'][1], sides['branch'][1])}
         Path(args.out).write_text(json.dumps(out, indent=1) + '\n')

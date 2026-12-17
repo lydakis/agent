@@ -96,8 +96,7 @@ fn binding() -> Binding<'static> {
         metadata: None,
     }
 }
-/// Compaction planning as a turn runs it: a catch-up walk goes in pieces,
-/// and a step that fits no other way is planned again stubbed.
+/// Compaction planning as a turn runs it: a catch-up walk goes in pieces.
 fn compaction_plan(
     db: &Database,
     name: &str,
@@ -105,22 +104,15 @@ fn compaction_plan(
     max_bytes: i64,
     max_items: i64,
 ) -> Result<Option<CompactionPlan>> {
-    let mut stubbed = false;
-    loop {
-        let mut walk =
-            match db.compaction_plan(name, keep, i64::MAX, max_bytes, max_items, false, stubbed)? {
-                None => return Ok(None),
-                Some(Planning::Plan(plan)) => return Ok(Some(plan)),
-                Some(Planning::CatchUp(walk)) => walk,
-            };
-        while !walk.done() {
-            db.catch_up_piece(&mut walk, 16)?;
-        }
-        match db.catch_up_plan(name, walk) {
-            Err(error) if error.code == "compaction_span_limit" && !stubbed => stubbed = true,
-            planned => return planned,
-        }
+    let mut walk = match db.compaction_plan(name, keep, i64::MAX, max_bytes, max_items, false)? {
+        None => return Ok(None),
+        Some(Planning::Plan(plan)) => return Ok(Some(plan)),
+        Some(Planning::CatchUp(walk)) => walk,
+    };
+    while !walk.done() {
+        db.catch_up_piece(&mut walk, 16)?;
     }
+    db.catch_up_plan(name, walk)
 }
 /// Every stored item of a bot, through the same window the runtime streams.
 fn stored(db: &mut Database, name: &str) -> Vec<Value> {
@@ -17428,7 +17420,6 @@ fn oversized_backlogs_are_summarized_oldest_first_in_bounded_spans() {
             Family::Responses,
             plan.previous_summary.as_deref(),
             plan.summary_bytes,
-            false,
         )
         .unwrap();
         let request = bytes
@@ -17514,7 +17505,7 @@ fn catch_up_is_bounded_by_items_and_rejects_a_turn_larger_than_the_budget() {
     // The walk's pieces do not change the plan, whatever their size.
     for piece in [1, 7, 4096] {
         let Some(Planning::CatchUp(mut walk)) = db
-            .compaction_plan("Bob", 1, i64::MAX, i64::MAX, 16, false, false)
+            .compaction_plan("Bob", 1, i64::MAX, i64::MAX, 16, false)
             .unwrap()
         else {
             panic!("expected a catch-up walk");
@@ -17564,7 +17555,7 @@ fn catch_up_keeps_less_than_the_tail_target_rather_than_refuse() {
         .unwrap();
     assert_eq!(plan.covered, (1, 1));
     assert_eq!(plan.ids.len(), 2);
-    assert!(plan.catch_up && !plan.unread);
+    assert!(plan.catch_up && plan.digests.is_empty());
     // A tail the step can leave is still left whole.
     let tail = db.window("Bob", i64::MAX, i64::MAX).unwrap().unwrap();
     let keep = tail.item_bytes - tail.sizes[..170].iter().map(|&s| i64::from(s)).sum::<i64>();
@@ -17624,9 +17615,8 @@ fn wide_turn(db: &mut Database, later: usize) {
 }
 
 fn wide_walk(db: &Database) -> agent_runtime::store::CatchUp {
-    let Some(Planning::CatchUp(walk)) = db
-        .compaction_plan("Bob", 1, 1, 1 << 20, 24, false, false)
-        .unwrap()
+    let Some(Planning::CatchUp(walk)) =
+        db.compaction_plan("Bob", 1, 1, 1 << 20, 24, false).unwrap()
     else {
         panic!("a wide backlog needs more than one step");
     };
@@ -17775,52 +17765,302 @@ fn a_replacement_is_not_a_history_advance_or_the_owner_of_a_late_summary() {
 }
 
 #[test]
-fn a_round_larger_than_a_catch_up_step_goes_to_the_summarizer_as_stubs() {
+fn a_result_sent_with_pictures_goes_whole_beside_digests() {
+    let mut db = db();
+    db.create("Bob", Some("/synthetic"), binding()).unwrap();
+    let turn = db
+        .begin(
+            "Bob",
+            "r1",
+            "wide task",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    let calls: Vec<ToolCall> = (0..6)
+        .map(|n| ToolCall {
+            custom: false,
+            name: "shell".into(),
+            call_id: format!("c{n}"),
+            arguments: "{}".into(),
+            links: Default::default(),
+        })
+        .collect();
+    let items = (calls.iter())
+        .map(|call| {
+            let item = json!({"type":"function_call","call_id":call.call_id,"name":"shell","arguments":"{}"});
+            Bytes::from(serde_json::to_vec(&item).unwrap())
+        })
+        .collect();
+    db.append(turn, items, &calls, None).unwrap();
+    for call in &calls {
+        db.tool_start(turn, call, false, false).unwrap();
+        // The first answers with a picture beside its text.
+        let outcome = match call.call_id.as_str() {
+            "c0" => Outcome {
+                parts: vec![agent_runtime::codec::Part::Image(
+                    agent_runtime::codec::Image {
+                        media_type: "image/png".into(),
+                        data: "A".repeat(4096),
+                    },
+                )],
+                ..result(&lines(1, 400))
+            },
+            _ => result(&lines(1, 400)),
+        };
+        db.tool_finish(turn, &call.call_id, &outcome).unwrap();
+    }
+    db.append(turn, vec![assistant("done")], &[], None).unwrap();
+    db.finish(turn, None).unwrap();
+    for n in 2..=21 {
+        converse(&mut db, "Bob", n);
+    }
+    let window = db.window("Bob", i64::MAX, i64::MAX).unwrap().unwrap();
+    assert_ne!(window.pictured[7], 0);
+    let round: i64 = window.sizes[..13].iter().map(|&s| i64::from(s)).sum();
+    let plan = compaction_plan(&db, "Bob", 1, round * 2 / 3, 256)
+        .unwrap()
+        .unwrap();
+    assert_eq!(plan.ids, window.ids[..13]);
+    assert!(!plan.digests.is_empty());
+    assert!(plan.digests.iter().all(|&(node, _)| node != window.ids[7]));
+}
+
+#[test]
+fn a_round_larger_than_a_catch_up_step_goes_with_its_largest_results_as_digests() {
     let mut db = db();
     wide_turn(&mut db, 20);
     let window = db.window("Bob", i64::MAX, i64::MAX).unwrap().unwrap();
     let round: i64 = window.sizes[..13].iter().map(|&s| i64::from(s)).sum();
-    // The step is smaller than the round's results, so before they go as
-    // stubs no step fits.
-    let max_bytes = round / 2;
-    let Some(Planning::CatchUp(mut walk)) = db
-        .compaction_plan("Bob", 1, i64::MAX, max_bytes, 256, false, false)
-        .unwrap()
-    else {
-        panic!("expected a catch-up walk");
-    };
-    while !walk.done() {
-        db.catch_up_piece(&mut walk, 16).unwrap();
-    }
-    assert_eq!(
-        db.catch_up_plan("Bob", walk).unwrap_err().code,
-        "compaction_span_limit"
-    );
+    // The step is smaller than the round, which has no place to cut inside
+    // it: the round goes, its largest results as digests.
+    let max_bytes = round * 2 / 3;
     let plan = compaction_plan(&db, "Bob", 1, max_bytes, 256)
         .unwrap()
         .unwrap();
-    assert!(plan.catch_up && !plan.unread);
-    assert_eq!(plan.covered.0, 1);
-    assert_eq!(plan.ids[..14], window.ids[..14]);
-    // Each result goes as its stub, and the sizes count them so.
-    let mut stubs = 0;
-    for (id, size) in plan.ids.iter().zip(&plan.sizes) {
-        let bytes = db.items_by_ids(&[*id], 0, plan.elided).unwrap();
-        assert_eq!(bytes.len(), *size as usize, "node {id}");
-        stubs += String::from_utf8_lossy(&bytes).contains("[tool result elided") as usize;
-    }
-    assert_eq!(stubs, 6);
-    let (head, tail) =
-        CompactionPlan::frame(Family::Responses, None, plan.summary_bytes, false).unwrap();
+    assert!(plan.catch_up);
+    assert_eq!(plan.ids, window.ids[..13]);
+    assert_eq!(
+        (plan.cut, plan.pinned),
+        (window.ids[13], Some(window.ids[0]))
+    );
+    assert!(!plan.digests.is_empty() && plan.digests.len() <= 6);
+    let results = &window.ids[7..13];
+    let (head, tail) = CompactionPlan::frame(Family::Responses, None, plan.summary_bytes).unwrap();
     let sizes: i64 = plan.sizes.iter().map(|&s| i64::from(s)).sum();
     assert!(sizes + plan.ids.len() as i64 - 1 + (head.len() + tail.len()) as i64 <= max_bytes);
+    let setup = db.inspect("Bob").unwrap().summary_setup();
+    for &(node, bytes) in &plan.digests {
+        assert!(results.contains(&node), "{node} is a result");
+        assert!(bytes >= 2 && bytes <= plan.summary_bytes);
+        let index = plan.ids.iter().position(|id| *id == node).unwrap();
+        assert_eq!(plan.sizes[index] as usize, bytes);
+        assert_eq!(plan.pictured[index], 0);
+        // Written from the whole result, with the call it answers.
+        let source = db.digest_source(node, setup, bytes).unwrap();
+        assert_eq!(source.output, lines(1, 400));
+        assert_eq!(source.call, "shell {}");
+        assert!(source.kept.is_none() && source.begun.is_none());
+        // Pieces written so far are kept apart from a whole digest.
+        db.put_digest(node, setup, "a first piece", Some(100))
+            .unwrap();
+        let begun = db.digest_source(node, setup, bytes).unwrap();
+        assert!(begun.kept.is_none());
+        assert_eq!(begun.begun, Some((100, "a first piece".into())));
+        assert!(db.digest_items(&[node], setup).is_err());
+        let text = CompactionPlan::digest_text(source.output.len(), &["digest of a result".into()]);
+        db.put_digest(node, setup, &text, None).unwrap();
+        let whole = db.digest_source(node, setup, bytes).unwrap();
+        assert!(whole.kept.is_some() && whole.begun.is_none());
+        // Pieces another branch writes later never replace a whole digest.
+        db.put_digest(node, setup, "a late piece", Some(50))
+            .unwrap();
+        assert_eq!(
+            db.digest_source(node, setup, bytes).unwrap().kept,
+            whole.kept
+        );
+        // Kept for that summarizer only, and only where it fits.
+        assert!(
+            db.digest_source(node, setup ^ 1, bytes)
+                .unwrap()
+                .kept
+                .is_none()
+        );
+        assert!(
+            db.digest_source(node, setup, source.frame)
+                .unwrap()
+                .kept
+                .is_none()
+        );
+    }
+    // The request sends each digest in its result's place, for its call.
+    let nodes: Vec<i64> = plan.digests.iter().map(|&(node, _)| node).collect();
+    let digests = db.digest_items(&nodes, setup).unwrap();
+    let sent = db
+        .items_sent(
+            &plan.ids,
+            i64::MAX.into(),
+            false,
+            plan.elided,
+            &[],
+            &digests,
+            None,
+            &mut Default::default(),
+        )
+        .unwrap();
+    let sent: Vec<Value> = serde_json::from_slice(&[b"[", &sent[..], b"]"].concat()).unwrap();
+    assert_eq!(sent.len(), 13);
+    for (item, id) in sent.iter().zip(&plan.ids) {
+        let digested = nodes.contains(id);
+        let output = item["output"].as_str().unwrap_or_default();
+        assert_eq!(output.ends_with("\ndigest of a result"), digested, "{item}");
+        if digested {
+            assert!(output.starts_with("[digest of this tool result"));
+            assert_eq!(item["type"], "function_call_output");
+            assert!(item["call_id"].as_str().unwrap().starts_with('c'));
+        }
+    }
+    // A summary of the step installs.
+    let limit = ContextUsage {
+        bytes: 1 << 20,
+        items: 256,
+    };
+    db.compact("Bob", &plan, "summary", None, 0, limit, Value::Null)
+        .unwrap();
+    assert!(db.inspect("Bob").unwrap().compaction.is_some());
+}
+
+#[test]
+fn a_round_with_more_items_than_a_request_takes_is_refused_with_its_sizes() {
+    let mut db = db();
+    wide_turn(&mut db, 20);
+    // Eight items: the round's thirteen do not fit beside the request,
+    // as digests or not.
+    let error = compaction_plan(&db, "Bob", 1, i64::MAX, 8).unwrap_err();
+    assert_eq!(error.code, "compaction_span_limit");
+    let facts = error.facts.unwrap();
+    assert_eq!(facts["span_items"], 7);
+    assert!(db.inspect("Bob").unwrap().compaction.is_none());
+}
+
+/// One round of a long turn: `calls` calls, each answered with `bytes`.
+fn round_of(db: &mut Database, family: Family, turn: i64, tag: &str, calls: usize, bytes: usize) {
+    let calls: Vec<ToolCall> = (0..calls)
+        .map(|n| ToolCall {
+            custom: false,
+            name: "shell".into(),
+            call_id: format!("{tag}_{n}"),
+            arguments: "{}".into(),
+            links: Default::default(),
+        })
+        .collect();
+    let items: Vec<Bytes> = match family {
+        Family::Responses => calls
+            .iter()
+            .map(|call| {
+                let item = json!({"type":"function_call","call_id":call.call_id,"name":"shell","arguments":"{}"});
+                Bytes::from(serde_json::to_vec(&item).unwrap())
+            })
+            .collect(),
+        Family::Anthropic => {
+            let uses: Vec<Value> = calls
+                .iter()
+                .map(|call| json!({"type":"tool_use","id":call.call_id,"name":"shell","input":{}}))
+                .collect();
+            vec![Bytes::from(
+                serde_json::to_vec(&json!({"role":"assistant","content":uses})).unwrap(),
+            )]
+        }
+    };
+    db.append(turn, items, &calls, None).unwrap();
+    for call in &calls {
+        db.tool_start(turn, call, false, false).unwrap();
+        db.tool_finish(turn, &call.call_id, &result(&"o".repeat(bytes)))
+            .unwrap();
+    }
+}
+
+#[test]
+fn a_long_turn_with_a_round_larger_than_a_step_compacts_at_every_step() {
+    // Before digests, a round of results larger than a summary request left
+    // no place for a step to end, and every later step of that turn and
+    // of every turn after it was refused, unless the bot's results had
+    // stubs. Each family, with stubs and without (code mode hides `read`).
+    for (family, stubs) in [
+        (Family::Responses, false),
+        (Family::Anthropic, false),
+        (Family::Responses, true),
+        (Family::Anthropic, true),
+    ] {
+        let mut db = db();
+        let mut binding = binding_for(family);
+        if !stubs {
+            binding.settings.steps_only = Some(vec!["read".into()]);
+        }
+        db.create("Bob", Some("/synthetic"), binding).unwrap();
+        assert_eq!(db.inspect("Bob").unwrap().follows_stubs(), stubs);
+        let (max_bytes, at) = (200_000, 150_000);
+        let limit = ContextUsage {
+            bytes: 64 << 20,
+            items: 1 << 20,
+        };
+        let (mut steps, mut digested) = (0, 0);
+        let mut step = |db: &mut Database| {
+            if db.unsummarized_bytes("Bob").unwrap() < at {
+                return;
+            }
+            let plan = compaction_plan(db, "Bob", 50_000, max_bytes, 4096)
+                .unwrap_or_else(|error| panic!("{family:?} stubs {stubs}: {error:?}"))
+                .unwrap();
+            digested += plan.digests.len();
+            let summary = "s".repeat(plan.summary_bytes / 2);
+            db.compact("Bob", &plan, &summary, None, 48, limit, Value::Null)
+                .unwrap();
+            steps += 1;
+        };
+        let turn = db
+            .begin(
+                "Bob",
+                "t0",
+                "long task",
+                true,
+                &TurnOptions::default(),
+                allow_provider,
+            )
+            .unwrap()
+            .turn;
+        for n in 0..12 {
+            round_of(&mut db, family, turn, &format!("a{n}"), 4, 4000);
+            step(&mut db);
+        }
+        // Eight results of 24 KB: 192 KB, past a step beside a summary.
+        round_of(&mut db, family, turn, "big", 8, 24_000);
+        step(&mut db);
+        for n in 0..20 {
+            round_of(&mut db, family, turn, &format!("b{n}"), 4, 4000);
+            step(&mut db);
+        }
+        db.append(turn, vec![assistant("done")], &[], None).unwrap();
+        db.finish(turn, None).unwrap();
+        for n in 1..8 {
+            converse(&mut db, "Bob", n);
+            step(&mut db);
+        }
+        assert!(steps > 3, "{family:?} stubs {stubs}: {steps} steps");
+        assert!(
+            digested > 0,
+            "{family:?} stubs {stubs}: the big round goes as digests"
+        );
+    }
 }
 
 #[test]
 fn summary_requests_ask_for_characters() {
     // Both families, in both a request of its own and a copy's request.
     for family in [Family::Responses, Family::Anthropic] {
-        let (_, tail) = CompactionPlan::frame(family, None, 65_536, false).unwrap();
+        let (_, tail) = CompactionPlan::frame(family, None, 65_536).unwrap();
         let request = CompactionPlan::request(family, "Summarize.", 65_536).unwrap();
         for bytes in [tail, request] {
             let text = String::from_utf8(bytes).unwrap();
@@ -17830,48 +18070,6 @@ fn summary_requests_ask_for_characters() {
             );
         }
     }
-}
-
-#[test]
-fn a_round_too_large_even_as_stubs_goes_unread_up_to_the_next_turn() {
-    let mut db = db();
-    wide_turn(&mut db, 20);
-    let window = db.window("Bob", i64::MAX, i64::MAX).unwrap().unwrap();
-    // Eight items: the prompt and five calls fit beside the note and the
-    // request, but a call goes only with its result, so only the prompt is
-    // read; the round, its results and its reply are not.
-    let plan = compaction_plan(&db, "Bob", 1, i64::MAX, 8)
-        .unwrap()
-        .unwrap();
-    assert!(plan.catch_up && plan.unread);
-    assert_eq!(plan.ids, window.ids[..1]);
-    assert_eq!(plan.cut, window.ids[14]);
-    assert_eq!((plan.covered, plan.pinned), ((1, 1), None));
-    let (_, tail) =
-        CompactionPlan::frame(Family::Responses, None, plan.summary_bytes, true).unwrap();
-    let tail: Value = serde_json::from_slice(&[b"[", &tail[1..], b"]"].concat()).unwrap();
-    assert!(
-        tail[0]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .starts_with("[not shown: the rest of this turn")
-    );
-    // Recorded, the summary's cut starts the next turn.
-    db.compact(
-        "Bob",
-        &plan,
-        "summary of a part",
-        None,
-        0,
-        agent_runtime::store::ContextUsage {
-            bytes: 4096,
-            items: 8,
-        },
-        Value::Null,
-    )
-    .unwrap();
-    let after = db.window("Bob", i64::MAX, i64::MAX).unwrap().unwrap();
-    assert_eq!(after.ids.first(), Some(&window.ids[14]));
 }
 
 #[test]
@@ -18162,6 +18360,7 @@ fn requests_leave_out_blank_text_at_the_length_the_store_counted() {
                     false,
                     0,
                     &[],
+                    &[],
                     None,
                     &mut joined,
                 )
@@ -18172,6 +18371,7 @@ fn requests_leave_out_blank_text_at_the_length_the_store_counted() {
                     strip.into(),
                     false,
                     0,
+                    &[],
                     &[],
                     None,
                     &mut joined,
@@ -18195,6 +18395,7 @@ fn requests_leave_out_blank_text_at_the_length_the_store_counted() {
                     strip.into(),
                     false,
                     0,
+                    &[],
                     &[],
                     anchor,
                     &mut Joined::default(),
@@ -19494,7 +19695,7 @@ fn a_catch_up_step_may_end_before_a_steer_that_follows_a_result() {
     let mut db = db();
     let (prompt, steered, calls) = steered_turn(&mut db);
     let Some(Planning::CatchUp(mut walk)) = db
-        .compaction_plan("Bob", 1, i64::MAX, 8192, 256, false, false)
+        .compaction_plan("Bob", 1, i64::MAX, 8192, 256, false)
         .unwrap()
     else {
         panic!("expected a catch-up walk");
@@ -19603,7 +19804,7 @@ fn a_catch_up_step_through_a_turn_of_messages_ends_between_two_of_them() {
         .unwrap();
     // Each further step at this head, as an overflow takes them.
     let again = |db: &Database| match db
-        .compaction_plan("Bob", 1, i64::MAX, 8192, 256, true, false)
+        .compaction_plan("Bob", 1, i64::MAX, 8192, 256, true)
         .unwrap()
     {
         None => None,
@@ -19831,7 +20032,7 @@ fn a_summary_span_is_sized_without_the_thinking_its_request_leaves_out() {
         assert_eq!(plan.catch_up, catch_up);
         assert!(plan.ids.len() >= 4);
         let (head, tail) =
-            CompactionPlan::frame(Family::Anthropic, None, plan.summary_bytes, false).unwrap();
+            CompactionPlan::frame(Family::Anthropic, None, plan.summary_bytes).unwrap();
         let sent = db.items_by_ids(&plan.ids, i64::MAX, 0).unwrap();
         assert!(!String::from_utf8_lossy(&sent).contains("\"thinking\""));
         assert!(head.len() + sent.len() + tail.len() <= 2048);
@@ -19851,7 +20052,7 @@ fn catch_up_steps(
 ) -> Vec<CompactionPlan> {
     let mut steps: Vec<CompactionPlan> = Vec::new();
     while let Some(Planning::CatchUp(mut walk)) = db
-        .compaction_plan("Bob", 1, i64::MAX, max_bytes, 256, false, false)
+        .compaction_plan("Bob", 1, i64::MAX, max_bytes, 256, false)
         .unwrap()
     {
         while !walk.done() {
@@ -19937,7 +20138,7 @@ fn catch_up_through_a_turn_larger_than_the_budget_cuts_at_its_rounds() {
     let mut first = Vec::new();
     for piece in [1, 7, 4096] {
         let Some(Planning::CatchUp(mut walk)) = db
-            .compaction_plan("Bob", 1, i64::MAX, max_bytes, 256, false, false)
+            .compaction_plan("Bob", 1, i64::MAX, max_bytes, 256, false)
             .unwrap()
         else {
             panic!("expected a catch-up walk");
@@ -20012,7 +20213,7 @@ fn catch_up_cuts_a_finished_turn_larger_than_the_budget_at_its_rounds() {
         converse(&mut db, "Bob", n);
     }
     let Some(Planning::CatchUp(mut walk)) = db
-        .compaction_plan("Bob", 1, i64::MAX, 8192, 256, false, false)
+        .compaction_plan("Bob", 1, i64::MAX, 8192, 256, false)
         .unwrap()
     else {
         panic!("expected a catch-up walk");
@@ -20047,7 +20248,7 @@ fn catch_up_cuts_a_finished_turn_larger_than_the_budget_at_its_rounds() {
     let mut n = 5;
     converse(&mut db, "Bob", n);
     while let Some(Planning::CatchUp(mut walk)) = db
-        .compaction_plan("Bob", 1, i64::MAX, 8192, 256, false, false)
+        .compaction_plan("Bob", 1, i64::MAX, 8192, 256, false)
         .unwrap()
     {
         while !walk.done() {
@@ -20459,7 +20660,7 @@ fn catch_up_steps_at_one_head_extend_the_summary_made_there() {
     let head = db.inspect("Bob").unwrap().head;
     let max_bytes = 8192;
     let plan = |db: &Database, again: bool| match db
-        .compaction_plan("Bob", 1, i64::MAX, max_bytes, 256, again, false)
+        .compaction_plan("Bob", 1, i64::MAX, max_bytes, 256, again)
         .unwrap()
     {
         None => None,
@@ -20547,7 +20748,7 @@ fn a_version_a_fork_sees_is_not_extended_under_it() {
         items: 256,
     };
     let plan = |db: &Database, again: bool| match db
-        .compaction_plan("Bob", 1, i64::MAX, 8192, 256, again, false)
+        .compaction_plan("Bob", 1, i64::MAX, 8192, 256, again)
         .unwrap()
     {
         None => None,
@@ -29517,6 +29718,214 @@ fn a_long_history_packs_and_unpacks_a_stretch_at_a_time() {
     drop(db);
 }
 
+/// The steps an idle bot's scripts ran are packed with its history, a
+/// stretch at a time, and read back as they were written: each argument
+/// and output packed only when that is smaller. A bot that works again
+/// keeps them packed, and its new turns' steps are packed once it has
+/// been idle a week again.
+#[test]
+fn an_idle_bots_steps_are_packed_and_read_back_as_written() {
+    use agent_runtime::store::StepsOf;
+    let (_root, path) = store_path();
+    let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+    db.create("Bob", Some("/synthetic"), binding()).unwrap();
+    let conn = Connection::open(&path).unwrap();
+    let count = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+    let mut id = 0;
+    // A turn of Bob's whose script ran `steps` steps: long outputs that
+    // repeat, a tiny one packing would grow, one that never ended, and
+    // a long patch as arguments.
+    let mut turn_with_steps = |db: &mut Database, index: usize, steps: usize| {
+        let turn = db
+            .begin(
+                "Bob",
+                &format!("r{index}"),
+                &format!("turn {index}"),
+                true,
+                &TurnOptions::default(),
+                allow_provider,
+            )
+            .unwrap()
+            .turn;
+        db.append(turn, vec![assistant("ran it")], &[], None)
+            .unwrap();
+        db.finish(turn, None).unwrap();
+        for step in 0..steps {
+            id += 1;
+            let (arguments, output) = match step {
+                0 => ("{}".to_owned(), Some("ok".to_owned())),
+                1 => ("{}".to_owned(), None),
+                2 => (
+                    json!({"patch": format!("+ line {index} of a patch\n").repeat(500)})
+                        .to_string(),
+                    Some("applied".to_owned()),
+                ),
+                _ => (
+                    json!({"cmd": format!("cargo test -p crate{step}")}).to_string(),
+                    Some(format!("test {index}.{step} ... ok, ünïcode\n").repeat(400)),
+                ),
+            };
+            conn.execute(
+                "INSERT INTO step_calls(id,turn,call_id,name,arguments,output,failed)
+                 VALUES (?,?,?,'shell',?,?,0)",
+                rusqlite::params![id, turn, format!("script-0/{step}"), arguments, output],
+            )
+            .unwrap();
+        }
+        turn
+    };
+    let mut turns: Vec<i64> = (0..3)
+        .map(|index| turn_with_steps(&mut db, index, 40))
+        .collect();
+    let reads = |db: &Database, turns: &[i64]| -> Vec<Value> {
+        turns
+            .iter()
+            .map(|turn| {
+                db.step_calls("Bob", StepsOf::Turn(*turn), "script-0", None, None, 1000)
+                    .unwrap()
+            })
+            .collect()
+    };
+    let before = reads(&db, &turns);
+    assert_eq!(before[0]["steps"].as_array().unwrap().len(), 40);
+    let age = || {
+        conn.execute(
+            "UPDATE bots SET last_finished_ms=last_finished_ms-?",
+            [PACK_IDLE_MS + 1_000],
+        )
+        .unwrap();
+    };
+    let packed = || count("SELECT count(output_packed)+count(arguments_packed) FROM step_calls");
+    age();
+    let now = epoch_now() as i64;
+    // About 1.2 MB of outputs: more than one batch reads.
+    assert!(pack_all(&mut db, now) >= 2);
+    // Each turn's 37 long outputs and one patch.
+    assert_eq!(packed(), 3 * 38);
+    assert_eq!(
+        count("SELECT count(*) FROM step_calls WHERE output_packed IS NULL AND output IS NOT NULL"),
+        6
+    );
+    assert_eq!(
+        count("SELECT count(*) FROM step_calls WHERE typeof(output)='blob'"),
+        3 * 37
+    );
+    assert_eq!(reads(&db, &turns), before);
+    assert_eq!(
+        count("SELECT count(*) FROM bots WHERE packed_turn=last_turn AND packed_step IS NULL"),
+        1
+    );
+    // Nothing is due: a pass finds no one.
+    assert_eq!(pack_all(&mut db, now), 0);
+    // Bob works again: his steps stay packed, read as written, and once
+    // his new turn is a week old its steps are packed too.
+    turns.push(turn_with_steps(&mut db, 3, 4));
+    assert!(pack_all(&mut db, now) > 0);
+    assert_eq!(packed(), 3 * 38);
+    let woke = reads(&db, &turns);
+    assert_eq!(woke[..3], before[..]);
+    age();
+    assert!(pack_all(&mut db, now) > 0);
+    assert_eq!(packed(), 3 * 38 + 2);
+    assert_eq!(reads(&db, &turns), woke);
+    drop(conn);
+    drop(db);
+}
+
+/// A bot whose only message failed before its turn started has ended a
+/// turn but has no history: packing passes it, and the bots after it are
+/// packed.
+#[test]
+fn a_bot_whose_message_never_started_does_not_stop_packing() {
+    let (_root, path) = store_path();
+    let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+    db.create("Ann", Some("/synthetic"), binding()).unwrap();
+    db.create("Bob", Some("/synthetic"), binding()).unwrap();
+    let queued = db
+        .begin("Ann", "r1", "go", false, &queue(), allow_provider)
+        .unwrap()
+        .turn;
+    db.end_queued(queued, &Error::new("provider_unavailable"))
+        .unwrap();
+    let turn = db
+        .begin(
+            "Bob",
+            "r1",
+            "go",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    db.append(turn, vec![assistant("ran it")], &[], None)
+        .unwrap();
+    db.finish(turn, None).unwrap();
+    let conn = Connection::open(&path).unwrap();
+    conn.execute(
+        "INSERT INTO step_calls(turn,call_id,name,arguments,output,failed)
+         VALUES (?,'script-0/0','shell','{}',?,0)",
+        rusqlite::params![turn, "test ... ok\n".repeat(400)],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE bots SET last_finished_ms=last_finished_ms-?",
+        [PACK_IDLE_MS + 1_000],
+    )
+    .unwrap();
+    let count = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+    assert_eq!(
+        count(
+            "SELECT count(*) FROM bots WHERE name='Ann' AND head IS NULL AND last_turn IS NOT NULL"
+        ),
+        1
+    );
+    let now = epoch_now() as i64;
+    assert_eq!(pack_all(&mut db, now), 2);
+    assert_eq!(count("SELECT count(output_packed) FROM step_calls"), 1);
+    assert_eq!(pack_all(&mut db, now), 0);
+    drop(conn);
+    drop(db);
+}
+
+/// Schema 135: a store from 134 takes the columns packing a step's
+/// arguments and output needs, and how far a bot's steps are packed.
+#[test]
+fn a_store_from_134_takes_packed_steps() {
+    let (_root, path) = store_path();
+    drop(Database::initialize(Connection::open(&path).unwrap()).unwrap());
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "ALTER TABLE step_calls DROP COLUMN arguments_packed;
+             ALTER TABLE step_calls DROP COLUMN output_packed;
+             ALTER TABLE bots DROP COLUMN packed_turn;
+             ALTER TABLE bots DROP COLUMN packed_step;
+             PRAGMA user_version=134;",
+        )
+        .unwrap();
+    drop(Database::initialize(Connection::open(&path).unwrap()).unwrap());
+    assert_eq!(
+        count(&path, "PRAGMA user_version"),
+        i64::from(Database::SCHEMA)
+    );
+    assert_eq!(
+        count(
+            &path,
+            "SELECT count(*) FROM pragma_table_info('step_calls')
+             WHERE name IN ('arguments_packed','output_packed')"
+        ),
+        2
+    );
+    assert_eq!(
+        count(
+            &path,
+            "SELECT count(*) FROM pragma_table_info('bots') WHERE name IN ('packed_turn','packed_step')"
+        ),
+        2
+    );
+}
+
 /// A text many bots hold is kept once: instructions, and what the events
 /// of kept configures carry, which read back as they were given. A text
 /// goes once nothing holds it.
@@ -30172,8 +30581,8 @@ fn catch_up_summarizes_a_long_turn_of_notes_and_replies_in_steps() {
         let mut steps = 0;
         while let Some(plan) = compaction_plan(&db, "Bob", 1, 48 << 10, 4096).unwrap() {
             assert!(
-                !plan.unread,
-                "{family:?}: the long turn is read, not skipped"
+                plan.digests.is_empty(),
+                "{family:?}: the long turn is read whole"
             );
             let summary = "s".repeat(plan.summary_bytes);
             db.compact("Bob", &plan, &summary, None, 48, limit, Value::Null)
@@ -30697,6 +31106,74 @@ fn metadata_sent_with_a_message_lands_with_it_or_not_at_all() {
     );
 }
 
+/// Protocol 143: the history and `prompts` list a message with the
+/// metadata changes it was sent with, as its event carried them, once the
+/// event is gone; a message sent with none lists none.
+#[test]
+fn the_history_lists_a_message_with_the_metadata_it_was_sent_with() {
+    let mut db = db();
+    db.create("Bob", Some("/synthetic"), binding()).unwrap();
+    let titled = TurnOptions {
+        metadata: Some(metadata(
+            json!({"app.title":"Fix the login page","app.board":null}),
+        )),
+        ..TurnOptions::default()
+    };
+    let started = db
+        .begin(
+            "Bob",
+            "r1",
+            "fix the login page",
+            true,
+            &titled,
+            allow_provider,
+        )
+        .unwrap();
+    let node = started.entry.unwrap()["data"]["node"].as_i64().unwrap();
+    let read = db.history_items("Bob", &[node]).unwrap();
+    assert_eq!(
+        read["items"][0]["metadata"],
+        json!({"app.title":"Fix the login page","app.board":null})
+    );
+    let prompts = db.prompts("Bob", started.turn, 64 * 1024).unwrap();
+    assert_eq!(
+        prompts["prompts"][0]["metadata"],
+        json!({"app.title":"Fix the login page","app.board":null})
+    );
+    // Counted before the words: a budget that holds it cuts the words,
+    // and one that cannot leaves it out and says the entry was cut.
+    let prompts = db.prompts("Bob", started.turn, 60).unwrap();
+    let prompt = &prompts["prompts"][0];
+    assert_eq!(prompt["metadata"]["app.title"], json!("Fix the login page"));
+    assert_eq!(prompt["truncated"], json!(true), "{prompts}");
+    assert!(prompt["text"].as_str().unwrap().len() < "fix the login page".len());
+    let prompts = db.prompts("Bob", started.turn, 20).unwrap();
+    let prompt = &prompts["prompts"][0];
+    assert!(prompt.get("metadata").is_none(), "{prompts}");
+    assert_eq!(prompt["truncated"], json!(true), "{prompts}");
+    db.finish(started.turn, None).unwrap();
+    let plain = db
+        .begin(
+            "Bob",
+            "r2",
+            "and the signup page",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap();
+    let node = plain.entry.unwrap()["data"]["node"].as_i64().unwrap();
+    let read = db.history_items("Bob", &[node]).unwrap();
+    assert!(read["items"][0].get("metadata").is_none(), "{read}");
+    let prompts = db.prompts("Bob", plain.turn, 64 * 1024).unwrap();
+    assert!(prompts["prompts"][0].get("metadata").is_none(), "{prompts}");
+    // The earlier message keeps its own, listed among the earlier.
+    assert_eq!(
+        prompts["earlier"][0]["metadata"]["app.title"],
+        json!("Fix the login page")
+    );
+}
+
 /// Schema 134: `bots` finds the bots whose metadata holds one key's value,
 /// read by the metadata's index, in name order and paged as any page, with
 /// the page's other filters.
@@ -30856,15 +31333,15 @@ fn deletion_chunks_events_turns_and_messages_and_resumes_cleanly() {
         converse(&mut db, "Carol", 1);
         db.keep_configure("Carol", carol, 1, &shared_cfg).unwrap();
 
-        // Give Bob 80 turns (so turns, turn_models, and messages all exceed a
-        // piece=1 chunk of 32), prune retained_turns so stage 1 is empty, and
-        // add 140 bot-level configure_pending events (exceeding a piece=1
-        // events chunk of 64) holding both shared and Bob-only texts.
-        for n in 1..=80 {
+        // Give Bob 200 turns (exceeding a piece=1 turn+message chunk of 128),
+        // prune retained_turns so stage 1 clears in one piece, and add 300
+        // bot-level configure_pending events (exceeding a piece=1 events chunk
+        // of 256) holding both shared and Bob-only texts.
+        for n in 1..=200 {
             converse(&mut db, "Bob", n);
         }
         db.prune("Bob", 1).unwrap();
-        for n in 1..=70 {
+        for n in 1..=150 {
             db.keep_configure("Bob", bob, n, &shared_cfg).unwrap();
             db.keep_configure("Bob", bob, n, &own_cfg).unwrap();
         }
@@ -30872,14 +31349,14 @@ fn deletion_chunks_events_turns_and_messages_and_resumes_cleanly() {
             count(&path, "SELECT COUNT(*) FROM retained_turns WHERE bot='Bob'"),
             1
         );
-        assert!(count(&path, "SELECT COUNT(*) FROM events WHERE bot='Bob'") > 128);
+        assert!(count(&path, "SELECT COUNT(*) FROM events WHERE bot='Bob'") > 256);
         assert_eq!(
             count(&path, "SELECT COUNT(*) FROM turns WHERE bot='Bob'"),
-            80
+            200
         );
         assert_eq!(
             count(&path, "SELECT COUNT(*) FROM messages WHERE bot='Bob'"),
-            80
+            200
         );
 
         // Piece 1 with piece=1 clears the single remaining retained_turn.
@@ -30891,10 +31368,10 @@ fn deletion_chunks_events_turns_and_messages_and_resumes_cleanly() {
             0
         );
 
-        // Next piece hits the chunked events stage (limit piece*64 = 64).
+        // Next piece hits the chunked events stage (limit piece*256 = 256).
         let mut piece = db.delete_bot_piece("Bob", id, None, 1).unwrap();
         assert_eq!(piece["done"], false, "{piece}");
-        assert_eq!(piece["events"], 64, "{piece}");
+        assert_eq!(piece["events"], 256, "{piece}");
         assert_eq!(piece["turns"], 0, "{piece}");
         // Remaining Bob configure_pending events still hold their texts.
         let own_events = count(
@@ -30910,62 +31387,38 @@ fn deletion_chunks_events_turns_and_messages_and_resumes_cleanly() {
         );
         assert_eq!(
             count(&path, "SELECT COUNT(*) FROM turns WHERE bot='Bob'"),
-            80
+            200
         );
         assert_eq!(
             count(&path, "SELECT COUNT(*) FROM messages WHERE bot='Bob'"),
-            80
+            200
         );
 
-        // Drain the rest of Bob's events until turns start chunking.
+        // Drain the rest of Bob's events until turns+messages start chunking
+        // (limit piece*128 = 128 turns and their 128 opening messages together).
         let mut turns_deleted = 0;
         while turns_deleted == 0 {
             piece = db.delete_bot_piece("Bob", id, None, 1).unwrap();
             assert_eq!(piece["done"], false, "{piece}");
             turns_deleted = piece["turns"].as_i64().unwrap();
         }
-        assert_eq!(turns_deleted, 32, "{piece}");
+        assert_eq!(turns_deleted, 128, "{piece}");
         assert_eq!(
             count(&path, "SELECT COUNT(*) FROM events WHERE bot='Bob'"),
             0
         );
         assert_eq!(
             count(&path, "SELECT COUNT(*) FROM turns WHERE bot='Bob'"),
-            48
+            72
         );
         assert_eq!(
             count(&path, "SELECT COUNT(*) FROM messages WHERE bot='Bob'"),
-            80
-        );
-
-        // Drain the rest of Bob's turns; once turns hit 0, messages chunk at 32.
-        let piece = db.delete_bot_piece("Bob", id, None, 1).unwrap();
-        assert_eq!(piece["done"], false, "{piece}");
-        assert_eq!(piece["turns"], 32, "{piece}");
-        assert_eq!(
-            count(&path, "SELECT COUNT(*) FROM turns WHERE bot='Bob'"),
-            16
-        );
-        assert_eq!(
-            count(&path, "SELECT COUNT(*) FROM messages WHERE bot='Bob'"),
-            80
-        );
-
-        // Next piece finishes the remaining 16 turns and deletes the first 32 messages.
-        let piece = db.delete_bot_piece("Bob", id, None, 1).unwrap();
-        assert_eq!(piece["done"], false, "{piece}");
-        assert_eq!(piece["turns"], 16, "{piece}");
-        assert_eq!(
-            count(&path, "SELECT COUNT(*) FROM turns WHERE bot='Bob'"),
-            0
-        );
-        assert_eq!(
-            count(&path, "SELECT COUNT(*) FROM messages WHERE bot='Bob'"),
-            48
+            72
         );
     }
 
-    // Reopen mid-messages deletion: startup finishes the interrupted deletion cleanly.
+    // Reopen mid-turns/messages deletion: startup finishes the interrupted
+    // deletion cleanly.
     {
         let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
         assert_eq!(db.inspect("Bob").unwrap_err().code, "bot_not_found");
@@ -31015,4 +31468,156 @@ fn deletion_chunks_events_turns_and_messages_and_resumes_cleanly() {
         ),
         1
     );
+}
+
+#[test]
+fn deletion_chunks_step_calls_per_turn_and_preserves_forked_steps() {
+    let (_root, path) = store_path();
+    let answer_node: i64;
+    let t1: i64;
+    let t2: i64;
+    let t3: i64;
+
+    {
+        let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+        db.create("Bob", Some("/synthetic"), binding()).unwrap();
+
+        // Turn 1: answered script call (5 stepped rows kept for a surviving
+        // fork) plus 150 unstepped rows (> piece*64 = 64 for piece=1).
+        t1 = db
+            .begin(
+                "Bob",
+                "r1",
+                "turn 1",
+                true,
+                &TurnOptions::default(),
+                allow_provider,
+            )
+            .unwrap()
+            .turn;
+        let conn = Connection::open(&path).unwrap();
+        let mut step_id = 1_000i64;
+        for s in 0..5 {
+            step_id += 1;
+            conn.execute(
+                "INSERT INTO step_calls(id,turn,call_id,name,arguments,output,failed)
+                 VALUES (?,?,?,'shell','{}','kept',0)",
+                rusqlite::params![step_id, t1, format!("script-kept/{s}")],
+            )
+            .unwrap();
+        }
+        let (_, answered) = exchange(&mut db, t1, "script-kept", "ok");
+        answer_node = answered;
+        db.append(t1, vec![assistant("done 1")], &[], None).unwrap();
+        db.finish(t1, None).unwrap();
+        for s in 0..150 {
+            step_id += 1;
+            conn.execute(
+                "INSERT INTO step_calls(id,turn,call_id,name,arguments,output,failed)
+                 VALUES (?,?,?,'shell','{}','orphan',0)",
+                rusqlite::params![step_id, t1, format!("script-orphan/{s}")],
+            )
+            .unwrap();
+        }
+
+        // Fork Bob right after Turn 1 so Branch keeps answer_node alive.
+        db.fork("Bob", "Branch", Fork::default()).unwrap();
+
+        // Turns 2 and 3: 40 unstepped step_calls each (across multiple turns).
+        let make_turn = |db: &mut Database, req: &str, prefix: &str, id_counter: &mut i64| -> i64 {
+            let t = db
+                .begin(
+                    "Bob",
+                    req,
+                    req,
+                    true,
+                    &TurnOptions::default(),
+                    allow_provider,
+                )
+                .unwrap()
+                .turn;
+            db.append(t, vec![assistant("done")], &[], None).unwrap();
+            db.finish(t, None).unwrap();
+            for s in 0..40 {
+                *id_counter += 1;
+                conn.execute(
+                    "INSERT INTO step_calls(id,turn,call_id,name,arguments,output,failed)
+                     VALUES (?,?,?,'shell','{}','orphan',0)",
+                    rusqlite::params![*id_counter, t, format!("{prefix}/{s}")],
+                )
+                .unwrap();
+            }
+            t
+        };
+        t2 = make_turn(&mut db, "r2", "script-t2", &mut step_id);
+        t3 = make_turn(&mut db, "r3", "script-t3", &mut step_id);
+        drop(conn);
+
+        // Prune Bob to 1 retained_turn; start_delete_bot(..., 1) clears it so
+        // the following pieces exercise step_calls/turns chunking directly.
+        db.prune("Bob", 1).unwrap();
+        assert_eq!(
+            count(&path, "SELECT COUNT(*) FROM retained_turns WHERE bot='Bob'"),
+            1
+        );
+        assert_eq!(
+            count(&path, "SELECT COUNT(*) FROM step_calls"),
+            5 + 150 + 40 + 40
+        );
+
+        let (id, retained) = db.start_delete_bot("Bob", 1).unwrap();
+        assert_eq!(retained["done"], false, "{retained}");
+        assert_eq!(
+            count(&path, "SELECT COUNT(*) FROM retained_turns WHERE bot='Bob'"),
+            0
+        );
+
+        // Pieces 1..3 with piece=1 (step_budget=64): drain 64 unstepped rows
+        // each (192 of 230 total) before deleting the turns in this window.
+        for chunk in 1..=3 {
+            let piece = db.delete_bot_piece("Bob", id, None, 1).unwrap();
+            assert_eq!(piece["done"], false, "chunk {chunk}: {piece}");
+            assert_eq!(piece["step_calls"], 64, "chunk {chunk}: {piece}");
+            assert_eq!(piece["turns"], 0, "chunk {chunk}: {piece}");
+            assert_eq!(
+                count(&path, "SELECT COUNT(*) FROM turns WHERE bot='Bob'"),
+                3
+            );
+        }
+        assert_eq!(count(&path, "SELECT COUNT(*) FROM step_calls"), 5 + 38);
+    }
+
+    // Reopen mid-step_calls deletion: startup finishes draining the remaining
+    // 38 unstepped step_calls, all 3 turns, messages, and unreached nodes.
+    let db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+    assert_eq!(db.inspect("Bob").unwrap_err().code, "bot_not_found");
+    assert_eq!(
+        count(&path, "SELECT COUNT(*) FROM turns WHERE bot='Bob'"),
+        0
+    );
+    assert_eq!(
+        count(
+            &path,
+            &format!("SELECT COUNT(*) FROM step_calls WHERE turn IN ({t2},{t3})")
+        ),
+        0
+    );
+    assert_eq!(
+        count(
+            &path,
+            &format!("SELECT COUNT(*) FROM step_calls WHERE turn={t1}")
+        ),
+        5
+    );
+    let kept = db
+        .step_calls(
+            "Branch",
+            agent_runtime::store::StepsOf::Node(answer_node),
+            "script-kept",
+            None,
+            None,
+            100,
+        )
+        .unwrap();
+    assert_eq!(kept["steps"].as_array().unwrap().len(), 5, "{kept}");
 }

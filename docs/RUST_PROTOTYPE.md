@@ -726,7 +726,7 @@ keeps what it started with; the next start takes a change.
 | Flag | Bounds | Default |
 | --- | --- | --- |
 | `--max-processes` | Child processes running at once, foreground or background. Waiting never counts. | 64 per logical CPU |
-| `--max-lasting` | Processes that outlive their call, still running, daemon-wide: terminals and detached shell commands together. A terminal holds its slot until its whole session is gone, a detached command until it and whatever it left running in its process group are gone. Zero is unbounded. | 4 per logical CPU |
+| `--max-lasting` | Processes that outlive their call, still running, daemon-wide: terminals and detached shell commands together. A terminal holds its slot until its whole session is gone, a detached command until it and whatever it left running in its process group (sandboxed on Linux, its pid namespace) are gone. Zero is unbounded. | 4 per logical CPU |
 | `--max-active` | Turns with a live task: a model call in flight or a foreground tool. Parked turns never count. | 4,096 |
 | `--max-pending` | Submissions waiting to start: queued behind a bot's own work or ready for a slot, daemon-wide. A submission that would wait past the bound answers `pending_limit` and writes nothing; one that starts at once is never refused by it. | none |
 | `--max-pending-bytes` | UTF-8 bytes of those waiting submissions: their prompts and the words they quote, which wait with them. | none |
@@ -2359,14 +2359,18 @@ holds. `submit` takes it too, made in the same commit as the message, and
 the message's event (`accepted`, `queued` or `attached`) carries the
 changes as sent; a keyed resend with other changes is an
 `idempotency_conflict`. `run --metadata JSON` sends it on `create` for a
-new bot, on `submit` for one that exists. A fork copies its source's, and
+new bot and on its first message too, on `submit` for one that exists. A fork copies its source's, and
 its `forked` event carries it. `inspect`, the record and `bots` pages
 carry what a bot holds, and leave it out when it holds none. `bots` takes
 `metadata`, one key and its value (`{"app.team": "billing"}`), and lists
 only the bots that hold it, read from the index first; anything else is
 `invalid_bot_filter`. Every change is kept in `metadata_changes`: one sent
 with a message by the message's id, one made alone, or a fork's copy, as a
-row of its own, with when it was written. A deleted bot's metadata and its
+row of its own, with when it was written. `history_items` lists a
+message's item, and `prompts` a message, with the changes it was sent with, as its event carried
+them, under `metadata`, so a client reads again what it kept on a message
+once the event is gone, as Pi keeps a custom message's `details` (protocol
+143). A deleted bot's metadata and its
 changes go with it. `list_agents` gives an agent the same: each agent's
 metadata, and `metadata` with one key and value to list only those holding
 it; `spawn_agent` takes `metadata` for a new agent, and a fork refuses it.
@@ -3690,7 +3694,8 @@ a shrink a person or a program asks for, as `git gc` or PostgreSQL's
 `{bytes, used_bytes, free_page_bytes, due_bots, due_bytes, needs, room, estimate_ms}`:
 the file's bytes and those of its pages that hold anything and that are
 free; the bots packing would pack now (no turn running, none ended in a
-week) and the bytes of their items still plain; `needs`, each file system
+week) and the bytes of their items still plain, the steps their scripts
+ran left out; `needs`, each file system
 the `VACUUM` writes as `{folder, bytes, free}`, with `room` whether each
 has that much free; and about how long it takes, from rates measured on
 synthetic stores ([DAEMON_MEASUREMENTS.md](DAEMON_MEASUREMENTS.md#shrinking-the-store-by-hand)).
@@ -3950,10 +3955,14 @@ group kill at the call's end applies to it, so it outlives the turn and the daem
 `--max-processes`. Its handle is tracked as a background command's is
 (protocol 72, schema 97), as Codex tracks every command it leaves
 running: `write_stdin` with `kill: true` on it, or `stop_process`, ends
-its process group (and on Linux a sandboxed one's pid namespace), `wait`
-on it reports how it ended, and its end is told as a background command's
-once nothing it left in its group runs, `{exit_code, success,
-wall_time_ms}` by its leader's exit. Its row records its pid and when
+its process group (and on Linux a sandboxed one's whole pid namespace,
+through the namespace's init, whatever left the command's group or
+session, as Codex's sandbox ends with its command), `wait` on it reports
+how it ended, and its end is told as a background command's once nothing
+it left in its group runs, or, sandboxed on Linux, in its namespace:
+bubblewrap exits with the command's shell, but the namespace's init runs
+while anything in it does. `{exit_code, success, wall_time_ms}` is by its
+leader's exit. Its row records its pid and when
 that leader started (`/proc` `starttime` on Linux, `proc_pidinfo` on
 macOS), so a daemon started later watches it again and stops it by its
 handle when its leader still runs and started then. A group whose leader
@@ -3965,7 +3974,8 @@ place under `--max-lasting` even past a bound lowered meanwhile: no new
 one starts until enough end. What does bound it is
 `--max-lasting`, shared with terminals as a systemd slice holds a
 service's processes: each detached command retains a slot until its async
-waiter has reaped it and nothing it left in its process group runs (a
+waiter has reaped it and nothing it left in its process group, or its
+sandbox's pid namespace on Linux, runs (a
 launcher that starts a service with `cmd &` and exits keeps the slot while
 the service runs, looked for each second; on Linux a member that has
 exited but is not reaped, as under an init that does not reap orphans, does
@@ -6077,8 +6087,16 @@ behind it until the steps reach the tail. The `compacted` event says `catch_up`.
 turns means walking the lineage back from the head, since nodes only point
 to their parents and forks give a node several children. That walk reads
 metadata in pieces of 1,024 nodes, so other bots' reads interleave with it,
-and only rows inside the budget leave SQLite. A
-round larger than the whole budget cannot be summarized and answers `compaction_span_limit`. Catch-up
+and only rows inside the item budget leave SQLite. A
+round larger than the whole budget goes with its largest tool results as
+digests, until no result sent whole is larger than a digest: the summarizer first reads each such result on its own, in pieces
+as large as its requests where the result is larger, and what it writes of
+it takes the result's place in the summary request, each digest an even
+share of the room the rest of the round leaves (schema 136 keeps them by
+result and summarizer, each piece's as it is written, so a summary asked
+for again, or a turn parked part way, goes on from what is written). Only a
+round whose other items do not fit beside a digest of each result answers
+`compaction_span_limit`, with the sizes that did not fit. Catch-up
 converges while a step covers more than one round adds. The complete
 summarizer input is byte-bounded including its previous summary and request
 marker and the item count, and the final marker gives the summarizer its

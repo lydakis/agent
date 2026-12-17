@@ -19643,6 +19643,78 @@ Sorting runs read back in order beats sorting millions of separate
 allocations, so the change is faster at both sizes; memory stays flat
 where main's grows with the events.
 
+## The steps of idle agents' scripts packed (schema 135), 2026-12-17
+
+Schema 135 packs what a script's steps ran with and printed (`step_calls`
+arguments and outputs) under the rule and in the pass that pack an idle
+agent's history: a bot with no turn running whose last turn ended a week
+ago, zstd level 3, each value only when that is smaller, 1 MiB batches
+while no turn runs. [STORAGE_GROWTH.md](STORAGE_GROWTH.md#the-steps-of-idle-agents-scripts-packed-schema-135)
+has the design.
+
+### 40,000 agents
+
+`bench/step_packing.py` on a `bench.store_gen` store of 40,000 agents and
+40,220 turns given 122,656 steps (1,408 MB of arguments and outputs, shaped
+as the load profile's box keeps them), every agent's last turn moved back
+eight days, release builds of main e27bc586 and this change, three rounds
+a side, Linux x86_64:
+
+| Measure | Main | Change |
+| --- | ---: | ---: |
+| Step bytes after the pass | 1,408 MB | 435 MB (3.24x smaller) |
+| File before | 1,591 MB | 1,591 MB |
+| File after the pass | 1,607 MB | 695 to 697 MB |
+| File after `store_shrink` | 1,581 MB | 590 MB |
+| The pass, s | 62.0 to 66.1 | 78.7 to 86.5 |
+| `store_shrink`'s VACUUM, s | 7.7 to 9.4 | 2.3 to 3.5 |
+| Ready, at the upgrade, s | 0.01 to 0.04 | 0.02 to 0.05 |
+
+The pass runs only while no turn runs, a batch at a time, so the 17 s more
+it takes never stand in a turn's way; on a store where some turn always
+runs it waits for a quiet moment, or `store shrink` packs at once.
+
+Reading one call's steps (`step_calls`), 2,000 calls whose outputs are 4
+to 500 KB, three passes, on each side's packed and vacuumed store with
+nothing else running, four rounds alternating which side goes first
+(`step_packing read`); the median of the rounds' medians, the range of the
+rounds in brackets:
+
+| ms | Main, plain | Change, packed |
+| --- | ---: | ---: |
+| p50 | 0.62 (0.60 to 0.70) | 0.74 (0.70 to 0.77) |
+| p90 | 1.52 (1.47 to 1.60) | 1.75 (1.70 to 1.80) |
+| p99 | 4.45 (4.39 to 4.50) | 5.03 (4.69 to 5.16) |
+
+Reading a packed step costs its decoding, about 0.1 ms at the median and
+0.6 ms at the p99, only for agents idle a week; the steps of a turn that
+ran in the last week are never packed.
+
+### The screen against main
+
+`bench.perf_gate` benches, release builds of main e27bc586 and this change,
+six rounds a side alternating which side goes first (the first two screens,
+each side always second, swung by 20 to 60% toward whichever ran second),
+the binaries' page cache dropped before each bench:
+
+| Bench | Measure | Main | Change |
+| --- | --- | ---: | ---: |
+| admission | lone submit CPU, ms | 36.6 | 35.7 |
+| admission | burst submit p99, ms | 4.21 | 4.18 |
+| completion | release to terminal p99, ms | 10.22 | 10.53 |
+| footprint | idle RSS, MiB | 25.2 | 25.4 |
+| footprint | per idle bot, KiB | 1.49 | 1.53 |
+| footprint | RSS after a turn each, MiB | 41.0 | 42.0 |
+| footprint | CPU per turn, ms | 0.904 | 0.838 |
+| footprint | written to disk per turn, KiB | 44.8 | 45.4 |
+| lifecycle | CPU, s | 0.59 | 0.605 |
+| lifecycle | p95 turn, ms | 577.9 | 579.4 |
+| lifecycle | peak RSS, MiB | 34.7 | 35.2 |
+
+Even: nothing on a turn's path changed, and every difference is inside
+the spread of single rounds (RSS after a turn read 40.4 to 44.6 MiB on
+the change across screens, 41.0 to 42.0 on main).
+
 ## Release 0.12.16 against 0.12.15
 
 0.12.16 is a patch release, cut on 12-16. It holds every pull request merged since 0.12.15 up to #1995, the release commit 48241e67, including the native Mac app (#1986, #1988, #1994) and agent metadata (#1978, #1995). The protocol moves from 139 to 142 (#1976, #1989, #1978), and the schema from 131 to 134 (#1778, #1976, #1978).
@@ -19804,66 +19876,126 @@ went away once both binaries were copied afresh, so it came from how the
 freshly linked file sat in the page cache, not from the change. A Claude call
 parses one item more (the one it marks) as it streams.
 
-## Index `flags(node)` and chunk bot deletion (schema 135), 2026-12-17
+## A sandboxed detached command's stop ends its whole pid namespace, 2026-12-17
 
-Two SQLite writer-thread bottlenecks during bot deletion:
+A stop on a sandboxed detached command now kills its pid namespace's init, so what left the command's group (`setsid`, `timeout`) ends too, and the command holds its lasting slot until the namespace is empty. The watcher learns the init's end from the sandbox's sync pipe (one epoll registration, no polling); a daemon that found the command after a restart looks at the init once a second, as it does the leader.
 
-1. `free_node()` ran `UPDATE OR REPLACE flags SET node=?2 WHERE node=?1`
-   and `DELETE FROM flags WHERE node=?` with no index on `flags(node)`,
-   scanning `flags_flag` on every freed node (up to 128 full scans per
-   deletion piece). Schema 135 (`ADDS_ONLY`) adds `flags_node` on
-   `flags(node)`, turning both statements into `SEARCH flags USING
-   COVERING INDEX flags_node (node=?)`.
-2. `delete_bot_piece_for()` ran `DELETE FROM events WHERE bot=?`,
-   `DELETE FROM turns WHERE bot=?`, and `DELETE FROM messages WHERE bot=?`
-   unbounded in one writer transaction. Each now runs in bounded chunks
-   using the existing `piece` multiples (`piece * 64` for events,
-   releasing only texts held by deleted rows via `DELETE ... RETURNING`;
-   `piece * 32` for turns, then `piece * 32` for messages, preserving
-   `turns.id -> messages.id` and `messages.node -> nodes.id` FK order
-   across interruptions).
+`bench_detached.py` (48 detach turns of `sleep 8; exit 3`, then a wait on every handle), four alternating rounds a side, main e27bc58 against this change, both binaries copied and their page cache dropped before the runs. Medians:
 
-Matched ABBA daemon screen (`6e66a7b` base vs head, Linux 6.18.65 x86_64,
-2 CPUs, matched release `--bin agent` builds).
+| | Turn p50 ms | Turn p95 ms | All ends recorded s | Daemon CPU s | Daemon peak RSS MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Sandboxed, main | 97.6 | 103.5 | 12.71 | 0.78 | 26.1 |
+| Sandboxed, this change | 94.9 | 99.6 | 12.62 | 0.74 | 25.9 |
+| Unsandboxed, main | 97.0 | 102.2 | 12.68 | 0.79 | 25.9 |
+| Unsandboxed, this change | 96.2 | 101.5 | 12.66 | 0.77 | 26.1 |
 
-### Targeted bot-deletion screen (4 ABBA rounds/side)
+- Even. A first version that looked at the init once a second recorded sandboxed ends 0.6 s later (12.71 against 13.32 s); waiting on the pipe removed that.
+- Before the binaries were copied together, the change's binary, built last, read 1.4 MiB more RSS in every round: page-cache fault-around on the newer file, not the code.
 
-Identical schema-134 seed stores copied fresh before each run; `delete`
-runs on `Victim` while a second socket connection sends `configure`
-metadata writes to an idle `Probe` bot every 2 ms. Medians and min..max
-ranges:
+The Perf workflow's daemon screens, two alternating rounds a side as it runs them, main 228ec97 against this change (merged with it), both binaries copied and their page cache dropped (`bench.perf_gate`, medians):
 
-| Scenario | Measure | Base (`6e66a7b`) | Head | Change |
+| Bench | Measure | main | This change | Change |
 | --- | --- | ---: | ---: | ---: |
-| 2k turns, 10k events, 4k nodes, 10k flags | `delete_bot` writer CPU (`ran_ms`) | 2,250.5 (2,176..2,254) | 249.0 (241..288) | -88.9% (9.0× faster) |
-| 2k turns, 10k events, 4k nodes, 10k flags | max single-piece writer hold (`slowest_ms`) | 108.5 (98..112) | 7.5 (6..16) | -93.1% (14.5× lower) |
-| 2k turns, 10k events, 4k nodes, 10k flags | end-to-end `delete` wall, ms | 2,550.3 (2,454..2,921) | 1,128.4 (1,035..1,202) | -55.8% (2.3× faster) |
-| 2k turns, 10k events, 4k nodes, 10k flags | concurrent `Probe` write max, ms | 131.7 (113.8..149.8) | 48.5 (32.9..85.3) | -63.2% (2.7× lower) |
-| 4k nodes, 10k flags (isolates `flags_node`) | `delete_bot` writer CPU (`ran_ms`) | 2,483.0 (2,209..4,118) | 236.5 (205..251) | -90.5% (10.5× faster) |
-| 4k nodes, 10k flags (isolates `flags_node`) | max single-piece writer hold (`slowest_ms`) | 144.5 (114..258) | 14.5 (11..17) | -90.0% (10.0× lower) |
-| 4k nodes, 10k flags (isolates `flags_node`) | end-to-end `delete` wall, ms | 2,793.9 (2,476..4,851) | 573.9 (476..653) | -79.5% (4.9× faster) |
-| 2k turns, 10k events, 0 nodes/flags (isolates chunking) | pieces | 2 | 71 | bounded |
-| 2k turns, 10k events, 0 nodes/flags (isolates chunking) | max single-piece writer hold (`slowest_ms`) | 63.5 (58..67) | 3.0 (3..3) | -95.3% (21.2× lower) |
-| 2k turns, 10k events, 0 nodes/flags (isolates chunking) | concurrent `Probe` write max, ms | 76.6 (71.7..89.3) | 24.5 (22.8..37.6) | -68.1% (3.1× lower) |
+| admission | lone submit CPU, ms | 48.602 | 47.513 | -2.2% |
+| admission | burst submit p99, ms | 7.046 | 7.37 | +4.6% |
+| completion | release to terminal p99, ms | 15.358 | 15.822 | +3.0% |
+| footprint | idle RSS, MiB | 25.285 | 24.922 | -1.4% |
+| footprint | per idle bot, KiB | 1.804 | 1.704 | -5.5% |
+| footprint | RSS after a turn each, MiB | 45.459 | 43.715 | -3.8% |
+| footprint | CPU per turn, ms | 1.19 | 1.102 | -7.4% |
+| footprint | written to disk per turn, KiB | 51.21 | 51.148 | -0.1% |
+| lifecycle (32 bots, socket echo) | CPU, s | 0.77 | 0.765 | -0.6% |
+| lifecycle (32 bots, socket echo) | p95 turn, ms | 594.664 | 601.352 | +1.1% |
+| lifecycle (32 bots, socket echo) | peak RSS, MiB | 34.797 | 34.846 | +0.1% |
 
-### Perf-gate daemon screen (3 alternating rounds/side)
+- Even: no store work per turn added, and every move is inside the gate's 15%. None of these screens starts a detached command, as expected of a change off the turn path.
 
-`bench.admission_burst`, `bench.completion_burst`, `bench.footprint`,
-and `bench.lifecycle` (32-bot socket echo) compared by `bench.perf_gate`:
+## A round larger than a summary step goes with its largest results as digests, 2026-12-17
 
-| Bench | Measure | Base (`6e66a7b`) | Head | Change |
+Matched screen as the Perf workflow runs it (Sonny's screen left out: this
+container has no ALSA to build Sonny), two rounds alternating main 2aa45d3
+and this change, release builds in one target folder, Linux x86_64:
+
+| Bench | Measure | Main | Change |
+| --- | --- | ---: | ---: |
+| admission | lone submit CPU, ms | 44.0 | 38.5 |
+| admission | burst submit p99, ms | 4.65 | 5.03 |
+| completion | release to terminal p99, ms | 13.1 | 13.0 |
+| footprint | idle RSS, MiB | 21.7 | 21.8 |
+| footprint | per idle bot, KiB | 2.01 | 2.29 |
+| footprint | RSS after a turn each, MiB | 44.0 | 42.6 |
+| footprint | CPU per turn, ms | 1.04 | 1.03 |
+| footprint | written to disk per turn, KiB | 50.5 | 56.5 |
+| lifecycle | CPU, s | 0.63 | 0.64 |
+| lifecycle | p95 turn, ms | 600 | 589 |
+| lifecycle | peak RSS, MiB | 33.7 | 33.1 |
+
+Store work per turn counts the same on both sides. None of these benches
+compacts, so the change's own work (a digest request per piece of an
+oversized result, read once off the runtime thread, and one write per piece)
+does not run in them; what they cover is `items_sent` and the summary
+request, which look up the digests only when a plan has any. Per idle bot
+and disk written per turn moved with the runner: two more footprint rounds
+gave main 1.44 to 1.64 KiB and 44.7 to 57.7 KiB, the change 1.51 to 1.82 KiB
+and 39.8 to 46.4 KiB.
+
+## Chunk bot deletion of events, turns, and messages (no schema change), 2026-12-17
+
+`delete_bot_piece_for()` previously ran `DELETE FROM events WHERE bot=?`,
+`DELETE FROM turns WHERE bot=?`, and `DELETE FROM messages WHERE bot=?`
+unbounded in a single writer transaction, holding the SQLite writer for
+hundreds of milliseconds when deleting a bot with a long pruned history.
+
+It now chunks all three stages with no schema or index change:
+- Remaining bot-level `events` run first in chunks of `piece * 256`
+  (`1,024` at `RETENTION_PIECE = 4`) via `DELETE ... RETURNING`, releasing
+  only texts held by deleted rows and never touching `turns` or
+  `step_calls` during event chunks.
+- `turns`, their unstepped `step_calls`, and their opening `messages` run
+  together in `upto`-bounded chunks of `piece * 128` (`512`) turns using
+  `SELECT id FROM turns WHERE bot=?1 ORDER BY id LIMIT 1 OFFSET ?2` on the
+  covering `turns_bot_id` index. Scoping `step_calls` (`piece * 64`),
+  `turns`, and co-deleted `messages` (`LIMIT piece * 128`) to `id <= upto`
+  eliminates repeated scans of remaining turns (strictly O(N), 2.00× VM
+  steps on doubling at 151.2 VM steps/turn vs 140.0 unchunked) while
+  preserving `turns.id -> messages.id`, `messages.node -> nodes.id`, and
+  surviving-fork `stepped_calls` invariants across restarts.
+
+Matched ABBA daemon screen (`76aeb79` base vs head, Linux 6.18.65 x86_64,
+2 CPUs, matched release `--bin agent` builds, 4 alternating rounds/side).
+Identical schema-136 seed stores copied fresh before each run; `delete`
+runs on `Victim` while a second socket client sends `configure` metadata
+writes to an idle `Probe` bot every 2 ms. Medians and min..max ranges:
+
+| Scenario | Measure | Base (`76aeb79`) | Head | Change |
 | --- | --- | ---: | ---: | ---: |
-| admission | lone submit CPU, ms | 73.19 | 77.99 | +6.6% |
-| admission | burst submit p99, ms | 28.75 | 33.13 | +15.3% |
-| completion | release to terminal p99, ms | 41.41 | 39.10 | -5.6% |
-| footprint | idle RSS, MiB | 18.26 | 18.46 | +1.1% |
-| footprint | per idle bot, KiB | 2.66 | 2.55 | -4.3% |
-| footprint | RSS after a turn each, MiB | 30.08 | 29.99 | -0.3% |
-| footprint | CPU per turn, ms | 1.39 | 1.32 | -4.9% |
-| footprint | written to disk per turn, KiB | 29.93 | 30.16 | +0.8% |
-| lifecycle | CPU, s | 1.29 | 1.15 | -10.9% |
-| lifecycle | p95 turn, ms | 878.4 | 683.5 | -22.2% |
-| lifecycle | peak RSS, MiB | 29.46 | 29.36 | -0.3% |
+| 2 turns, 4 events (small-bot fast path) | pieces | 1 | 1 | unchanged |
+| 2 turns, 4 events (small-bot fast path) | total writer time (`ran_ms`) | 1.0 (1..1) | 1.0 (1..1) | 0.0% |
+| 2 turns, 4 events (small-bot fast path) | max single-piece hold (`slowest_ms`) | 1.0 (1..1) | 1.0 (1..1) | 0.0% |
+| 16,384 pruned turns + 16,384 msgs | pieces | 2 | 33 | bounded |
+| 16,384 pruned turns + 16,384 msgs | total writer time (`ran_ms`) | 166.5 (152..233) | 176.0 (165..247) | +5.7% (overlapping) |
+| 16,384 pruned turns + 16,384 msgs | max single-piece hold (`slowest_ms`) | 166.0 (151..232) | 15.0 (13..20) | -91.0% (11.1× lower) |
+| 16,384 pruned turns + 16,384 msgs | end-to-end `delete` wall, ms | 196.3 (174.9..266.1) | 461.1 (438.0..563.3) | +134.9% |
+| 16,384 pruned turns + 16,384 msgs | concurrent `Probe` write max, ms | 189.4 (168.0..249.3) | 27.7 (22.4..45.9) | -85.3% (6.8× lower) |
+| 32,768 pruned turns + 32,768 msgs | pieces | 2 | 65 | bounded |
+| 32,768 pruned turns + 32,768 msgs | total writer time (`ran_ms`) | 351.0 (328..407) | 374.5 (362..386) | +6.7% (overlapping; 2.13× vs 16k) |
+| 32,768 pruned turns + 32,768 msgs | max single-piece hold (`slowest_ms`) | 351.0 (327..407) | 23.0 (19..34) | -93.4% (15.3× lower) |
+| 32,768 pruned turns + 32,768 msgs | end-to-end `delete` wall, ms | 404.2 (373.1..466.1) | 1,000.4 (919.1..1,197.8) | +147.5% |
+| 32,768 pruned turns + 32,768 msgs | concurrent `Probe` write max, ms | 376.2 (351.3..438.2) | 66.1 (29.2..94.4) | -82.4% (5.7× lower) |
+| 24,576 turns + 24,576 msgs + 168,000 events | pieces | 2 | 213 | bounded |
+| 24,576 turns + 24,576 msgs + 168,000 events | total writer time (`ran_ms`) | 866.5 (813..937) | 884.0 (847..901) | +2.0% (overlapping) |
+| 24,576 turns + 24,576 msgs + 168,000 events | max single-piece hold (`slowest_ms`) | 865.5 (813..936) | 15.0 (13..18) | -98.3% (57.7× lower) |
+| 24,576 turns + 24,576 msgs + 168,000 events | end-to-end `delete` wall, ms | 989.6 (929.2..1,064.3) | 2,512.2 (2,407.9..2,626.0) | +153.9% |
+| 24,576 turns + 24,576 msgs + 168,000 events | concurrent `Probe` write max, ms | 968.0 (917.6..1,047.0) | 49.7 (37.2..62.5) | -94.9% (19.5× lower) |
+| 4,096 turns + 4,096 msgs + 20,480 `step_calls` | pieces | 82 | 89 | bounded |
+| 4,096 turns + 4,096 msgs + 20,480 `step_calls` | total writer time (`ran_ms`) | 101.5 (99..104) | 84.0 (80..105) | -17.2% |
+| 4,096 turns + 4,096 msgs + 20,480 `step_calls` | max single-piece hold (`slowest_ms`) | 33.0 (33..35) | 6.5 (5..10) | -80.3% (5.1× lower) |
+| 4,096 turns + 4,096 msgs + 20,480 `step_calls` | concurrent `Probe` write max, ms | 52.7 (49.8..64.2) | 37.4 (20.4..50.4) | -29.1% |
 
-`bench.perf_gate` reported 0 failures, 0 warnings, and 0 store-job rises
-(burst submit p99 ranges overlapped across runs).
+Tradeoff: chunking adds ~2.4–2.5× end-to-end wall time on large deletions
+(waiting for group-commit WAL fsyncs across bounded pieces) while keeping
+total SQLite writer time (`ran_ms`) level with `main` (+2.0–6.7%,
+overlapping ranges; -17.2% on the `step_calls` seed because drained turns
+leave `turns` immediately instead of being re-scanned by later
+`step_calls` chunks), cutting peak writer hold by 80–98% and concurrent
+write stalls by 29–95%.
