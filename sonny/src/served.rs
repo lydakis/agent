@@ -2993,10 +2993,14 @@ async fn hand_in(client: &Client, serving: &Serving, key: &(i64, String)) -> boo
         Err(error) => wants_none(&error.code),
     };
     if taken {
-        serving.lock().unwrap().retire(key);
+        let journals = {
+            let mut calls = serving.lock().unwrap();
+            calls.retire(key);
+            calls.journals.clone()
+        };
         // A script's journal, if the call had one, is no longer needed.
-        if let Some(journals) = serving.lock().unwrap().journals.clone() {
-            crate::exec::forget(&journals, key);
+        if let Some(journals) = journals {
+            crate::exec::forget(&journals, key).await;
         }
     }
     taken
@@ -3121,7 +3125,10 @@ async fn script(
     let steps = steps.with_own(own(host, &record));
     // What it is given is recorded as it runs, so a host that takes the
     // call again after this one stops runs it on from there.
-    let journal = again.or_else(|| crate::exec::begun(&journals, call));
+    let journal = match again {
+        Some(journal) => Some(journal),
+        None => crate::exec::begun(&journals, call).await,
+    };
     crate::exec::answer(hub, &bot, input, running(call), Some(steps), journal)
         .await
         .map_err(|e| ("exec_refused", e))

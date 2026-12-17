@@ -336,6 +336,11 @@ impl Journal {
     pub fn path(&self) -> &Path {
         &self.path
     }
+
+    #[cfg(test)]
+    pub(crate) fn lock_file(&self) -> std::sync::MutexGuard<'_, Option<std::fs::File>> {
+        self.file.lock().unwrap()
+    }
 }
 
 /// Read a journal, and how many of its bytes are whole records. A last
@@ -439,6 +444,11 @@ pub fn sweeping() -> RwLockReadGuard<'static, ()> {
 
 fn sweeping_alone() -> RwLockWriteGuard<'static, ()> {
     SWEEPING.write().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+pub(crate) fn hold_sweep() -> RwLockWriteGuard<'static, ()> {
+    sweeping_alone()
 }
 
 /// Remove from `folder` the journals of calls no longer waiting, those

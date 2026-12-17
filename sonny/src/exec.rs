@@ -20,7 +20,7 @@ use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 pub const NAME: &str = "exec";
@@ -1242,7 +1242,8 @@ impl Steps {
             self.next.fetch_add(1, Ordering::SeqCst) + 1
         );
         if let Some(journal) = &self.journal {
-            journal.step(n, &step);
+            let recorded = step.clone();
+            journaled(journal, move |journal| journal.step(n, &recorded)).await;
         }
         let asked = json!({"bot": bot, "turn": turn, "call_id": call_id,
             "step": step, "name": name, "arguments": arguments});
@@ -1548,7 +1549,7 @@ pub async fn answer(
         input,
         left,
         steps,
-        journal,
+        journal.map(Arc::new),
     )
     .await
 }
@@ -1790,9 +1791,8 @@ async fn run_keeping(
     input: &str,
     left: Duration,
     steps: Option<Steps>,
-    journal: Option<Journal>,
+    journal: Option<Arc<Journal>>,
 ) -> Result<Value, String> {
-    let journal = journal.map(Arc::new);
     // A script that ended before the host stopped, its answer not handed
     // in: that answer, without running it again.
     if let Some(end) = (journal.as_ref()).and_then(|j| j.replay.lock().unwrap().end.clone()) {
@@ -1838,13 +1838,14 @@ async fn run_keeping(
     let begun = journal
         .as_ref()
         .and_then(|j| j.replay.lock().unwrap().start.clone());
-    let (listed, shown, now, seed, yielded) = match &begun {
+    let (listed, shown, now, seed, yielded) = match begun {
         Some(start) => {
-            let shown = (journal.as_ref())
-                .and_then(|j| shown_tools(j, start))
-                .ok_or("the tools it was shown are no longer kept")?;
-            let yielded = journal.as_ref().unwrap().replay.lock().unwrap().yielded;
+            let j = journal.as_ref().unwrap();
+            let yielded = j.replay.lock().unwrap().yielded;
             let (now, seed) = (start["now_ms"].as_u64(), start["seed"].as_u64());
+            let shown = journaled(j, move |j| shown_tools(j, &start))
+                .await
+                .ok_or("the tools it was shown are no longer kept")?;
             (
                 Arc::from(shown.0),
                 shown.1,
@@ -1860,10 +1861,14 @@ async fn run_keeping(
                 ^ std::process::id()
                 ^ (ANSWERINGS.fetch_add(1, Ordering::Relaxed) as u32);
             if let Some(journal) = &journal {
-                let _sweeping = journal::sweeping();
-                let kept = kept_shown(journal, &catalog);
-                journal.start(json!({"t": "start", "v": journal::VERSION, "input": input,
-                    "now_ms": now, "seed": seed, "tools": kept}));
+                let (catalog, input) = (Arc::clone(&catalog), input.to_owned());
+                journaled(journal, move |journal| {
+                    let _sweeping = journal::sweeping();
+                    let kept = kept_shown(journal, &catalog);
+                    journal.start(json!({"t": "start", "v": journal::VERSION, "input": input,
+                        "now_ms": now, "seed": seed, "tools": kept}));
+                })
+                .await;
             }
             let listed = Arc::clone(&catalog.listed);
             (listed, Arc::clone(&nested), now, seed, false)
@@ -1932,7 +1937,7 @@ async fn run_keeping(
                 if steps.yield_call(parts(text, pictures)).await {
                     clock.yielded();
                     if let Some(journal) = &journal {
-                        journal.yielded();
+                        journaled(journal, Journal::yielded).await;
                     }
                 }
             }))
@@ -1971,9 +1976,16 @@ async fn run_keeping(
     }
     let pictures = std::mem::take(&mut *pictures.lock().unwrap());
     let answer = parts(text, pictures);
-    if let Some(journal) = &journal {
-        journal.end(&answer);
-    }
+    let answer = match &journal {
+        Some(journal) => {
+            journaled(journal, move |journal| {
+                journal.end(&answer);
+                answer
+            })
+            .await
+        }
+        None => answer,
+    };
     Ok(answer)
 }
 
@@ -2175,14 +2187,19 @@ pub fn retaken(journals: &Path, call: &Value) -> Option<Journal> {
 }
 
 /// A new journal for `call`'s script, in `journals`.
-pub fn begun(journals: &Path, call: &Value) -> Option<Journal> {
-    Journal::begin(journal_path(journals, call))
+pub async fn begun(journals: &Path, call: &Value) -> Option<Journal> {
+    let path = journal_path(journals, call);
+    tokio::task::spawn_blocking(move || Journal::begin(path))
+        .await
+        .ok()
+        .flatten()
 }
 
 /// Let go of the journal of the call `call_id` of `turn`, in `journals`,
 /// once its answer is handed in or the call wants none.
-pub fn forget(journals: &Path, (turn, call_id): &(i64, String)) {
-    journal::forget(&journal::path(journals, *turn, call_id));
+pub async fn forget(journals: &Path, (turn, call_id): &(i64, String)) {
+    let path = journal::path(journals, *turn, call_id);
+    let _ = tokio::task::spawn_blocking(move || journal::forget(&path)).await;
 }
 
 /// Remove the journals in `journals` whose calls no longer wait, those
@@ -3435,12 +3452,50 @@ fn told(thrown: rquickjs::Value<'_>, error: rquickjs::Error) -> Ended {
 /// turn runs on whichever thread is free, so no script waits behind
 /// another that holds the thread it ran on before.
 struct JsPool {
-    jobs: std::sync::mpsc::Sender<Job>,
-    taken: Arc<Mutex<std::sync::mpsc::Receiver<Job>>>,
+    queue: Arc<PoolQueue>,
     cells: Mutex<HashMap<u64, JsCell>>,
     next_id: AtomicU64,
     #[cfg(test)]
     workers: usize,
+}
+
+#[derive(Default)]
+struct PoolJobs {
+    /// Cells to drop, drained ahead of queued JS turns so cancelled or
+    /// timed-out scripts release QuickJS memory and `ALIVE` permits first.
+    drops: Vec<u64>,
+    jobs: VecDeque<Job>,
+}
+
+struct PoolQueue {
+    pending: Mutex<PoolJobs>,
+    ready: Condvar,
+}
+
+impl PoolQueue {
+    fn push(&self, job: Job) {
+        {
+            let mut pending = self.pending.lock().unwrap();
+            match job {
+                Job::Drop(id) => pending.drops.push(id),
+                job => pending.jobs.push_back(job),
+            }
+        }
+        self.ready.notify_one();
+    }
+
+    fn next(&self) -> Job {
+        let mut pending = self.pending.lock().unwrap();
+        loop {
+            if let Some(id) = pending.drops.pop() {
+                return Job::Drop(id);
+            }
+            if let Some(job) = pending.jobs.pop_front() {
+                return job;
+            }
+            pending = self.ready.wait(pending).unwrap();
+        }
+    }
 }
 
 /// What a worker needs to make one script's runtime.
@@ -3512,14 +3567,15 @@ impl JsPool {
         let workers = std::thread::available_parallelism()
             .map_or(2, |n| n.get())
             .clamp(2, 8);
-        let (jobs, taken) = std::sync::mpsc::channel::<Job>();
-        let taken = Arc::new(Mutex::new(taken));
+        let queue = Arc::new(PoolQueue {
+            pending: Mutex::default(),
+            ready: Condvar::new(),
+        });
         for _ in 0..workers {
-            Self::worker(Arc::clone(&taken));
+            Self::worker(Arc::clone(&queue));
         }
         Self {
-            jobs,
-            taken,
+            queue,
             cells: Mutex::default(),
             next_id: AtomicU64::new(1),
             #[cfg(test)]
@@ -3527,17 +3583,13 @@ impl JsPool {
         }
     }
 
-    fn worker(taken: Arc<Mutex<std::sync::mpsc::Receiver<Job>>>) {
+    fn worker(queue: Arc<PoolQueue>) {
         std::thread::Builder::new()
             .name("exec-js".into())
             .spawn(move || {
                 WORKER.set(Some(false));
                 loop {
-                    let job = taken.lock().unwrap().recv();
-                    match job {
-                        Ok(job) => JS_POOL.run(job),
-                        Err(_) => return,
-                    }
+                    JS_POOL.run(queue.next());
                     if WORKER.get() == Some(true) {
                         return;
                     }
@@ -3554,14 +3606,13 @@ impl JsPool {
     fn blocking<T>(&self, f: impl FnOnce() -> T) -> T {
         if WORKER.get() == Some(false) {
             WORKER.set(Some(true));
-            Self::worker(Arc::clone(&self.taken));
+            Self::worker(Arc::clone(&self.queue));
         }
         f()
     }
 
     fn send(&self, job: Job) {
-        // The workers live as long as the process.
-        let _ = self.jobs.send(job);
+        self.queue.push(job);
     }
 
     fn run(&self, job: Job) {
@@ -6954,7 +7005,7 @@ text(ALL_TOOLS.map(t => t.name).join(","));"#,
             input,
             Duration::from_secs(30),
             None,
-            Some(journal),
+            Some(Arc::new(journal)),
         )
         .await
         .unwrap();
@@ -7744,6 +7795,282 @@ text(pages.join(","));"#;
             spun.starts_with("Script terminated: it ran out of time"),
             "{spun}"
         );
+        hub.stop().await;
+    }
+
+    #[test]
+    fn journal_ops_do_not_block_current_thread_runtime() {
+        /// Hold a blocking guard on an OS thread with a bounded safety timeout
+        /// so a regression fails cleanly instead of deadlocking.
+        struct HeldLock {
+            released: Arc<AtomicBool>,
+            release: std::sync::mpsc::Sender<()>,
+            thread: Option<std::thread::JoinHandle<()>>,
+        }
+
+        impl HeldLock {
+            fn hold(run: impl FnOnce(&dyn Fn()) + Send + 'static) -> Self {
+                let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+                let (release_tx, release_rx) = std::sync::mpsc::channel();
+                let released = Arc::new(AtomicBool::new(false));
+                let released_bg = Arc::clone(&released);
+                let thread = std::thread::spawn(move || {
+                    let wait = || {
+                        let _ = locked_tx.send(());
+                        let _ = release_rx.recv_timeout(Duration::from_secs(2));
+                        released_bg.store(true, Ordering::Release);
+                    };
+                    run(&wait);
+                });
+                locked_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("lock acquired");
+                Self {
+                    released,
+                    release: release_tx,
+                    thread: Some(thread),
+                }
+            }
+
+            async fn assert_runtime_free_then_release(mut self, label: &str) {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                let still_locked = !self.released.load(Ordering::Acquire);
+                let _ = self.release.send(());
+                if let Some(thread) = self.thread.take() {
+                    let _ = thread.join();
+                }
+                assert!(still_locked, "{label} blocked current_thread runtime");
+            }
+        }
+
+        let spawn_run = |hub: &Hub,
+                         dir: &Path,
+                         script: &'static str,
+                         steps: Option<Steps>,
+                         journal: Arc<Journal>| {
+            let (hub, dir) = (hub.clone(), dir.to_owned());
+            tokio::spawn(async move {
+                let whole = Whole::Saved(Some(&dir));
+                run_keeping(
+                    &hub,
+                    Some(&dir),
+                    &whole,
+                    "shop.lead",
+                    script,
+                    Duration::from_secs(10),
+                    steps,
+                    Some(journal),
+                )
+                .await
+            })
+        };
+
+        let host = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        host.block_on(async {
+            let dir = scratch("journal-nonblocking");
+            let journals = dir.join("journals");
+            let hub = Hub::new(Some(dir.join("mcp")));
+            let call = json!({"turn": 11, "call_id": "nb"});
+
+            // 1. `begun` (Journal::begin + SWEEPING.read()) runs off the runtime.
+            let held = HeldLock::hold(|wait| {
+                let _g = journal::hold_sweep();
+                wait();
+            });
+            let begin_task = {
+                let (journals, call) = (journals.clone(), call.clone());
+                tokio::spawn(async move { begun(&journals, &call).await })
+            };
+            held.assert_runtime_free_then_release("begun").await;
+            let journal = Arc::new(begin_task.await.unwrap().expect("journal begun"));
+
+            // 2. `run_keeping` start (SWEEPING.read() + kept_shown + journal.start).
+            let held = HeldLock::hold(|wait| {
+                let _g = journal::hold_sweep();
+                wait();
+            });
+            let start_task = spawn_run(&hub, &dir, "text('ok');", None, Arc::clone(&journal));
+            held.assert_runtime_free_then_release("start").await;
+            assert!(
+                start_task
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .as_str()
+                    .unwrap()
+                    .ends_with("Output:\nok")
+            );
+
+            // 3. `Steps::run` (journal.step).
+            let (client, _asked) = gate(&dir, Duration::ZERO, None).await;
+            let mut steps = Steps::new(client, "shop.lead".into(), 11, "nb".into());
+            steps.journal = Some(Arc::clone(&journal));
+            let j = Arc::clone(&journal);
+            let held = HeldLock::hold(move |wait| {
+                let _g = j.lock_file();
+                wait();
+            });
+            let step_task =
+                tokio::spawn(async move { steps.run(1, "shell", json!({"command": "hi"})).await });
+            held.assert_runtime_free_then_release("step").await;
+            assert!(step_task.await.unwrap().is_ok());
+
+            // 4. `yielder` (journal.yielded).
+            let yield_dir = dir.join("yield-gate");
+            std::fs::create_dir_all(&yield_dir).unwrap();
+            let go = Arc::new(tokio::sync::Semaphore::new(0));
+            let (yield_client, mut yield_asked) =
+                gate(&yield_dir, Duration::ZERO, Some(go.clone())).await;
+            let yield_call = json!({"turn": 12, "call_id": "nb-yield"});
+            let yield_journal = Arc::new(begun(&journals, &yield_call).await.unwrap());
+            let yield_steps = Steps::new(yield_client, "shop.lead".into(), 12, "nb-yield".into());
+            let yield_task = spawn_run(
+                &hub,
+                &dir,
+                "yield_control(); await new Promise(() => {});",
+                Some(yield_steps),
+                Arc::clone(&yield_journal),
+            );
+            while yield_asked.recv().await.unwrap()["op"] != "yield_call" {}
+            let j = Arc::clone(&yield_journal);
+            let held = HeldLock::hold(move |wait| {
+                let _g = j.lock_file();
+                wait();
+            });
+            go.add_permits(1);
+            held.assert_runtime_free_then_release("yielded").await;
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !std::fs::read_to_string(yield_journal.path())
+                .unwrap_or_default()
+                .contains("\"t\":\"yielded\"")
+            {
+                assert!(Instant::now() < deadline, "yielded record not written");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            yield_task.abort();
+            let _ = yield_task.await;
+            drop(yield_journal);
+
+            // 5. `run_keeping` completion (shown_tools + journal.end).
+            let at = journal.path().to_owned();
+            drop(journal);
+            assert!(
+                std::fs::read_to_string(&at)
+                    .unwrap()
+                    .contains("\"t\":\"step\"")
+            );
+            rewrite(&at, |line| {
+                (!matches!(line["t"].as_str(), Some("end" | "step"))).then(|| line.clone())
+            });
+            let Claim::Taken(replayed) = Journal::claim(&at) else {
+                panic!("journal not reclaimed");
+            };
+            let replayed = Arc::new(*replayed);
+            let j = Arc::clone(&replayed);
+            let held = HeldLock::hold(move |wait| {
+                let _g = j.lock_file();
+                wait();
+            });
+            let end_task = spawn_run(&hub, &dir, "text('ok');", None, Arc::clone(&replayed));
+            held.assert_runtime_free_then_release("end").await;
+            assert!(
+                end_task
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .as_str()
+                    .unwrap()
+                    .ends_with("Output:\nok")
+            );
+            drop(replayed);
+            assert!(
+                std::fs::read_to_string(&at)
+                    .unwrap()
+                    .contains("\"t\":\"end\"")
+            );
+
+            // 6. `forget` removes the journal file off the runtime.
+            forget(&journals, &(11, "nb".into())).await;
+            assert!(!at.exists());
+            forget(&journals, &(12, "nb-yield".into())).await;
+            hub.stop().await;
+        });
+    }
+
+    #[tokio::test]
+    async fn job_drop_runs_ahead_of_queued_js_turns_and_releases_alive() {
+        let _heavy = POOL_HEAVY.lock().await;
+        let dir = scratch("pool-drop-priority");
+        let hub = Hub::new(Some(dir.join("mcp")));
+        assert!(
+            ran(&hub, &dir, "text('warm');")
+                .await
+                .ends_with("Output:\nwarm")
+        );
+
+        let base_cells = JS_POOL.live_cells();
+        let parked = {
+            let (hub, dir) = (hub.clone(), dir.clone());
+            tokio::spawn(async move { ran(&hub, &dir, "await new Promise(() => {});").await })
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while JS_POOL.live_cells() <= base_cells {
+            assert!(Instant::now() < deadline, "parked cell never registered");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        let mut spinning = spinners(&hub, &dir, JS_POOL.workers);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let mut queued = Vec::with_capacity(JS_POOL.workers * 3);
+        for _ in 0..JS_POOL.workers * 3 {
+            let (hub, dir) = (hub.clone(), dir.clone());
+            queued.push(tokio::spawn(async move {
+                ran(
+                    &hub,
+                    &dir,
+                    "// @exec: {\"timeout_ms\": 400}\nwhile (true) {}",
+                )
+                .await
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let permits_before_drop = ALIVE.available_permits();
+
+        // Cancel parked script so Job::Drop lands AFTER all queued Init jobs.
+        parked.abort();
+        let _ = parked.await;
+
+        // Free one worker; it must drain Job::Drop before queued slow turns.
+        let freed = spinning.pop().unwrap();
+        freed.abort();
+        let _ = freed.await;
+
+        let drop_deadline = Instant::now() + Duration::from_millis(250);
+        while JS_POOL.live_cells() > base_cells
+            || ALIVE.available_permits() < permits_before_drop + 2
+        {
+            assert!(
+                Instant::now() < drop_deadline,
+                "Job::Drop waited behind queued turns: live_cells={} (base={}), permits={} (before={})",
+                JS_POOL.live_cells(),
+                base_cells,
+                ALIVE.available_permits(),
+                permits_before_drop
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            queued.iter().all(|h| !h.is_finished()),
+            "drop only finished after queued JS turns"
+        );
+
+        for h in spinning.into_iter().chain(queued) {
+            h.abort();
+        }
         hub.stop().await;
     }
 }
