@@ -3083,7 +3083,8 @@ flipping between the two). With `[sonny] drag_width = true` (in `/config`), a pr
 between the conversation and the margin or the pane drags it: the conversation follows the
 mouse, at least 40 wide and leaving the margin its 40, and the width let go at is written as
 `text_width`. At a new width, from a drag or the window resized, the conversation is laid again
-once read, its tables a grid where they fit and records where they don't.
+once read (scrolled up, once back at the end), its tables a grid where they fit and records
+where they don't.
 
 ![A reply at text_width = 0 filling a 170-column window, as Claude Code's does](../docs/sonny/text-width-0.png)
 

@@ -8259,10 +8259,10 @@ struct App {
     pane_keys: bool,
     pane_mouse: bool,
     /// The line between the conversation and the margin or the pane,
-    /// where it was drawn last; and while it is held, the measure it was
-    /// pressed at ([`App::drag_rule`]).
+    /// where it was drawn last; and while it is held, the column and the
+    /// measure it was pressed at ([`App::drag_rule`]).
     rule: Option<Rect>,
-    rule_held: Option<usize>,
+    rule_held: Option<(u16, usize)>,
     /// Whether a drag on that line sets the measure (`[sonny] drag_width`).
     drag_width: bool,
     /// The width the conversation's rows were last laid at: at another,
@@ -22117,15 +22117,21 @@ impl App {
         let up = mouse.kind == MouseEventKind::Up(MouseButton::Left);
         let drag = mouse.kind == MouseEventKind::Drag(MouseButton::Left);
         match self.rule_held {
-            Some(pressed) if drag || up => {
-                set_measure(dragged_to(mouse.column, self.full_width).into());
+            Some((column, pressed)) if drag || up => {
+                // Back where it was pressed, the measure it had: one that
+                // fills the window stays so.
+                let to = match mouse.column == column {
+                    true => pressed,
+                    false => dragged_to(mouse.column, self.full_width).into(),
+                };
+                MEASURE.store(to, std::sync::atomic::Ordering::Relaxed);
                 if up {
                     self.let_go_of_rule(pressed);
                 }
                 return true;
             }
             // A press with no release before it: let go where it was.
-            Some(pressed) if matches!(mouse.kind, MouseEventKind::Down(_)) => {
+            Some((_, pressed)) if matches!(mouse.kind, MouseEventKind::Down(_)) => {
                 self.let_go_of_rule(pressed)
             }
             Some(_) => return false,
@@ -22135,7 +22141,7 @@ impl App {
             .rule
             .is_some_and(|rule| rule.contains((mouse.column, mouse.row).into()));
         if self.drag_width && on_rule && mouse.kind == MouseEventKind::Down(MouseButton::Left) {
-            self.rule_held = Some(measure());
+            self.rule_held = Some((mouse.column, measure()));
         }
         self.rule_held.is_some()
     }
@@ -28160,11 +28166,12 @@ impl App {
         self.height = size.height as usize;
         // At a new width (the window resized, the line beside it dragged)
         // the rows are laid again, as a table wrapped as text reads broken:
-        // wrapped until then.
-        if self.prose() != self.laid_at {
-            if self.laid_at != 0 {
-                self.lay_again();
-            }
+        // wrapped until then. Scrolled up, not till back at the end, as
+        // laying them again starts the view there.
+        if self.laid_at == 0 {
+            self.laid_at = self.prose();
+        } else if self.prose() != self.laid_at && !self.screen.reading() {
+            self.lay_again();
             self.laid_at = self.prose();
         }
         // A short pane keeps the rows around the cursor, where typing goes on.
@@ -56974,10 +56981,14 @@ mod tests {
         assert_eq!(read(), before);
         // Let go at another measure than it was pressed at: written for
         // every window and the next start, and drawn again at it.
-        app.rule_held = Some(60);
+        app.rule_held = Some((104, 60));
         app.let_go_of_rule(60);
-        let written = read().unwrap_or_default();
-        assert!(written.contains("[sonny]\ntext_width = 100"), "{written}");
+        let written: toml::Table = read().unwrap_or_default().parse().unwrap();
+        assert_eq!(
+            written["sonny"]["text_width"].as_integer(),
+            Some(100),
+            "{written}"
+        );
         assert_eq!(app.rule_held, None);
         match before {
             Some(text) => std::fs::write(&config, text).unwrap(),
@@ -57000,6 +57011,19 @@ mod tests {
         // and no second is asked.
         app.draw(&mut wide).unwrap();
         assert_eq!((app.laid_at, app.repaint_at), (100, Some(asked)));
+        // Scrolled up, the rows wait to be laid again until the view is
+        // back at the end, which laying them again would move it to.
+        app.repaint_at = None;
+        app.screen
+            .push((0..200).map(|n| Line::from(format!("row {n}"))).collect());
+        app.draw(&mut wide).unwrap();
+        app.screen.scroll(20);
+        app.draw(&mut narrow).unwrap();
+        assert_eq!((app.laid_at, app.repaint_at), (100, None));
+        app.screen.scroll(-20);
+        app.draw(&mut narrow).unwrap();
+        assert_eq!(app.laid_at, 76);
+        assert!(app.repaint_at.is_some());
     }
 
     #[tokio::test]
