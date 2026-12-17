@@ -1392,8 +1392,9 @@ fn spawn_daemon(
         command.arg("--protect-path").arg(rules);
     }
     // And the scheduler runs its jobs from here, unsandboxed; the settings
-    // say how every bot is sandboxed.
-    if let Some(home) = agent_client::config::home() {
+    // say how every bot is sandboxed. The other home too, where it is
+    // there, for its own daemon's sake while that one is stopped.
+    for home in agent_client::config::homes() {
         command.arg("--protect-path").arg(home);
     }
     // The keys this CLI gives the daemon, which no bot's command reads:

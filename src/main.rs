@@ -291,8 +291,8 @@ fn own_daemon() -> Result<agent_runtime::sandbox::Daemon> {
         protected_existing: names(&agent_client::PROTECTED_EXISTING),
         // By its real path, which the sandbox sees, kept when it is not
         // there yet as well, so it may not be made.
-        protected_paths: agent_client::config::home()
-            .and_then(|home| {
+        protected_paths: (agent_client::config::homes().into_iter())
+            .filter_map(|home| {
                 std::fs::canonicalize(&home).ok().or_else(|| {
                     Some(
                         std::fs::canonicalize(home.parent()?)
@@ -301,7 +301,6 @@ fn own_daemon() -> Result<agent_runtime::sandbox::Daemon> {
                     )
                 })
             })
-            .into_iter()
             .collect(),
         // And hides what a daemon this CLI starts hides from its bots: the
         // keys and the person's `[sandbox] unreadable` folders. Each made
