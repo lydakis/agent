@@ -1,5 +1,5 @@
 //! `agent store rehome`: the store's paths follow a folder that moved.
-use super::{Database, owner_lock};
+use super::{Database, owner_lock, single_link};
 use crate::{Error, Result, fail_with};
 use rusqlite::{Connection, TransactionBehavior};
 use serde_json::Value;
@@ -26,7 +26,8 @@ pub struct Rehomed {
 ///
 /// Offline, in one transaction, holding the store as a daemon would: a
 /// daemon that has it refuses it (`store_already_owned`), and one that
-/// starts meanwhile waits. An older store is migrated first, as a daemon's
+/// starts meanwhile waits; a store with a second hard link is refused as a
+/// daemon refuses it. An older store is migrated first, as a daemon's
 /// start would. A second run changes nothing. `from` and `to` are absolute,
 /// as the store keeps them (real paths), and neither is inside the other,
 /// so a run can be undone by swapping them.
@@ -49,16 +50,19 @@ pub fn rehome(store: &Path, from: &Path, to: &Path) -> Result<Rehomed> {
             "a daemon has this store open; stop it first",
         );
     }
+    single_link(&store)?;
     let mut conn = Connection::open(&store)?;
     // A store from before 112 has turns its daemon's next start ends
     // rather than continues (`Database::initialize`), which knows to only
-    // while the store is still that old.
-    if (1..112).contains(&Database::upgrade(&conn)?) {
+    // while the store is still that old: so it is left as it is.
+    let version: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if (1..112).contains(&version) {
         return fail_with(
             "store_schema_unsupported",
             "start a daemon on this store once, then rehome it",
         );
     }
+    Database::upgrade(&conn)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let mut rehomed = Rehomed::default();
     for (table, column, count) in [
@@ -339,6 +343,36 @@ mod tests {
             column(&path, "SELECT workspace FROM turns WHERE id=1"),
             ["/h/.agent/worktrees/a"]
         );
+    }
+
+    #[test]
+    fn refuses_a_store_reached_by_a_hard_link() {
+        let path = store("linked");
+        let alias = path.with_extension("alias");
+        std::fs::hard_link(&path, &alias).unwrap();
+        for name in [&path, &alias] {
+            let refused = run(name, "/h/.agent", "/h/.sonny").unwrap_err();
+            assert_eq!(refused.code, "store_hard_links_unsupported");
+        }
+    }
+
+    #[test]
+    fn leaves_a_store_from_before_112_as_it_was() {
+        let dir = std::env::temp_dir().join(format!("agent-rehome-old-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("store.db");
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("PRAGMA user_version=111")
+            .unwrap();
+        let refused = run(&path, "/h/.agent", "/h/.sonny").unwrap_err();
+        assert_eq!(refused.code, "store_schema_unsupported");
+        let version: i32 = Connection::open(&path)
+            .unwrap()
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 111);
     }
 
     #[test]

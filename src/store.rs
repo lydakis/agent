@@ -135,6 +135,24 @@ fn checkpoints(
     )
 }
 
+/// Refuse a store that is also reached by another name (a hard link): its
+/// lock and SQLite's WAL sidecars go by name, so the other name would get
+/// a lock and a log of its own on the same file.
+fn single_link(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    match std::fs::metadata(path) {
+        Ok(metadata) => {
+            use std::os::unix::fs::MetadataExt;
+            if metadata.nlink() != 1 {
+                return crate::fail("store_hard_links_unsupported");
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
 /// The file whose lock says which process owns the store at `path`, its
 /// real path: a daemon holds it as long as the store is open.
 fn owner_lock(path: &Path) -> std::io::Result<File> {
@@ -1160,18 +1178,7 @@ impl Store {
                     if let Some(owned) = owned {
                         let _ = owned.send(());
                     }
-                    // SQLite WAL sidecars cannot safely follow hard-link aliases.
-                    #[cfg(unix)]
-                    match std::fs::metadata(&path) {
-                        Ok(metadata) => {
-                            use std::os::unix::fs::MetadataExt;
-                            if metadata.nlink() != 1 {
-                                return crate::fail("store_hard_links_unsupported");
-                            }
-                        }
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(error) => return Err(error.into()),
-                    }
+                    single_link(&path)?;
                     owner_only(&path)?;
                     let mut db = Database::initialize(Connection::open(&path)?)?;
                     db.durability(durability)?;
