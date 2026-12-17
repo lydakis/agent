@@ -1,10 +1,11 @@
 //! Packed messages: an agent that has had no turn for a week has the items
 //! of its turns kept as zstd frames, as Codex packs a rollout nobody has
 //! touched for seven days (codex-rs/rollout: zstd, level 3, in the
-//! background, and unpacked when read). Packing is lossless: every read
-//! gets the item back byte for byte, through the SQL function `unpack`
-//! (see `unpacked!` in db.rs). An item is kept packed only when that is
-//! smaller; nothing is cut, summarized, or left out.
+//! background, and unpacked when read), and so are the arguments and
+//! outputs of the steps its scripts ran in those turns. Packing is
+//! lossless: every read gets the item back byte for byte, through the SQL
+//! function `unpack` (see `unpacked!` in db.rs). An item is kept packed
+//! only when that is smaller; nothing is cut, summarized, or left out.
 use crate::{Error, Result};
 use rusqlite::{Connection, functions::FunctionFlags};
 

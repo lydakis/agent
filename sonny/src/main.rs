@@ -339,6 +339,15 @@ fn measure_of(text_width: u64) -> usize {
     }
 }
 
+/// The measure that puts the line beside the conversation at `column`
+/// of a window `window` wide: no narrower than `text_width` may be, and
+/// leaving the margin its least width beside it.
+fn dragged_to(column: u16, window: u16) -> u16 {
+    let least = config_file::TEXT_WIDTH_LEAST as u16;
+    let most = window.saturating_sub(pane::MARGIN + 1 + 2 * GUTTER);
+    (column.saturating_sub(2 * GUTTER)).clamp(least, most.max(least))
+}
+
 /// The blank columns between the conversation and the line beside it,
 /// matched on the pane's side, as the conversation's own rows open; and
 /// between the conversation and the window's edges, so it sits as far in
@@ -4764,6 +4773,7 @@ async fn run() -> Result<bool, String> {
     app.colors = settings.project_colors;
     app.pinned = settings.project_color.clone();
     set_measure(settings.text_width);
+    app.drag_width = settings.drag_width;
     margin::set_limits(settings.margin_notes, settings.margin_note_lines);
     app.blanks.store = Some(app.options.store.clone());
     app.set_template_settings(&settings);
@@ -8270,6 +8280,16 @@ struct App {
     pane: Option<pane::Pane>,
     pane_keys: bool,
     pane_mouse: bool,
+    /// The line between the conversation and the margin or the pane,
+    /// where it was drawn last; and while it is held, the column and the
+    /// measure it was pressed at ([`App::drag_rule`]).
+    rule: Option<Rect>,
+    rule_held: Option<(u16, usize)>,
+    /// Whether a drag on that line sets the measure (`[sonny] drag_width`).
+    drag_width: bool,
+    /// The width the conversation's rows were last laid at: at another,
+    /// they are read and laid again ([`App::lay_again`]).
+    laid_at: usize,
     /// How many notes the agent had put up or changed when the margin was
     /// last looked at, and whether such a note opens it.
     margin_posted: u64,
@@ -10583,6 +10603,10 @@ impl App {
             margin_opens: Default::default(),
             agent_opens: Default::default(),
             pane_mouse: false,
+            rule: None,
+            rule_held: None,
+            drag_width: false,
+            laid_at: 0,
             closed: None,
             composer_at: None,
             opens_at: Vec::new(),
@@ -22102,6 +22126,81 @@ impl App {
         true
     }
 
+    /// The line beside the conversation dragged, as Codex's divider is,
+    /// where `[sonny] drag_width` lets it: a press on it holds it, the
+    /// conversation's measure follows the mouse ([`dragged_to`]), and the
+    /// measure let go at is written as `[sonny] text_width`. Whether it
+    /// took `event`.
+    fn drag_rule(&mut self, event: &Event) -> bool {
+        use ratatui::crossterm::event::{MouseButton, MouseEventKind};
+        let Event::Mouse(mouse) = event else {
+            return false;
+        };
+        let up = mouse.kind == MouseEventKind::Up(MouseButton::Left);
+        let drag = mouse.kind == MouseEventKind::Drag(MouseButton::Left);
+        match self.rule_held {
+            Some((column, pressed)) if drag || up => {
+                // Back where it was pressed, the measure it had: one that
+                // fills the window stays so.
+                let to = match mouse.column == column {
+                    true => pressed,
+                    false => dragged_to(mouse.column, self.full_width).into(),
+                };
+                MEASURE.store(to, std::sync::atomic::Ordering::Relaxed);
+                if up {
+                    self.let_go_of_rule(pressed);
+                }
+                return true;
+            }
+            // A press with no release before it: let go where it was.
+            Some((_, pressed)) if matches!(mouse.kind, MouseEventKind::Down(_)) => {
+                self.let_go_of_rule(pressed)
+            }
+            Some(_) => return false,
+            None => {}
+        }
+        let on_rule = self
+            .rule
+            .is_some_and(|rule| rule.contains((mouse.column, mouse.row).into()));
+        if self.drag_width && on_rule && mouse.kind == MouseEventKind::Down(MouseButton::Left) {
+            self.rule_held = Some((mouse.column, measure()));
+        }
+        self.rule_held.is_some()
+    }
+
+    /// The line beside the conversation let go, held since the measure
+    /// was `pressed`: a new measure is written as `[sonny] text_width`,
+    /// for every window and the next start.
+    fn let_go_of_rule(&mut self, pressed: usize) {
+        self.rule_held = None;
+        if measure() == pressed {
+            return;
+        }
+        let width = toml::Value::Integer(measure() as i64);
+        let written = (agent_client::config::path().ok_or_else(|| "HOME is not set".to_owned()))
+            .and_then(|path| config_file::write(&path, &[("sonny.text_width", Some(width))]));
+        if let Err(error) = written {
+            self.notice = Some(error);
+        }
+    }
+
+    /// The conversation read and laid again at the width it is drawn at
+    /// now, its tables as they fit it: the rows shown stay until the read
+    /// is in. None is asked while one is under way or due, which lays it
+    /// at the width it has by then.
+    fn lay_again(&mut self) {
+        if self.rereading()
+            || self.repaint_at.is_some()
+            || self.repaint_ahead.is_some()
+            || self.repaint_ready.is_some()
+        {
+            return;
+        }
+        let now = Instant::now();
+        self.repaint_at = Some(now);
+        self.wake_at(now);
+    }
+
     /// `text` put on the clipboard, and said so.
     fn copied(&mut self, text: &str) {
         term::copy(text);
@@ -22290,6 +22389,9 @@ impl App {
             key.code = code;
             key.modifiers -= KeyModifiers::CONTROL;
         }
+        if self.drag_rule(&event) {
+            return;
+        }
         // **Projects** has the keys, the mouse and the wheel while open.
         if self.projects.is_some() {
             self.projects_event(event).await;
@@ -22448,6 +22550,7 @@ impl App {
             self.sounds.chime = settings.chime;
             self.margin_opens = settings.margin_opens;
             self.agent_opens = settings.agent_opens;
+            self.drag_width = settings.drag_width;
             margin::set_limits(settings.margin_notes, settings.margin_note_lines);
             self.set_template_settings(&settings);
             if self.view != settings.view {
@@ -28081,6 +28184,16 @@ impl App {
         } as usize;
         self.width = width;
         self.height = size.height as usize;
+        // At a new width (the window resized, the line beside it dragged)
+        // the rows are laid again, as a table wrapped as text reads broken:
+        // wrapped until then. Scrolled up, not till back at the end, as
+        // laying them again starts the view there.
+        if self.laid_at == 0 {
+            self.laid_at = self.prose();
+        } else if self.prose() != self.laid_at && !self.screen.reading() {
+            self.lay_again();
+            self.laid_at = self.prose();
+        }
         // A short pane keeps the rows around the cursor, where typing goes on.
         let room = (size.height as usize).saturating_sub(VIEWPORT as usize - 1);
         // The open reply belongs at the end of the conversation, not
@@ -28623,6 +28736,7 @@ impl App {
             // does, and the conversation sits right above them.
             // **Projects** in the conversation's place, and the picked
             // project's agents in the pane's: no other pane is drawn.
+            self.rule = None;
             let (area, pane, side) = match self.projects.is_some() {
                 true => {
                     let (area, side) = self.projects_split(frame.area());
@@ -28667,6 +28781,7 @@ impl App {
                     };
                     let rule = vec![Line::from("│").dim(); line.height as usize];
                     frame.render_widget(Paragraph::new(rule), line);
+                    self.rule = Some(line);
                 }
             }
             if let (Some(at), Some(open)) = (pane, &mut self.pane) {
@@ -28689,6 +28804,7 @@ impl App {
                     };
                     let rule = vec![Line::from("│").dim(); line.height as usize];
                     frame.render_widget(Paragraph::new(rule), line);
+                    self.rule = Some(line);
                 }
             }
             if let Some(cursor) = pane_cursor.filter(|_| self.pane_keys) {
@@ -56824,6 +56940,110 @@ mod tests {
         assert_eq!(split(83), None);
         // A measure of its own is kept as before, with a gutter each side.
         assert_eq!(kept_at(170, 100), 104);
+    }
+
+    #[test]
+    fn the_line_dragged_sets_the_measure_it_stands_at() {
+        // At its own column the line keeps the measure: 100 draws it at 104.
+        assert_eq!(dragged_to(104, 200), 100);
+        assert_eq!(dragged_to(130, 200), 126);
+        // No narrower than text_width may be, and the margin keeps its least.
+        assert_eq!(dragged_to(10, 200), 40);
+        assert_eq!(
+            kept_at(200, dragged_to(199, 200) as usize),
+            200 - pane::MARGIN - 1
+        );
+        assert_eq!(
+            pane::margin_width(200, kept_at(200, dragged_to(199, 200) as usize)),
+            Some(pane::MARGIN)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_press_on_the_line_holds_it_until_let_go_and_a_new_width_is_written() {
+        use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+        let mut app = app(daemon_with(json!([])).await);
+        let post = json!({"kind": "pinned", "id": "repro", "title": "Repro", "markdown": "x"});
+        app.margin.apply("m1", None, &post, None, None);
+        app.margin_back();
+        let mut terminal =
+            Terminal::new(Shot(ratatui::backend::TestBackend::new(200, 30))).unwrap();
+        app.draw(&mut terminal).unwrap();
+        // The line drawn between the conversation and the margin, a gutter
+        // after the conversation's 100 columns.
+        assert_eq!(app.rule.map(|rule| rule.x), Some(104));
+        let mouse = |kind, column| {
+            Event::Mouse(MouseEvent {
+                kind,
+                column,
+                row: 6,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+        let config = agent_client::config::path().unwrap();
+        let read = || std::fs::read_to_string(&config).ok();
+        let before = read();
+        // Off by default: a press on the line is a press like any.
+        assert!(!app.drag_rule(&mouse(MouseEventKind::Down(MouseButton::Left), 104)));
+        assert_eq!(app.rule_held, None);
+        app.drag_width = true;
+        // A drag that does not start on the line is not the line's.
+        assert!(!app.drag_rule(&mouse(MouseEventKind::Down(MouseButton::Left), 103)));
+        assert!(!app.drag_rule(&mouse(MouseEventKind::Drag(MouseButton::Left), 104)));
+        // On it, the press and the moves are the line's until let go; let
+        // go where it was pressed, nothing is written.
+        assert!(app.drag_rule(&mouse(MouseEventKind::Down(MouseButton::Left), 104)));
+        assert!(app.drag_rule(&mouse(MouseEventKind::Drag(MouseButton::Left), 104)));
+        assert!(!app.drag_rule(&mouse(MouseEventKind::ScrollDown, 104)));
+        assert!(app.drag_rule(&mouse(MouseEventKind::Up(MouseButton::Left), 104)));
+        assert_eq!(app.rule_held, None);
+        assert!(!app.drag_rule(&mouse(MouseEventKind::Drag(MouseButton::Left), 104)));
+        assert_eq!(read(), before);
+        // Let go at another measure than it was pressed at: written for
+        // every window and the next start, and drawn again at it.
+        app.rule_held = Some((104, 60));
+        app.let_go_of_rule(60);
+        let written: toml::Table = read().unwrap_or_default().parse().unwrap();
+        assert_eq!(
+            written["sonny"]["text_width"].as_integer(),
+            Some(100),
+            "{written}"
+        );
+        assert_eq!(app.rule_held, None);
+        match before {
+            Some(text) => std::fs::write(&config, text).unwrap(),
+            None => std::fs::remove_file(&config).unwrap(),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_conversation_is_laid_again_at_a_new_width() {
+        let mut app = app(daemon_with(json!([])).await);
+        let mut wide = Terminal::new(Shot(ratatui::backend::TestBackend::new(200, 30))).unwrap();
+        let mut narrow = Terminal::new(Shot(ratatui::backend::TestBackend::new(80, 30))).unwrap();
+        app.draw(&mut wide).unwrap();
+        assert_eq!((app.laid_at, app.repaint_at), (100, None));
+        // The window narrower than the measure: read and laid again.
+        app.draw(&mut narrow).unwrap();
+        assert_eq!(app.laid_at, 76);
+        let asked = app.repaint_at.expect("laid again");
+        // Back wide while that is due: it lays at the width it then has,
+        // and no second is asked.
+        app.draw(&mut wide).unwrap();
+        assert_eq!((app.laid_at, app.repaint_at), (100, Some(asked)));
+        // Scrolled up, the rows wait to be laid again until the view is
+        // back at the end, which laying them again would move it to.
+        app.repaint_at = None;
+        app.screen
+            .push((0..200).map(|n| Line::from(format!("row {n}"))).collect());
+        app.draw(&mut wide).unwrap();
+        app.screen.scroll(20);
+        app.draw(&mut narrow).unwrap();
+        assert_eq!((app.laid_at, app.repaint_at), (100, None));
+        app.screen.scroll(-20);
+        app.draw(&mut narrow).unwrap();
+        assert_eq!(app.laid_at, 76);
+        assert!(app.repaint_at.is_some());
     }
 
     #[tokio::test]
