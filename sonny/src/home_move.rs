@@ -44,6 +44,9 @@ const FIRES: std::time::Duration = std::time::Duration::from_secs(180);
 /// A (from, to) of paths.
 type Pair<'a> = (&'a Path, &'a Path);
 
+/// The detached commands of a store's daemon on a socket.
+type Detached<'a> = dyn Fn(&Path, &Path) -> Result<Vec<String>, String> + 'a;
+
 /// `agent store rehome` on a store, for each pair.
 type Rehome<'a> = dyn Fn(&Path, &[Pair]) -> Result<(), String> + 'a;
 
@@ -55,7 +58,7 @@ pub(crate) struct Outside<'a> {
     pub stop: &'a dyn Fn(&Path, &Path) -> Result<(), String>,
     /// The detached commands the daemon of `store` on `socket` runs, each
     /// as `agent ps` names it.
-    pub detached: &'a dyn Fn(&Path, &Path) -> Result<Vec<String>, String>,
+    pub detached: &'a Detached<'a>,
     /// Start the daemon of `store` on `socket` again.
     pub start: &'a dyn Fn(&Path, &Path) -> Result<(), String>,
     /// Rewrite the paths `store` keeps from under each `from` to under its
@@ -956,21 +959,14 @@ fn detached(store: &Path, socket: &Path) -> Result<Vec<String>, String> {
         .collect())
 }
 
-/// `agent store rehome` on `store`, for each pair.
+/// `agent store rehome` on `store`, every pair in one pass.
 fn rehome(store: &Path, pairs: &[Pair]) -> Result<(), String> {
-    let agent = crate::agent_bin_or_missing()?;
+    let mut command = std::process::Command::new(crate::agent_bin_or_missing()?);
+    command.args(["store", "rehome", "--store"]).arg(store);
     for (from, to) in pairs {
-        agent_run(
-            std::process::Command::new(&agent)
-                .args(["store", "rehome", "--from"])
-                .arg(from)
-                .arg("--to")
-                .arg(to)
-                .arg("--store")
-                .arg(store),
-        )?;
+        command.arg("--from").arg(from).arg("--to").arg(to);
     }
-    Ok(())
+    agent_run(&mut command)
 }
 
 /// `command` run to its end; what it said on failure.
