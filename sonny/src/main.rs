@@ -8273,6 +8273,14 @@ struct App {
     /// press, to count clicks.
     composing: Option<(std::ops::Range<usize>, (Rect, usize, usize))>,
     composer_click: Option<(Instant, u16, u16, u8)>,
+    /// The first of the composer's rows shown, as last laid out: they
+    /// move only as far as the cursor needs to stay among them, as
+    /// Codex's composer's do.
+    composer_scroll: std::cell::Cell<usize>,
+    /// Where the cursor was, and how long the text, when the wheel last
+    /// moved the composer's rows: until either changes they stay where
+    /// the wheel left them, the cursor not drawn off them.
+    composer_wheeled: Option<(usize, usize)>,
     /// The agent's notes beside the conversation; the margin's pane while
     /// something opened is laid over it; a note to scroll the margin to
     /// once it is drawn, one just put there or clicked in the conversation.
@@ -10567,6 +10575,8 @@ impl App {
             model_at: Vec::new(),
             composing: None,
             composer_click: None,
+            composer_scroll: Default::default(),
+            composer_wheeled: None,
             margin: margin::Margin::default(),
             margin_reading: None,
             asks_reading: None,
@@ -22015,6 +22025,29 @@ impl App {
     /// `mouse`.
     fn composer_mouse(&mut self, mouse: &event::MouseEvent) -> bool {
         use ratatui::crossterm::event::{MouseButton, MouseEventKind};
+        // The wheel scrolls a composer holding more rows than it shows,
+        // three a notch, as Codex's does, the cursor left where it is;
+        // else the conversation.
+        if let MouseEventKind::ScrollUp | MouseEventKind::ScrollDown = mouse.kind {
+            let Some((area, _, width)) = self.composer_at.filter(|(area, ..)| {
+                mouse.modifiers.is_empty() && area.contains((mouse.column, mouse.row).into())
+            }) else {
+                return false;
+            };
+            let (rows, shown) = (self.input.layout(width).len(), area.height as usize);
+            if rows <= shown {
+                return false;
+            }
+            let first = self.composer_scroll.get();
+            let first = match mouse.kind {
+                MouseEventKind::ScrollUp => first.saturating_sub(3),
+                _ => first + 3,
+            }
+            .min(rows - shown);
+            self.composer_scroll.set(first);
+            self.composer_wheeled = Some((self.input.at(), self.input.len()));
+            return true;
+        }
         let held = matches!(
             mouse.kind,
             MouseEventKind::Drag(MouseButton::Left) | MouseEventKind::Up(MouseButton::Left)
@@ -22774,11 +22807,12 @@ impl App {
                     }
                     // Past the first row, the prompts sent before, as a
                     // shell's history; past the last, back to the newest
-                    // and what was being written.
-                    KeyCode::Up => {
-                        if !self.input.up(typed(self.prose()))
-                            && let Some(text) = self.recalled(recall::Recall::older).await
-                        {
+                    // and what was being written. Not from a draft, as
+                    // in Codex: its cursor goes to its start or end.
+                    KeyCode::Up if !self.input.up(typed(self.prose())) => {
+                        if !self.walks_prompts() {
+                            self.input.top();
+                        } else if let Some(text) = self.recalled(recall::Recall::older).await {
                             self.input.set(&text);
                             // One of several rows starts at its top, so Up
                             // keeps going back.
@@ -22787,10 +22821,10 @@ impl App {
                             }
                         }
                     }
-                    KeyCode::Down => {
-                        if !self.input.down(typed(self.prose()))
-                            && let Some(text) = self.recalled(recall::Recall::newer).await
-                        {
+                    KeyCode::Down if !self.input.down(typed(self.prose())) => {
+                        if !self.walks_prompts() {
+                            self.input.bottom();
+                        } else if let Some(text) = self.recalled(recall::Recall::newer).await {
                             self.input.set(&text);
                         }
                     }
@@ -22908,6 +22942,26 @@ impl App {
         let text = step(&mut self.recall, &self.input, &mut attached);
         (self.pictures, self.quotes) = attached;
         text
+    }
+
+    /// Whether Up and Down step through the prompts sent before, as
+    /// Codex's composer's do: from an empty composer, or one still holding
+    /// a recalled prompt as it came, the cursor at its start or end.
+    fn walks_prompts(&mut self) -> bool {
+        let at = self.input.at();
+        if self.input.is_empty() {
+            return true;
+        }
+        if self.input.selection().is_some() || (at != 0 && at != self.input.len()) {
+            return false;
+        }
+        let attached = (
+            std::mem::take(&mut self.pictures),
+            std::mem::take(&mut self.quotes),
+        );
+        let unchanged = self.recall.unchanged(&self.input, &attached);
+        (self.pictures, self.quotes) = attached;
+        unchanged
     }
 
     /// Whether nothing is being written: no words and no quotes over
@@ -28089,16 +28143,20 @@ impl App {
         let heading_room = room.saturating_sub(1);
         headings.drain(..headings.len().saturating_sub(heading_room));
         let text_room = room - headings.len();
+        let cut = cursor_row;
         let (mut composer_rows, mut cursor_row) =
             window(composer_rows, cursor_row, text_room.max(1));
         // The first of the text's rows shown, for the mouse to find its spot.
-        let first_row = match &self.composing {
-            Some((_, (_, first, _))) => Some(*first),
-            None => (!self.input.is_empty()).then(|| {
-                let layout = self.input.layout(typed(width.min(measure())));
-                self.input.cursor(&layout).0 - cursor_row
-            }),
-        };
+        let first_row = (!self.input.is_empty() || self.composing.is_some())
+            .then(|| self.composer_scroll.get() + cut - cursor_row);
+        // Off the rows shown, where the wheel left them, the cursor is not
+        // drawn.
+        let caret = first_row.is_none_or(|first| {
+            let row = (self.input)
+                .cursor(&self.input.layout(typed(width.min(measure()))))
+                .0;
+            (first..first + composer_rows.len()).contains(&row)
+        });
         cursor_row += headings.len();
         composer_rows.splice(0..0, headings.iter().cloned());
         let mut composer_at = None;
@@ -29272,7 +29330,7 @@ impl App {
             };
             composer_at = first_row.map(|first| (text, first, typed(width.min(measure()))));
             // Keys in the pane: no cursor where they do not go.
-            if !self.pane_keys && self.projects.is_none() {
+            if !self.pane_keys && self.projects.is_none() && caret {
                 frame.set_cursor_position((
                     // Spaces past a full row's end hang there: the cursor
                     // among them stays in the band's column past the words.
@@ -29518,20 +29576,23 @@ impl App {
             false => COMPOSER_ROWS,
         };
         let rows = layout.len();
-        let (layout, row) = match &self.composing {
+        let first = match &self.composing {
             // While the mouse button is down the rows stay where the press
             // found them, so the text under the mouse is what it selects.
-            Some((_, (_, first, _))) => {
-                let first = (*first).min(rows - 1);
-                let row = row.saturating_sub(first).min(keep - 1);
-                (layout.iter().copied().skip(first).take(keep).collect(), row)
-            }
+            Some((_, (_, first, _))) => (*first).min(rows - 1),
+            // Else where they were, or the wheel left them, moved only as
+            // far as the cursor needs once it moves.
             None => {
-                let start = rows.saturating_sub(keep).min(row);
-                let shown: Vec<prompt::Row> = layout[start..].iter().copied().take(keep).collect();
-                (shown, row - start)
+                let first = self.composer_scroll.get().min(rows.saturating_sub(keep));
+                match self.composer_wheeled == Some((self.input.at(), self.input.len())) {
+                    true => first,
+                    false => first.clamp((row + 1).saturating_sub(keep), row),
+                }
             }
         };
+        self.composer_scroll.set(first);
+        let row = row.saturating_sub(first).min(keep - 1);
+        let layout: Vec<prompt::Row> = layout.iter().copied().skip(first).take(keep).collect();
         // Markdown shows as it will read, its marks kept: styled on the
         // rows shown alone, read from their lines alone, so a long paste
         // costs no more to draw.
@@ -54638,10 +54699,20 @@ mod tests {
         app.recall
             .sent("first line\nsecond line", Attached::default(), 0);
         let key = |code| Event::Key(event::KeyEvent::new(code, KeyModifiers::NONE));
-        // A draft of two rows: Up moves through it before going back.
+        // A draft of two rows: Up moves through it to its start, and no
+        // further, as in Codex: what is being written never goes.
         app.input.set("draft\nmore");
-        app.key(key(KeyCode::Up)).await;
+        for _ in 0..3 {
+            app.key(key(KeyCode::Up)).await;
+        }
         assert_eq!(&*app.input, "draft\nmore");
+        assert!(app.input.at_start());
+        app.key(key(KeyCode::Down)).await;
+        app.key(key(KeyCode::Down)).await;
+        assert_eq!(&*app.input, "draft\nmore");
+        assert_eq!(app.input.at(), app.input.len(), "Down goes to its end");
+        // From an empty composer, Up goes back.
+        app.input.clear();
         app.key(key(KeyCode::Up)).await;
         assert_eq!(&*app.input, "first line\nsecond line");
         let rows = app.input.layout(app.prose());
@@ -54669,9 +54740,16 @@ mod tests {
             "on its last row, so Down goes on"
         );
         app.key(key(KeyCode::Down)).await;
-        assert_eq!(&*app.input, "draft\nmore", "the draft comes back");
+        assert_eq!(&*app.input, "", "the empty draft comes back");
         app.key(key(KeyCode::Down)).await;
-        assert_eq!(&*app.input, "draft\nmore");
+        assert_eq!(&*app.input, "");
+        // A recalled prompt once edited is a draft of its own.
+        app.key(key(KeyCode::Up)).await;
+        app.key(key(KeyCode::Char('?'))).await;
+        assert_eq!(&*app.input, "?first line\nsecond line");
+        app.key(key(KeyCode::Up)).await;
+        app.key(key(KeyCode::Up)).await;
+        assert_eq!(&*app.input, "?first line\nsecond line");
         // What is sent is the newest.
         app.input.set("ship it");
         app.submit().await;
@@ -54701,12 +54779,11 @@ mod tests {
         assert!(app.quotes.is_empty());
         // A draft quoting something else waits while Up goes back.
         app.quote("Other.");
-        app.input.set("draft");
         app.key(key(KeyCode::Up)).await;
         assert_eq!(&*app.input, "do that instead");
         assert_eq!(app.quotes, [quoted]);
         app.key(key(KeyCode::Down)).await;
-        assert_eq!(&*app.input, "draft");
+        assert_eq!(&*app.input, "");
         assert_eq!(app.quotes.len(), 1);
         assert_eq!(app.quotes[0].said, "Other.");
         let _ = std::fs::remove_file(file);
@@ -54739,16 +54816,91 @@ mod tests {
         assert_eq!(row, 0);
         assert!(text(&rows[0]).ends_with("line 1"));
         assert_eq!(*app.input, long.join("\n"), "nothing recalled yet");
-        // Down walks back to the end; only past the top does Up recall.
+        // Down walks back to the end; past the top Up goes to the start
+        // of the draft, and no further.
         for _ in 1..20 {
             app.key(key(KeyCode::Down)).await;
         }
         let (rows, (row, _)) = app.composer(80);
         assert!(text(&rows[row]).contains("line 20"));
-        for _ in 0..20 {
+        for _ in 0..21 {
             app.key(key(KeyCode::Up)).await;
         }
-        assert_eq!(&*app.input, "sent before");
+        assert_eq!(*app.input, long.join("\n"));
+        assert!(app.input.at_start());
+    }
+
+    #[tokio::test]
+    async fn the_wheel_scrolls_a_composer_taller_than_it_shows() {
+        use ratatui::crossterm::event::{MouseEvent, MouseEventKind};
+        let mut app = app(daemon_answering(|_| json!({})).await);
+        let long: Vec<String> = (1..=20).map(|n| format!("line {n}")).collect();
+        app.input.set(&long.join("\n"));
+        let mut terminal = Terminal::new(Shot(ratatui::backend::TestBackend::new(60, 30))).unwrap();
+        app.draw(&mut terminal).unwrap();
+        let shown = |terminal: &Terminal<Shot>, n: usize| {
+            drawn_at(terminal, &format!("line {n}")).is_some()
+        };
+        // Typed to its end, its last rows show.
+        assert!(shown(&terminal, 20) && shown(&terminal, 13) && !shown(&terminal, 12));
+        let (column, row) = drawn_at(&terminal, "line 20").unwrap();
+        let wheel = |kind, modifiers| {
+            Event::Mouse(MouseEvent {
+                kind,
+                column,
+                row,
+                modifiers,
+            })
+        };
+        // A notch goes three rows back, the cursor left where it was.
+        app.key(wheel(MouseEventKind::ScrollUp, KeyModifiers::NONE))
+            .await;
+        app.draw(&mut terminal).unwrap();
+        assert!(shown(&terminal, 10) && shown(&terminal, 17) && !shown(&terminal, 18));
+        assert_eq!(app.input.at(), app.input.len());
+        // Up to its first row, and no further.
+        for _ in 0..5 {
+            app.key(wheel(MouseEventKind::ScrollUp, KeyModifiers::NONE))
+                .await;
+        }
+        app.draw(&mut terminal).unwrap();
+        assert!(shown(&terminal, 8) && !shown(&terminal, 9));
+        // And down to its last.
+        for _ in 0..6 {
+            app.key(wheel(MouseEventKind::ScrollDown, KeyModifiers::NONE))
+                .await;
+        }
+        app.draw(&mut terminal).unwrap();
+        assert!(shown(&terminal, 13) && shown(&terminal, 20));
+        // Typing brings the rows back to the cursor.
+        app.key(wheel(MouseEventKind::ScrollUp, KeyModifiers::NONE))
+            .await;
+        app.key(Event::Key(event::KeyEvent::new(
+            KeyCode::Char('!'),
+            KeyModifiers::NONE,
+        )))
+        .await;
+        app.draw(&mut terminal).unwrap();
+        assert!(drawn_at(&terminal, "line 20!").is_some());
+        // Held with a key, or over a composer that shows it all, the wheel
+        // is the conversation's.
+        let at = |kind, modifiers| MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers,
+        };
+        assert!(!app.composer_mouse(&at(MouseEventKind::ScrollUp, KeyModifiers::CONTROL)));
+        app.input.set("short");
+        app.draw(&mut terminal).unwrap();
+        let (column, row) = drawn_at(&terminal, "short").unwrap();
+        let over = MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert!(!app.composer_mouse(&over));
     }
 
     #[tokio::test]
