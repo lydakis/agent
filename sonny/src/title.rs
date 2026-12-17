@@ -1,10 +1,10 @@
 //! A task's title: a few words the person knows its work by, beside its
 //! name, which stays the handle. `start_task` sets it, written by whoever
 //! starts the task, in the agent's metadata under [`KEY`], and sets it
-//! again when it gives the agent other work. Any other agent (a helper
-//! made with `spawn_agent`, a `/new` agent) has none and shows its name. A
-//! lead takes its project's, which the project file keeps where the
-//! person can change it. An agent started before metadata has the title
+//! again when it gives the agent other work, keeping the one before under
+//! [`EARLIER`]. Any other agent (a helper made with `spawn_agent`, a `/new`
+//! agent) has none and shows its name. A lead takes its project's, which
+//! the project file keeps where the person can change it. An agent started before metadata has the title
 //! Sonny noted beside the store then, read from there.
 use std::path::{Path, PathBuf};
 
@@ -16,6 +16,19 @@ pub const WRITTEN: usize = 30;
 
 /// The key of an agent's metadata its title is kept under.
 pub const KEY: &str = "sonny.title";
+
+/// The key of an agent's metadata keeping the titles of the tasks it was
+/// given before its current one, the latest first, so a refused
+/// `start_task` can say what each agent worked on.
+pub const EARLIER: &str = "sonny.earlier";
+/// How many of those titles an agent keeps.
+pub const EARLIER_KEPT: usize = 3;
+
+/// The titles `bot`, a row of the daemon's `bots`, keeps under [`EARLIER`].
+pub fn earlier(bot: &serde_json::Value) -> impl Iterator<Item = &str> {
+    (bot["metadata"][EARLIER].as_array().into_iter().flatten())
+        .filter_map(serde_json::Value::as_str)
+}
 
 /// Where Sonny noted the title each agent was started with before
 /// metadata: beside the store, one file per agent, in this folder, found

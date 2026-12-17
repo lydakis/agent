@@ -1518,7 +1518,7 @@ class AnthropicRuntimeTests(unittest.TestCase):
         # Cache writes are recorded with the attempt that made them.
         usage[0].pop('sent_ms')
         usage[0].pop('context_window')
-        for key in ('model_ms', 'first_token_ms', 'daemon_ms'):
+        for key in ('model_ms', 'first_token_ms', 'daemon_ms', 'after_calls_ms', 'build_ms', 'send_ms'):
             usage[0].pop(key, None)
         self.assertEqual(usage[0], {'input_tokens': 14, 'output_tokens': 11, 'cached_input_tokens': 2,
                                     'cache_write_tokens': 1, 'served_model': 'synthetic-fallback', 'models': [
@@ -1915,7 +1915,8 @@ class AnthropicRuntimeTests(unittest.TestCase):
         for u in usage:
             took = u['data'].pop('model_ms', 0)
             self.assertLessEqual(u['data'].pop('first_token_ms', 0), took)
-            u['data'].pop('daemon_ms', None)
+            for key in ('daemon_ms', 'after_calls_ms', 'build_ms', 'send_ms'):
+                u['data'].pop(key, None)
         self.assertTrue(before - 1 <= sent[0] <= sent[1] <= after + 1, (before, sent, after))
         # The call names the dated model that answered, not only the one asked,
         # and the model's context window, for a client to say how full it is.
@@ -4035,9 +4036,16 @@ class RuntimeTests(ModelFixture):
         self.assertEqual(client.finished(turn)['data']['status'], 'completed')
         self.assertEqual((self.path / 'artifact').read_text(), 'created')
         events = client.request('events', bot='Bob', after=0, limit=256)['result']['events']
-        node = next(e['data']['node'] for e in events if e['event'] == 'tool_completed')
-        result = json.loads(node_item(client, 'Bob', node)['result']['output'])
+        completed = next(e['data'] for e in events if e['event'] == 'tool_completed')
+        result = json.loads(node_item(client, 'Bob', completed['node'])['result']['output'])
         self.assertEqual((result['stdout'], result['stderr'], result['exit_code']), ('stdout', 'stderr', 0))
+        # How the command's time split: waiting for a place, starting, running, writing.
+        self.assertEqual(sorted(completed['metrics']), ['queued_ms', 'run_ms', 'start_ms', 'write_ms'])
+        # The model's call after the command parts its daemon time: from
+        # the result landing, building the request, and sending it.
+        usage = [e['data'] for e in events if e['event'] == 'usage'][-1]
+        parts = sum(usage.get(key, 0) for key in ('after_calls_ms', 'build_ms', 'send_ms'))
+        self.assertLessEqual(parts, usage.get('daemon_ms', 0), usage)
         turn = client.request('submit', bot='Bob', request_id='cancel',
                               prompt='shell:sleep 30 & echo $! > child.pid; wait')['result']['message']
         deadline = time.monotonic() + 3

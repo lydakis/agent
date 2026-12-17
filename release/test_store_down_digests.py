@@ -1,4 +1,4 @@
-"""Reverting schema 135: the digests the summarizer wrote of tool results go."""
+"""Reverting schema 136: the digests the summarizer wrote of tool results go."""
 from contextlib import closing
 from pathlib import Path
 import sqlite3
@@ -19,10 +19,10 @@ class BackFromDigests(unittest.TestCase):
                     " setup INTEGER NOT NULL, text TEXT NOT NULL, PRIMARY KEY(node,setup)) WITHOUT ROWID;"
                     "INSERT INTO nodes VALUES (1);"
                     "INSERT INTO digests VALUES (1, -7, 'a digest');"
-                    "PRAGMA user_version=135;")
-            self.assertEqual(store_down.down(str(path), 134), 135)
+                    "PRAGMA user_version=136;")
+            self.assertEqual(store_down.down(str(path), 135), 136)
             with closing(sqlite3.connect(path)) as conn:
-                self.assertEqual(conn.execute("PRAGMA user_version").fetchone(), (134,))
+                self.assertEqual(conn.execute("PRAGMA user_version").fetchone(), (135,))
                 self.assertEqual(conn.execute(
                     "SELECT name FROM sqlite_master WHERE name='digests'").fetchall(), [])
                 self.assertEqual(conn.execute("SELECT id FROM nodes").fetchall(), [(1,)])
