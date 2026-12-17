@@ -345,8 +345,20 @@ fn shown(state: &State, version: &str) -> Option<Shown> {
 }
 
 /// A window's part in auto update: the state read again when its file
-/// changes, and the machine's check started when it is due.
+/// changes, and the machine's check started when it is due, run off the
+/// UI thread so slow disk I/O never stalls keys or frames.
 pub struct Watch {
+    /// Owned by the window while idle and moved into `spawn_blocking`
+    /// while a tick is in flight.
+    inner: Option<WatchState>,
+    /// Last value of [`WatchState::shown`], kept readable on the UI thread
+    /// while a tick runs in the background.
+    shown: Option<Shown>,
+    /// Result of an in-flight off-thread tick, if one is running.
+    pending: Option<std::sync::mpsc::Receiver<(WatchState, bool)>>,
+}
+
+struct WatchState {
     /// The program the check runs as: the path that outlives a release.
     program: PathBuf,
     /// Whether auto update is on, read at the first tick rather than at
@@ -372,22 +384,81 @@ impl Watch {
         if !matches!(install, Install::Tarball { .. } | Install::Brew { .. }) {
             return None;
         }
-        Some(Watch {
-            program: crate::skills::opt_path(&real),
-            enabled: None,
-            config_read: None,
-            read: None,
-            state: State::default(),
-            looked: None,
-            check: None,
-        })
+        Some(Watch::from_program(crate::skills::opt_path(&real)))
     }
 
-    /// Done about once a second, off the drawing: one look at the state
-    /// file's time, read again when it changed, and once a minute one at
-    /// the config's (the setting read again when it changed) and the
-    /// stamp's. Whether what the footer says changed.
-    pub fn tick(&mut self) -> bool {
+    fn from_program(program: PathBuf) -> Watch {
+        Watch {
+            inner: Some(WatchState {
+                program,
+                enabled: None,
+                config_read: None,
+                read: None,
+                state: State::default(),
+                looked: None,
+                check: None,
+            }),
+            shown: None,
+            pending: None,
+        }
+    }
+
+    /// Starts an off-thread check of config, state, and stamp files if one
+    /// is not already running, waking the UI loop via `drawing::ring()`
+    /// only when what the footer shows changed.
+    pub fn kick(&mut self) {
+        if self.pending.is_some() {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let Some(mut state) = self.inner.take() else {
+            return;
+        };
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        self.pending = Some(rx);
+        handle.spawn_blocking(move || {
+            let changed = state.tick();
+            let _ = tx.send((state, changed));
+            if changed {
+                crate::drawing::ring();
+            }
+        });
+    }
+
+    /// Applies the result of a completed off-thread tick, if ready.
+    /// Returns whether what the footer shows changed.
+    pub fn take_ticked(&mut self) -> bool {
+        let Some(rx) = &self.pending else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok((state, changed)) => {
+                self.shown = state.shown();
+                self.inner = Some(state);
+                self.pending = None;
+                changed
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.pending = None;
+                false
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => false,
+        }
+    }
+
+    pub fn shown(&self) -> Option<Shown> {
+        self.shown.clone()
+    }
+}
+
+impl WatchState {
+    /// Done off the UI thread: one look at the state file's time, read
+    /// again when it changed, and once a minute one at the config's (the
+    /// setting read again when it changed) and the stamp's. Whether what
+    /// the footer says changed.
+    fn tick(&mut self) -> bool {
         let mut changed = false;
         let look = self.looked.is_none_or(|at| at.elapsed() >= LOOK);
         if look {
@@ -425,7 +496,7 @@ impl Watch {
         changed
     }
 
-    pub fn shown(&self) -> Option<Shown> {
+    fn shown(&self) -> Option<Shown> {
         (self.enabled == Some(true))
             .then(|| shown(&self.state, VERSION))
             .flatten()
@@ -708,5 +779,33 @@ mod tests {
             ]
         );
         std::fs::remove_dir_all(opt).unwrap();
+    }
+
+    #[tokio::test]
+    async fn watch_kick_runs_off_thread_and_coalesces_inflight_ticks() {
+        let mut watch = Watch::from_program(PathBuf::from("/nonexistent/sonny"));
+        // Pre-populate looked/enabled so the off-thread tick does not touch
+        // the real user's stamp or spawn a check subprocess.
+        if let Some(state) = watch.inner.as_mut() {
+            state.enabled = Some(false);
+            state.looked = Some(Instant::now());
+        }
+        watch.kick();
+        // A second kick while one is in flight is a no-op.
+        watch.kick();
+        let changed = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let changed = watch.take_ticked();
+                if watch.pending.is_none() {
+                    break changed;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!changed);
+        assert!(watch.inner.is_some());
+        assert_eq!(watch.shown(), None);
     }
 }

@@ -206,19 +206,25 @@ const DRAW_ATTEMPTS: u32 = 30;
 /// second, Ink's default cap.
 const DRAW_EVERY: Duration = Duration::from_millis(33);
 
-/// The most time between two frames of a window where nothing moves: its
-/// clocks count seconds, and what it reads now and then (counts, tasks,
-/// the margin's files) shows within one.
+/// The most time between two frames of a window with a 1-second clock or
+/// open card/pane: its clocks count seconds, and what it reads now and
+/// then (counts, tasks, the margin's files) shows within one.
 const IDLE_FRAME: Duration = Duration::from_secs(1);
 /// How often at most the window looks at the config for the sources a
 /// template's blanks read: a margin's file poll's pace.
 const SOURCES_FRESH: Duration = Duration::from_secs(1);
-/// How often a window looks round (its jobs' answers, what it reads now
-/// and then, what moves) while something on it moves or it heard from the
-/// person or the daemon within [`LIVELY_FOR`]; otherwise once a frame, so
-/// an idle window wakes once a second, not ten times.
+/// How often a window looks round while something on it animates at
+/// sub-second speed ([`App::moving`]); otherwise once a second when a
+/// clock/card/pane is active ([`App::clocked`]), or [`PLACE_EVERY`] when
+/// quiet.
 const LIVELY_TICK: Duration = Duration::from_millis(100);
-const LIVELY_FOR: Duration = Duration::from_secs(5);
+
+/// Result of an off-thread [`App::count_behind`] pass.
+struct BehindRead {
+    ended: HashMap<String, Value>,
+    fired: std::collections::HashSet<String>,
+    failures: Vec<String>,
+}
 
 /// The terminal's keys, mouse and answers, sent on as they come until the
 /// window lets go of `keys`. The read blocks until the terminal says
@@ -249,20 +255,21 @@ async fn read_keys(keys: tokio::sync::mpsc::UnboundedSender<Event>) {
 }
 
 /// How long a window waits before it looks round again: [`LIVELY_TICK`]
-/// while something on it moves or it heard from the person or the daemon
-/// within [`LIVELY_FOR`], `quiet` ago; otherwise a frame.
-fn tick_every(moving: bool, quiet: Duration) -> Duration {
-    match moving || quiet < LIVELY_FOR {
-        true => LIVELY_TICK,
-        false => IDLE_FRAME,
+/// while something on it animates, [`IDLE_FRAME`] while a 1-second clock
+/// or open card/pane is visible, otherwise [`PLACE_EVERY`].
+fn tick_every(moving: bool, clocked: bool) -> Duration {
+    match (moving, clocked) {
+        (true, _) => LIVELY_TICK,
+        (false, true) => IDLE_FRAME,
+        (false, false) => PLACE_EVERY,
     }
 }
 
-/// Whether looking round redraws the window: while something moves, on an
-/// idle window's tick, which is its frame and moves its clocks on, and
-/// once a frame has passed since the last draw (`drawn` ago).
-fn tick_draws(moving: bool, lively: bool, drawn: Option<Duration>) -> bool {
-    moving || !lively || drawn.is_none_or(|ago| ago >= IDLE_FRAME)
+/// Whether looking round redraws the window: while something moves, while
+/// a 1-second clock or open card/pane is visible, or while the welcome
+/// banner's eyes may blink.
+fn tick_draws(moving: bool, clocked: bool, eyes: bool) -> bool {
+    moving || clocked || eyes
 }
 /// How much history a window reads in its first batch: about a
 /// screenful, drawn at once; the pages above it are read beside the loop
@@ -7817,6 +7824,9 @@ struct App {
     /// The last key was a letter typed into the draft: letters already
     /// waiting after it are typed before the next frame.
     lettered: bool,
+    /// The last key was a plain composer edit or cursor move that needs no
+    /// housekeeping pass before drawing.
+    edited: bool,
     /// The prompts sent before, which Up and Down bring back, with the
     /// pictures and quotes each went with.
     recall: recall::Recall<Attached>,
@@ -8664,8 +8674,8 @@ struct App {
     /// When what runs for this agent in the background was last read, for
     /// what of it failed.
     behind_read: Option<Instant>,
-    /// How the turns fires sent ended, asked beside the loop.
-    behind: Option<tokio::task::JoinHandle<HashMap<String, Value>>>,
+    /// Background items and trigger turn ends read off the UI thread.
+    behind: Option<tokio::task::JoinHandle<BehindRead>>,
     /// Keep the last disk and temporary-folder alerts as the next sample
     /// runs, at most one per window even across closing and reopening.
     temp_read: Option<(Instant, Alerts)>,
@@ -10386,6 +10396,7 @@ impl App {
             context_read: None,
             input: prompt::Prompt::default(),
             lettered: false,
+            edited: false,
             recall: recall::Recall::default(),
             pending: Vec::new(),
             marks: Vec::new(),
@@ -10850,7 +10861,6 @@ impl App {
         mut keys: tokio::sync::mpsc::UnboundedReceiver<Event>,
     ) -> Result<(), String> {
         let mut ticked = Instant::now();
-        let mut heard = Instant::now();
         // A terminal waking with the Mac can be slow to answer the cursor
         // query a resize makes, and a draw then fails; the next tick draws
         // again, and only a terminal that keeps failing ends the client.
@@ -10951,14 +10961,13 @@ impl App {
                 }
                 return Ok(());
             }
-            let every = tick_every(self.moving(), heard.elapsed());
-            let lively = every == LIVELY_TICK;
+            let (moving, clocked) = (self.moving(), self.clocked());
+            let every = tick_every(moving, clocked);
             let next_tick = ticked + every;
             // The event the last burst of the wheel's notches stopped at,
             // before any newer.
             if let Some(key) = held.take() {
                 keyed = true;
-                heard = Instant::now();
                 self.key(key).await;
                 continue;
             }
@@ -10966,7 +10975,6 @@ impl App {
             // any key typed after.
             if self.switching_to.is_none() && !self.typed_ahead.is_empty() {
                 keyed = true;
-                heard = Instant::now();
                 self.key_typed_ahead().await;
                 continue;
             }
@@ -10979,13 +10987,22 @@ impl App {
                 biased;
                 Some(key) = keys.recv() => {
                     keyed = true;
-                    heard = Instant::now();
                     let (wheel, chat) = (is_wheel(&key), self.over_chat(&key));
                     self.key(key).await;
                     if wheel {
                         held = self.wheel_burst(&mut keys, chat).await;
                     } else if self.lettered {
                         held = self.letter_burst(&mut keys).await;
+                    }
+                    // Plain typing, editing, and wheel scrolling draw right away
+                    // without walking housekeeping first; ticks and wake-ups run
+                    // housekeeping between keys.
+                    if (self.edited || wheel)
+                        && !self.quit
+                        && !self.repaint
+                        && self.pressed.is_empty()
+                    {
+                        continue;
                     }
                 }
                 // Taken only as fast as they are heard: the rest wait in
@@ -11014,7 +11031,6 @@ impl App {
                         continue;
                     }
                     changed = true;
-                    heard = Instant::now();
                     match event {
                         Some(event) => self.unheard = Some(event),
                         None => self.cut = true,
@@ -11032,7 +11048,6 @@ impl App {
                     }
                 } => {
                     changed = true;
-                    heard = Instant::now();
                     // What the layout's worker said, between the daemon's events.
                     let event = match news {
                         Ok(event) => event,
@@ -11105,7 +11120,7 @@ impl App {
                 }
                 _ = tokio::time::sleep_until(next_tick.into()) => {
                     ticked = Instant::now();
-                    changed |= tick_draws(self.moving(), lively, drawn.map(|at| at.elapsed()));
+                    changed |= tick_draws(moving, clocked, self.eyes.is_some());
                 }
                 _ = tokio::time::sleep_until(sign_due.unwrap_or(next_tick).into()), if sign_due.is_some() => {
                     sign_due = None;
@@ -11113,7 +11128,6 @@ impl App {
                 }
                 _ = self.woken.notified() => {
                     changed = true;
-                    heard = Instant::now();
                 }
                 Some(error) = self.web.failure() => {
                     self.notice = Some(error);
@@ -11159,6 +11173,7 @@ impl App {
                 self.dropped();
             }
             changed |= self.margin.poll_files();
+            changed |= (self.auto_update.as_mut()).is_some_and(auto_update::Watch::take_ticked);
             let mut nodes: Vec<i64> = (self.picked.take_refreshed().into_iter())
                 .map(|(node, ..)| node)
                 .collect();
@@ -11173,7 +11188,9 @@ impl App {
                 self.picked_read = Instant::now();
                 // Auto update: what the machine's check found, and the
                 // check started apart from the window when due.
-                changed |= (self.auto_update.as_mut()).is_some_and(auto_update::Watch::tick);
+                if let Some(watch) = &mut self.auto_update {
+                    watch.kick();
+                }
                 self.picked.kick_refresh();
             }
             keyed |= self.disk_sampled();
@@ -11217,10 +11234,10 @@ impl App {
             changed |= self.repaint_came().await;
             self.reached();
             self.switch_asked();
-            self.follow_place().await;
+            changed |= self.follow_place().await;
             self.follow_tab().await;
             self.follow_turn().await;
-            self.count_behind().await;
+            changed |= self.count_behind().await;
             self.read_tasks().await;
             self.done_elsewhere();
             self.done_resting(false);
@@ -11454,8 +11471,9 @@ impl App {
     }
 
     /// Take the workspace's place once read, and read it again every few
-    /// seconds, or at once when the bot moved.
-    async fn follow_place(&mut self) {
+    /// seconds, or at once when the bot moved. Returns whether it changed.
+    async fn follow_place(&mut self) -> bool {
+        let mut changed = false;
         if let Some((dir, job)) = &self.place_job
             && job.is_finished()
         {
@@ -11463,12 +11481,14 @@ impl App {
             let job = self.place_job.take().unwrap().1;
             if let Ok(place) = job.await
                 && dir == self.workspace
+                && self.place != place
             {
                 self.place = place;
+                changed = true;
             }
         }
         let due = match &self.place_read {
-            Some((dir, at)) => *dir != self.workspace || at.elapsed() > PLACE_EVERY,
+            Some((dir, at)) => *dir != self.workspace || at.elapsed() >= PLACE_EVERY,
             None => true,
         };
         if self.place_job.is_none() && due && !self.workspace.is_empty() {
@@ -11479,14 +11499,24 @@ impl App {
                 .is_some_and(|(read, _)| *read != dir)
             {
                 self.place = place::Place::default();
+                changed = true;
             }
             self.place_read = Some((dir.clone(), Instant::now()));
+            let prev = self.place.clone();
+            let woken = self.woken.clone();
             let job = tokio::task::spawn_blocking({
                 let dir = dir.clone();
-                move || place::read(std::path::Path::new(&dir))
+                move || {
+                    let place = place::read(std::path::Path::new(&dir));
+                    if place != prev {
+                        woken.notify_one();
+                    }
+                    place
+                }
             });
             self.place_job = Some((dir, job));
         }
+        changed
     }
 
     /// The agent's record and newest page, read beside the window as it
@@ -19380,16 +19410,23 @@ impl App {
     }
 
     /// Count what runs for this agent in the background again, every ten
-    /// seconds, and what failed of what `/background` lists: files read
-    /// again only once they changed, and the daemon asked at once how the
-    /// turns fires sent ended.
-    async fn count_behind(&mut self) {
+    /// seconds, and what failed of what `/background` lists: all directory
+    /// and file reads run off the UI thread via `spawn_blocking`, and the
+    /// daemon is asked beside the loop how the turns fires sent ended.
+    /// Returns whether the unread failure count changed.
+    async fn count_behind(&mut self) -> bool {
+        let mut changed = false;
         if let Some(job) = self.behind.take_if(|job| job.is_finished())
-            && let Ok(ended) = job.await
+            && let Ok(read) = job.await
         {
-            self.turns.extend(ended);
-            let items = self.read_behind();
-            self.behind_counted(items);
+            let before = self.failed;
+            self.turns.extend(read.ended);
+            self.turns.retain(|handle, _| read.fired.contains(handle));
+            self.count_failures(read.failures);
+            changed = self.failed != before;
+            if let Some(view) = (self.watch.as_mut()).and_then(|w| w.background.as_mut()) {
+                view.set_turns(&self.turns);
+            }
         }
         if self.behind.is_some()
             || self
@@ -19397,58 +19434,75 @@ impl App {
                 .is_some_and(|at| at.elapsed() < Duration::from_secs(10))
             || self.options.side.is_some()
         {
-            return;
+            return changed;
         }
         self.behind_read = Some(Instant::now());
-        let items = self.read_behind();
-        // How the turns fires sent ended is asked beside the loop, and
-        // counted again once it is told.
-        let unended = background::unended(&items, &self.turns);
-        if !unended.is_empty() {
-            let (client, woken) = (self.client.clone(), self.woken.clone());
-            self.behind = Some(tokio::spawn(async move {
-                let ended = trigger::ended(&client, unended).await;
-                if !ended.is_empty() {
-                    woken.notify_one();
+        let store = self.options.store.clone();
+        let store_id = self.client.store().map(str::to_owned);
+        let mut turns = self.turns.clone();
+        let scope = self.scope();
+        let prev_failures = self.failures.0.clone();
+        let (client, woken) = (self.client.clone(), self.woken.clone());
+        self.behind = Some(tokio::spawn(async move {
+            let (mut items, unended) = tokio::task::spawn_blocking({
+                let (store, store_id, turns, scope) = (
+                    store.clone(),
+                    store_id.clone(),
+                    turns.clone(),
+                    scope.clone(),
+                );
+                move || {
+                    let mut items =
+                        background::read_around(&store, store_id.as_deref(), &turns, &scope);
+                    let unended = background::unended(&items, &turns);
+                    if unended.is_empty()
+                        && let Some(id) = store_id.as_deref()
+                        && background::forget_done(id, &turns) > 0
+                    {
+                        items = background::read_around(&store, Some(id), &turns, &scope);
+                    }
+                    (items, unended)
                 }
-                ended
-            }));
-        }
-        self.behind_counted(items);
-    }
-
-    /// What runs for this agent in the background, as its files say.
-    fn read_behind(&self) -> Vec<background::Item> {
-        let scope = self.scope();
-        background::read_around(
-            &self.options.store,
-            self.client.store(),
-            &self.turns,
-            &scope,
-        )
-    }
-
-    /// What [`App::read_behind`] read, counted: what failed of what
-    /// `/background` lists, and the triggers' turns kept.
-    fn behind_counted(&mut self, mut items: Vec<background::Item>) {
-        // A trigger that ended goes once its last turn did well, also one
-        // that ended after its turn did, and a one-off its `--if` said no
-        // to. Found among the
-        // rows as read: only those that go are read again.
-        if let Some(store) = self.client.store()
-            && background::forget_done(store, &self.turns) > 0
-        {
-            items = self.read_behind();
-        }
-        let fired: std::collections::HashSet<&String> =
-            items.iter().filter_map(|i| i.handle.as_ref()).collect();
-        self.turns.retain(|handle, _| fired.contains(handle));
-        let scope = self.scope();
-        items.retain(|item| background::shown(&scope, item));
-        self.count_failures(background::failures(&items));
-        if let Some(view) = (self.watch.as_mut()).and_then(|w| w.background.as_mut()) {
-            view.set_turns(&self.turns);
-        }
+            })
+            .await
+            .unwrap_or_default();
+            let mut ended = HashMap::new();
+            if !unended.is_empty() {
+                ended = trigger::ended(&client, unended).await;
+                let newly_ended = !ended.is_empty();
+                turns.extend(ended.clone());
+                items = tokio::task::spawn_blocking({
+                    let (store, store_id, turns, scope) = (store, store_id, turns, scope.clone());
+                    move || {
+                        if let Some(id) = store_id.as_deref()
+                            && background::forget_done(id, &turns) > 0
+                        {
+                            return background::read_around(&store, Some(id), &turns, &scope);
+                        }
+                        if newly_ended {
+                            background::read_around(&store, store_id.as_deref(), &turns, &scope)
+                        } else {
+                            items
+                        }
+                    }
+                })
+                .await
+                .unwrap_or_default();
+            }
+            let fired: std::collections::HashSet<String> =
+                items.iter().filter_map(|i| i.handle.clone()).collect();
+            items.retain(|item| background::shown(&scope, item));
+            let failures = background::failures(&items);
+            if failures != prev_failures || !ended.is_empty() {
+                woken.notify_one();
+            }
+            BehindRead {
+                ended,
+                fired,
+                failures,
+            }
+        }));
+        changed
     }
 
     /// The failures `/background` lists now: the footer counts those the
@@ -22090,8 +22144,14 @@ impl App {
         });
     }
 
+    fn edit(&mut self, f: impl FnOnce(&mut prompt::Prompt)) {
+        f(&mut self.input);
+        self.edited = true;
+    }
+
     async fn key(&mut self, mut event: Event) {
         self.lettered = false;
+        self.edited = false;
         // While voice is on, f9 shuts the microphone and again opens it,
         // whatever is typed and whoever has the keys, the pane too, and
         // while the window goes to another agent: a microphone must shut
@@ -22631,7 +22691,7 @@ impl App {
                         }
                     }
                     KeyCode::Char('d') if ctrl && self.blank() => self.quit = true,
-                    KeyCode::Char('d') if ctrl => self.input.delete(),
+                    KeyCode::Char('d') if ctrl => self.edit(prompt::Prompt::delete),
                     KeyCode::Char(c @ ('y' | 'n'))
                         if !ctrl
                             && !alt
@@ -22674,16 +22734,16 @@ impl App {
                     // The prompts sent before, found by typing, as a shell's
                     // and Claude Code's Ctrl+R.
                     KeyCode::Char('r') if ctrl => self.search(),
-                    KeyCode::Char('a') if ctrl => self.input.home(),
-                    KeyCode::Char('e') if ctrl => self.input.end(),
-                    KeyCode::Char('b') if ctrl => self.input.left(),
-                    KeyCode::Char('f') if ctrl => self.input.right(),
-                    KeyCode::Char('u') if ctrl => self.input.delete_to_start(),
-                    KeyCode::Char('k') if ctrl => self.input.delete_to_end(),
-                    KeyCode::Char('w') if ctrl => self.input.delete_word(),
-                    KeyCode::Char('y') if ctrl => self.input.yank(),
+                    KeyCode::Char('a') if ctrl => self.edit(prompt::Prompt::home),
+                    KeyCode::Char('e') if ctrl => self.edit(prompt::Prompt::end),
+                    KeyCode::Char('b') if ctrl => self.edit(prompt::Prompt::left),
+                    KeyCode::Char('f') if ctrl => self.edit(prompt::Prompt::right),
+                    KeyCode::Char('u') if ctrl => self.edit(prompt::Prompt::delete_to_start),
+                    KeyCode::Char('k') if ctrl => self.edit(prompt::Prompt::delete_to_end),
+                    KeyCode::Char('w') if ctrl => self.edit(prompt::Prompt::delete_word),
+                    KeyCode::Char('y') if ctrl => self.edit(prompt::Prompt::yank),
                     // Ctrl-J is the line feed a terminal sends for it.
-                    KeyCode::Char('j') if ctrl => self.input.insert("\n"),
+                    KeyCode::Char('j') if ctrl => self.edit(|i| i.insert("\n")),
                     // A picture on the clipboard, as Codex and Claude Code
                     // take one: terminals paste only text.
                     KeyCode::Char('v') if ctrl => {
@@ -22706,9 +22766,9 @@ impl App {
                     // A plain terminal sends ctrl+6 as control with 6;
                     // some report it as ctrl+^.
                     KeyCode::Char('6' | '^') if ctrl && self.projects_here() => self.go_back(),
-                    KeyCode::Char('b') if alt => self.input.word_left(),
-                    KeyCode::Char('f') if alt => self.input.word_right(),
-                    KeyCode::Char('d') if alt => self.input.delete_word_forward(),
+                    KeyCode::Char('b') if alt => self.edit(prompt::Prompt::word_left),
+                    KeyCode::Char('f') if alt => self.edit(prompt::Prompt::word_right),
+                    KeyCode::Char('d') if alt => self.edit(prompt::Prompt::delete_word_forward),
                     // Think harder for one message, as Claude Code's Alt+T
                     // toggles thinking: again for the most, again for none.
                     // Ctrl+X too, for a terminal or window manager that
@@ -22727,20 +22787,23 @@ impl App {
                         self.shortcuts()
                     }
                     KeyCode::Char(c) if !ctrl => {
-                        self.input.insert(c.encode_utf8(&mut [0; 4]));
+                        self.edit(|i| i.insert(c.encode_utf8(&mut [0; 4])));
                         self.lettered = true;
                     }
                     // At the start of the words, the newest quote over them
                     // goes whole: it is one message, sent whole.
                     KeyCode::Backspace if self.input.at_start() && !self.quotes.is_empty() => {
                         self.quotes.pop();
+                        self.edited = true;
                     }
-                    KeyCode::Backspace if ctrl || alt => self.input.delete_word(),
-                    KeyCode::Backspace => self.input.backspace(),
-                    KeyCode::Delete if ctrl || alt => self.input.delete_word_forward(),
-                    KeyCode::Delete => self.input.delete(),
-                    KeyCode::Left if ctrl || alt => self.input.word_left(),
-                    KeyCode::Right if ctrl || alt => self.input.word_right(),
+                    KeyCode::Backspace if ctrl || alt => self.edit(prompt::Prompt::delete_word),
+                    KeyCode::Backspace => self.edit(prompt::Prompt::backspace),
+                    KeyCode::Delete if ctrl || alt => {
+                        self.edit(prompt::Prompt::delete_word_forward)
+                    }
+                    KeyCode::Delete => self.edit(prompt::Prompt::delete),
+                    KeyCode::Left if ctrl || alt => self.edit(prompt::Prompt::word_left),
+                    KeyCode::Right if ctrl || alt => self.edit(prompt::Prompt::word_right),
                     // With nothing typed, out to every project.
                     KeyCode::Left
                         if self.blank()
@@ -22750,10 +22813,10 @@ impl App {
                     {
                         self.open_projects().await
                     }
-                    KeyCode::Left => self.input.left(),
-                    KeyCode::Right => self.input.right(),
-                    KeyCode::Home => self.input.home(),
-                    KeyCode::End => self.input.end(),
+                    KeyCode::Left => self.edit(prompt::Prompt::left),
+                    KeyCode::Right => self.edit(prompt::Prompt::right),
+                    KeyCode::Home => self.edit(prompt::Prompt::home),
+                    KeyCode::End => self.edit(prompt::Prompt::end),
                     // The questions Esc set aside come back, typed or not,
                     // while a turn runs too, as Codex's alt+↑ opens its
                     // questions: there Esc stops the turn. Not over an
@@ -22797,7 +22860,7 @@ impl App {
                     // Alt-Enter too, for terminals that send Shift-Enter
                     // as a plain Enter.
                     KeyCode::Enter if alt || key.modifiers.contains(KeyModifiers::SHIFT) => {
-                        self.input.insert("\n")
+                        self.edit(|i| i.insert("\n"))
                     }
                     // Calls set aside come back to be answered.
                     KeyCode::Enter
@@ -26239,6 +26302,31 @@ impl App {
             || self.screen.pulsing(now)
     }
 
+    /// Whether anything on the window needs a 1-second tick while nothing
+    /// animates: a status clock (reconnecting, queued), a card or Projects
+    /// page whose ages tick, an open pane (margin files, live notes, cards),
+    /// an active fleet or started task rows, a resting task checking whether
+    /// its lead closed it, a scheduled retry/repaint, or an in-flight read
+    /// without a wake-up of its own.
+    fn clocked(&self) -> bool {
+        self.down.is_some()
+            || (self.in_line_since.is_some() && !self.in_line.is_empty())
+            || self.watch.is_some()
+            || self.projects.is_some()
+            || self.pane.is_some()
+            || self.fleet.is_some()
+            || self.retry.is_some()
+            || self.repaint_at.is_some()
+            || !self.tasks.is_empty()
+            || (self.kept.ended.is_some() && self.kept.settled != self.kept.ended)
+            || self.tasking.is_some()
+            || self.raising.is_some()
+            || self.settling.is_some()
+            || self.rechecking.is_some()
+            || self.suggesting.is_some()
+            || self.referencing.is_some()
+    }
+
     fn pane_moving(&self, now: Instant) -> bool {
         let Some(pane) = &self.pane else {
             return false;
@@ -28077,7 +28165,8 @@ impl App {
             open_rows.clear();
         }
         let reply_rows = open_rows.len();
-        let (composer_rows, (cursor_row, cursor_col)) = self.composer(width.min(measure()));
+        let (composer_rows, (cursor_row, cursor_col), raw_cursor_row) =
+            self.composer(width.min(measure()));
         // What is typed to answer a question has the question over it,
         // as a reply in a chat has what it replies to.
         let heading = width.min(measure());
@@ -28094,10 +28183,7 @@ impl App {
         // The first of the text's rows shown, for the mouse to find its spot.
         let first_row = match &self.composing {
             Some((_, (_, first, _))) => Some(*first),
-            None => (!self.input.is_empty()).then(|| {
-                let layout = self.input.layout(typed(width.min(measure())));
-                self.input.cursor(&layout).0 - cursor_row
-            }),
+            None => raw_cursor_row.map(|raw| raw - cursor_row),
         };
         cursor_row += headings.len();
         composer_rows.splice(0..0, headings.iter().cloned());
@@ -29362,10 +29448,10 @@ impl App {
 
     /// The composer's rows: the prompt wrapped to the width, the way it
     /// will read once sent, and only the rows around the cursor when it
-    /// is long; or the hint. Also the cursor's row among those and its
-    /// column. A list or picker open over the composer keeps it to the
-    /// cursor's row.
-    fn composer(&self, width: usize) -> (Vec<Line<'static>>, (usize, usize)) {
+    /// is long; or the hint. Also the cursor's row among those, its column,
+    /// and the cursor's row in the full laid-out prompt when non-empty. A
+    /// list or picker open over the composer keeps it to the cursor's row.
+    fn composer(&self, width: usize) -> (Vec<Line<'static>>, (usize, usize), Option<usize>) {
         // What is typed wraps at the conversation's edge, as it will read
         // once sent; the cursor at a full row's end goes in the band's
         // column past it ([`typed`]).
@@ -29415,7 +29501,7 @@ impl App {
                 }
                 spans.push(Span::raw(cue.name().to_owned()).dim());
             }
-            return (vec![Line::from(spans)], (0, prompt::LEAD));
+            return (vec![Line::from(spans)], (0, prompt::LEAD), None);
         }
         if self.input.is_empty() {
             // Named, so a message typed in the wrong pane is caught first.
@@ -29499,10 +29585,10 @@ impl App {
                 spans.push(Span::raw(" · ").dim());
                 spans.extend(hint::spans("? shortcuts"));
             }
-            return (vec![Line::from(spans)], (0, prompt::LEAD));
+            return (vec![Line::from(spans)], (0, prompt::LEAD), None);
         }
         let layout = self.input.layout(typed);
-        let (row, col) = self.input.cursor(&layout);
+        let (raw_row, col) = self.input.cursor(&layout);
         // A shell command is marked as one while it is typed.
         let shell = self.input.starts_with('!');
         let selected = self.input.selection();
@@ -29523,13 +29609,13 @@ impl App {
             // found them, so the text under the mouse is what it selects.
             Some((_, (_, first, _))) => {
                 let first = (*first).min(rows - 1);
-                let row = row.saturating_sub(first).min(keep - 1);
+                let row = raw_row.saturating_sub(first).min(keep - 1);
                 (layout.iter().copied().skip(first).take(keep).collect(), row)
             }
             None => {
-                let start = rows.saturating_sub(keep).min(row);
+                let start = rows.saturating_sub(keep).min(raw_row);
                 let shown: Vec<prompt::Row> = layout[start..].iter().copied().take(keep).collect();
-                (shown, row - start)
+                (shown, raw_row - start)
             }
         };
         // Markdown shows as it will read, its marks kept: styled on the
@@ -29561,7 +29647,7 @@ impl App {
                 Line::from(spans)
             })
             .collect();
-        (rows, (row, col))
+        (rows, (row, col), Some(raw_row))
     }
 
     #[cfg(test)]
@@ -33575,7 +33661,7 @@ mod tests {
             app.answering_over(80).unwrap().to_string(),
             "  new reviewer in this folder · named from your words"
         );
-        let (rows, _) = app.composer(80);
+        let (rows, _, _) = app.composer(80);
         assert!(
             rows[0].to_string().contains("What should it do?"),
             "{rows:?}"
@@ -36338,7 +36424,7 @@ mod tests {
     async fn a_guess_from_news_says_where_from_after_the_key_and_tab_takes_only_its_words() {
         // The guess the copy makes, given what it says.
         let row = |app: &App, width| -> String {
-            let (rows, _) = app.composer(width);
+            let (rows, _, _) = app.composer(width);
             rows[0].spans.iter().map(|s| s.content.as_ref()).collect()
         };
         let mut app = guessed("check pricing's failing test\nshop.pricing").await;
@@ -36379,7 +36465,7 @@ mod tests {
     #[tokio::test]
     async fn an_idea_or_a_tip_says_so_in_a_word_kept_however_narrow() {
         let row = |app: &App, width| -> String {
-            let (rows, _) = app.composer(width);
+            let (rows, _, _) = app.composer(width);
             rows[0].spans.iter().map(|s| s.content.as_ref()).collect()
         };
         let tab = || {
@@ -36469,7 +36555,8 @@ mod tests {
             Some("run the tests")
         );
         assert_eq!(app.suggested().unwrap().cue, None);
-        let (rows, _) = app.composer(80);
+        let (rows, _, raw_row) = app.composer(80);
+        assert_eq!(raw_row, None);
         let row: String = rows[0].spans.iter().map(|s| s.content.as_ref()).collect();
         assert_eq!(row, "› run the tests  tab");
         // The copy forked from the bot, allowed no call, and was deleted.
@@ -43523,7 +43610,7 @@ mod tests {
             paced: None,
         });
         let hint = |app: &App| {
-            let (lines, _) = app.composer(100);
+            let (lines, _, _) = app.composer(100);
             lines.iter().map(ToString::to_string).collect::<String>()
         };
         let press = |code, modifiers| Event::Key(event::KeyEvent::new(code, modifiers));
@@ -45860,26 +45947,54 @@ mod tests {
 
     #[test]
     fn an_idle_window_looks_round_once_a_frame_and_a_lively_one_ten_times_as_often() {
-        // Quiet past LIVELY_FOR with nothing moving: once a second.
-        assert_eq!(tick_every(false, LIVELY_FOR), IDLE_FRAME);
-        assert_eq!(tick_every(false, Duration::from_secs(600)), IDLE_FRAME);
-        // A key, a daemon event, or a fleet line just now: lively again.
-        assert_eq!(tick_every(false, Duration::ZERO), LIVELY_TICK);
-        assert_eq!(
-            tick_every(false, LIVELY_FOR - Duration::from_millis(1)),
-            LIVELY_TICK
-        );
-        // Something moving on it (a running turn, a shell, a pulse) keeps
-        // it lively however long it has been quiet.
-        assert_eq!(tick_every(true, Duration::from_secs(600)), LIVELY_TICK);
-        // An idle tick is the window's frame: it always redraws, so its
-        // clocks move on; a lively one redraws only for what moves or once
-        // a frame has passed.
-        assert!(tick_draws(false, false, Some(Duration::ZERO)));
-        assert!(!tick_draws(false, true, Some(Duration::from_millis(100))));
-        assert!(tick_draws(false, true, Some(IDLE_FRAME)));
-        assert!(tick_draws(false, true, None));
-        assert!(tick_draws(true, true, Some(Duration::ZERO)));
+        // Nothing moving and no 1-second clock visible: quiet poll cadence.
+        assert_eq!(tick_every(false, false), PLACE_EVERY);
+        // A 1-second clock or open card/pane ticks once a second.
+        assert_eq!(tick_every(false, true), IDLE_FRAME);
+        // Something moving on it (a running turn, a shell, a pulse) ticks at 10 Hz.
+        assert_eq!(tick_every(true, false), LIVELY_TICK);
+        assert_eq!(tick_every(true, true), LIVELY_TICK);
+        // Moving animations, clocked views, and welcome eyes redraw on ticks;
+        // an unclocked idle window without eyes skips empty redraws.
+        assert!(tick_draws(true, false, false));
+        assert!(tick_draws(false, true, false));
+        assert!(tick_draws(false, false, true));
+        assert!(!tick_draws(false, false, false));
+    }
+
+    #[tokio::test]
+    async fn plain_editing_keys_set_edited_and_commands_clear_it() {
+        let mut app = app(daemon_answering(|_| json!({})).await);
+        let press = |code, mods| Event::Key(event::KeyEvent::new(code, mods));
+        app.key(press(KeyCode::Char('a'), KeyModifiers::NONE)).await;
+        assert!(app.edited && app.lettered);
+        app.key(press(KeyCode::Backspace, KeyModifiers::NONE)).await;
+        assert!(app.edited && !app.lettered);
+        app.key(press(KeyCode::Char('x'), KeyModifiers::NONE)).await;
+        app.key(press(KeyCode::Left, KeyModifiers::NONE)).await;
+        assert!(app.edited);
+        app.key(press(KeyCode::End, KeyModifiers::NONE)).await;
+        assert!(app.edited);
+        // Submitting is not a plain edit: housekeeping must run.
+        app.key(press(KeyCode::Enter, KeyModifiers::NONE)).await;
+        assert!(!app.edited);
+    }
+
+    #[tokio::test]
+    async fn quiet_idle_window_is_not_clocked_until_a_clock_or_view_opens() {
+        let mut app = app(daemon_answering(|_| json!({})).await);
+        assert!(!app.moving());
+        assert!(!app.clocked());
+        app.down = Some(Instant::now());
+        assert!(app.clocked());
+        app.down = None;
+        app.in_line.push(1);
+        app.in_line_since = Some(Instant::now());
+        assert!(app.clocked());
+        app.in_line.clear();
+        assert!(!app.clocked());
+        app.retry = Some(Instant::now() + Duration::from_secs(2));
+        assert!(app.clocked());
     }
 
     #[tokio::test]
@@ -51855,7 +51970,7 @@ mod tests {
         }
         app.composer_at = Some((Rect::new(0, 10, 40, 8), 0, 40));
         assert!(app.composer_mouse(&mouse(down, prompt::LEAD, 12)));
-        let (rows, _) = app.composer(40);
+        let (rows, _, _) = app.composer(40);
         assert!(rows[0].to_string().ends_with("line 0"), "{}", rows[0]);
         assert!(app.composer_mouse(&mouse(drag, prompt::LEAD + 6, 13)));
         let line = |n: usize| lines[..n].iter().map(|l| l.len() + 1).sum::<usize>();
@@ -54722,8 +54837,9 @@ mod tests {
         let text =
             |line: &Line| -> String { line.spans.iter().map(|s| s.content.as_ref()).collect() };
         // Typed to its end, the composer shows its last rows.
-        let (rows, (row, _)) = app.composer(80);
+        let (rows, (row, _), raw_row) = app.composer(80);
         assert_eq!(rows.len(), COMPOSER_ROWS);
+        assert_eq!(raw_row, Some(19));
         assert!(
             text(&rows[row]).contains("line 20"),
             "{:?}",
@@ -54732,18 +54848,21 @@ mod tests {
         // Up walks back through every row, the shown ones following.
         for n in (1..20).rev() {
             app.key(key(KeyCode::Up)).await;
-            let (rows, (row, _)) = app.composer(80);
+            let (rows, (row, _), raw_row) = app.composer(80);
+            assert_eq!(raw_row, Some(n - 1));
             assert!(text(&rows[row]).contains(&format!("line {n}")), "line {n}");
         }
-        let (rows, (row, _)) = app.composer(80);
+        let (rows, (row, _), raw_row) = app.composer(80);
         assert_eq!(row, 0);
+        assert_eq!(raw_row, Some(0));
         assert!(text(&rows[0]).ends_with("line 1"));
         assert_eq!(*app.input, long.join("\n"), "nothing recalled yet");
         // Down walks back to the end; only past the top does Up recall.
         for _ in 1..20 {
             app.key(key(KeyCode::Down)).await;
         }
-        let (rows, (row, _)) = app.composer(80);
+        let (rows, (row, _), raw_row) = app.composer(80);
+        assert_eq!(raw_row, Some(19));
         assert!(text(&rows[row]).contains("line 20"));
         for _ in 0..20 {
             app.key(key(KeyCode::Up)).await;
