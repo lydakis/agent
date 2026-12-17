@@ -2797,6 +2797,17 @@ impl Session {
                 if !lifted && state.lifted.contains(&key) {
                     return;
                 }
+                // What its script did that a client shows, as the same
+                // calls made directly: its plans and its reactions.
+                if data["stepped"] == true
+                    && let Some(turn) = turn
+                {
+                    drop(state);
+                    let names = [reactions::TOOL, plan::TOOL];
+                    let steps = crate::needs::steps_of(&client, &bot, turn, &call, &names).await;
+                    stepped(out, id, &bot, agent.t3.is_none(), &steps);
+                    state = self.state.lock().await;
+                }
                 let gated = state.gated.remove(&key);
                 // Decided, here or elsewhere: what this session asked is
                 // moot.
@@ -3555,10 +3566,20 @@ impl Session {
                 return Err("the history read came back empty".into());
             };
             next += items.len();
+            // The plans its scripts made, as the same calls made directly.
+            let (mut steps, _) = crate::needs::read_entries_steps(&client, &bot, items).await;
             for entry in items {
                 let Some(node) = entry["node"].as_i64() else {
                     continue;
                 };
+                for step in steps.remove(&node).unwrap_or_default() {
+                    if step["type"] == "function_call" && step["name"] == plan::TOOL {
+                        let arguments = (step["arguments"].as_str())
+                            .and_then(|a| serde_json::from_str(a).ok())
+                            .unwrap_or(Value::Null);
+                        out.replayed(&self.id, plan_update(&bot, &arguments));
+                    }
+                }
                 let Some(turn) = turns.get(&node) else {
                     continue;
                 };
@@ -4610,6 +4631,37 @@ fn tool_call(call: &str, name: &str, arguments: &Value, status: &str) -> Value {
 
 /// A `plan` call's steps, as the protocol's plan: the bot's one plan,
 /// which each call replaces.
+/// What the plans and reactions among a script's steps `items` tell a
+/// client, as the same calls made directly do: a reaction only once it
+/// was taken, and only with no T3 picked, whose page shows its own.
+fn stepped(out: &Out, id: &str, bot: &str, reacts: bool, items: &[Value]) {
+    let mut called: HashMap<&str, (&str, Value)> = HashMap::new();
+    for item in items {
+        let step = item["call_id"].as_str().unwrap_or("");
+        if item["type"] == "function_call" {
+            let arguments = (item["arguments"].as_str())
+                .and_then(|a| serde_json::from_str(a).ok())
+                .unwrap_or(Value::Null);
+            called.insert(step, (item["name"].as_str().unwrap_or(""), arguments));
+            continue;
+        }
+        let Some((name, arguments)) = called.remove(step) else {
+            continue;
+        };
+        if name == plan::TOOL {
+            out.update(id, plan_update(bot, &arguments));
+        } else if reacts
+            && !crate::output(item).1
+            && !reactions::refused(item)
+            && reactions::target(&arguments).is_none()
+            && let Some((emoji, remove)) = reactions::call(&arguments)
+        {
+            out.send(json!({"jsonrpc": "2.0", "method": REACT,
+                "params": {"sessionId": id, "emoji": emoji, "remove": remove}}));
+        }
+    }
+}
+
 fn plan_update(bot: &str, arguments: &Value) -> Value {
     json!({"sessionUpdate": "plan_update", "plan": {"type": "items",
         "planId": format!("{bot}-plan"), "entries": plan_entries(arguments)}})
@@ -5693,6 +5745,45 @@ mod tests {
                 "{method}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_scripts_plans_and_reactions_reach_the_client_as_direct_ones_do() {
+        let agent = test_agent();
+        let plan = json!({"steps": ["[>] Read"]}).to_string();
+        let react = json!({"emoji": "eyes"}).to_string();
+        let client = crate::tests::daemon_answering(move |asked| match asked["op"].as_str() {
+            Some("step_calls") => json!({"steps": [
+                {"call_id": "c1/1", "name": crate::plan::TOOL, "arguments": plan, "output": "ok"},
+                {"call_id": "c1/2", "name": reactions::TOOL, "arguments": react, "output": "ok"},
+            ]}),
+            _ => json!({}),
+        })
+        .await;
+        let session = bound_session(&agent, "s1", client, "calc.lead", None);
+        let bot = "calc.lead";
+        session
+            .on(&agent, &event("accepted", bot, 7, json!({})))
+            .await;
+        let started = json!({"call_id": "c1", "name": "exec", "arguments": "{}"});
+        session
+            .on(&agent, &event("tool_started", bot, 7, started))
+            .await;
+        written(&agent);
+        let done = json!({"call_id": "c1", "node": 6, "stepped": true});
+        session
+            .on(&agent, &event("tool_completed", bot, 7, done))
+            .await;
+        let written = written(&agent);
+        let plans: Vec<Value> = (updates(&written).into_iter())
+            .map(|(_, u)| u)
+            .filter(|u| u["sessionUpdate"] == "plan_update")
+            .collect();
+        assert_eq!(plans.len(), 1);
+        assert_eq!(plans[0]["plan"]["entries"][0]["content"], "Read");
+        let reactions: Vec<&Value> = written.iter().filter(|m| m["method"] == REACT).collect();
+        assert_eq!(reactions.len(), 1);
+        assert_eq!(reactions[0]["params"]["emoji"], "eyes");
     }
 
     #[tokio::test]
@@ -6850,6 +6941,28 @@ mod tests {
             .map(|(_, u)| u["cwd"].clone())
             .collect();
         assert_eq!(cwds, [json!("/old/")]);
+    }
+
+    #[tokio::test]
+    async fn a_replay_shows_the_plans_a_script_made() {
+        let agent = test_agent();
+        let plan = json!({"steps": ["[x] Read"]}).to_string();
+        let client = crate::tests::daemon_answering(move |asked| match asked["op"].as_str() {
+            Some("history_nodes") => json!({"nodes": [{"node": 1, "turn": 1}], "next_from": null}),
+            Some("step_calls") => json!({"steps": [
+                {"call_id": "c1/1", "name": crate::plan::TOOL, "arguments": plan, "output": "ok"}]}),
+            _ => json!({"items": [{"node": 1, "stepped": ["c1"], "item":
+                {"type": "function_call", "call_id": "c1", "name": "exec", "arguments": "{}"}}]}),
+        })
+        .await;
+        let session = bound_session(&agent, "s1", client, "calc.lead", None);
+        session.replay(&agent.out).await.unwrap();
+        let plans: Vec<Value> = (updates(&written(&agent)).into_iter())
+            .map(|(_, u)| u)
+            .filter(|u| u["sessionUpdate"] == "plan_update")
+            .collect();
+        assert_eq!(plans.len(), 1);
+        assert_eq!(plans[0]["plan"]["entries"][0]["status"], "completed");
     }
 
     #[test]
