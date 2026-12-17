@@ -644,7 +644,7 @@ fn named_home(given: &std::ffi::OsStr, home: Option<&Path>) -> Option<PathBuf> {
 }
 
 /// Where Sonny installs the pinned programs its tool host runs as the
-/// person, outside every sandbox, `programs` in Sonny's home:
+/// person, outside every sandbox, `programs` in the agent's home:
 /// kept from agents ([`crate::hidden`]), so no bot, even one given the
 /// folder by name, replaces what runs next as the person.
 pub fn programs() -> Option<PathBuf> {
