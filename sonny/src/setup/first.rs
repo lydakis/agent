@@ -13,7 +13,7 @@ fn missing(path: &Path) -> bool {
 }
 
 fn fresh(home: &Path, socket: &Path, here: &Path) -> bool {
-    let agent = home.join(".agent");
+    let agent = agent_client::config::home_in(home);
     missing(&agent.join("config.toml"))
         && missing(&agent.join("state.sqlite"))
         && missing(&agent.join("sonny"))
@@ -40,8 +40,9 @@ impl Choice {
         if !path.is_dir() {
             return Err(format!("{} is not a folder", named(home, typed)));
         }
+        let own = agent_client::config::home_in(home);
         if home.starts_with(&path)
-            || path.starts_with(home.join(".agent"))
+            || path.starts_with(own.canonicalize().unwrap_or(own))
             || path.starts_with(home.join(".agents"))
         {
             return Err("choose a project folder, not home or Sonny's own folders".into());
@@ -81,7 +82,10 @@ impl Choice {
         {
             return Err("Check the lead's folder and profile.".into());
         }
-        save_opens(&home.join(".agent/config.toml"), bot)
+        save_opens(
+            &agent_client::config::home_in(home).join("config.toml"),
+            bot,
+        )
     }
 
     /// Provider setup may have taken a while or restored a backup.
@@ -89,7 +93,7 @@ impl Choice {
         if Self::new(home, &self.dir, self.workspace)? != *self {
             return Err("That project changed while setting up. Run sonny again.".into());
         }
-        check_opens(&home.join(".agent/config.toml"))
+        check_opens(&agent_client::config::home_in(home).join("config.toml"))
     }
 }
 
@@ -153,8 +157,8 @@ fn claim(home: &Path) -> std::io::Result<()> {
     let mut dir = std::fs::DirBuilder::new();
     dir.mode(0o700)
         .recursive(true)
-        .create(home.join(".agent"))?;
-    dir.recursive(false).create(home.join(".agent/sonny"))
+        .create(agent_client::config::home_in(home))?;
+    dir.recursive(false).create(crate::own::folder_in(home))
 }
 
 /// `path` as the person reads it: under their home, from `~`.

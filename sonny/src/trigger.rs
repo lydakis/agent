@@ -126,7 +126,7 @@ impl Places {
     }
     /// Under the HOME `home`.
     pub(crate) fn under(home: &Path) -> Self {
-        let state = home.join(".agent/automations");
+        let state = agent_client::config::home_in(home).join("automations");
         Self {
             jobs: state.join("jobs"),
             state,
@@ -297,9 +297,9 @@ impl Daemon {
             .or_else(|| {
                 socket
                     .is_none()
-                    .then(|| std::env::var_os("HOME"))
+                    .then(agent_client::config::home)
                     .flatten()
-                    .map(|h| PathBuf::from(h).join(".agent/state.sqlite"))
+                    .map(|home| home.join("state.sqlite"))
             });
         if store.is_none() && socket.is_none() {
             return Err("no AGENT_STORE or HOME to find the daemon".into());
@@ -1478,11 +1478,11 @@ impl Trigger {
 /// Where a restore leaves the backup's list of triggers, and which
 /// projects' leads were handed theirs, a line each.
 fn restored_list(home: &Path) -> PathBuf {
-    home.join(".agent/sonny/restored-automations.json")
+    crate::own::folder_in(home).join("restored-automations.json")
 }
 
 fn restored_told(home: &Path) -> PathBuf {
-    home.join(".agent/sonny/restored-told")
+    crate::own::folder_in(home).join("restored-told")
 }
 
 /// A restore's list of triggers, `held` as the backup holds it, for the
@@ -2590,7 +2590,7 @@ pub const START_GONE: &str = "start-gone";
 /// [`START_GONE`] in the HOME `home`, once.
 pub fn start_gone(home: &Path) {
     let places = Places::under(home);
-    let record = home.join(".agent/sonny/migrated");
+    let record = crate::own::folder_in(home).join("migrated");
     crate::upgrade::once(&record, START_GONE, || to_agents(&places));
 }
 

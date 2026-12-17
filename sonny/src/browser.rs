@@ -649,8 +649,9 @@ type Held = Arc<tokio::sync::Mutex<Option<String>>>;
 /// temporary folder, where an agent could put a link in a picture's place.
 fn pictures() -> Result<PathBuf, String> {
     use std::os::unix::fs::PermissionsExt;
-    let home = std::env::var_os("HOME").ok_or("`screenshot` without a path needs HOME")?;
-    let dir = PathBuf::from(home).join(".agent/sonny/browser");
+    let dir = (crate::own::folder())
+        .ok_or("`screenshot` without a path needs HOME")?
+        .join("browser");
     std::fs::create_dir_all(&dir)
         .and_then(|()| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)))
         .map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -2862,10 +2863,10 @@ fn kept_profile(key: &str, profile: &str, data: Option<&Path>) -> Kept {
             Err(e) => Kept::Failed(format!("{}: {e}", dir.display())),
         };
     }
-    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+    let Some(own) = crate::own::folder() else {
         return Kept::Failed("HOME is not set".into());
     };
-    let links = home.join(".agent/sonny/links");
+    let links = own.join("links");
     kept_in(&links.join(key), profile, data)
 }
 

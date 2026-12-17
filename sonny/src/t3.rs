@@ -211,8 +211,7 @@ pub fn request(prompt: &str) -> &str {
 /// Where Sonny keeps what threads are which bots, and the tasks waiting
 /// for theirs.
 fn dir(of: &str) -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    Some(PathBuf::from(home).join(".agent/sonny/t3").join(of))
+    Some(crate::own::folder()?.join("t3").join(of))
 }
 
 fn file_name(bot: &str) -> String {

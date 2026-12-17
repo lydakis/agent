@@ -173,7 +173,9 @@ pub fn install() {
 
 fn install_in(home: &Path, name: &str, text: &str) -> Option<()> {
     let path = home.join(".agents").join(FOLDER).join(format!("{name}.md"));
-    let record = home.join(".agent/sonny/voice-profiles").join(name);
+    let record = crate::own::folder_in(home)
+        .join("voice-profiles")
+        .join(name);
     let now = match read_profile(&path, &[], false) {
         Ok(now) => Some(now),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
