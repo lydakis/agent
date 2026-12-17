@@ -8269,8 +8269,8 @@ struct App {
     /// Codex's composer's do.
     composer_scroll: std::cell::Cell<usize>,
     /// Where the cursor was, and how long the text, when the wheel last
-    /// moved the composer's rows: until either changes they stay where
-    /// the wheel left them, the cursor not drawn off them.
+    /// moved the composer's rows: until either changes, or a key comes,
+    /// they stay where the wheel left them, the cursor not drawn off them.
     composer_wheeled: Option<(usize, usize)>,
     /// The agent's notes beside the conversation; the margin's pane while
     /// something opened is laid over it; a note to scroll the margin to
@@ -22644,6 +22644,9 @@ impl App {
                 // Option on a Mac: terminals send Option-← and → as
                 // Alt-b and Alt-f unless set to send them as arrows.
                 let alt = key.modifiers.contains(KeyModifiers::ALT);
+                // A key brings the rows the wheel moved back to the cursor,
+                // one that leaves it where it is too.
+                self.composer_wheeled = None;
                 match key.code {
                     KeyCode::Char('c') if ctrl => {
                         if self.input.is_empty() && self.making.is_some() {
@@ -54862,7 +54865,16 @@ mod tests {
         }
         app.draw(&mut terminal).unwrap();
         assert!(shown(&terminal, 13) && shown(&terminal, 20));
-        // Typing brings the rows back to the cursor.
+        // A key brings the rows back to the cursor, End at the end too.
+        app.key(wheel(MouseEventKind::ScrollUp, KeyModifiers::NONE))
+            .await;
+        app.key(Event::Key(event::KeyEvent::new(
+            KeyCode::End,
+            KeyModifiers::NONE,
+        )))
+        .await;
+        app.draw(&mut terminal).unwrap();
+        assert!(shown(&terminal, 20));
         app.key(wheel(MouseEventKind::ScrollUp, KeyModifiers::NONE))
             .await;
         app.key(Event::Key(event::KeyEvent::new(
