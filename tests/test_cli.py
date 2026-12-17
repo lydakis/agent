@@ -1851,9 +1851,11 @@ class CliTests(ModelFixture):
             (home / 'config.toml').write_text(invalid)
             # The one-call CLI reads the shared settings but refuses background
             # commands before needing any host sandbox or starting a process.
+            # Sonny runs it with its own table named, so the agent leaves that alone.
             ran = subprocess.run([str(self.binary), 'tool', 'shell',
                                   json.dumps({'command': 'true', 'background': True})],
-                                 env={**clean_env(), 'HOME': str(self.path)}, cwd=self.path,
+                                 env={**clean_env(), 'HOME': str(self.path), 'AGENT_CLIENT_TABLE': 'sonny'},
+                                 cwd=self.path,
                                  capture_output=True, text=True, timeout=10)
             self.assertEqual(ran.returncode, 0, ran.stderr)
             self.assertEqual(json.loads(json.loads(ran.stdout)['output'])['error'], 'tool_refused')
