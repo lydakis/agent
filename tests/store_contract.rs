@@ -29517,6 +29517,158 @@ fn a_long_history_packs_and_unpacks_a_stretch_at_a_time() {
     drop(db);
 }
 
+/// The steps an idle bot's scripts ran are packed with its history, a
+/// stretch at a time, and read back as they were written: each argument
+/// and output packed only when that is smaller. A bot that works again
+/// keeps them packed, and its new turns' steps are packed once it has
+/// been idle a week again.
+#[test]
+fn an_idle_bots_steps_are_packed_and_read_back_as_written() {
+    use agent_runtime::store::StepsOf;
+    let (_root, path) = store_path();
+    let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+    db.create("Bob", Some("/synthetic"), binding()).unwrap();
+    let conn = Connection::open(&path).unwrap();
+    let count = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+    let mut id = 0;
+    // A turn of Bob's whose script ran `steps` steps: long outputs that
+    // repeat, a tiny one packing would grow, one that never ended, and
+    // a long patch as arguments.
+    let mut turn_with_steps = |db: &mut Database, index: usize, steps: usize| {
+        let turn = db
+            .begin(
+                "Bob",
+                &format!("r{index}"),
+                &format!("turn {index}"),
+                true,
+                &TurnOptions::default(),
+                allow_provider,
+            )
+            .unwrap()
+            .turn;
+        db.append(turn, vec![assistant("ran it")], &[], None)
+            .unwrap();
+        db.finish(turn, None).unwrap();
+        for step in 0..steps {
+            id += 1;
+            let (arguments, output) = match step {
+                0 => ("{}".to_owned(), Some("ok".to_owned())),
+                1 => ("{}".to_owned(), None),
+                2 => (
+                    json!({"patch": format!("+ line {index} of a patch\n").repeat(500)})
+                        .to_string(),
+                    Some("applied".to_owned()),
+                ),
+                _ => (
+                    json!({"cmd": format!("cargo test -p crate{step}")}).to_string(),
+                    Some(format!("test {index}.{step} ... ok, ünïcode\n").repeat(400)),
+                ),
+            };
+            conn.execute(
+                "INSERT INTO step_calls(id,turn,call_id,name,arguments,output,failed)
+                 VALUES (?,?,?,'shell',?,?,0)",
+                rusqlite::params![id, turn, format!("script-0/{step}"), arguments, output],
+            )
+            .unwrap();
+        }
+        turn
+    };
+    let mut turns: Vec<i64> = (0..3)
+        .map(|index| turn_with_steps(&mut db, index, 40))
+        .collect();
+    let reads = |db: &Database, turns: &[i64]| -> Vec<Value> {
+        turns
+            .iter()
+            .map(|turn| {
+                db.step_calls("Bob", StepsOf::Turn(*turn), "script-0", None, None, 1000)
+                    .unwrap()
+            })
+            .collect()
+    };
+    let before = reads(&db, &turns);
+    assert_eq!(before[0]["steps"].as_array().unwrap().len(), 40);
+    let age = || {
+        conn.execute(
+            "UPDATE bots SET last_finished_ms=last_finished_ms-?",
+            [PACK_IDLE_MS + 1_000],
+        )
+        .unwrap();
+    };
+    let packed = || count("SELECT count(output_packed)+count(arguments_packed) FROM step_calls");
+    age();
+    let now = epoch_now() as i64;
+    // About 1.2 MB of outputs: more than one batch reads.
+    assert!(pack_all(&mut db, now) >= 2);
+    // Each turn's 37 long outputs and one patch.
+    assert_eq!(packed(), 3 * 38);
+    assert_eq!(
+        count("SELECT count(*) FROM step_calls WHERE output_packed IS NULL AND output IS NOT NULL"),
+        6
+    );
+    assert_eq!(
+        count("SELECT count(*) FROM step_calls WHERE typeof(output)='blob'"),
+        3 * 37
+    );
+    assert_eq!(reads(&db, &turns), before);
+    assert_eq!(
+        count("SELECT count(*) FROM bots WHERE packed_turn=last_turn AND packed_step IS NULL"),
+        1
+    );
+    // Nothing is due: a pass finds no one.
+    assert_eq!(pack_all(&mut db, now), 0);
+    // Bob works again: his steps stay packed, read as written, and once
+    // his new turn is a week old its steps are packed too.
+    turns.push(turn_with_steps(&mut db, 3, 4));
+    assert!(pack_all(&mut db, now) > 0);
+    assert_eq!(packed(), 3 * 38);
+    let woke = reads(&db, &turns);
+    assert_eq!(woke[..3], before[..]);
+    age();
+    assert!(pack_all(&mut db, now) > 0);
+    assert_eq!(packed(), 3 * 38 + 2);
+    assert_eq!(reads(&db, &turns), woke);
+    drop(conn);
+    drop(db);
+}
+
+/// Schema 135: a store from 134 takes the columns packing a step's
+/// arguments and output needs, and how far a bot's steps are packed.
+#[test]
+fn a_store_from_134_takes_packed_steps() {
+    let (_root, path) = store_path();
+    drop(Database::initialize(Connection::open(&path).unwrap()).unwrap());
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "ALTER TABLE step_calls DROP COLUMN arguments_packed;
+             ALTER TABLE step_calls DROP COLUMN output_packed;
+             ALTER TABLE bots DROP COLUMN packed_turn;
+             ALTER TABLE bots DROP COLUMN packed_step;
+             PRAGMA user_version=134;",
+        )
+        .unwrap();
+    drop(Database::initialize(Connection::open(&path).unwrap()).unwrap());
+    assert_eq!(
+        count(&path, "PRAGMA user_version"),
+        i64::from(Database::SCHEMA)
+    );
+    assert_eq!(
+        count(
+            &path,
+            "SELECT count(*) FROM pragma_table_info('step_calls')
+             WHERE name IN ('arguments_packed','output_packed')"
+        ),
+        2
+    );
+    assert_eq!(
+        count(
+            &path,
+            "SELECT count(*) FROM pragma_table_info('bots') WHERE name IN ('packed_turn','packed_step')"
+        ),
+        2
+    );
+}
+
 /// A text many bots hold is kept once: instructions, and what the events
 /// of kept configures carry, which read back as they were given. A text
 /// goes once nothing holds it.
