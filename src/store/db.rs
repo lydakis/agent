@@ -5371,6 +5371,192 @@ impl Database {
     }
 
     pub fn initialize(conn: Connection) -> Result<Self> {
+        let version = Self::upgrade(&conn)?;
+        // Background command ownership is lost across daemon restart. This
+        // does not prove the OS process stopped; never reuse its handle. A
+        // call a message lifted, still waiting on its verdict or answer, is
+        // a row and nothing running: it waits on.
+        // A detached command outlives the daemon by design: the daemon
+        // that opens the store looks for it again (`detached_running`).
+        // A call a message lifted that ran as one of these commands was cut
+        // off with it: its row in the audit trail says so, in the same
+        // commit, so a stop between them never leaves it unknown.
+        // A command's output went to its file as it ran: the daemon finds
+        // what is there once it knows where the bot's folder is
+        // (`take_lost`, `lost_output`).
+        let tx = conn.unchecked_transaction()?;
+        let rows: Vec<(LostRow, bool, bool)> = tx
+            .prepare(
+                "UPDATE processes SET status='lost',result=? WHERE status='running' AND detached IS NULL
+                 AND id NOT IN (SELECT process FROM approvals INDEXED BY approvals_lifted WHERE process IS NOT NULL)
+                 AND id NOT IN (SELECT process FROM answers INDEXED BY answers_lifted WHERE process IS NOT NULL)
+                 RETURNING id,bot,turn,call_id,kind='background',call IS NOT NULL",
+            )?
+            .query_map([json!({"error":"process_lost"}).to_string()], |r| {
+                let bot: Option<String> = r.get(1)?;
+                let shell = bot.is_some() && r.get::<_, Option<bool>>(4)? == Some(true);
+                let row = LostRow {
+                    id: r.get(0)?,
+                    bot: bot.unwrap_or_default(),
+                    turn: r.get(2)?,
+                    call_id: r.get(3)?,
+                };
+                Ok((row, shell, r.get(5)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        for (row, _, lifted) in &rows {
+            if *lifted {
+                lifted_audit(&tx, row.turn, &row.call_id, End::Interrupted)?;
+            }
+        }
+        tx.commit()?;
+        // A terminal's output went to no file.
+        let lost = (rows.into_iter())
+            .filter_map(|(row, shell, _)| shell.then_some(row))
+            .collect();
+        // A step lives only as long as the `approve_step` waiting on it,
+        // which a restart ended: its call's time runs again.
+        conn.execute(
+            "UPDATE answers SET expires_ms=?+paused_ms,paused_ms=NULL WHERE paused_ms IS NOT NULL",
+            [epoch_ms()],
+        )?;
+        conn.execute("DELETE FROM approvals WHERE step_of IS NOT NULL", [])?;
+        // A daemon step the daemon stopped running when it stopped ended
+        // with no outcome known: it may have had effects.
+        let started: Vec<(i64, String)> = conn
+            .prepare("SELECT turn,call_id FROM steps WHERE ended_ms IS NULL")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        if !started.is_empty() {
+            let now = epoch_ms().max(0) as u64;
+            let tx = conn.unchecked_transaction()?;
+            for (turn, id) in started {
+                step_ended(
+                    &tx,
+                    turn,
+                    &id,
+                    true,
+                    None,
+                    Some("tool_outcome_unknown"),
+                    now,
+                )?;
+            }
+            tx.commit()?;
+        }
+        let mut db = Self {
+            conn,
+            pending_limits: (0, 0),
+            max_depth: None,
+            pending: (0, 0),
+            approvals: 0,
+            outcomes: Vec::new(),
+            deletions: Vec::new(),
+            pending_stale: false,
+            live: HashMap::new(),
+            shared: Arc::default(),
+            reading: false,
+            live_before: HashMap::new(),
+            served: Vec::new(),
+            steps: HashMap::new(),
+            stepped: Vec::new(),
+            steps_gone: Vec::new(),
+            steps_ended: HashMap::new(),
+            held_steps: HeldSteps::default(),
+            files_gone: Vec::new(),
+            calls_ended: Vec::new(),
+            call_ends: None,
+            sets_changed: None,
+            pins: HashMap::new(),
+            pins_undo: Vec::new(),
+            ready_since: HashMap::new(),
+            lost,
+        };
+        // A switch a stop cut short is let go: what it wrote goes, and the
+        // bot's turns go on in the family it is in.
+        while let Some(bot_id) =
+            db.conn
+                .query_row("SELECT MIN(bot_id) FROM translating", [], |r| {
+                    r.get::<_, Option<i64>>(0)
+                })?
+        {
+            db.switch_release(bot_id)?;
+        }
+        let mut at = Reclaim::default();
+        while let Some(next) = db.switch_reclaim(at)? {
+            at = next;
+        }
+        // A deletion interrupted between pieces finishes now: the bot was
+        // already refusing work, and nothing else may see it half gone.
+        let deleting: Vec<String> = db
+            .conn
+            .prepare("SELECT name FROM bots WHERE status='deleting'")?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for name in deleting {
+            db.delete_bot(&name)?;
+        }
+        // Turns parked on handles keep their state and resume. Those still
+        // running when the process ended wait for the daemon, which
+        // continues them (`continue_cut_off`), but for those a store from
+        // before 112 holds: an older daemon left them, or a migration staged
+        // them to end, so they end as that daemon would have ended them.
+        if version != 0 && version < 112 {
+            let pending: Vec<i64> = db
+                .conn
+                .prepare("SELECT id FROM turns WHERE status='running'")?
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            for turn in pending {
+                db.finish(turn, Some(&Error::new("process_interrupted")))?;
+            }
+        }
+        // Queued messages outlive a restart. The oldest one of each idle bot
+        // waits only for a slot; those behind a turn stay queued.
+        db.conn.execute(
+            "UPDATE messages SET status='ready' WHERE id IN (
+                SELECT MIN(m.id) FROM messages m JOIN bots b ON b.name=m.bot
+                WHERE m.status='queued' AND b.running_turn IS NULL
+                  AND NOT EXISTS(SELECT 1 FROM messages r WHERE r.bot=m.bot AND r.status='ready')
+                GROUP BY m.bot)",
+            [],
+        )?;
+        // A command that ended with the daemon, or while it was down, is
+        // told to an idle bot now; a parked turn's bot hears at its end.
+        let untold: Vec<String> = db
+            .conn
+            .prepare(
+                "SELECT DISTINCT bot FROM processes INDEXED BY processes_untold
+                 WHERE told IS NULL AND delivered IS NULL AND status<>'running'",
+            )?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for bot in untold {
+            db.tell_finished(&bot)?;
+        }
+        db.recount_pending()?;
+        // Told of every change to an identity a bot's requests are held to,
+        // whichever job makes it.
+        let shared = db.shared.clone();
+        db.conn.create_scalar_function(
+            "agent_identity_changed",
+            1,
+            rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+            move |context| {
+                shared.identity_changed(context.get(0)?);
+                Ok(0)
+            },
+        )?;
+        db.conn.execute_batch(IDENTITY_TRIGGERS)?;
+        *db.shared.sets.lock().unwrap_or_else(|e| e.into_inner()) =
+            Arc::new(stored_sets(&db.conn)?);
+        db.pins = stored_pins(&db.conn)?;
+        *db.shared.pins.lock().unwrap_or_else(|e| e.into_inner()) = db.pins.clone();
+        Ok(db)
+    }
+    /// Make the store at `conn` this binary's: a new one created, an older
+    /// one migrated forward, as every open does before anything else.
+    /// Returns the schema it found, 0 for a new store.
+    pub fn upgrade(conn: &Connection) -> Result<i32> {
         // FULL, the default `Durability`, syncs the WAL before a commit is
         // answered; `durability` can trade it for NORMAL. An answer survives
         // a daemon crash, but on macOS plain fsync can leave writes in the
@@ -5388,8 +5574,8 @@ impl Database {
         // fails with SQLITE_FULL when the disk is. In memory it is freed
         // when the job ends, bounded by the pages one job changes.
         conn.set_prepared_statement_cache_capacity(STATEMENTS);
-        plan_stably(&conn)?;
-        super::pack::unpacking(&conn)?;
+        plan_stably(conn)?;
+        super::pack::unpacking(conn)?;
         let version: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         let has_tables: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='bots')",
@@ -5415,7 +5601,7 @@ impl Database {
         // takes those back with nothing lost.
         if version != 0 && version < Self::SCHEMA {
             if !only_adds(version) {
-                back_up(&conn, version)?;
+                back_up(conn, version)?;
             }
             // A migration that rebuilds a table others point at runs with
             // foreign keys off, as SQLite's rebuild steps ask, and checks
@@ -5734,188 +5920,9 @@ impl Database {
         conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA temp_store=MEMORY;")?;
         // A new store is INCREMENTAL from its first byte (above).
         if version != 0 {
-            incremental(&conn)?;
+            incremental(conn)?;
         }
-        // Background command ownership is lost across daemon restart. This
-        // does not prove the OS process stopped; never reuse its handle. A
-        // call a message lifted, still waiting on its verdict or answer, is
-        // a row and nothing running: it waits on.
-        // A detached command outlives the daemon by design: the daemon
-        // that opens the store looks for it again (`detached_running`).
-        // A call a message lifted that ran as one of these commands was cut
-        // off with it: its row in the audit trail says so, in the same
-        // commit, so a stop between them never leaves it unknown.
-        // A command's output went to its file as it ran: the daemon finds
-        // what is there once it knows where the bot's folder is
-        // (`take_lost`, `lost_output`).
-        let tx = conn.unchecked_transaction()?;
-        let rows: Vec<(LostRow, bool, bool)> = tx
-            .prepare(
-                "UPDATE processes SET status='lost',result=? WHERE status='running' AND detached IS NULL
-                 AND id NOT IN (SELECT process FROM approvals INDEXED BY approvals_lifted WHERE process IS NOT NULL)
-                 AND id NOT IN (SELECT process FROM answers INDEXED BY answers_lifted WHERE process IS NOT NULL)
-                 RETURNING id,bot,turn,call_id,kind='background',call IS NOT NULL",
-            )?
-            .query_map([json!({"error":"process_lost"}).to_string()], |r| {
-                let bot: Option<String> = r.get(1)?;
-                let shell = bot.is_some() && r.get::<_, Option<bool>>(4)? == Some(true);
-                let row = LostRow {
-                    id: r.get(0)?,
-                    bot: bot.unwrap_or_default(),
-                    turn: r.get(2)?,
-                    call_id: r.get(3)?,
-                };
-                Ok((row, shell, r.get(5)?))
-            })?
-            .collect::<rusqlite::Result<_>>()?;
-        for (row, _, lifted) in &rows {
-            if *lifted {
-                lifted_audit(&tx, row.turn, &row.call_id, End::Interrupted)?;
-            }
-        }
-        tx.commit()?;
-        // A terminal's output went to no file.
-        let lost = (rows.into_iter())
-            .filter_map(|(row, shell, _)| shell.then_some(row))
-            .collect();
-        // A step lives only as long as the `approve_step` waiting on it,
-        // which a restart ended: its call's time runs again.
-        conn.execute(
-            "UPDATE answers SET expires_ms=?+paused_ms,paused_ms=NULL WHERE paused_ms IS NOT NULL",
-            [epoch_ms()],
-        )?;
-        conn.execute("DELETE FROM approvals WHERE step_of IS NOT NULL", [])?;
-        // A daemon step the daemon stopped running when it stopped ended
-        // with no outcome known: it may have had effects.
-        let started: Vec<(i64, String)> = conn
-            .prepare("SELECT turn,call_id FROM steps WHERE ended_ms IS NULL")?
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<rusqlite::Result<_>>()?;
-        if !started.is_empty() {
-            let now = epoch_ms().max(0) as u64;
-            let tx = conn.unchecked_transaction()?;
-            for (turn, id) in started {
-                step_ended(
-                    &tx,
-                    turn,
-                    &id,
-                    true,
-                    None,
-                    Some("tool_outcome_unknown"),
-                    now,
-                )?;
-            }
-            tx.commit()?;
-        }
-        let mut db = Self {
-            conn,
-            pending_limits: (0, 0),
-            max_depth: None,
-            pending: (0, 0),
-            approvals: 0,
-            outcomes: Vec::new(),
-            deletions: Vec::new(),
-            pending_stale: false,
-            live: HashMap::new(),
-            shared: Arc::default(),
-            reading: false,
-            live_before: HashMap::new(),
-            served: Vec::new(),
-            steps: HashMap::new(),
-            stepped: Vec::new(),
-            steps_gone: Vec::new(),
-            steps_ended: HashMap::new(),
-            held_steps: HeldSteps::default(),
-            files_gone: Vec::new(),
-            calls_ended: Vec::new(),
-            call_ends: None,
-            sets_changed: None,
-            pins: HashMap::new(),
-            pins_undo: Vec::new(),
-            ready_since: HashMap::new(),
-            lost,
-        };
-        // A switch a stop cut short is let go: what it wrote goes, and the
-        // bot's turns go on in the family it is in.
-        while let Some(bot_id) =
-            db.conn
-                .query_row("SELECT MIN(bot_id) FROM translating", [], |r| {
-                    r.get::<_, Option<i64>>(0)
-                })?
-        {
-            db.switch_release(bot_id)?;
-        }
-        let mut at = Reclaim::default();
-        while let Some(next) = db.switch_reclaim(at)? {
-            at = next;
-        }
-        // A deletion interrupted between pieces finishes now: the bot was
-        // already refusing work, and nothing else may see it half gone.
-        let deleting: Vec<String> = db
-            .conn
-            .prepare("SELECT name FROM bots WHERE status='deleting'")?
-            .query_map([], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        for name in deleting {
-            db.delete_bot(&name)?;
-        }
-        // Turns parked on handles keep their state and resume. Those still
-        // running when the process ended wait for the daemon, which
-        // continues them (`continue_cut_off`), but for those a store from
-        // before 112 holds: an older daemon left them, or a migration staged
-        // them to end, so they end as that daemon would have ended them.
-        if version != 0 && version < 112 {
-            let pending: Vec<i64> = db
-                .conn
-                .prepare("SELECT id FROM turns WHERE status='running'")?
-                .query_map([], |r| r.get(0))?
-                .collect::<rusqlite::Result<_>>()?;
-            for turn in pending {
-                db.finish(turn, Some(&Error::new("process_interrupted")))?;
-            }
-        }
-        // Queued messages outlive a restart. The oldest one of each idle bot
-        // waits only for a slot; those behind a turn stay queued.
-        db.conn.execute(
-            "UPDATE messages SET status='ready' WHERE id IN (
-                SELECT MIN(m.id) FROM messages m JOIN bots b ON b.name=m.bot
-                WHERE m.status='queued' AND b.running_turn IS NULL
-                  AND NOT EXISTS(SELECT 1 FROM messages r WHERE r.bot=m.bot AND r.status='ready')
-                GROUP BY m.bot)",
-            [],
-        )?;
-        // A command that ended with the daemon, or while it was down, is
-        // told to an idle bot now; a parked turn's bot hears at its end.
-        let untold: Vec<String> = db
-            .conn
-            .prepare(
-                "SELECT DISTINCT bot FROM processes INDEXED BY processes_untold
-                 WHERE told IS NULL AND delivered IS NULL AND status<>'running'",
-            )?
-            .query_map([], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        for bot in untold {
-            db.tell_finished(&bot)?;
-        }
-        db.recount_pending()?;
-        // Told of every change to an identity a bot's requests are held to,
-        // whichever job makes it.
-        let shared = db.shared.clone();
-        db.conn.create_scalar_function(
-            "agent_identity_changed",
-            1,
-            rusqlite::functions::FunctionFlags::SQLITE_UTF8,
-            move |context| {
-                shared.identity_changed(context.get(0)?);
-                Ok(0)
-            },
-        )?;
-        db.conn.execute_batch(IDENTITY_TRIGGERS)?;
-        *db.shared.sets.lock().unwrap_or_else(|e| e.into_inner()) =
-            Arc::new(stored_sets(&db.conn)?);
-        db.pins = stored_pins(&db.conn)?;
-        *db.shared.pins.lock().unwrap_or_else(|e| e.into_inner()) = db.pins.clone();
-        Ok(db)
+        Ok(version)
     }
     /// What the worker shares with the readers and the service.
     pub fn shared(&self) -> Arc<Shared> {
