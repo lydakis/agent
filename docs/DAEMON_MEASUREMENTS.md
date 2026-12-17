@@ -19956,10 +19956,15 @@ It now chunks all three stages with no schema or index change:
   `SELECT id FROM turns WHERE bot=?1 ORDER BY id LIMIT 1 OFFSET ?2` on the
   covering `turns_bot_id` index. Scoping `step_calls` (`piece * 64`),
   `turns`, and co-deleted `messages` (`LIMIT piece * 128`) to `id <= upto`
-  eliminates repeated scans of remaining turns (strictly O(N), 2.00× VM
-  steps on doubling at 151.2 VM steps/turn vs 140.0 unchunked) while
-  preserving `turns.id -> messages.id`, `messages.node -> nodes.id`, and
-  surviving-fork `stepped_calls` invariants across restarts.
+  eliminates repeated scans of remaining turns across chunks (linear O(N) on
+  pruned turn histories and uniform orphan `step_calls`: 2.00× VM steps on
+  doubling at 151.2 VM steps/turn vs 140.0 unchunked) while preserving
+  `turns.id -> messages.id`, `messages.node -> nodes.id`, and surviving-fork
+  `stepped_calls` invariants across restarts. Known inherited limitation
+  (shared with `main`): within a single `upto` window, if an earlier turn
+  holds many fork-protected `stepped_calls` rows while a later turn in the
+  same window holds many orphan `step_calls`, each 256-step `LIMIT` batch
+  re-scans the protected prefix because `LIMIT` counts only deleted rows.
 
 Matched ABBA daemon screen (`76aeb79` base vs head, Linux 6.18.65 x86_64,
 2 CPUs, matched release `--bin agent` builds, 4 alternating rounds/side).
