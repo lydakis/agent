@@ -248,6 +248,6 @@ below skips a run while the person is writing, and a person busy at that
 one minute would lose the whole day's look. Give it this `if`, which skips
 the look while the person wrote in the last twenty minutes, and fails,
 rather than skipping, when it cannot read what they wrote:
-`said=$(~/.agent/memory said $(( $(date +%s) * 1000 - 1200000 ))) || exit 2; case "$said" in *'"said":[]'*) exit 0;; *'"said":'*) exit 1;; *) exit 2;; esac`.
+`said=$(~/.sonny/memory said $(( $(date +%s) * 1000 - 1200000 ))) || exit 2; case "$said" in *'"said":[]'*) exit 0;; *'"said":'*) exit 1;; *) exit 2;; esac`.
 Each look ends by setting it again with `replace`, at the time of the next
 look, or by removing it once nothing is open.

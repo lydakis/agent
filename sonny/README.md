@@ -157,7 +157,7 @@ Sonny extends Agent with background companions and shared tools—read [docs/SON
 | Pause or resume every agent across all projects | `/pause REASON`, `/resume` |
 | List commands or keyboard shortcuts | `/`, or `?` on an empty composer |
 
-Side chats inherit the agent's tools by default; set `[sonny] side_chat = "answer"` in `~/.agent/config.toml` for read-only Q&A. See [all commands](REFERENCE.md#commands).
+Side chats inherit the agent's tools by default; set `[sonny] side_chat = "answer"` in `~/.sonny/config.toml` for read-only Q&A. See [all commands](REFERENCE.md#commands).
 
 ## Permissions
 
@@ -172,12 +172,14 @@ New leads start in **Auto**. Run `/permissions` to switch modes for the current 
 
 ### What the sandbox closes
 
-The sandbox restricts writes and command execution, not reads of files your user can read (except `~/.agent/keys`, Sonny's pinned programs, and folders you list in `[sandbox] unreadable`). Workspace modes allow network access by default. Read the [full sandbox boundaries](REFERENCE.md#what-the-sandbox-closes) before exposing an agent to untrusted content, and see [how Auto review works](REVIEWER.md).
+The sandbox restricts writes and command execution, not reads of files your user can read (except `~/.sonny/keys`, Sonny's pinned programs, and folders you list in `[sandbox] unreadable`). Workspace modes allow network access by default. Read the [full sandbox boundaries](REFERENCE.md#what-the-sandbox-closes) before exposing an agent to untrusted content, and see [how Auto review works](REVIEWER.md).
 
 ## Configuration
 
-- **Global settings:** `~/.agent/config.toml` (edit interactively with `/config`)
-- **Credentials:** `~/.agent/keys/env` (`0600`, readable only by you)
+Everything Sonny keeps is in one folder, `~/.sonny`: settings, keys, the store, task folders and automations. A plain `agent` run in a shell has its own `~/.agent` and does not see Sonny's agents; `sonny agent ...` reaches them.
+
+- **Global settings:** `~/.sonny/config.toml` (edit interactively with `/config`)
+- **Credentials:** `~/.sonny/keys/env` (`0600`, readable only by you)
 - **Project overrides:** `.agents/project.toml`
 
 ### Profiles for leads and tasks
