@@ -19875,3 +19875,66 @@ idle RSS 4 MiB higher: all of it was the binary's own mapped pages, and it
 went away once both binaries were copied afresh, so it came from how the
 freshly linked file sat in the page cache, not from the change. A Claude call
 parses one item more (the one it marks) as it streams.
+
+## A sandboxed detached command's stop ends its whole pid namespace, 2026-12-17
+
+A stop on a sandboxed detached command now kills its pid namespace's init, so what left the command's group (`setsid`, `timeout`) ends too, and the command holds its lasting slot until the namespace is empty. The watcher learns the init's end from the sandbox's sync pipe (one epoll registration, no polling); a daemon that found the command after a restart looks at the init once a second, as it does the leader.
+
+`bench_detached.py` (48 detach turns of `sleep 8; exit 3`, then a wait on every handle), four alternating rounds a side, main e27bc58 against this change, both binaries copied and their page cache dropped before the runs. Medians:
+
+| | Turn p50 ms | Turn p95 ms | All ends recorded s | Daemon CPU s | Daemon peak RSS MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Sandboxed, main | 97.6 | 103.5 | 12.71 | 0.78 | 26.1 |
+| Sandboxed, this change | 94.9 | 99.6 | 12.62 | 0.74 | 25.9 |
+| Unsandboxed, main | 97.0 | 102.2 | 12.68 | 0.79 | 25.9 |
+| Unsandboxed, this change | 96.2 | 101.5 | 12.66 | 0.77 | 26.1 |
+
+- Even. A first version that looked at the init once a second recorded sandboxed ends 0.6 s later (12.71 against 13.32 s); waiting on the pipe removed that.
+- Before the binaries were copied together, the change's binary, built last, read 1.4 MiB more RSS in every round: page-cache fault-around on the newer file, not the code.
+
+The Perf workflow's daemon screens, two alternating rounds a side as it runs them, main 228ec97 against this change (merged with it), both binaries copied and their page cache dropped (`bench.perf_gate`, medians):
+
+| Bench | Measure | main | This change | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 48.602 | 47.513 | -2.2% |
+| admission | burst submit p99, ms | 7.046 | 7.37 | +4.6% |
+| completion | release to terminal p99, ms | 15.358 | 15.822 | +3.0% |
+| footprint | idle RSS, MiB | 25.285 | 24.922 | -1.4% |
+| footprint | per idle bot, KiB | 1.804 | 1.704 | -5.5% |
+| footprint | RSS after a turn each, MiB | 45.459 | 43.715 | -3.8% |
+| footprint | CPU per turn, ms | 1.19 | 1.102 | -7.4% |
+| footprint | written to disk per turn, KiB | 51.21 | 51.148 | -0.1% |
+| lifecycle (32 bots, socket echo) | CPU, s | 0.77 | 0.765 | -0.6% |
+| lifecycle (32 bots, socket echo) | p95 turn, ms | 594.664 | 601.352 | +1.1% |
+| lifecycle (32 bots, socket echo) | peak RSS, MiB | 34.797 | 34.846 | +0.1% |
+
+- Even: no store work per turn added, and every move is inside the gate's 15%. None of these screens starts a detached command, as expected of a change off the turn path.
+
+## A round larger than a summary step goes with its largest results as digests, 2026-12-17
+
+Matched screen as the Perf workflow runs it (Sonny's screen left out: this
+container has no ALSA to build Sonny), two rounds alternating main 2aa45d3
+and this change, release builds in one target folder, Linux x86_64:
+
+| Bench | Measure | Main | Change |
+| --- | --- | ---: | ---: |
+| admission | lone submit CPU, ms | 44.0 | 38.5 |
+| admission | burst submit p99, ms | 4.65 | 5.03 |
+| completion | release to terminal p99, ms | 13.1 | 13.0 |
+| footprint | idle RSS, MiB | 21.7 | 21.8 |
+| footprint | per idle bot, KiB | 2.01 | 2.29 |
+| footprint | RSS after a turn each, MiB | 44.0 | 42.6 |
+| footprint | CPU per turn, ms | 1.04 | 1.03 |
+| footprint | written to disk per turn, KiB | 50.5 | 56.5 |
+| lifecycle | CPU, s | 0.63 | 0.64 |
+| lifecycle | p95 turn, ms | 600 | 589 |
+| lifecycle | peak RSS, MiB | 33.7 | 33.1 |
+
+Store work per turn counts the same on both sides. None of these benches
+compacts, so the change's own work (a digest request per piece of an
+oversized result, read once off the runtime thread, and one write per piece)
+does not run in them; what they cover is `items_sent` and the summary
+request, which look up the digests only when a plan has any. Per idle bot
+and disk written per turn moved with the runner: two more footprint rounds
+gave main 1.44 to 1.64 KiB and 44.7 to 57.7 KiB, the change 1.51 to 1.82 KiB
+and 39.8 to 46.4 KiB.

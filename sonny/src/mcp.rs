@@ -1216,6 +1216,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
                     None,
                 )))
                 .escalates,
+            &crate::declared::tools(crate::served::Role::LEAD),
         ) {
             Some(tool) => {
                 println!("{tool}");

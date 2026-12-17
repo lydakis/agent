@@ -2576,7 +2576,10 @@ fn run(options: &Options) -> Result<i32> {
                 "budget_tokens":options.turn_budget_tokens,
                 "budget_counts":options.turn_budget_tokens.and(options.budget_counts),
                 "wait_ms":wait_ms,
-                "metadata":if created { None } else { options.metadata.as_ref() }}),
+                // A new bot's metadata goes on its first message too, so
+                // the message keeps what it was sent with; a copy takes
+                // its source's.
+                "metadata":if created && options.fork.is_some() { None } else { options.metadata.as_ref() }}),
         )
         .map_err(|error| ways_past_busy(&bot, error))?;
     // An attached message has no turn of its own to follow.

@@ -1052,6 +1052,10 @@ pub async fn read_items(
                 if entry["spoken"] == true && item["role"] == "user" {
                     item["spoken"] = json!(true);
                 }
+                // The metadata it was sent with: a task's title it began.
+                if let Some(metadata) = entry.get("metadata").filter(|_| item["role"] == "user") {
+                    item["metadata"] = metadata.clone();
+                }
                 // Where its quoted words are among its parts, and who
                 // wrote them.
                 if let Some(quotes) = entry.get("quotes").filter(|_| item["role"] == "user") {
