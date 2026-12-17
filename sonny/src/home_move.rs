@@ -958,11 +958,12 @@ fn automations(jobs: &Path, pairs: &[(String, String)]) -> Result<(), String> {
 }
 
 /// Sonny's records that keep a path in the home: which store each task's
-/// folder is of, and the sockets `away` and the haiku keep; and the
+/// folder is of, and which folder and repository it was started from, and the sockets `away` and the haiku keep; and the
 /// reactions' files, named by a hash of their store's path, for each of
 /// `stores`, a store's place in the home.
 fn records(home: &Path, stores: &[PathBuf], pairs: &[(String, String)]) -> Result<(), String> {
-    let kept = (std::fs::read_dir(home.join("worktrees/.stores")).into_iter())
+    let kept = (["worktrees/.stores", "worktrees/.folders"].iter())
+        .flat_map(|records| std::fs::read_dir(home.join(records)))
         .flatten()
         .flatten()
         .map(|entry| entry.path())
@@ -1177,6 +1178,8 @@ mod tests {
             self.git(&own, &["commit", "-q", "--allow-empty", "-m", "one"]);
             let task = self.old().join("worktrees/own.fix");
             self.git(&own, &["worktree", "add", "-q", task.to_str().unwrap()]);
+            let record = format!("{}\n{}\n", own.display(), own.display());
+            self.put(".agent/worktrees/.folders/own.fix", &record);
         }
     }
 
@@ -1297,6 +1300,11 @@ mod tests {
         );
         let task = new.join("worktrees/own.fix");
         assert_eq!(home.git(&task, &["status", "--porcelain"]), "");
+        let own = new.join("worktrees/own").display().to_string();
+        assert_eq!(
+            home.read(".sonny/worktrees/.folders/own.fix"),
+            format!("{own}\n{own}\n")
+        );
         let listed = home.git(
             &new.join("worktrees/own"),
             &["worktree", "list", "--porcelain"],
