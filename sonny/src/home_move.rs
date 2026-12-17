@@ -1074,7 +1074,8 @@ fn automations(jobs: &Path, pairs: &[(String, String)]) -> Result<(), String> {
 }
 
 /// Sonny's records that keep a path in the home: which store each task's
-/// folder is of, and which folder and repository it was started from, and the sockets `away` and the haiku keep; and the
+/// folder is of, and which folder and repository it was started from, and the
+/// sockets `away` and the haiku keep; and the
 /// reactions' files, named by a hash of their store's path, for each of
 /// `stores`, a store's place in the home.
 fn records(home: &Path, stores: &[PathBuf], pairs: &[(String, String)]) -> Result<(), String> {
@@ -1084,11 +1085,28 @@ fn records(home: &Path, stores: &[PathBuf], pairs: &[(String, String)]) -> Resul
         .flatten()
         .map(|entry| entry.path())
         .chain(["away", "haiku.json", "haikus.jsonl"].map(|name| home.join(name)));
+    // A store whose path is too long for a socket address has its default
+    // socket in /tmp, named by a hash of the store's path.
+    let default = |store: &Path| agent_client::socket::default_socket(store).ok();
+    let sockets: Vec<_> = (stores.iter())
+        .flat_map(|store| {
+            Homes::paths(pairs).map(move |(from, to)| (from.join(store), to.join(store)))
+        })
+        .filter_map(|(was, now)| Some((default(&was)?, default(&now)?)))
+        .filter(|(was, _)| relocated(was, pairs).is_none())
+        .map(|(was, now)| {
+            (
+                was.to_string_lossy().into_owned(),
+                now.to_string_lossy().into_owned(),
+            )
+        })
+        .collect();
     for file in kept {
         let Ok(text) = std::fs::read_to_string(&file) else {
             continue;
         };
-        let moved = relocated_text(&text, pairs);
+        let moved = (sockets.iter()).fold(text.clone(), |text, (was, now)| text.replace(was, now));
+        let moved = relocated_text(&moved, pairs);
         if moved != text {
             write(&file, &moved)?;
         }
