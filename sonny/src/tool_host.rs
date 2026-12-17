@@ -913,7 +913,7 @@ mod tests {
         let agent = |settings: Value| {
             let mut settings = settings;
             settings["trailer"] = json!(["sender", "time"]);
-            settings["steps_only"] = json!(["*"]);
+            settings["steps_only"] = crate::exec::steps_only(&Default::default());
             json!({"provider": "openai", "model": "gpt-6.2-astra", "settings": settings,
                 "declared": [{"name": "start_task", "answered_by": crate::served::TAG}]})
         };
@@ -966,7 +966,7 @@ mod tests {
         let agent = |settings: Value| {
             let mut settings = settings;
             settings["trailer"] = json!(["sender", "time"]);
-            settings["steps_only"] = json!(["*"]);
+            settings["steps_only"] = crate::exec::steps_only(&Default::default());
             json!({"provider": "bedrock", "model": "us.openai.gpt-6.1-sol", "settings": settings,
                 "declared": [{"name": "start_task", "answered_by": crate::served::TAG}]})
         };
@@ -1032,7 +1032,8 @@ mod tests {
         let (both, sender) = (json!(["sender", "time"]), json!(["sender"]));
         let agent = |fallback: Value, trailer: &Value| {
             json!({"provider": "anthropic", "model": "claude", "fallback": fallback,
-                "settings": {"trailer": trailer, "steps_only": ["*"]},
+                "settings": {"trailer": trailer,
+                    "steps_only": crate::exec::steps_only(&Default::default())},
                 "declared": [{"name": "start_task", "answered_by": crate::served::TAG}]})
         };
         fn given(config: &crate::config_file::Config) -> Given<'_> {
@@ -1118,7 +1119,7 @@ mod tests {
         direct["settings"]["steps_only"] = Value::Null;
         assert_eq!(
             configured(&direct, &given(&config)).map(Value::Object),
-            Some(json!({"settings": {"steps_only": ["*"]}}))
+            Some(json!({"settings": {"steps_only": crate::exec::steps_only(&config)}}))
         );
         config.sonny.code_mode = false;
         assert_eq!(
@@ -1155,7 +1156,8 @@ mod tests {
         };
         let agent = |rules: Value, creator: Value| {
             json!({"provider": "anthropic", "model": "claude", "fallback": null,
-                "settings": {"rules": rules, "trailer": ["sender", "time"], "steps_only": ["*"]},
+                "settings": {"rules": rules, "trailer": ["sender", "time"],
+                    "steps_only": crate::exec::steps_only(&Default::default())},
                 "created_by_id": creator,
                 "declared": [{"name": "start_task", "answered_by": crate::served::TAG}]})
         };

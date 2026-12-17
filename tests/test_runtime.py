@@ -47,11 +47,24 @@ def input_tokens(server, request):
 
 def is_summary(request):
     """A summary request in either form: a copy of the bot's call, or a
-    request of its own over a span. Both end in the compaction request."""
+    request of its own over a span. Both end in the compaction request. A
+    request for a digest of a tool result, which ends in the digest
+    request, is answered as one too."""
     items = request.get('input') or request.get('messages') or []
     content = items[-1].get('content') if items else None
-    return (isinstance(content, list) and bool(content) and items[-1].get('role') == 'user'
-            and content[-1].get('text', '').startswith('[compaction request]'))
+    if not (isinstance(content, list) and bool(content) and items[-1].get('role') == 'user'):
+        return False
+    text = content[-1].get('text', '')
+    return text.startswith('[compaction request]') or is_digest(request)
+
+
+def is_digest(request):
+    """A request for a digest of a tool result too large for a summary
+    request with the rest of its round."""
+    items = request.get('input') or request.get('messages') or []
+    content = items[-1].get('content') if len(items) == 1 else None
+    return (isinstance(content, list) and bool(content)
+            and '\n[digest request] ' in content[-1].get('text', ''))
 
 def read_body(handler):
     """The request's body, or None when the daemon stopped while sending
@@ -177,7 +190,12 @@ class Model(http.server.BaseHTTPRequestHandler):
                 self.wfile.write(body)
                 self.wfile.flush()
                 return
-            if is_summary(request) and getattr(self.server, 'compaction_refusals', 0):
+            refused = is_summary(request) and getattr(self.server, 'compaction_refusals', 0)
+            if refused and is_digest(request) and getattr(self.server, 'digests_first', 0):
+                # Digests answered before the refusals start.
+                self.server.digests_first -= 1
+                refused = False
+            if refused:
                 self.server.compaction_refusals -= 1
                 body = b'{"error":{"message":"synthetic compaction rate limit"}}'
                 self.send_response(429)
@@ -1100,7 +1118,8 @@ class AnthropicModel(http.server.BaseHTTPRequestHandler):
                                {'type': 'tool_use', 'id': 'toolu_1', 'name': 'echo', 'input': {'text': user[9:]}}]
                     stop = 'tool_use'
                 else:
-                    blocks.append({'type': 'text', 'text': 'reply:' + user})
+                    text = 'A short synthetic digest.' if is_digest(request) else 'reply:' + user
+                    blocks.append({'type': 'text', 'text': text})
                     stop = 'max_tokens' if user == 'incomplete' else 'end_turn'
             # Past the model's window, as `context_full` says for a work
             # call: a reply cut at the window (`stop`), or a request past
@@ -3110,6 +3129,66 @@ class RuntimeTests(ModelFixture):
         time.sleep(.5)
         # Nothing in the sandbox runs on: the loop stopped writing.
         self.assertEqual(ticks.stat().st_size, before)
+
+    def sandboxed_detach(self):
+        """A daemon and a sandboxed bot, a detach that answers the command's
+        handle, and loops that leave the command's group, as `setsid` and
+        `timeout` do: each writes a tick to its file until it is ended or
+        its folder is gone."""
+        client = self.client('shell')
+        client.request('create', bot='Bob', workspace=str(self.path), tools=['shell'],
+                       settings={'sandbox': 'workspace-write'})
+
+        def detach(command, request_id):
+            turn = client.request('submit', bot='Bob', request_id=request_id,
+                                  prompt=f'detach:{command}')['result']['message']
+            self.assertEqual(client.finished(turn)['data']['status'], 'completed')
+            events = client.request('events', bot='Bob', after=0, limit=64)['result']['events']
+            completed = next(e for e in events if e['turn'] == turn and e['event'] == 'tool_completed')
+            return json.loads(node_item(client, 'Bob', completed['data']['node'])['result']['output'])['handle']
+
+        loops = [self.path / 'own', self.path / 'timed']
+        own, timed = (f"sh -c 'while echo x >> {path}; do sleep .05; done'" for path in loops)
+        return client, detach, f'setsid {own} & timeout 600 {timed} &', loops
+
+    def assert_ticking(self, loops, ticking):
+        deadline = time.monotonic() + 5
+        while not all(path.exists() for path in loops) and time.monotonic() < deadline:
+            time.sleep(.05)
+        time.sleep(.3)
+        before = [path.stat().st_size for path in loops]
+        time.sleep(.5)
+        after = [path.stat().st_size for path in loops]
+        self.assertEqual([a > b for a, b in zip(after, before)], [ticking] * len(loops), (before, after))
+
+    @unittest.skipUnless(shutil.which('bwrap'), 'pid namespaces need bubblewrap')
+    def test_a_sandboxed_detached_command_runs_until_its_namespace_is_empty_and_a_stop_ends_it(self):
+        # bubblewrap exits with the command's shell, but what the shell left
+        # in other groups still runs in its pid namespace: the command holds
+        # its place until that is empty, and a stop ends all of it.
+        client, detach, loops, files = self.sandboxed_detach()
+        self.addCleanup(lambda: client.close(kill=True))
+        handle = detach(f'{loops} exit 0', 'launcher')
+        self.assert_ticking(files, True)
+        waited = client.request('wait', handles=[handle], timeout_ms=1000)['result']
+        self.assertEqual(waited['pending'], [handle], waited)
+        client.request('stop_process', bot='Bob', handle=handle)
+        waited = client.request('wait', handles=[handle], timeout_ms=5000)['result']
+        self.assertEqual(waited['results'][handle]['error'], 'stopped', waited)
+        self.assert_ticking(files, False)
+
+    @unittest.skipUnless(shutil.which('bwrap'), 'pid namespaces need bubblewrap')
+    def test_a_stop_ends_the_namespace_of_a_sandboxed_detached_command_found_after_a_restart(self):
+        client, detach, loops, files = self.sandboxed_detach()
+        handle = detach(f'{loops} wait', 'waits')
+        client.close(kill=True)
+        client = self.client('shell')
+        self.addCleanup(lambda: client.close(kill=True))
+        self.assert_ticking(files, True)
+        client.request('stop_process', bot='Bob', handle=handle)
+        waited = client.request('wait', handles=[handle], timeout_ms=5000)['result']
+        self.assertEqual(waited['results'][handle]['error'], 'stopped', waited)
+        self.assert_ticking(files, False)
 
     def test_a_pause_ends_a_command_that_yielded_to_the_background(self):
         client = self.client('echo,shell,wait')

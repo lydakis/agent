@@ -1017,6 +1017,60 @@ waits in one first-come line for the load gate (`[daemon] max_load`, 128
 on that box, whose load was near 170) and for a process slot
 (src/server/steps.rs `pump_steps`). That fits, and is unconfirmed.
 
+### N. Fewer tools shown
+
+The document's slice N, "do what Codex does" (George, 11-17), built
+2026-12-17 after he chose "Codex default, then test deeper". Before it,
+Sonny's `steps_only` was `["*"]`, which hides only the daemon's shell and
+file tools: a lead was still shown about 28 tools.
+
+Read in Codex at 16dc7ef: a client's (dynamic) tools default to
+`Direct`, so `code_mode_only` nests them in `exec`
+(codex-rs/core/src/tools/spec_plan.rs `is_hidden_by_code_mode_only`), and
+so are its own `update_plan` and `view_image`. Shown still are `exec`,
+`wait`, its multi-agent tools (`multi_agent_v2.non_code_mode_only`,
+default true; `multi_agent_tools_in_code_mode` overrides it per model),
+`request_user_input`, `sleep`, `new_context` and the history readers.
+
+What Sonny does now, with no daemon change (`steps_only` already took
+names):
+
+- **Kept for scripts:** the shell and file tools (`"*"`), and twelve of
+  Sonny's, `react`, `plan`, `memory`, `live`, `show_agent`,
+  `report_problem`, `margin`, `automations`, `follows`, `commons`,
+  `browser` and `desktop` (sonny/src/exec.rs `NESTED`).
+- **Shown:** `exec`, `wait`, `history`, the provider's web search, the
+  agent tools, `ask`, `close_ask`, `start_task`, `remove_task`,
+  `workflow`, `new_project` and `end_turn`: 17 for a lead, 16 for a task.
+- **The switch:** `[sonny] agent_tools_in_scripts`, off by default as
+  Codex's is, keeps the agent tools, the task tools, `new_project` and
+  `close_ask` for scripts too (`AGENT_TOOLS`), leaving `exec`, `wait`,
+  `history`, search, `ask` and `end_turn`.
+- **Described in `exec`:** Codex writes every nested tool's declaration
+  into `exec`'s description. Here that does not fit: `exec` carries its
+  description twice (`description_sandboxed`), the daemon bounds a set at
+  64 KiB, and the twelve tools' full entries are about 20 KB a copy
+  (27 KB with the switch). So each gets a line with the first sentence
+  of what it does, and the full entries of the small ones called most,
+  in `NESTED`'s order, while 6,500 bytes a copy hold them (today `react`,
+  `plan`, `memory`, `live`, `show_agent`, `report_problem`); the rest are
+  in `ALL_TOOLS` and `tools.tool_search`. A test holds `exec` under the
+  bound with every tool kept, the servers' declarations at their most and
+  `browser` and `desktop` installed. Fable, asked on 12-17 with these
+  numbers, picked the same: a line each as a floor, full entries on top.
+- **Order:** an agent's tool list changes once, so its prompt cache is
+  written again once. On strict routes a changed tool set also trips
+  "bound to a different conversation" until the thinking fingerprint
+  covers tools (thread "Find why the cache gets rewritten"); this does
+  not merge before that fix.
+
+A tool kept for scripts that a gate judges apart from `exec`'s
+(`served::own`, `JUDGED_APART`) runs only as its own call, so an agent
+whose person wrote such a gate cannot reach it at all; Sonny's own gate
+names `exec` with `browser` and `desktop`, so no agent Sonny made has one.
+Likewise an agent whose profile takes `exec` itself away
+(`disallowedTools: exec`) is shown none of the twelve.
+
 ## Open
 
 Agent's:

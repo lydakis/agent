@@ -17,6 +17,7 @@
 //! chime = true                  # rings when work ends or waits; quiet by default
 //! view = "steps"               # "words", the default: your words and the agent's; "steps" adds what it did between; "verbose" every tool call
 //! text_width = 0                # the widest the conversation is written, 100 by default; 0 the window's whole width
+//! drag_width = true             # drag the line beside the conversation to set text_width; off by default
 //! margin_opens = "never"         # "always", the default, or "unless-closed"
 //! margin_notes = 8              # the most notes a margin holds, 6 by default; past it a new one is refused
 //! margin_note_lines = 20         # the most rows a note draws, at the margin's own width, 40 by default; past it the note is refused
@@ -167,6 +168,7 @@ fn sonny(table: Option<&toml::Value>) -> Result<Sonny, String> {
         "chime",
         "view",
         "text_width",
+        "drag_width",
         "margin_opens",
         "margin_notes",
         "margin_note_lines",
@@ -178,6 +180,7 @@ fn sonny(table: Option<&toml::Value>) -> Result<Sonny, String> {
         "auto_update",
         "commons",
         "code_mode",
+        "agent_tools_in_scripts",
         "boards",
         "commons_invites",
         "commons_invite_tokens",
@@ -263,11 +266,13 @@ fn sonny(table: Option<&toml::Value>) -> Result<Sonny, String> {
         }
         if let Some(switch) = match key.as_str() {
             "chime" => Some(&mut sonny.chime),
+            "drag_width" => Some(&mut sonny.drag_width),
             "suggest" => Some(&mut sonny.suggest),
             "suggest_ideas" => Some(&mut sonny.suggest_ideas),
             "commons" => Some(&mut sonny.commons),
             "boards" => Some(&mut sonny.boards),
             "code_mode" => Some(&mut sonny.code_mode),
+            "agent_tools_in_scripts" => Some(&mut sonny.agent_tools_in_scripts),
             "commons_pointer" => Some(&mut sonny.commons_pointer),
             "start_at_boot" => Some(&mut sonny.start_at_boot),
             "auto_update" => Some(&mut sonny.auto_update),
@@ -496,6 +501,9 @@ pub struct Sonny {
     /// the window: 0 for the window's whole width. At least
     /// [`TEXT_WIDTH_LEAST`] otherwise.
     pub text_width: u64,
+    /// Whether a drag on the line between the conversation and the
+    /// margin or the pane sets `text_width`; off by default.
+    pub drag_width: bool,
     /// When a note the agent puts up or changes opens the margin.
     pub margin_opens: MarginOpens,
     /// The most notes a margin holds: a new one past it is refused, and
@@ -538,6 +546,12 @@ pub struct Sonny {
     /// `exec` scripts, their model shown `exec` in their place. Off, their
     /// model calls those tools directly again. On by default.
     pub code_mode: bool,
+    /// In code mode, whether agents reach their agent and task tools
+    /// (`send_message`, `spawn_agent`, `start_task` and the rest) only from
+    /// `exec` scripts too, as Codex's `multi_agent_tools_in_code_mode`
+    /// moves its multi-agent tools. Off by default, as Codex's is: they
+    /// stay direct calls.
+    pub agent_tools_in_scripts: bool,
     /// The least commons threads a day that send invites before answers
     /// earn more, the square root of the week's agents when that is more:
     /// each answered thread adds one, up to as many again.
@@ -993,6 +1007,7 @@ impl Default for Sonny {
             commons: true,
             boards: true,
             code_mode: true,
+            agent_tools_in_scripts: false,
             commons_invites: 3,
             commons_invite_tokens: 1_000_000,
             commons_pointer: true,
@@ -1014,6 +1029,7 @@ impl Default for Sonny {
             chime: false,
             view: View::default(),
             text_width: TEXT_WIDTH,
+            drag_width: false,
             start_at_boot: false,
             auto_update: true,
             margin_opens: MarginOpens::default(),

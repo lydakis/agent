@@ -47,6 +47,8 @@ from bench.synthetic_model import start  # noqa: E402
 from bench.targets import sonny_settings  # noqa: E402
 
 COUNT = re.compile(r'(?<!← )\? (\d+)')
+# The flag Sonny raises on a question it takes and lowers on its answer.
+FLAG = 'sonny.ask'
 LEFT, ESC = b'\x1b[D', b'\x1b'
 
 
@@ -78,7 +80,7 @@ def ask(control, bot, question):
             break
         time.sleep(.01)
     need(control.request('tool_result', bot=bot, turn=turn, call_id=call['call_id'], output='{"asked":true}',
-                         relates_to={'kind': 'opened'}), 'tool_result')
+                         relates_to={'kind': 'opened', 'raise': FLAG}), 'tool_result')
     wait_all(control, [f'{bot}/{turn}'])
     nodes = need(control.request('history_nodes', bot=bot, limit=8), 'history_nodes')['nodes']
     items = need(control.request('history_items', bot=bot, nodes=[x['node'] for x in nodes]),
@@ -110,7 +112,8 @@ def seed(agent, store, work, env, agents, askers, deep, relations, forks):
                 continue
             answered = need(control.request(
                 'submit', bot=name, request_id=f'answer-{n}', prompt=f'You asked (ask:{turn}/{call}): Ship {n}?\n\nNow',
-                relates_to={'kind': 'answer', 'target': {'node': node, 'call_id': call}, 'body': {'words': 'Now'}}),
+                relates_to={'kind': 'answer', 'target': {'node': node, 'call_id': call}, 'body': {'words': 'Now'},
+                            'lower': FLAG}),
                 'submit')['message']
             wait_all(control, [f'{name}/{answered}'])
         rest = agents - askers - 1
