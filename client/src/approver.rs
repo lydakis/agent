@@ -511,6 +511,10 @@ pub struct Home {
     pub work: Vec<std::path::PathBuf>,
 }
 
+/// How a command names the agent's home, which a bot's shell is given as
+/// `AGENT_HOME` when the daemon was started with one.
+const VARIABLES: [&str; 2] = ["${AGENT_HOME}", "$AGENT_HOME"];
+
 impl Home {
     /// The kept place holding `path`, if one does.
     fn kept_at(&self, path: &std::path::Path) -> Option<Kept> {
@@ -573,6 +577,7 @@ impl Home {
             .map(|holder| holder.to_string_lossy().into_owned())
             .collect();
         let needles = (KEPT.iter().map(|(name, kept)| (*name, *kept, false)))
+            .chain(VARIABLES.iter().map(|name| (*name, Kept::Agent, false)))
             .chain(
                 spelled
                     .iter()
@@ -605,10 +610,19 @@ impl Home {
             let end = text[at..].find(ends).map_or(text.len(), |i| at + i);
             let word = &text[start..end];
             let home = self.home.to_string_lossy();
-            let word = ["~/", "$HOME/", "${HOME}/"]
-                .iter()
-                .find_map(|prefix| word.strip_prefix(prefix))
-                .map_or_else(|| word.to_owned(), |rest| format!("{home}/{rest}"));
+            let agent = (self.kept.iter())
+                .find(|(_, kept)| *kept == Kept::Agent)
+                .map(|(place, _)| place.to_string_lossy());
+            let word = match VARIABLES.iter().find_map(|name| word.strip_prefix(name)) {
+                Some(rest) => match agent {
+                    Some(agent) => format!("{agent}{rest}"),
+                    None => return Some(kept),
+                },
+                None => ["~/", "$HOME/", "${HOME}/"]
+                    .iter()
+                    .find_map(|prefix| word.strip_prefix(prefix))
+                    .map_or_else(|| word.to_owned(), |rest| format!("{home}/{rest}")),
+            };
             let path = std::path::Path::new(&word);
             let path = match (path.is_absolute(), folder) {
                 (true, _) => lexical(path),
@@ -2287,12 +2301,18 @@ mod tests {
             "rm -rf ~/apps/.sonny",
             "echo x > $HOME/apps/.sonny/rules/default.rules",
             "cat > /Users/me/apps/.sonny/config.toml",
+            "printf x > \"$AGENT_HOME/config.toml\"",
+            "echo rule >> ${AGENT_HOME}/rules/default.rules",
+            "rm -rf $AGENT_HOME",
+            "cp job.json \"$AGENT_HOME\"/automations/jobs/",
         ] {
             assert_eq!(home.named_by(text, folder), Some(Kept::Agent), "{text}");
         }
         for text in [
             "cargo test --manifest-path ~/apps/.sonny/worktrees/shop-fix/Cargo.toml",
             "ls ~/apps",
+            "cd $AGENT_HOME/worktrees/shop-fix && cargo test",
+            "echo $AGENT_HOMES",
         ] {
             assert_eq!(home.named_by(text, folder), None, "{text}");
         }
