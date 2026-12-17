@@ -6027,6 +6027,8 @@ struct TurnHints {
     turn: Option<i64>,
     /// Each by the name drawn, with the bot it opens when it is an agent.
     came: Vec<(String, Option<String>)>,
+    /// The title of the task the turn began, as its message was sent with.
+    started: Option<String>,
     set: Vec<started::SetGoing>,
     /// The workflow runs it started, by id, the newest last.
     runs: Vec<String>,
@@ -6037,7 +6039,9 @@ impl TurnHints {
     /// Whether the turn has told anything its hints keep: what reconnecting
     /// inside it must not start again, as its replay starts past it.
     fn heard(&self) -> bool {
-        self.replied || !(self.came.is_empty() && self.set.is_empty() && self.runs.is_empty())
+        self.replied
+            || self.started.is_some()
+            || !(self.came.is_empty() && self.set.is_empty() && self.runs.is_empty())
     }
 }
 
@@ -13664,8 +13668,9 @@ impl App {
     fn came_row(&mut self) -> Option<(Line<'static>, screen::Buttons)> {
         self.turn_hints.replied = true;
         let came = std::mem::take(&mut self.turn_hints.came);
-        (self.words() && !came.is_empty()).then(|| {
-            let (line, links) = transcript::came_row(&came, self.prose());
+        let started = self.turn_hints.started.take();
+        (self.words() && !(came.is_empty() && started.is_none())).then(|| {
+            let (line, links) = transcript::came_row(&came, started.as_deref(), self.prose());
             let buttons = (links.into_iter())
                 .map(|(from, to, bot)| (from, to, format!("{}task/{bot}", screen::BUTTON)))
                 .collect();
@@ -16325,6 +16330,7 @@ impl App {
                     opening = Some((turn, text));
                 }
             }
+            self.turn_hints.started = prompts.first().and_then(started_title);
             if heard {
                 self.turn_hints = kept;
             }
@@ -16430,6 +16436,7 @@ impl App {
                         match first {
                             true => {
                                 self.bar_turn(Some((&said, from)), item["agent"] == true);
+                                self.turn_hints.started = started_title(&item);
                                 self.turn_hints.turn = turn;
                             }
                             false => self.bar_steered(&said, from),
@@ -17437,6 +17444,10 @@ impl App {
                 };
                 if !drawn {
                     let agent = woke.as_ref().is_some_and(|item| item["agent"] == true);
+                    // A message that waited its turn is accepted without the
+                    // metadata it was queued with, which its item keeps.
+                    let started =
+                        started_title(data).or_else(|| woke.as_ref().and_then(started_title));
                     let woke = woke
                         .as_ref()
                         .map(|item| (text(item), item["from"].as_str()));
@@ -17444,6 +17455,7 @@ impl App {
                         woke.as_ref().map(|(said, from)| (said.as_str(), *from)),
                         agent,
                     );
+                    self.turn_hints.started = started;
                     self.turn_hints.turn = turn;
                 }
                 if let Some(node) = data["node"].as_i64()
@@ -31208,6 +31220,15 @@ async fn read_call(client: &Client, bot: &str, id: &str) -> Option<(String, Valu
     ))
 }
 
+/// The title of the task a message began, as it was sent with it: a
+/// history item's or a turn's prompt's `metadata`, which `start_task`
+/// sends with a task's brief.
+fn started_title(message: &Value) -> Option<String> {
+    (message["metadata"][title::KEY].as_str())
+        .filter(|title| !title.is_empty())
+        .map(str::to_owned)
+}
+
 /// What `prompts` is asked for the words that started `turn` of `bot`:
 /// the words alone, without the turn's calls, so a long turn costs no
 /// more to read than a short one.
@@ -37294,6 +37315,178 @@ mod tests {
             .collect();
         // Only the reply that says something wears its `↳`.
         assert_eq!(rows, ["↳ shop.fix", "• Shop's build is green."]);
+    }
+
+    /// An agent's conversation read back, as after a reload: its first
+    /// task, a message from its lead, a hand-off, a hand-off whose turn
+    /// says nothing, and a second hand-off. Each reply to a turn a task's
+    /// brief began says `started` and the task's title on its `↳` row, as
+    /// the brief was sent with it; the title gives way first, then the
+    /// word, and the lead's name is never cut.
+    #[tokio::test]
+    async fn a_reply_to_a_task_s_brief_says_which_task_started() {
+        let turns = [
+            (
+                None,
+                Some("Stop dividing by zero"),
+                "average([]) now returns 0.",
+            ),
+            (Some("calc.lead"), None, "Yes, all four pass."),
+            (
+                Some("calc.lead"),
+                Some("Check the README examples"),
+                "Two examples differ.",
+            ),
+            (
+                Some("calc.lead"),
+                Some("Say how cents round"),
+                "<!-- nothing -->",
+            ),
+            (
+                Some("calc.lead"),
+                Some("Round half cents to even"),
+                "Halves round to even now.",
+            ),
+        ];
+        let mut entries = Vec::new();
+        let mut nodes = Vec::new();
+        for (at, (from, title, reply)) in turns.iter().enumerate() {
+            let (turn, asked, said) = (at as i64 + 1, 2 * at as i64 + 1, 2 * at as i64 + 2);
+            let mut entry = json!({"node": asked, "item": {"type": "message", "role": "user",
+                "content": [{"type": "input_text", "text": format!("Brief {turn}.")}]}});
+            if let Some(from) = from {
+                entry["from"] = json!({"bot": from, "turn": turn});
+            }
+            if let Some(title) = title {
+                entry["metadata"] = json!({"sonny.title": title, "sonny.task": "calc.x"});
+            }
+            entries.push(entry);
+            entries.push(
+                json!({"node": said, "item": {"type": "message", "role": "assistant",
+                "content": [{"type": "output_text", "text": reply}]}}),
+            );
+            nodes.push(json!({"node": asked, "turn": turn}));
+            nodes.push(json!({"node": said, "turn": turn}));
+        }
+        nodes.reverse();
+        let client = daemon_answering(move |asked| match asked["op"].as_str() {
+            Some("history_nodes") => json!({"nodes": nodes, "next_from": null}),
+            Some("prompts") => json!({"prompts": [{"turn": 1, "text": "Brief 1.",
+                "metadata": {"sonny.title": "Stop dividing by zero"}}]}),
+            Some("history_items") => json!({"items": entries.iter()
+                .filter(|entry| asked["nodes"].as_array().into_iter().flatten()
+                    .any(|node| *node == entry["node"]))
+                .cloned()
+                .collect::<Vec<_>>()}),
+            _ => json!({}),
+        })
+        .await;
+        let whole = [
+            "↳ started Stop dividing by zero",
+            "↳ lead",
+            "↳ lead · started Check the README examples",
+            "↳ lead · started Round half cents to even",
+        ];
+        for (width, rows) in [
+            (100, whole),
+            (60, whole),
+            (44, whole),
+            (
+                30,
+                [
+                    "↳ started Stop dividing by…",
+                    "↳ lead",
+                    "↳ lead · started Check the…",
+                    "↳ lead · started Round half…",
+                ],
+            ),
+            (20, ["↳ started Stop…", "↳ lead", "↳ lead", "↳ lead"]),
+        ] {
+            let mut app = app(client.clone());
+            app.bot = "calc.divide".into();
+            app.width = width;
+            app.words_only = true;
+            app.history().await;
+            let came: Vec<String> = (drawn(&mut app).into_iter())
+                .map(|row| row.trim_end().to_owned())
+                .filter(|row| row.starts_with('↳'))
+                .collect();
+            assert_eq!(came, rows, "at {width} columns");
+        }
+    }
+
+    /// Live, a hand-off's turn says the task it started as its brief's
+    /// event carried the title; the next turn, a message, says no task;
+    /// a brief that waited its turn says it from its item.
+    #[tokio::test]
+    async fn a_live_hand_off_says_which_task_started() {
+        let client = daemon_answering(|asked| match asked["nodes"][0].as_i64() {
+            Some(node @ (7 | 11)) => {
+                json!({"items": [{"node": node, "from": {"bot": "calc.lead", "turn": 4},
+                "item": {"type": "message", "role": "user",
+                "content": [{"type": "input_text", "text": "Run every README example."}]}}]})
+            }
+            // A brief that waited its turn: its item keeps the metadata the
+            // event that accepted it left out.
+            Some(13) => {
+                json!({"items": [{"node": 13, "from": {"bot": "calc.lead", "turn": 6},
+                "metadata": {"sonny.title": "Stop the flake"},
+                "item": {"type": "message", "role": "user",
+                "content": [{"type": "input_text", "text": "Find why it flakes."}]}}]})
+            }
+            _ => json!({}),
+        })
+        .await;
+        let mut app = app(client);
+        app.bot = "calc.divide".into();
+        app.words_only = true;
+        app.any_history = true;
+        app.width = 60;
+        app.height = 8;
+        let rows = |app: &App| -> Vec<String> {
+            (app.pending.iter())
+                .map(|line| line.to_string())
+                .filter(|row| !row.trim().is_empty())
+                .collect()
+        };
+        for (turn, node, metadata, said) in [
+            (
+                1,
+                7,
+                json!({"sonny.title": "Check the README examples"}),
+                "Two examples differ.",
+            ),
+            (2, 11, Value::Null, "Fixed both."),
+            (3, 13, Value::Null, "It races the clock."),
+        ] {
+            let mut accepted = json!({"node": node});
+            if !metadata.is_null() {
+                accepted["metadata"] = metadata;
+            }
+            app.daemon(
+                json!({"event": "accepted", "bot": "calc.divide", "turn": turn, "data": accepted}),
+            )
+            .await;
+            let words =
+                json!({"event": "text_delta", "bot": "calc.divide", "turn": turn, "text": said});
+            app.daemon(words).await;
+            app.daemon(
+                json!({"event": "turn_finished", "bot": "calc.divide", "turn": turn,
+                "data": {"status": "completed"}}),
+            )
+            .await;
+        }
+        let came: Vec<String> = (rows(&app).into_iter())
+            .filter(|row| row.starts_with('↳'))
+            .collect();
+        assert_eq!(
+            came,
+            [
+                "↳ lead · started Check the README examples",
+                "↳ lead",
+                "↳ lead · started Stop the flake"
+            ]
+        );
     }
 
     #[test]
