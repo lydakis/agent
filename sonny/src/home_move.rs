@@ -90,7 +90,10 @@ pub fn at_start(scheduler: bool) -> Result<(), String> {
         stop: &stop,
         detached: &detached,
         start: &|store, socket| {
-            crate::start_daemon(store, socket, false).map_err(|e| e.to_string())?;
+            // Started by the system, with none of the login's settings, as
+            // an automation's daemon is.
+            let login = scheduler || std::env::var_os(crate::scheduler::LOCK_FD).is_some();
+            crate::start_daemon(store, socket, login).map_err(|e| e.to_string())?;
             // The companions it brings back may be an older Sonny's, which
             // look for the old home: this one's replace them, as a window's
             // start does.
@@ -113,8 +116,9 @@ pub fn at_start(scheduler: bool) -> Result<(), String> {
     })
 }
 
-/// `args` with a `--store` from before the move, and its `--socket`,
-/// where the move put them: a window reopened as it was, by a Sonny from
+/// `args` with each path from before the move where the move put it, and
+/// a `--socket` where its store's daemon listens now: a window reopened as
+/// it was, or a fire of an automation the move rewrote, by a Sonny from
 /// before or by one that ran before the move, still names the old home.
 pub fn carried(args: &[String]) -> Option<Vec<String>> {
     carried_in(Path::new(&std::env::var_os("HOME")?), args)
@@ -123,16 +127,31 @@ pub fn carried(args: &[String]) -> Option<Vec<String>> {
 /// [`carried`], for `home`.
 fn carried_in(home: &Path, args: &[String]) -> Option<Vec<String>> {
     let pairs = Homes::of(home).pairs;
-    let at = |flag: &str| Some(args.iter().position(|arg| arg == flag)? + 1);
-    let store = PathBuf::from(args.get(at("--store")?)?);
-    let moved = relocated(&store, &pairs).filter(|moved| !store.exists() && moved.exists())?;
-    let mut args = args.to_vec();
-    if let Some(socket) = at("--socket").and_then(|at| args.get_mut(at)) {
-        let moved = moved_socket(&store, Path::new(socket), &pairs)?;
-        *socket = moved.to_string_lossy().into_owned();
+    let moved = |path: &Path| relocated(path, &pairs).filter(|to| !path.exists() && to.exists());
+    let mut carried = args.to_vec();
+    let (mut store, mut socket) = (None, None);
+    for (at, flag) in args.iter().enumerate() {
+        let Some(path) = args.get(at + 1).map(Path::new) else {
+            break;
+        };
+        match flag.as_str() {
+            "--socket" => socket = Some(at + 1),
+            flag if PATH_FLAGS.contains(&flag) => {
+                if let Some(to) = moved(path) {
+                    carried[at + 1] = to.to_string_lossy().into_owned();
+                    if flag == "--store" {
+                        store = Some(path);
+                    }
+                }
+            }
+            _ => {}
+        }
     }
-    args[at("--store")?] = moved.to_string_lossy().into_owned();
-    Some(args)
+    if let (Some(store), Some(at)) = (store, socket) {
+        let to = moved_socket(store, Path::new(&args[at]), &pairs)?;
+        carried[at] = to.to_string_lossy().into_owned();
+    }
+    (carried != args).then_some(carried)
 }
 
 /// What a window says once after the move, the first to ask.
@@ -317,11 +336,11 @@ fn found(home: &Path, homes: &Homes) -> Result<Found, String> {
     if old.file_type().is_symlink() {
         return Err(format!(
             "Sonny's home moves from {} to {} by one rename, and {} is a link; put the folder \
-             it names at {} yourself, remove the link, and start Sonny again",
+             it names in the link's place, on the disk of {}, and start Sonny again",
             homes.old.display(),
             homes.new.display(),
             homes.old.display(),
-            homes.new.display()
+            home.display()
         ));
     }
     use std::os::unix::fs::MetadataExt;
@@ -329,7 +348,7 @@ fn found(home: &Path, homes: &Homes) -> Result<Found, String> {
     if old.dev() != disk.dev() {
         return Err(format!(
             "Sonny's home moves from {} to {} by one rename, and {} is on another disk than {}; \
-             move it there yourself and start Sonny again",
+             bring it to that disk, where it is now, and start Sonny again",
             homes.old.display(),
             homes.new.display(),
             homes.old.display(),
@@ -1706,6 +1725,17 @@ mod tests {
             carried_in(&home.0, &given(&old, mine)),
             Some(given(&new, theirs))
         );
+        // A fire's folder too.
+        let fire = |dir: &Path| -> Vec<String> {
+            let dir = dir.to_string_lossy().into_owned();
+            ["sonny", "--trigger-fire", "--dir", &dir]
+                .map(String::from)
+                .to_vec()
+        };
+        home.put(".sonny/worktrees/demo.fix/a", "");
+        let dir = home.old().join("worktrees/demo.fix");
+        let moved = home.new_home().join("worktrees/demo.fix");
+        assert_eq!(carried_in(&home.0, &fire(&dir)), Some(fire(&moved)));
         // Nothing to move: the new home's, or an old one still there.
         assert_eq!(carried_in(&home.0, &given(&new, socket(&new))), None);
         home.put(".agent/state.sqlite", "store");

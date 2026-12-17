@@ -4183,9 +4183,15 @@ fn main() -> std::process::ExitCode {
         eprintln!("sonny: {error}");
         return std::process::ExitCode::FAILURE;
     }
-    if let Some(moved) = home_move::carried(&std::env::args().collect::<Vec<_>>()) {
-        *ARGS.lock().unwrap_or_else(|e| e.into_inner()) = moved;
-    }
+    // What this process was given in the old home, where the move put it.
+    let args = match home_move::carried(&std::env::args().collect::<Vec<_>>()) {
+        Some(moved) => {
+            let given = moved[1..].to_vec();
+            *ARGS.lock().unwrap_or_else(|e| e.into_inner()) = moved;
+            given
+        }
+        None => args,
+    };
     let result = match args.split_first() {
         // The tool host runs this for each call of a tool Sonny answers.
         Some((tool, rest)) if tool == "tool" => {
