@@ -40,10 +40,15 @@ def sonny_settings(home, text):
             config.write(text)
 
 
+def sonny_files(home, name):
+    """Sonny's file or folder `name` in each place a build may keep it."""
+    return [home / '.sonny' / name, home / '.agent/sonny' / name]
+
+
 def sonny_file(home, name):
     """Sonny's file or folder `name` where the build that ran made it."""
-    old = home / '.agent/sonny' / name
-    return old if old.exists() and not (home / '.sonny' / name).exists() else home / '.sonny' / name
+    new, old = sonny_files(home, name)
+    return old if old.exists() and not new.exists() else new
 
 
 def clean_env():
