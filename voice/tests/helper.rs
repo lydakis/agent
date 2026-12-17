@@ -205,7 +205,7 @@ fn an_audio_half_run_as_a_command_serves_the_session_and_says_why_it_cannot() {
     assert_eq!(said[0], json!({"type": "state", "state": "connecting"}));
     assert_eq!(said[1]["code"], "no_credentials", "{said:?}");
     // The mic lock is the audio half's, in its home.
-    assert!(home.join(".agent/sonny/voice.lock").exists());
+    assert!(home.join(".agent/voice.lock").exists());
     // A device that is not there: the audio half says so, and the session
     // passes on its code.
     let home = alsa_home("none", "type hw card 9");
@@ -291,7 +291,7 @@ fn a_newer_audio_half_takes_the_mic_and_the_older_one_says_whose_window_took_it(
     let words = audio_words(&heard.join().unwrap());
     assert_eq!(words, vec![json!({"type": "moved", "to": "planner"})]);
     // The newer one writes its pid once it holds the lock.
-    let lock = home.join(".agent/sonny/voice.lock");
+    let lock = home.join(".agent/voice.lock");
     let until = std::time::Instant::now() + Duration::from_secs(3);
     while std::fs::read_to_string(&lock).unwrap() != newer.id().to_string() {
         assert!(
@@ -364,7 +364,7 @@ fn a_frame_the_helper_can_t_read_is_passed_over_and_each_voice_keeps_a_private_l
     assert!(frames(&out).contains(&skipped), "{:?}", frames(&out));
     // The log: one for this voice, the person's alone, with what it was
     // asked to start and the sizes of what it was told, not the words.
-    let dir = home.join(".agent/sonny/voice");
+    let dir = home.join(".agent/voice");
     let logs: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().collect();
     assert_eq!(logs.len(), 1);
     let name = logs[0].file_name().into_string().unwrap();

@@ -410,10 +410,10 @@ mod tests {
     fn a_line_splits_outside_quotes_substitutions_and_documents() {
         assert_eq!(
             parts(
-                "ls \"$HOME/.agent\"; \"$AGENT_BIN\" run --bot x -- 'a; b && c' && env | grep rex\npwd"
+                "ls \"$HOME/.sonny\"; \"$AGENT_BIN\" run --bot x -- 'a; b && c' && env | grep rex\npwd"
             ),
             [
-                "ls \"$HOME/.agent\"",
+                "ls \"$HOME/.sonny\"",
                 "\"$AGENT_BIN\" run --bot x -- 'a; b && c'",
                 "env | grep rex",
                 "pwd"

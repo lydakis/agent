@@ -4761,7 +4761,7 @@ mod tests {
 
     #[test]
     fn a_trigger_and_a_memory_save_read_as_what_they_did() {
-        let command = r#"git worktree list; "$HOME/.agent/automation" add --name watch --every 10m -- 'Check the tasks, then report'; "$HOME/.agent/memory" save flow --type project --description d --source s -- 'text'"#;
+        let command = r#"git worktree list; "$HOME/.sonny/automation" add --name watch --every 10m -- 'Check the tasks, then report'; "$HOME/.sonny/memory" save flow --type project --description d --source s -- 'text'"#;
         let output = "/repo d7e2b9e [main]\n\
             {\"name\":\"watch\",\"when\":\"every 10m\"}\n\
             {\"duplicate\":false,\"saved\":\"flow\",\"replaced\":false,\"path\":\"/m/flow.md\"}\n";

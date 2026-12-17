@@ -381,7 +381,7 @@ pub enum Pick {
 /// Where Sonny notes which lead of a folder the person last wrote to, in
 /// the store of that lineage: two stores under one home have their own.
 fn last_path(store: Option<&str>, dir: &Path) -> Option<PathBuf> {
-    let folder = crate::own::folder()?;
+    let folder = agent_client::config::home()?;
     let dir = dir.to_string_lossy();
     let key = match store {
         Some(store) => fingerprint(&format!("{store}\n{dir}")),
@@ -1233,7 +1233,7 @@ async fn open_in(
 /// its main checkout's; anywhere else `dir` itself, so every folder can
 /// have a lead, whatever project holds the folder above it. Either way,
 /// one with no project file of its own is the project's above it when
-/// that project keeps its subfolders. A task's folder under `~/.agent` is
+/// that project keeps its subfolders. A task's folder under `~/.sonny` is
 /// never a project's.
 fn folder_of(dir: &Path) -> Result<PathBuf, String> {
     folder_in(dir, std::env::var_os("HOME").as_deref().map(Path::new))
@@ -1391,7 +1391,7 @@ async fn create(
                 None => match newest(client).await? {
                     Some(model) => model,
                     None if crate::setup::interactive() => crate::setup::model(client, first.is_some()).await?,
-                    None => return Err("model_required: no default model yet; set model in ~/.agent/config.toml or pass --model PROVIDER/MODEL once".into()),
+                    None => return Err("model_required: no default model yet; set model in ~/.sonny/config.toml or pass --model PROVIDER/MODEL once".into()),
                 },
             },
         },
@@ -2166,7 +2166,7 @@ mod tests {
         assert_eq!(at(&repo.join("src/deep")), real(&repo));
         assert_eq!(at(&bare.join("src")), real(&bare));
         assert_eq!(above(&real(&bare)).as_deref(), Some("ws.lead"));
-        // A task's folder under ~/.agent is no project's.
+        // A task's folder under ~/.sonny is no project's.
         let task = home.join(".agent/worktrees/ws.fix/sub");
         std::fs::create_dir_all(&task).unwrap();
         let error = folder_in(&task.canonicalize().unwrap(), Some(&home)).unwrap_err();

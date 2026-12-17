@@ -198,6 +198,8 @@ tools of its own that its bots call.
 Start with one **Superlead** for a workspace, or open each project's **lead**
 in its own folder. Leads start tasks, hear their updates, and bring you decisions.
 Tasks can work in separate worktrees and open in Rex, Herdr, or cmux.
+Sonny keeps everything in its own `~/.sonny`, apart from a plain `agent`'s
+`~/.agent`.
 
 ```sh
 brew install lydakis/agent/sonny

@@ -2,7 +2,7 @@
 //! to each agent Sonny makes as its `rules` setting
 //! ([`agent_client::rules`]), which the daemon applies to its shell calls.
 //!
-//! Sonny reads every `*.rules` file in `~/.agent/rules`, in name order. A
+//! Sonny reads every `*.rules` file in `~/.sonny/rules`, in name order. A
 //! file is Starlark, run in its extended dialect with f-strings and the
 //! standard globals, as Codex runs it; `prefix_rule` and `host_executable`
 //! are ported from Codex's `execpolicy` crate (Apache-2.0; see NOTICE), so
@@ -371,7 +371,7 @@ impl Folder {
     }
 }
 
-/// Sonny's rules, in `~/.agent/rules`.
+/// Sonny's rules, in `~/.sonny/rules`.
 static RULES: LazyLock<Folder> = LazyLock::new(|| Folder::new(agent_client::config::rules()));
 
 /// What Sonny gives an agent as its `rules` setting now: none when there

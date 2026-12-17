@@ -1754,8 +1754,8 @@ class AutoApproverTests(ModelFixture):
         self.model.models = ('synthetic-model', 'judge-model')
         daemon = self.daemon(tools='echo,shell,wait,read')
         home = self.path / 'home'
-        (home / '.agent').mkdir(parents=True)
-        (home / '.agent/config.toml').write_text('[reviewer]\ntimeout_ms = 3000\n')
+        (home / '.sonny').mkdir(parents=True)
+        (home / '.sonny/config.toml').write_text('[reviewer]\ntimeout_ms = 3000\n')
         _, lines = self.approver(daemon, env={'HOME': str(home)}, judge='openai/judge-model')
         began = time.monotonic()
         turn = daemon.request('submit', bot='Bob', request_id='a', prompt='shell:printf hung')['result']['message']
@@ -1780,8 +1780,8 @@ class AutoApproverTests(ModelFixture):
         self.model.models = ('synthetic-model', 'judge-model')
         daemon = self.daemon(tools='echo,shell,wait,read')
         home = self.path / 'home'
-        (home / '.agent').mkdir(parents=True)
-        (home / '.agent/config.toml').write_text('[reviewer]\ntimeout_ms = 0\n')
+        (home / '.sonny').mkdir(parents=True)
+        (home / '.sonny/config.toml').write_text('[reviewer]\ntimeout_ms = 0\n')
         _, lines = self.approver(daemon, env={'HOME': str(home)}, judge='openai/judge-model')
         turn = daemon.request('submit', bot='Bob', request_id='a', prompt='shell:printf safe')['result']['message']
         # Each wait stays within the day the daemon allows, so no wait is refused.
@@ -2258,8 +2258,8 @@ class AutoApproverTests(ModelFixture):
         daemon.request('create', bot='Bob', workspace=str(self.path), approve=['shell'], approver='auto',
                        approve_expire_ms=15000)
         home = self.path / 'home'
-        (home / '.agent').mkdir(parents=True)
-        (home / '.agent/config.toml').write_text(config)
+        (home / '.sonny').mkdir(parents=True)
+        (home / '.sonny/config.toml').write_text(config)
         self.approver(daemon, env={'HOME': str(home)})
         turn = daemon.request('submit', bot='Bob', request_id='a', prompt='script')['result']['message']
         self.assertEqual(daemon.finished(turn)['data']['status'], 'completed')

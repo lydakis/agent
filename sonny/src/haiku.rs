@@ -8,9 +8,9 @@
 //! is written. The daemon deletes the copy once idle two minutes should
 //! Sonny not get to, and the sky draws no copy the daemon will throw
 //! away. The last one, and how many were written today, are kept in
-//! `~/.agent/sonny/haiku.json`, so every sky shows the same one and a
+//! `~/.sonny/haiku.json`, so every sky shows the same one and a
 //! day's cap, when the person sets one, holds across them. Each one
-//! written is added to `~/.agent/sonny/haikus.jsonl` too, kept as long as
+//! written is added to `~/.sonny/haikus.jsonl` too, kept as long as
 //! `[sonny] sky_haiku_keep` says, so a replay shows the one that was up
 //! then: a line added each time, never the whole rewritten, and read by a
 //! replay alone, so keeping them all costs the live sky nothing.
@@ -380,7 +380,7 @@ impl Past {
 }
 
 /// Where every sky keeps its haikus: the last one and the day's count in
-/// `~/.agent/sonny/haiku.json`, every one written in `haikus.jsonl` beside
+/// `~/.sonny/haiku.json`, every one written in `haikus.jsonl` beside
 /// it.
 #[derive(Clone, Debug)]
 pub struct Store {
@@ -391,7 +391,7 @@ impl Store {
     #[cfg(not(test))]
     pub fn new() -> Store {
         Store {
-            file: crate::own::folder().map(|folder| folder.join("haiku.json")),
+            file: agent_client::config::home().map(|folder| folder.join("haiku.json")),
         }
     }
 
@@ -403,7 +403,7 @@ impl Store {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("sonny-haiku-{}-{n}", std::process::id()));
-        // Made, as the person's `~/.agent/sonny` is by the time a sky runs.
+        // Made, as the person's `~/.sonny` is by the time a sky runs.
         let _ = std::fs::create_dir_all(&dir);
         Store {
             file: Some(dir.join("haiku.json")),

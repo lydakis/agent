@@ -16,16 +16,16 @@ Automations wake an agent with a message on a schedule, file change, git commit,
 
 ### Adding and managing automations
 
-Sonny's agents manage their own automations via the `automations` tool (`add`, `remove`, `run`, `read NAME`, or `{}` to list). People, scripts, and other harnesses use `~/.agent/automation` (written by Sonny as a wrapper around `sonny automation`):
+Sonny's agents manage their own automations via the `automations` tool (`add`, `remove`, `run`, `read NAME`, or `{}` to list). People, scripts, and other harnesses use `~/.sonny/automation` (written by Sonny as a wrapper around `sonny automation`):
 
 ```sh
-~/.agent/automation add [--name NAME] [WHEN] [--agent NAME] \
+~/.sonny/automation add [--name NAME] [WHEN] [--agent NAME] \
   [--if CMD] [--if-timeout N{s,m,h}] [--runs N] [--until 'YYYY-MM-DD HH:MM'] [--replace] -- MESSAGE
 
-~/.agent/automation list [--after NAME]
-~/.agent/automation show NAME
-~/.agent/automation run NAME
-~/.agent/automation remove NAME
+~/.sonny/automation list [--after NAME]
+~/.sonny/automation show NAME
+~/.sonny/automation run NAME
+~/.sonny/automation remove NAME
 ```
 
 Every CLI reply is one JSON value on stdout; failures print `{"error": CODE, "detail": ...}` on stderr with exit `1`. View, run (`r`), or remove (`x`) automations interactively in Sonny with `/background`.
@@ -37,7 +37,7 @@ Every CLI reply is one JSON value on stdout; failures print `{"error": CODE, "de
 | `--every 30m` | Repeating interval (minutes dividing an hour, hours dividing a day, or `1d`); waits one full interval before firing |
 | `--in 45m` / `--at 'YYYY-MM-DD HH:MM'` | One-off within a year (local time); removes itself after running |
 | `--cron 'MIN HOUR DAY MONTH WEEKDAY'` | Standard 5-field cron expression (up to 1,024 calendar entries) |
-| `--file PATH` | Fires when `PATH` is written (or files are added/removed in a directory); polled every 2s. Refuses daemon store paths and `~/.agent/automations` |
+| `--file PATH` | Fires when `PATH` is written (or files are added/removed in a directory); polled every 2s. Refuses daemon store paths and `~/.sonny/automations` |
 | `--commit REPO` | Fires when `HEAD` reaches a newly committed revision (`git rev-list --since=...`); ignores checkouts/resets/fast-forwards to old commits |
 | *(omitted)* | `on demand` — fires only via `run NAME` |
 
@@ -54,7 +54,7 @@ Every CLI reply is one JSON value on stdout; failures print `{"error": CODE, "de
 
 - **Stepwise approvals:** In the `automations` tool, reads need no approval. Adding, removing another's, or running an automation is approved per capability (`if` as `shell`, waking another bot as `send_message`).
 - **Queued delivery & coalescing:** Runs submit with `delivery: queue` and `origin: "automation"` (never human consent for the reviewer). Repeating automations skip (`bot_busy`) if a prior run is already queued behind active work. Missed calendar runs during sleep coalesce to one run on wake. Turn failures appear in `/background`, and reach an agent that follows the run's agent.
-- **Idempotency & files:** Re-adding an identical definition returns `duplicate: true`; a differing one fails with `automation_exists` naming the differing field. Definitions live in `~/.agent/automations/jobs/NAME.json`, state in `~/.agent/automations/NAME.json`, on-demand asks in `NAME.asks`, locked via `~/.agent/automations/.lock`. Pinned to the daemon's store lineage (`store_mismatch` if another store reuses the socket).
+- **Idempotency & files:** Re-adding an identical definition returns `duplicate: true`; a differing one fails with `automation_exists` naming the differing field. Definitions live in `~/.sonny/automations/jobs/NAME.json`, state in `~/.sonny/automations/NAME.json`, on-demand asks in `NAME.asks`, locked via `~/.sonny/automations/.lock`. Pinned to the daemon's store lineage (`store_mismatch` if another store reuses the socket).
 
 Sonny ships the `automation` skill ([SKILL.md](../sonny/skills/automation/SKILL.md)) guiding agents to keep bookmarks/ledgers in files rather than relying on compacted chat history.
 
@@ -113,16 +113,16 @@ went is news, filtered and digested as any follow's.
 It waits for a verdict wherever the agent's other calls do (`/permissions`),
 since an automation runs as the person and its `if` command outside any
 sandbox. For people, scripts and other harnesses, Sonny writes
-`~/.agent/automation` each time it starts, a script that runs it as
+`~/.sonny/automation` each time it starts, a script that runs it as
 `sonny automation`:
 
 ```sh
-~/.agent/automation add [--name NAME] [WHEN] [--agent NAME] [--if CMD] [--if-timeout N{s,m,h}] [--runs N] [--until 'YYYY-MM-DD HH:MM'] [--replace] -- MESSAGE
+~/.sonny/automation add [--name NAME] [WHEN] [--agent NAME] [--if CMD] [--if-timeout N{s,m,h}] [--runs N] [--until 'YYYY-MM-DD HH:MM'] [--replace] -- MESSAGE
   WHEN: --every 30m | --in 45m | --at 'YYYY-MM-DD HH:MM' | --cron 'MIN HOUR DAY MONTH WEEKDAY' | --file PATH | --commit REPO
-~/.agent/automation list [--after NAME]
-~/.agent/automation show NAME
-~/.agent/automation run NAME
-~/.agent/automation remove NAME
+~/.sonny/automation list [--after NAME]
+~/.sonny/automation show NAME
+~/.sonny/automation run NAME
+~/.sonny/automation remove NAME
 ```
 
 Every reply is one JSON value on stdout; a failure is one
@@ -152,7 +152,7 @@ calendar times are minutes; `--at` refuses a part out of range or extra parts);
 up to 1,024 calendar entries. `--file PATH` runs when the file is written,
 or a file is added to or removed from it when it is a folder (the
 scheduler looks at it every two seconds); it need not exist yet, and it may not be in
-`~/.agent/automations` or be its daemon's store (or its `-wal` and `-shm`, by
+`~/.sonny/automations` or be its daemon's store (or its `-wal` and `-shm`, by
 any name, a hard link included), which every run writes: `add` refuses one, and a run that finds its path
 became one (a link moved) ends the automation, sending nothing and keeping a
 `failed` row that says why. A shell that
@@ -236,7 +236,7 @@ an automation only by the name as stored; `remove` of a name not there is
 `automation_not_found`. `list` returns 64 automations per page, with `next_after`
 for `--after NAME`; only the current page's messages are retained. `run NAME` asks for a run and returns
 `{"name", "ran": true}`; what the run did shows in `list`. An ask is a file
-in the automation's queue folder, `~/.agent/automations/NAME.asks`, and a ring
+in the automation's queue folder, `~/.sonny/automations/NAME.asks`, and a ring
 of the scheduler's doorbell: the scheduler runs the automation's run while an
 ask is there, one at a time, and runs it again when a run ends with one
 still there. Each ask is one run: the run moves the oldest out of the queue into
@@ -250,7 +250,7 @@ automation ends, saying why (`asks_stuck`). An automation that goes takes its as
 with it. Nothing else starts a run: the scheduler is the only thing that
 runs one.
 
-Each is one file, `~/.agent/automations/jobs/NAME.json`, its definition: what
+Each is one file, `~/.sonny/automations/jobs/NAME.json`, its definition: what
 the scheduler runs for it (`program`), with what environment besides the
 scheduler's own, its calendar entries and the path it watches. Its program
 arguments carry the agent and
@@ -267,7 +267,7 @@ rewritten to the lineage when Sonny next opens on that store. When it runs, Sonn
 runs with `--trigger-fire` and those arguments. It connects to
 the daemon, and when none answers and the store is known, starts one for it
 on that socket as Sonny does, with the `agent` Sonny finds and the login shell's environment,
-and `agent` adds `~/.agent/keys/env` as for every daemon it starts. A run submits with `delivery: queue`, so a working bot gets
+and `agent` adds `~/.sonny/keys/env` as for every daemon it starts. A run submits with `delivery: queue`, so a working bot gets
 it after its turn and never has it cut in. A repeating automation first
 looks for one of its own runs still waiting behind the bot's work: if one
 is, it skips that run (`bot_busy`) rather than let runs pile up, as
@@ -279,7 +279,7 @@ since the scheduler follows the new zone's clock), and one more than half a year
 after it is that entry's next year: it sends nothing and ends as `missed`.
 What the run did (`sent` with the turn and any `reply`, `skipped`, `gone`,
 `missed` or `failed` with why), with the times its schedule came and the
-messages sent so far, and the commit it saw, is kept in `~/.agent/automations/NAME.json`,
+messages sent so far, and the commit it saw, is kept in `~/.sonny/automations/NAME.json`,
 which `list` and `show` return. Automations are local to this machine. Only
 the scheduler starts a run, so no two of one automation ever run at once.
 
@@ -323,11 +323,11 @@ can leave is listed and removable:
 
 The files are written, synced, renamed and their folder synced; deletions
 sync their folder too. `add`, `remove`, `run`, a run's result and end, and
-Sonny's refresh take a lock (`~/.agent/automations/.lock`) around their
+Sonny's refresh take a lock (`~/.sonny/automations/.lock`) around their
 changes, and the refresh reads each definition again under it. Sonny's
 start removes the temporary of a write that died before its rename: every
 write takes the lock, so none is under way.
-`~/.agent/automation` is written with its executable mode from the start. When
+`~/.sonny/automation` is written with its executable mode from the start. When
 Sonny starts from a new place, it writes its path into every definition
 (a Sonny in Homebrew's Cellar goes by its `opt` path, and one the release
 tarball unpacked by `PREFIX/opt/sonny`, which an upgrade keeps).
@@ -343,8 +343,8 @@ Rather than creating one OS background item per automation, Sonny installs **one
 
 `sonny scheduler` handles all automations, `start_at_boot`, and 10-minute home backup syncs:
 
-- Runs at most one concurrent run per automation (per-file lock in `~/.agent/automations/.scheduler`) and up to `max(8, 4 × CPUs)` runs in parallel in fair wait order.
-- Tracks missed schedules in `looked` / `looked.log`, watches `--file` paths every 2s, wakes immediately on the `~/.agent/automations/.ring` FIFO, and re-execs itself on Sonny upgrades or system timezone changes.
+- Runs at most one concurrent run per automation (per-file lock in `~/.sonny/automations/.scheduler`) and up to `max(8, 4 × CPUs)` runs in parallel in fair wait order.
+- Tracks missed schedules in `looked` / `looked.log`, watches `--file` paths every 2s, wakes immediately on the `~/.sonny/automations/.ring` FIFO, and re-execs itself on Sonny upgrades or system timezone changes.
 - Starts daemons on Linux in an independent scope (`systemd-run --user --scope`) so the daemon outlives the job.
 - `/background` and automation listings check unit health passively and report `scheduler_not_running` if the service failed; a listing where the service manager could not be asked (an agent's sandbox with no way to the user's bus) reports `scheduler_state_unknown` instead.
 
@@ -393,15 +393,15 @@ decided by exit status, never by the words. Nothing is started, restarted
 or alerted, and the person's own drop-ins are not read.
 
 The job runs `sonny scheduler`. It reads the definitions in
-`~/.agent/automations/jobs` when that folder changes, and runs an automation's
+`~/.sonny/automations/jobs` when that folder changes, and runs an automation's
 run when one of its calendar times comes (once for any number missed while
 the machine slept or the scheduler was not running: it keeps when it last
-looked at each automation in `~/.agent/automations/.scheduler/looked`, and each
+looked at each automation in `~/.sonny/automations/.scheduler/looked`, and each
 change since in `looked.log` beside it, a line each), when the path it
 watches changes (a write after the automation was added and before the
 scheduler first read it included), and while its queue holds an ask. One run of an automation
 runs at a time, also across a restart of the scheduler: a run holds a lock
-on its own file in `~/.agent/automations/.scheduler` while it runs, which a daemon
+on its own file in `~/.sonny/automations/.scheduler` while it runs, which a daemon
 it starts does not inherit. At most four runs per core (eight at least)
 run at once, as make's and cargo's jobs scale with the machine: a burst of
 due automations waits its turn, and a place a run leaves goes to the automation
@@ -410,7 +410,7 @@ stays due, and is tried again after a wait that doubles from a second up to
 five minutes; one whose lock a run from before a restart of the scheduler
 holds waits the same way, up to a minute, or, due only for an ask, leaves
 the ask in its queue for the next look. An ask that comes while its
-automation's run is going is looked at when that run ends. A ring of its doorbell, the FIFO `~/.agent/automations/.ring`, has it
+automation's run is going is looked at when that run ends. A ring of its doorbell, the FIFO `~/.sonny/automations/.ring`, has it
 look again at once, and so does a run that ends; else it sleeps until the
 next calendar time, and at most a minute, and looks at watched paths every
 two seconds. A lock of its own there keeps one scheduler per HOME. It also
@@ -443,7 +443,7 @@ Automations were triggers before 0.8.0. Prompts sent then still carry
 Earlier apps called these schedules (`me.lydakis.agent.schedule.NAME`).
 They are not converted: remove them by hand (`launchctl bootout
 gui/$UID/me.lydakis.agent.schedule.NAME`, then delete the plist and
-`~/.agent/schedules`) and add them again as automations.
+`~/.sonny/schedules`) and add them again as automations.
 
 Sonny installs an `automation` skill
 ([SKILL.md](../sonny/skills/automation/SKILL.md)) for an agent setting up or
@@ -473,16 +473,16 @@ Memory stores lasting knowledge shared across conversations and git worktrees—
 
 ### Using memory
 
-Agents use the `memory` tool (answered by the tool host outside the sandbox, no approval required); people and scripts can use `~/.agent/memory` (`sonny memory`):
+Agents use the `memory` tool (answered by the tool host outside the sandbox, no approval required); people and scripts can use `~/.sonny/memory` (`sonny memory`):
 
 ```sh
-~/.agent/memory show [SCOPE]
-~/.agent/memory read NAME [SCOPE]
-~/.agent/memory search WORDS... [SCOPE]
-~/.agent/memory save NAME --type TYPE --description TEXT --source TEXT [--external] [SCOPE] -- TEXT|-
-~/.agent/memory rm NAME [SCOPE]
-~/.agent/memory index | check | said [SINCE_MS] | changed | cleanup start | cleanup finish
-~/.agent/memory schedule [--model PROVIDER/MODEL [--effort LEVEL] [--speed SPEED]] [--cron 'MIN HOUR DAY MONTH WEEKDAY'] | unschedule
+~/.sonny/memory show [SCOPE]
+~/.sonny/memory read NAME [SCOPE]
+~/.sonny/memory search WORDS... [SCOPE]
+~/.sonny/memory save NAME --type TYPE --description TEXT --source TEXT [--external] [SCOPE] -- TEXT|-
+~/.sonny/memory rm NAME [SCOPE]
+~/.sonny/memory index | check | said [SINCE_MS] | changed | cleanup start | cleanup finish
+~/.sonny/memory schedule [--model PROVIDER/MODEL [--effort LEVEL] [--speed SPEED]] [--cron 'MIN HOUR DAY MONTH WEEKDAY'] | unschedule
   # SCOPE: --user | --project NAME (default: current folder's project)
 ```
 
@@ -568,21 +568,21 @@ tool host answers outside the agent's sandbox, so a sandboxed agent still
 saves to `~/.agents/memory`: `read` NAME, `search` WORDS, `save {name, type,
 description, source, text}`, `remove`, `index`, `check`, `changed` or `cleanup`, scoped by `user`
 or `project`, or nothing to show both indexes. It waits for no verdict.
-For people, scripts and other harnesses, Sonny writes `~/.agent/memory`
+For people, scripts and other harnesses, Sonny writes `~/.sonny/memory`
 each time it starts, a script that runs it as
 `sonny memory` ([memory.rs](../client/src/memory.rs), in agent-client):
 
 ```sh
-~/.agent/memory show [SCOPE]
-~/.agent/memory read NAME [SCOPE]
-~/.agent/memory search WORDS... [SCOPE]
-~/.agent/memory save NAME --type TYPE --description TEXT --source TEXT [--external] [SCOPE] -- TEXT|-
-~/.agent/memory rm NAME [SCOPE]
-~/.agent/memory index [SCOPE]
-~/.agent/memory check [SCOPE]
-~/.agent/memory said [SINCE_MS]
-~/.agent/memory changed | cleanup start | cleanup finish
-~/.agent/memory schedule [--model PROVIDER/MODEL [--effort LEVEL] [--speed SPEED]] [--cron 'MIN HOUR DAY MONTH WEEKDAY'] | unschedule
+~/.sonny/memory show [SCOPE]
+~/.sonny/memory read NAME [SCOPE]
+~/.sonny/memory search WORDS... [SCOPE]
+~/.sonny/memory save NAME --type TYPE --description TEXT --source TEXT [--external] [SCOPE] -- TEXT|-
+~/.sonny/memory rm NAME [SCOPE]
+~/.sonny/memory index [SCOPE]
+~/.sonny/memory check [SCOPE]
+~/.sonny/memory said [SINCE_MS]
+~/.sonny/memory changed | cleanup start | cleanup finish
+~/.sonny/memory schedule [--model PROVIDER/MODEL [--effort LEVEL] [--speed SPEED]] [--cron 'MIN HOUR DAY MONTH WEEKDAY'] | unschedule
   SCOPE: --user | --project NAME; none: the project of this folder
 ```
 
@@ -632,7 +632,7 @@ The cleanup also reads what the person wrote to any agent since the last
 finished cleanup started (`finish` keeps that time in `.said`, out of git,
 and `cleanup start` gives it as `since_ms`, null the first night, when it
 looks back a day; a refused cleanup leaves it, so its night is read again): the memory tool's `said` with
-`since_ms`, or `~/.agent/memory said [SINCE_MS]`. Sonny reads it from the
+`since_ms`, or `~/.sonny/memory said [SINCE_MS]`. Sonny reads it from the
 daemon: every message written since then that carries no other agent's or
 named client's mark, steers included, newest first and at most
 56 KiB, within what a served tool may answer, each with its agent, turn, and the memory project of the folder
@@ -726,7 +726,7 @@ follow.
 Memory grows by saves, so a nightly cleanup keeps it small and true. It is
 a skill and a job of Sonny's scheduler, not part of the daemon and not one
 of the person's automations, as Codex runs its memory consolidation itself.
-`schedule` writes its definition, `~/.agent/automations/jobs/@memory-cleanup.json`
+`schedule` writes its definition, `~/.sonny/automations/jobs/@memory-cleanup.json`
 (a name no automation can take), whose program is `sonny memory cleanup
 run`: at 03:30 by default (`--cron` moves it), when `changed` says there is
 work (which Sonny answers true also when the person wrote to any agent since
@@ -739,18 +739,18 @@ own, with a leading dot, so the sky, `/switch` and Projects leave it out;
 one that failed stays open. So a night after nothing was saved or removed
 and nothing said costs no turn, and no night reads another's conversation;
 each night's stays there to read. No token budget caps its turn. What its nights did, and the agent
-under way, is `~/.agent/sonny/memory-cleanup.json`, written before each step,
+under way, is `~/.sonny/memory-cleanup.json`, written before each step,
 so a night cut short is carried on by the next, under the same request ids,
 which the daemon takes once. A memory tool call in a night's turn, and a
-change from its shell through `~/.agent/memory`, is the cleanup's, so an
+change from its shell through `~/.sonny/memory`, is the cleanup's, so an
 open cleanup belongs to it whichever night started it. `/background` shows
 it as `memory-cleanup` in a window when its last night failed.
 It is on by default: the first Sonny to open a lead schedules it on that
 lead's model (`schedule --model`), in the background, and tries again at
 its next start if it could not (no scheduler). Until it is, `/background`
 shows `memory-cleanup` as not scheduled, in every window, with the error
-the scheduling gave (kept in `~/.agent/sonny/cleanup-not-scheduled.json`).
-Once scheduled it is the person's: turned off with `~/.agent/memory
+the scheduling gave (kept in `~/.sonny/cleanup-not-scheduled.json`).
+Once scheduled it is the person's: turned off with `~/.sonny/memory
 unschedule` (or `x` in `/background`), it stays off, since
 `~/.agents/memory` being a repository says it was scheduled once, and
 `schedule` turns it on again. `schedule` again replaces it: without
@@ -995,7 +995,7 @@ the million, in the file; `/usage` shows what turns the commons
 started spent.
 
 `[sonny] commons = false` in
-`~/.agent/config.toml`, or `/config`, turns it off from the next start:
+`~/.sonny/config.toml`, or `/config`, turns it off from the next start:
 agents lose the tool, Sonny takes its skill out (unless the person edited
 it), and the roles Sonny writes leave out their lines about it. The threads
 stay, and `/commons` still shows them.
@@ -1308,18 +1308,18 @@ reply, as a task is. A task that will change files still starts with
 
 **What happens during handover:**
 
-1. Locks `~/.agent/sonny/update.lock` (refused from inside an agent's shell).
+1. Locks `~/.sonny/update.lock` (refused from inside an agent's shell).
 2. Runs `agent start --replace`—running turns park cleanly and resume on the new daemon.
 3. Verifies or restarts companions (`sonny-lookout`, `sonny-tool-host`, `sonny-reviewer`) on the new build and confirms stability.
-4. Refreshes `~/.agent` wrapper scripts, automations, and the scheduler job path.
+4. Refreshes `~/.sonny` wrapper scripts, automations, and the scheduler job path.
 5. Reopens every open Sonny terminal window in place on the same agent with your unsent composer draft and pasted images intact.
-6. Reports any edited skills or roles whose new shipped text is waiting for merge in `~/.agent/sonny/upgrades/`.
+6. Reports any edited skills or roles whose new shipped text is waiting for merge in `~/.sonny/upgrades/`.
 
 ![sonny upgrade, from a release tarball install of 0.9.4 to 0.9.5](sonny/sonny-update.png)
 
 ![A window reopened on 0.9.5 by the update above, its unsent message still in the composer](sonny/update-reopened.png)
 
-**Going back a release:** while the newer release is still installed, stop the daemon (`agent shutdown`) and take the store back with the script that release installs, `PREFIX/opt/sonny/libexec/store_down.py` (Linux tarball) or `$(brew --prefix agent)/libexec/store_down.py` (Homebrew; `sonny-nightly` in its own `libexec`): `store_down.py ~/.agent/state.sqlite N`, where N is the older release's schema (`--help` lists each step). It needs `python3`, keeps a copy of the store beside it with the store's own permissions, and keeps everything the older release can hold. Then install the older release. See [the store](RUST_PROTOTYPE.md) for how the daemon backs up and migrates.
+**Going back a release:** while the newer release is still installed, stop the daemon (`agent shutdown`) and take the store back with the script that release installs, `PREFIX/opt/sonny/libexec/store_down.py` (Linux tarball) or `$(brew --prefix agent)/libexec/store_down.py` (Homebrew; `sonny-nightly` in its own `libexec`): `store_down.py ~/.sonny/state.sqlite N`, where N is the older release's schema (`--help` lists each step). It needs `python3`, keeps a copy of the store beside it with the store's own permissions, and keeps everything the older release can hold. Then install the older release. See [the store](RUST_PROTOTYPE.md) for how the daemon backs up and migrates.
 
 <details>
 <summary><strong>Full details: upgrading</strong></summary>
@@ -1348,7 +1348,7 @@ where its program is, as Codex does:
 
 Brew runs from `/`, as Codex runs its updater, so no project's own
 configuration takes part. One upgrade runs at a time, under a lock on
-`~/.agent/sonny/update.lock` that names the process holding it, as Claude
+`~/.sonny/update.lock` that names the process holding it, as Claude
 Code's updater does; and none runs from an agent's shell, since replacing
 the daemon waits on that agent's own turn.
 
@@ -1369,7 +1369,7 @@ sonny-lookout: ok`, `replaced (was 0.10.1)`, `started (none was kept)`,
 or `still failing (exits 1, 3 restarts; its log: ...)`, and one still
 failing makes the upgrade exit non-zero. A daemon the upgrade could not
 start leaves them unchecked, and says so: once it runs, `sonny upgrade`
-puts them on the new build. Then the scripts in `~/.agent`, every automation and the scheduler's job
+puts them on the new build. Then the scripts in `~/.sonny`, every automation and the scheduler's job
 are written again by the path that outlives a release. A line names each
 skill or role of Sonny's whose new text waits beside the person's edited
 copy (`Your lead role (~/.agents/agents/lead.md) is kept; Sonny's new text
@@ -1382,7 +1382,7 @@ newest build of VERSION` for a nightly), or `Sonny is up to date
 
 An update made by hand (`brew upgrade`, install.sh, or a link moved) is
 finished by `sonny update` or by opening a Sonny window: until one runs,
-the daemon, the scripts in `~/.agent`, automations and the scheduler's job
+the daemon, the scripts in `~/.sonny`, automations and the scheduler's job
 stay on the old release. The companions are the exception: a window puts
 them on its own build only when it starts the daemon itself (none ran, or
 one of an older protocol it replaces), and otherwise adds one the daemon
@@ -1411,7 +1411,7 @@ upgraded; reopen this window` and starts nothing.
 
 A release tarball install keeps itself current the way Claude Code's native install does ([auto_update.rs](../sonny/src/auto_update.rs)): checked at a window's start and every 30 minutes, downloaded in the background, taken at the next launch.
 
-- **Check:** once per machine, whatever the windows: a window looks at `~/.agent/sonny/auto-update.checked` once a minute and, when the last check is 30 minutes old, touches it and runs `sonny upgrade --auto` in a process of its own (output in `~/.agent/sonny/auto-update.log`). It takes `sonny upgrade`'s lock without waiting, so it never runs beside an upgrade (an upgrade started while it runs, as a linked machine's upgrade starts whenever the link connects, waits for it), and asks GitHub for the latest release with one `curl -I`, as `sonny upgrade` does. Nothing of it runs on the window's drawing path or in the daemon.
+- **Check:** once per machine, whatever the windows: a window looks at `~/.sonny/auto-update.checked` once a minute and, when the last check is 30 minutes old, touches it and runs `sonny upgrade --auto` in a process of its own (output in `~/.sonny/auto-update.log`). It takes `sonny upgrade`'s lock without waiting, so it never runs beside an upgrade (an upgrade started while it runs, as a linked machine's upgrade starts whenever the link connects, waits for it), and asks GitHub for the latest release with one `curl -I`, as `sonny upgrade` does. Nothing of it runs on the window's drawing path or in the daemon.
 - **Download:** a newer release is downloaded, checked and unpacked beside the running one, exactly as `sonny upgrade --download` does, and nothing is linked. The check is the release workflow's GitHub build attestation, verified inside Sonny as `gh attestation verify` verifies it, with no GitHub CLI: Sigstore's certificate chain, transparency log entry and signature against Sigstore's public root built into Sonny, signed by `release.yml` on `main` on a GitHub-hosted runner, for a statement naming this tarball by name (so its version) and digest. The bundle is published beside each tarball (`NAME.tar.gz.sigstore.json`); for a release from before that, GitHub's attestations API (no sign-in) lists it. A release that fails the check is never taken; one that cannot be reached is tried again at the next check. Open windows' footers say `0.12.3 ready · next window opens on it`.
 - **Switch:** the next Sonny window you open (not a side chat or a task in the pane) checks that the new release runs here, links it, and opens as it, in the same terminal with the same arguments. That window replaces the daemon as `sonny upgrade` does (running turns park and continue; shell commands still running end, as with any upgrade), puts the companions on the new build, brings agent-browser and agent-desktop to its versions, and says `Updated to 0.12.3 from 0.12.2`. Every other window reopens on it as it reconnects, with its draft (`Sonny was upgraded; this window reopened on 0.12.3`). The two newest releases and the running one are kept in `PREFIX/opt`; older ones are removed.
 - **Not switched before:** the release is staged rather than linked because any newer client that meets an older daemon replaces it at once, so a newer Sonny linked early would switch the daemon at whatever moment an automation or script ran.
@@ -1429,8 +1429,8 @@ At startup, Sonny writes its shipped skills into `~/.agents/skills/` (loaded via
 
 ### Preserving your edits and upgrade notes
 
-- Sonny fingerprints shipped files in `~/.agent/sonny/skills` and `~/.agent/sonny/agents`. If you edit a shipped skill or role (`lead.md`, `task.md`), Sonny stops overwriting it. (Delete your copy to restore Sonny's.)
-- When a Sonny upgrade updates a file you edited, Sonny places the new version in `~/.agent/sonny/upgrades/` alongside your original baseline in `~/.agent/sonny/shipped/`, and queues a one-time upgrade note to the first lead you open offering to merge the changes, summarize new rows in [FEATURES.md](../sonny/FEATURES.md), offer new setup steps, and run any judgment-based upgrade steps (`sonny/upgrades/ID.md`).
+- Sonny fingerprints shipped files in `~/.sonny/skills` and `~/.sonny/agents`. If you edit a shipped skill or role (`lead.md`, `task.md`), Sonny stops overwriting it. (Delete your copy to restore Sonny's.)
+- When a Sonny upgrade updates a file you edited, Sonny places the new version in `~/.sonny/upgrades/` alongside your original baseline in `~/.sonny/shipped/`, and queues a one-time upgrade note to the first lead you open offering to merge the changes, summarize new rows in [FEATURES.md](../sonny/FEATURES.md), offer new setup steps, and run any judgment-based upgrade steps (`sonny/upgrades/ID.md`).
 - Mechanical migrations run automatically once via `upgrade::once` (`sonny/src/upgrade.rs`) at startup—never in the lookout.
 
 <details>
@@ -1445,7 +1445,7 @@ nightly cleanup (see Memory); `automation`, for recurring jobs (see
 Automations); `sonny-setup`, how any agent sets Sonny up with `sonny setup`'s
 flags and `--json` ([SKILL.md](../sonny/skills/sonny-setup/SKILL.md));
 `sonny-config`, where the settings live and every key of
-`~/.agent/config.toml` with its values and default, written from the keys
+`~/.sonny/config.toml` with its values and default, written from the keys
 `/config` lists so it matches the Sonny installed
 ([SKILL.md](../sonny/skills/sonny-config/SKILL.md)); `pictures`; and one
 for each multiplexer the machine has, `rex-windows`, `herdr-panes` and
@@ -1453,16 +1453,16 @@ for each multiplexer the machine has, `rex-windows`, `herdr-panes` and
 prints the multiplexer and workspace its `show_agent` calls act in
 now. They are normal skills, real files
 ([skills.rs](../sonny/src/skills.rs)). Sonny notes a fingerprint of each file
-it writes in `~/.agent/sonny/skills` and rewrites or removes a skill only
+it writes in `~/.sonny/skills` and rewrites or removes a skill only
 while it is as Sonny last wrote it: one the person edited, or one of that
 name Sonny never noted writing, is theirs and left alone (remove its folder
 to get Sonny's).
 
 When Sonny brings new text for a skill or role (`lead.md`, `task.md`) that
 the person edited, it writes that text beside theirs, in
-`~/.agent/sonny/upgrades/skills/NAME` or `upgrades/agents/NAME.md`, and
+`~/.sonny/upgrades/skills/NAME` or `upgrades/agents/NAME.md`, and
 notes it in `upgrades/pending`. Sonny also keeps whole what it last wrote
-of each, in `~/.agent/sonny/shipped`, which is what an edit started from.
+of each, in `~/.sonny/shipped`, which is what an edit started from.
 The first lead Sonny opens after that (not a task or a side chat) is sent a note,
 queued after any turn it runs, naming the person's copy, Sonny's new text
 and the text the person started from, and asking it to offer the person a
@@ -1475,8 +1475,8 @@ wrote, or a link, is not offered.
 
 The same note carries what changed in Sonny, from its feature register
 ([FEATURES.md](../sonny/FEATURES.md)), which Sonny writes to
-`~/.agent/sonny/FEATURES.md` at each start. Sonny keeps the register as the
-person last heard of it in `~/.agent/sonny/shipped/FEATURES.md`; when this
+`~/.sonny/FEATURES.md` at each start. Sonny keeps the register as the
+person last heard of it in `~/.sonny/shipped/FEATURES.md`; when this
 Sonny's differs, the note lists the rows that are new or changed and asks
 the bot to tell the person what of them matters, and once it is sent the
 new register is the heard one. No version is compared, so a skipped release
@@ -1486,7 +1486,7 @@ person has neither done nor been offered (`setup::STEPS`: bringing in
 MCP servers with `sonny mcp import`, a git backup with `sonny setup
 backup`, and a signed-in browser with `sonny setup --browser-signed-in`):
 each is offered once, then noted in
-`~/.agent/sonny/offered`, as is one setup itself offers. The row reads
+`~/.sonny/offered`, as is one setup itself offers. The row reads
 `↳ Sonny upgraded · what's new · set up mcp-import`.
 
 A change that leaves the person's state to be moved brings the move with it
@@ -1499,9 +1499,9 @@ What needs judgment or reaches the person's own things is an upgrade step:
 words in `sonny/upgrades/ID.md` (a first line `Feature: ROW` naming its
 register row) and a check in code that says when it is done. The note asks
 the lead to do each step not done, to copy a file of the person's to
-`~/.agent/sonny/upgrades/before/ID` before changing it, and to ask the
+`~/.sonny/upgrades/before/ID` before changing it, and to ask the
 person first for anything that cannot be undone. Once the note is sent the
-step is noted in `~/.agent/sonny/tried` with the Sonny that asked (a
+step is noted in `~/.sonny/tried` with the Sonny that asked (a
 fingerprint of its register), so one Sonny asks once; while the check fails,
 the next upgrade asks again and says it was asked before. The row reads
 `↳ Sonny upgraded · ID`. Every step and migration names the release it is
@@ -1682,12 +1682,12 @@ the CPUs less two, at most 16), `max_agents` (1000) and `max_runs` (8).
 
 ## MCP servers
 
-Configure MCP servers in `~/.agent/config.toml` (using Codex-compatible keys) or import them from other harnesses:
+Configure MCP servers in `~/.sonny/config.toml` (using Codex-compatible keys) or import them from other harnesses:
 
 ```toml
 [sonny.mcp_servers.linear]
 url = "https://mcp.linear.app/mcp"
-bearer_token_env_var = "LINEAR_TOKEN"      # from env or ~/.agent/keys/env
+bearer_token_env_var = "LINEAR_TOKEN"      # from env or ~/.sonny/keys/env
 description = "Issues and projects in Linear"
 
 [sonny.mcp_servers.playwright]
@@ -1704,7 +1704,7 @@ approval_mode = "approve"
 
 - `sonny mcp add NAME -- COMMAND ARGS` (or `--url URL`), `sonny mcp remove NAME`, `sonny mcp list`, `sonny mcp tool`, or `/mcp` in Sonny.
 - A server behind AWS IAM: `sonny mcp add NAME --url URL --sigv4 SERVICE --region REGION [--profile PROFILE]` (`sigv4`, `region` and `profile` in its entry). Every request to it, tools and events alike, is signed with AWS Signature Version 4 over its body, with keys from the AWS chain, or from the one profile it names and never the environment's; Sonny stores none.
-- `sonny mcp import` discovers servers from Codex (`~/.codex/config.toml`), Claude Code (`~/.claude.json`, `.mcp.json`), OpenCode (`opencode.json`), and Kiro (`.kiro/settings/mcp.json`). Project-local servers start unticked for safety; literal secrets are extracted into `~/.agent/keys/env` rather than `config.toml`. (Legacy SSE servers are skipped.)
+- `sonny mcp import` discovers servers from Codex (`~/.codex/config.toml`), Claude Code (`~/.claude.json`, `.mcp.json`), OpenCode (`opencode.json`), and Kiro (`.kiro/settings/mcp.json`). Project-local servers start unticked for safety; literal secrets are extracted into `~/.sonny/keys/env` rather than `config.toml`. (Legacy SSE servers are skipped.)
 
 ![sonny mcp import](sonny/mcp-import.png)
 
@@ -1715,7 +1715,7 @@ Instead of dumping dozens of individual MCP tool schemas into every model prompt
 - Call MCP tools via `await tools.mcp__SERVER__TOOL(args)`, filter/transform in JS, and return only what matters via `text(...)` and `image(...)` (up to 20 images / 5 MiB; PNG/JPEG/GIF/WebP auto-scaled to 1568px).
 - **Code mode (`[sonny] code_mode = true`, default):** Exposes the agent's built-in tools (`tools.shell`, `tools.read`, `tools.write`, `tools.edit`, `tools.apply_patch`, `tools.web_fetch`) inside `exec` as well, hiding raw tool schemas via `steps_only`, and Sonny's own tools that keep, find and do things beside the conversation (`memory`, `follows`, `automations`, `commons`, `browser`, `desktop`, `live`, `margin`, `react`, `plan`, `report_problem`, `show_agent`), as Codex nests a client's tools. The agent tools (`tools.send_message`, `tools.list_agents`, `tools.pause_agents`, `tools.spawn_agent`, `tools.close_agent`, `tools.interrupt_agent`) are on `tools` too and stay direct calls, with `ask`, `close_ask`, `start_task`, `remove_task`, `workflow`, `new_project`, `end_turn`, `wait`, `history` and the provider's web search, as Codex keeps its multi-agent tools and `request_user_input`. **`[sonny] agent_tools_in_scripts = true`** (off by default, as Codex's `multi_agent_tools_in_code_mode`) keeps the agent and task tools and `close_ask` for scripts too.
 - **Tool discovery & limits:** `ALL_TOOLS` and `tools.tool_search(query)` find tools beyond the 3,000-token TypeScript header; `store`/`load` persist small values between scripts. Limits: 256 MiB heap, 10m timeout (overridable with `// @exec: {"max_output_tokens": 1000, "timeout_ms": 60000}`), 10k-token return (full output saved to disk up to 1 GiB for 7 days), 8 concurrent in-script calls, 16 MiB per call result.
-- **Shared server pool:** `sonny-tool-host` maintains one connection per server across all agents (started on first call, stopped after 10 idle minutes) and caches tool schemas in `~/.agent/sonny/mcp`. A script's tools come from those listings: a server is started to list it only when it has none, and one whose last start on its config failed is known by that failure, so scripts do not wait on it again; a call of one of its tools, `sonny mcp list` or `sonny mcp add`, or a changed config starts it again. A stdio server stopped gets 2 s after its stdin closes, then is killed.
+- **Shared server pool:** `sonny-tool-host` maintains one connection per server across all agents (started on first call, stopped after 10 idle minutes) and caches tool schemas in `~/.sonny/mcp`. A script's tools come from those listings: a server is started to list it only when it has none, and one whose last start on its config failed is known by that failure, so scripts do not wait on it again; a call of one of its tools, `sonny mcp list` or `sonny mcp add`, or a changed config starts it again. A stdio server stopped gets 2 s after its stdin closes, then is killed.
 - **Outside agents (`sonny mcp exec SCRIPT`, or `-` for stdin):** Runs one such script as the person, each `text()` a line on stdout as it is said, every call on one connection to each server for the whole script, so a lookout source pages a server that keeps cursors per session ([Lookout](LOOKOUT.md#sources-that-call-mcp-tools)). Its servers run in the command's process group, so whatever stops the command stops them, and the command, ending, stops every one it started, all at once.
 
 ![The every-tool-call view: a lead's script ran shell once as a step of its exec call, its result under the row](sonny/code-mode-script.png)
@@ -1736,13 +1736,13 @@ Built-in tool steps (`tools.shell`, etc.) go through the agent's normal sandbox,
 <details>
 <summary><strong>Full details: MCP servers, code mode, and the audit trail</strong></summary>
 
-The person's MCP servers live in `~/.agent/config.toml`, under Codex's key
+The person's MCP servers live in `~/.sonny/config.toml`, under Codex's key
 names so an entry can be copied across:
 
 ```toml
 [sonny.mcp_servers.linear]
 url = "https://mcp.linear.app/mcp"
-bearer_token_env_var = "LINEAR_TOKEN"      # from the environment or ~/.agent/keys/env
+bearer_token_env_var = "LINEAR_TOKEN"      # from the environment or ~/.sonny/keys/env
 description = "Issues and projects in Linear"
 
 [sonny.mcp_servers.playwright]
@@ -1810,7 +1810,7 @@ folder's, and `--json` only prints what it found. First-run setup offers the
 same. A name Sonny has already, or that an agent earlier in that list has,
 is skipped, and the other agents' files are left as they were. A secret
 written into a server's entry (an `env` value named like a key or token, or
-a literal `Authorization: Bearer`) goes to `~/.agent/keys/env`, which stdio
+a literal `Authorization: Bearer`) goes to `~/.sonny/keys/env`, which stdio
 servers are started with and `bearer_token_env_var` names, never to
 `config.toml`; a value that only names a variable (`${VAR}`, `{env:VAR}`)
 is left to the environment, and the import says when that variable is not
@@ -1912,7 +1912,7 @@ turn, and `exec` stays only while a server is on.
 The tool host runs the scripts and keeps the servers
 ([mcp.rs](../sonny/src/mcp.rs)): one connection per server for every agent,
 started by the first call and stopped after ten idle minutes, with each
-server's tool list kept in `~/.agent/sonny/mcp`, readable by the person
+server's tool list kept in `~/.sonny/mcp`, readable by the person
 alone and keyed by a digest of its config rather than the config's
 secrets, so agents are told of its tools without starting it. A server's
 stderr is kept by its last twenty lines, each cut at 1 KB, for when it fails. Servers run as the person, beside the tool host and
@@ -1987,21 +1987,21 @@ sonny link forget laptop       # run on the host to forget a linked machine
 
 ### How it works
 
-1. `sonny link HOST` checks Sonny on `HOST` (installing via `install.sh` if needed), writes `[sonny.links.NAME]` to `~/.agent/config.toml`, and enables `start_at_boot`.
+1. `sonny link HOST` checks Sonny on `HOST` (installing via `install.sh` if needed), writes `[sonny.links.NAME]` to `~/.sonny/config.toml`, and enables `start_at_boot`.
 2. Your laptop's tool host maintains an outbound `ssh -T HOST sonny link serve MACHINE` tunnel (auto-reconnecting with backoff). No open ports, port forwarding, or `sshd` changes are needed.
-3. On the host, `sonny link serve` exposes `~/.agent/links/MACHINE.sock` (cleaning up after 45s of silence if the laptop sleeps). Connections must prove host-user ownership via `~/.agent/links/.proof`, preventing sandboxed agents from bypassing the tool host.
+3. On the host, `sonny link serve` exposes `~/.sonny/links/MACHINE.sock` (cleaning up after 45s of silence if the laptop sleeps). Connections must prove host-user ownership via `~/.sonny/links/.proof`, preventing sandboxed agents from bypassing the tool host.
 
 ### What host agents can do on a linked machine
 
 - **Browser (`browser` with `machine: "laptop"`):** Runs tabs in a dedicated shared Chrome instance copied once from your `browser_profile` (default `"Default"`; links native messaging hosts on start, closes after 30 idle minutes). It keeps the sign-ins you make in it with `sonny link browser URL`, or, with `browser_signins = "copied"`, merges your cookies in over its own at each start. Screenshots return inline; file outputs (PDF, HAR, recordings up to 30 MiB) stream back to approved host paths.
 - **Desktop (`desktop` with `machine: "laptop"`):** Runs `agent-desktop` on the linked machine with action approvals routed to the host agent's gate.
 - **MCP (`exec`):** Prefix a script with `// @exec: {"machine": "laptop"}` to run against that machine's MCP servers (listed under `# On NAME`).
-- **Shell and files (`tools.shell`, `read`, `write`, `edit`, `apply_patch` with `machine: "laptop"`):** In code mode, a script's call of the agent's own shell or file tool that names a machine is decided on the host as the same call would be (its rules and approvals), then runs on the laptop with `agent tool`, in the laptop's sandbox: read-only unless the link lists `writable` folders, the network off unless `network = true` with them, in the foreground, never leaving the sandbox. A call stopped on the host stops its commands on the laptop too; output past what the model sees is kept whole in a file there, named in the result for a `read` on the laptop; and commands get none of the laptop's `[shell_environment_policy] exclude` variables, `~/.agent/keys/env` keys or provider keys.
+- **Shell and files (`tools.shell`, `read`, `write`, `edit`, `apply_patch` with `machine: "laptop"`):** In code mode, a script's call of the agent's own shell or file tool that names a machine is decided on the host as the same call would be (its rules and approvals), then runs on the laptop with `agent tool`, in the laptop's sandbox: read-only unless the link lists `writable` folders, the network off unless `network = true` with them, in the foreground, never leaving the sandbox. A call stopped on the host stops its commands on the laptop too; output past what the model sees is kept whole in a file there, named in the result for a `read` on the laptop; and commands get none of the laptop's `[shell_environment_policy] exclude` variables, `~/.sonny/keys/env` keys or provider keys.
 - **Opening links & files:** On headless hosts, clicking an `http(s)` URL or large image/PDF in Sonny opens it directly on your connected laptop.
-- **Dropped files & clipboard:** Drop a file from your laptop on a Sonny window you reached over SSH and the host's Sonny fetches it over the link: a picture attaches as `[Image #n]` (HEIC and other Mac formats converted there), any other file is copied to `~/.agent/sonny/dropped` and the composer names the copy. Ctrl+V over SSH takes the picture on the laptop's clipboard. With several machines linked, the one your SSH session comes from is asked first, and alone for its clipboard; a link that is busy is asked again for up to a minute.
+- **Dropped files & clipboard:** Drop a file from your laptop on a Sonny window you reached over SSH and the host's Sonny fetches it over the link: a picture attaches as `[Image #n]` (HEIC and other Mac formats converted there), any other file is copied to `~/.sonny/dropped` and the composer names the copy. Ctrl+V over SSH takes the picture on the laptop's clipboard. With several machines linked, the one your SSH session comes from is asked first, and alone for its clipboard; a link that is busy is asked again for up to a minute.
 - **Voice:** `/voice` in a Sonny window you reached over SSH hears you through the mic of the machine you type from, and speaks through its speaker: the host's voice helper runs `sonny link voice MACHINE` as its audio half, which carries the audio (16 kHz up, 24 kHz down, about 80 KB/s together) over the link to `sonny-voice audio` there, with its echo cancellation there too. The machine whose link comes from your SSH session lends it, as a dropped file is asked of it first; when none comes from there (a link through a proxy or a VPN arrives from another address than your terminal), another connected machine that lends voice does; with none linked, `/voice` says `✗ no microphone here: run sonny link HOST on the machine you type from`. On a Mac the helper starts responsible for itself, so macOS asks for the mic in `sonny-voice`'s name, whatever started Sonny's tool host; until that prompt is answered, on the Mac's own screen, the window's footer reads `voice waiting for mic permission`. Mac grants of this kind follow the program, so a release upgrade asks again.
 
-Configuration in `~/.agent/config.toml`:
+Configuration in `~/.sonny/config.toml`:
 
 ```toml
 [sonny.links.devbox]
@@ -2020,7 +2020,7 @@ Error codes: `not_connected` (asleep/offline, with why its link is down when the
 
 ### Upgrading linked machines
 
-Upgrade either machine and the other follows. Each end says its build as the link connects, and the one behind runs `sonny upgrade`: the linked machine runs it on the host over SSH, or on itself. This is the same whether or not auto update is on: an end that [auto updates](#auto-update) upgrades at once too, as on any other install, and its `sonny upgrade` waits for an auto update check already running rather than failing beside it. A link session on the host ends once another Sonny is installed there, however it was installed (`sonny upgrade`, `brew upgrade`, install.sh), so the linked machine dials onto the new build within seconds and catches up; one asleep catches up when it next connects. `sonny link` shows both builds while they differ and how the upgrade went (its output is in `~/.agent/sonny/links/NAME.upgrade.log`). A failed upgrade is not retried for the same pair of builds; one that left them apart, such as a release Homebrew does not have yet, is retried five minutes later until they match. Builds made by hand are left alone. `upgrade = false` turns it off.
+Upgrade either machine and the other follows. Each end says its build as the link connects, and the one behind runs `sonny upgrade`: the linked machine runs it on the host over SSH, or on itself. This is the same whether or not auto update is on: an end that [auto updates](#auto-update) upgrades at once too, as on any other install, and its `sonny upgrade` waits for an auto update check already running rather than failing beside it. A link session on the host ends once another Sonny is installed there, however it was installed (`sonny upgrade`, `brew upgrade`, install.sh), so the linked machine dials onto the new build within seconds and catches up; one asleep catches up when it next connects. `sonny link` shows both builds while they differ and how the upgrade went (its output is in `~/.sonny/linked/NAME.upgrade.log`). A failed upgrade is not retried for the same pair of builds; one that left them apart, such as a release Homebrew does not have yet, is retried five minutes later until they match. Builds made by hand are left alone. `upgrade = false` turns it off.
 
 <details>
 <summary><strong>Full details: links</strong></summary>
@@ -2041,7 +2041,7 @@ sonny link forget laptop   # on the host: forget a machine linked to it
 
 `sonny link HOST` finds Sonny on the host (installing this version with
 `install.sh` when it isn't there), writes `[sonny.links.NAME]` to
-`~/.agent/config.toml`, and turns on `start_at_boot`, so this machine's
+`~/.sonny/config.toml`, and turns on `start_at_boot`, so this machine's
 daemon, and with it the link, comes back at login:
 
 ```toml
@@ -2060,7 +2060,7 @@ The linked machine dials. Its tool host keeps
 second when it drops, waiting longer each time it keeps failing, up to a
 minute. The host needs no open port, no forwarding and no sshd setting, and
 nothing reaches the linked machine from outside. On the host,
-`sonny link serve` listens on `~/.agent/links/MACHINE.sock`. It keeps what
+`sonny link serve` listens on `~/.sonny/links/MACHINE.sock`. It keeps what
 the machine offers in `MACHINE.json` and the last time the machine was
 heard from in `MACHINE.seen`. `MACHINE.json` stays while the machine is
 away, so agents' tools don't change. `sonny link serve` exits after 45
@@ -2072,7 +2072,7 @@ The host's agents see each linked machine by name:
 - `browser` takes `machine`. The commands run in that machine's
   agent-browser, each agent in a tab of its own of one Chrome the link's
   agents share. That Chrome runs on a
-  profile kept for the link in `~/.agent/sonny/links/NAME/chrome`: copied
+  profile kept for the link in `~/.sonny/linked/NAME/chrome`: copied
   once from the person's Chrome profile `browser_profile` names, and again
   only when that name changes, so the person's own Chrome is left alone and
   what the shared browser picks up (a sign-in, an extension's sync, a
@@ -2137,14 +2137,14 @@ The host's agents see each linked machine by name:
 - When no display can open a link or a picture you opened bigger, the
   host's Sonny sends it to a connected machine. An http(s) address opens
   in its browser. A viewer's file (a picture, a PDF or plain text, up to
-  32 MB) is kept in `~/.agent/sonny/links/opened`, marked as downloaded,
+  32 MB) is kept in `~/.sonny/linked/opened`, marked as downloaded,
   and opened.
 - A file dropped on a Sonny window over SSH names a path on the machine
   you are at. When it is not on the host, the host's Sonny asks each
   connected machine for it (`file`, which only the person's own window
   sends and no gate asks about, as opening). A picture comes back
   converted and scaled there and attaches as `[Image #n]`; another file
-  (up to 32 MB) is copied to `~/.agent/sonny/dropped` and the composer
+  (up to 32 MB) is copied to `~/.sonny/dropped` and the composer
   names the copy, which the agent reads. Its path stands in the composer
   while it comes, and Send waits for it. Ctrl+V in a window reached over
   SSH (`SSH_CONNECTION` or `SSH_TTY`) takes the picture on that machine's
@@ -2169,7 +2169,7 @@ confirmations and cancels go ahead of them.
 
 An agent's sandbox reaches Unix sockets once it reaches the network, so the
 socket alone proves nothing. Before a connection may send a call, it must
-create a file the server names in `~/.agent/links/.proof`, which no
+create a file the server names in `~/.sonny/links/.proof`, which no
 sandboxed command can write. That leaves only the person's own programs
 (the tool host and Sonny's window) able to send calls, and every call goes
 through its agent's gate like the agent's other calls. Both ends speak link

@@ -518,7 +518,7 @@ fn now_ms() -> i64 {
         .map_or(0, |d| d.as_millis() as i64)
 }
 
-/// `memory said [SINCE_MS]`, as `~/.agent/memory` runs it: one JSON line
+/// `memory said [SINCE_MS]`, as `~/.sonny/memory` runs it: one JSON line
 /// on stdout, or `{"error", "detail"}` on stderr and exit 1.
 pub fn cli(args: &[String]) -> i32 {
     let since = match args {
@@ -532,7 +532,7 @@ pub fn cli(args: &[String]) -> i32 {
     })
 }
 
-/// `memory changed`, as `~/.agent/memory` runs it for the cleanup's
+/// `memory changed`, as `~/.sonny/memory` runs it for the cleanup's
 /// trigger: [`changed`], printed as [`cli`] prints, but exit 1 when it is
 /// `unchanged`, the gate's no, so that a check that failed (exit 2) is told
 /// and not taken for a quiet night.

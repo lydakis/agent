@@ -194,9 +194,12 @@ class AcpTests(ModelFixture):
         super().setUp()
         self.sonny = self.binary.parent / 'sonny'
         self.store = self.path / 'state.sqlite'
-        # Its companions, Sonny's lookout among them, have its environment.
+        # Its companions, Sonny's lookout among them, have its environment:
+        # Sonny's home, as a daemon Sonny starts has it.
         self.daemon = SocketClient(self.binary, self.store, self.url, 'echo',
-                                   env={**clean_env(), 'HOME': str(self.path)})
+                                   env={**clean_env(), 'HOME': str(self.path),
+                                        'AGENT_HOME': str(self.path / '.sonny'),
+                                        'AGENT_CLIENT_TABLE': 'sonny'})
         self.addCleanup(self.daemon.close)
         self.t3 = http.server.ThreadingHTTPServer(('127.0.0.1', 0), T3Tools)
         self.t3.calls, self.t3.headers, self.t3.delegating = queue.Queue(), [], True
@@ -276,7 +279,7 @@ class AcpTests(ModelFixture):
         # as is the lookout.
         companions = self.daemon.request('companions')['result']['companions']
         # Each runs by a name of its own, which is Sonny's program.
-        names = self.path / '.agent/sonny/programs/names'
+        names = self.path / '.sonny/programs/names'
         self.assertEqual(sorted((c['name'], c['command'], c['args'][0]) for c in companions),
                          [('sonny-lookout', str(names / 'sonny-lookout'), 'lookout'),
                           ('sonny-tool-host', str(names / 'sonny-tool-host'), 'tool-host')])
@@ -331,7 +334,7 @@ class AcpTests(ModelFixture):
         reacted, _ = child.answer_of(child.ask('_sonny/react', {
             'sessionId': child_session, 'messageId': said[-1]['messageId'], 'emoji': '👍'}))
         self.assertEqual(reacted.get('result'), {}, reacted)
-        kept = self.path / '.agent/sonny/t3/sessions' / child_session
+        kept = self.path / '.sonny/t3/sessions' / child_session
         fix = self.daemon.request('inspect', bot='calc.fix')['result']
         # The thread is the task by its identity and store, not its name alone.
         pinned = json.loads(kept.read_text())
@@ -393,7 +396,7 @@ class AcpTests(ModelFixture):
         launch = self.t3.calls.get(timeout=30)
         self.assertEqual(launch['name'], 't3_thread_launch')
         self.assertEqual(launch['arguments']['workspaceStrategy'],
-                         {'type': 'existing_worktree', 'worktreePath': str(self.path / '.agent/worktrees/calc.fix')})
+                         {'type': 'existing_worktree', 'worktreePath': str(self.path / '.sonny/worktrees/calc.fix')})
 
     def test_a_task_allowed_long_after_a_message_lifted_its_start_opens_its_thread(self):
         repo = self.repo()
@@ -593,8 +596,8 @@ class AcpTests(ModelFixture):
 
     def test_the_model_picked_in_the_thread_is_the_leads(self):
         repo = self.repo()
-        (self.path / '.agent').mkdir(exist_ok=True)
-        (self.path / '.agent' / 'models').write_text(
+        (self.path / '.sonny').mkdir(exist_ok=True)
+        (self.path / '.sonny' / 'models').write_text(
             'openai/synthetic-model\nopenai/other-model # faster\nanthropic/claude-x\n')
         # The provider lists a model the file does not name yet.
         self.model.models = ('synthetic-model', 'other-model', 'newer-model')

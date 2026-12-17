@@ -1,5 +1,5 @@
 //! Sources: news from outside the daemon. The person sets each up under
-//! `[sonny.sources.NAME]` in `~/.agent/config.toml`, a command the lookout
+//! `[sonny.sources.NAME]` in `~/.sonny/config.toml`, a command the lookout
 //! runs with `sh -c`; every line it prints is one event, plain text or a
 //! JSON object with `text` and maybe `id`, `topic`, `from`, `url` and
 //! `steer`, true for one that cuts into a subscriber's turn instead of
