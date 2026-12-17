@@ -19982,32 +19982,46 @@ Deterministic SQLite VM steps (`set_progress_handler(1)`):
 - Depth scaling (`D = 1,000 / 2,000 / 4,000` nodes, reading turn 1):
   `history_number` base `27,013 / 54,013 / 108,013` vs head `94 / 94 / 104` (O(log D));
   `history_read(1)` boundary base `31,508 / 63,008 / 126,008` vs head `2,790 / 3,622 / 4,544` (O(log² D), O(1) for latest two turns).
+- Switched-fork scaling (1-turn, 2-node source forked `N = 32 / 128 / 512` times
+  and switched to Anthropic, `history_number` with `LIMIT 1` `nodes_turn` probe +
+  branch-local ordinal verification): source hit `55 / 55 / 55`, newest switched
+  fork hit `86 / 86 / 86` (vs `89` on base `e7dad63` and `1,390 / 5,326 / 21,070`
+  before the `LIMIT 1` fix), unrelated-bot miss for the copied turn `86 / 86 / 86`,
+  switched-fork miss for an unrelated turn at the same ordinal `86 / 86 / 86`,
+  switched-fork miss for an absent turn `38 / 38 / 38` (strictly O(1) in `N`).
 - Tiny counter-workload (1 turn, 2 nodes): `omitted_turns(1)` `29 -> 9`,
-  `history_turns` `120 -> 87`, `history_number(1)` `67 -> 61`,
+  `history_turns` `120 -> 87`, `history_number(1)` `67 -> 55`,
   `history_read(1)` boundary `71 -> 33` VM steps.
 
 ### Daemon `perf_gate` screen and `bench.long_history`
 
-Two alternating rounds per side (`bench.perf_gate`, daemon benches only; a
-background build was active on the host so absolute CPU times are elevated on
-both sides, with zero warnings or failures and identical store job counts):
+Three alternating rounds per side (`base/head`, `head/base`, `base/head`;
+`bench.perf_gate`, daemon benches only; quiet host with no `rustc` running;
+matched release builds in one shared target dir, base `origin/main` `cc05524`,
+binary SHA-256 `1d6b39b9...`, vs head `2135c0fc...`; zero warnings, zero
+failures, and identical store job counts per turn):
 
-| Bench | Measure | Base | Head | Change |
+| Bench | Measure | Base median (min–max) | Head median (min–max) | Change |
 | --- | --- | ---: | ---: | ---: |
-| admission | lone submit CPU, ms | 72.217 | 76.742 | +6.3% |
-| admission | burst submit p99, ms | 29.944 | 31.823 | +6.3% |
-| completion | release to terminal p99, ms | 41.912 | 46.67 | +11.4% |
-| footprint | idle RSS, MiB | 20.793 | 20.744 | -0.2% |
-| footprint | per idle bot, KiB | 2.202 | 2.248 | +2.1% |
-| footprint | RSS after a turn each, MiB | 32.367 | 32.668 | +0.9% |
-| footprint | CPU per turn, ms | 1.328 | 1.47 | +10.7% |
-| footprint | written to disk per turn, KiB | 29.468 | 29.796 | +1.1% |
-| lifecycle (32 bots, socket echo) | CPU, s | 1.16 | 1.265 | +9.1% |
-| lifecycle (32 bots, socket echo) | p95 turn, ms | 674.971 | 694.062 | +2.8% |
-| lifecycle (32 bots, socket echo) | peak RSS, MiB | 30.939 | 30.791 | -0.5% |
+| admission | lone submit CPU, ms | 94.543 (72.882–148.587) | 84.082 (77.122–127.239) | -11.1% |
+| admission | burst submit p99, ms | 25.333 (16.130–36.440) | 26.379 (16.643–35.932) | +4.1% |
+| completion | release to terminal p99, ms | 41.722 (33.632–46.928) | 41.955 (34.298–49.622) | +0.6% |
+| footprint | idle RSS, MiB | 20.812 (20.504–21.391) | 20.842 (20.594–21.273) | +0.1% |
+| footprint | per idle bot, KiB | 2.036 (1.968–2.232) | 2.108 (1.856–2.176) | +3.5% |
+| footprint | RSS after a turn each, MiB | 32.055 (31.637–35.258) | 32.180 (31.031–34.027) | +0.4% |
+| footprint | CPU per turn, ms | 1.399 (1.359–1.586) | 1.386 (1.351–1.457) | -0.9% |
+| footprint | written to disk per turn, KiB | 31.168 (30.448–32.852) | 31.222 (29.896–32.348) | +0.2% |
+| lifecycle (32 bots, socket echo) | CPU, s | 1.300 (1.280–1.380) | 1.380 (1.310–1.400) | +6.2% |
+| lifecycle (32 bots, socket echo) | p95 turn, ms | 661.779 (651.415–686.380) | 662.860 (662.828–663.536) | +0.2% |
+| lifecycle (32 bots, socket echo) | peak RSS, MiB | 30.652 (30.402–30.660) | 30.809 (30.328–30.961) | +0.5% |
+
+Every measure overlaps cleanly (0 failures, 0 warnings); the `+11.4%` completion
+p99 and `+10.7%` CPU/turn seen during the earlier build-contended screen drop to
+`+0.6%` and `-0.9%` on an idle host.
 
 `bench.long_history --items 4000` (2 ABBA rounds per side, 6.8–8.5 MiB store):
 `history_read_turn_ms` median moved from `146.42 ms (144.25–148.59)` to
 `131.06 ms (114.87–147.24)` (-10.5%, overlapping under turn commit/fsync
 dominance on the small 200-byte-item fixture).
+
 

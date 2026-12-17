@@ -11334,18 +11334,55 @@ impl Database {
             .conn
             .prepare_cached("SELECT COALESCE((SELECT turn FROM messages WHERE id=?1),?1)")?
             .query_row([message], |r| r.get(0))?;
-        // A turn has one prompt node per branch (more than one only after a
-        // family switch translated it); probe `nodes_turn` and check lineage
-        // in O(log D) via `lineage.skip`.
-        let candidates: Vec<(i64, i64)> = self
+        // Every translated copy of a turn keeps the same `turn_seq` ordinal.
+        // Probe at most one candidate from `nodes_turn` so cost stays O(1) in
+        // unrelated switched forks, check `head`'s lineage on the fast path,
+        // and otherwise verify `seq` directly on `head`'s own lineage.
+        let Some((id, seq)): Option<(i64, i64)> = self
             .conn
-            .prepare_cached("SELECT id,turn_seq FROM nodes WHERE turn=?1 AND turn_seq IS NOT NULL")?
-            .query_map([turn], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<rusqlite::Result<_>>()?;
-        for (id, seq) in candidates {
-            if self.in_lineage(Some(head), id)? {
-                return Ok(seq);
+            .prepare_cached(
+                "SELECT id,turn_seq FROM nodes WHERE turn=?1 AND turn_seq IS NOT NULL LIMIT 1",
+            )?
+            .query_row([turn], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?
+        else {
+            return Err(not_in_history());
+        };
+        let top = place(&self.conn, head)?.ok_or_else(|| Error::new("storage_error"))?;
+        if top.start == Some(id) {
+            return Ok(seq);
+        }
+        if let Some(below) = place(&self.conn, id)?
+            && ancestor(&self.conn, head, top.depth, below.depth)? == Some(id)
+        {
+            return Ok(seq);
+        }
+        let on_branch = match top.start {
+            Some(last_start) => {
+                let (last_turn, last_seq): (Option<i64>, Option<i64>) = self
+                    .conn
+                    .prepare_cached("SELECT turn,turn_seq FROM nodes WHERE id=?")?
+                    .query_row([last_start], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                match last_seq {
+                    Some(last_seq) if seq == last_seq => last_turn == Some(turn),
+                    Some(last_seq) if seq < last_seq => {
+                        match self.turn_start(head, top.depth, seq)? {
+                            Some(start) => {
+                                self.conn
+                                    .prepare_cached("SELECT turn FROM nodes WHERE id=?")?
+                                    .query_row([start], |r| r.get::<_, Option<i64>>(0))?
+                                    == Some(turn)
+                            }
+                            None => false,
+                        }
+                    }
+                    _ => false,
+                }
             }
+            None => false,
+        };
+        if on_branch {
+            return Ok(seq);
         }
         Err(not_in_history())
     }
@@ -31796,6 +31833,141 @@ mod tests {
         assert!(
             s2 <= s1 + 128,
             "lineage_from(fixed slice) should stay O(slice): 100 nodes={s1}, 400 nodes={s2}"
+        );
+    }
+
+    #[test]
+    fn history_number_vm_steps_are_independent_of_switched_forks() {
+        let measure = |forks: usize| -> (u64, u64, u64, u64, u64) {
+            let mut db = Database::initialize(Connection::open_in_memory().unwrap()).unwrap();
+            db.create("src", Some("/synthetic"), test_binding())
+                .unwrap();
+            let src_t1 = db
+                .begin(
+                    "src",
+                    "s1",
+                    "src prompt 1",
+                    true,
+                    &TurnOptions::default(),
+                    |_, _| Ok(()),
+                )
+                .unwrap()
+                .turn;
+            db.append(src_t1, vec![test_assistant("src reply 1")], &[], None)
+                .unwrap();
+            db.finish(src_t1, None).unwrap();
+
+            db.create("other", Some("/synthetic"), test_binding())
+                .unwrap();
+            let other_t1 = db
+                .begin(
+                    "other",
+                    "o1",
+                    "other prompt 1",
+                    true,
+                    &TurnOptions::default(),
+                    |_, _| Ok(()),
+                )
+                .unwrap()
+                .turn;
+            db.append(other_t1, vec![test_assistant("other reply 1")], &[], None)
+                .unwrap();
+            db.finish(other_t1, None).unwrap();
+
+            let switch = Switch {
+                provider: "anthropic",
+                model: "synthetic-claude",
+                effort: None,
+                family: Family::Anthropic,
+                custom: Default::default(),
+            };
+            for i in 0..forks {
+                let name = format!("fork_{i}");
+                db.fork(
+                    "src",
+                    &name,
+                    Fork {
+                        workspace: Some("/synthetic"),
+                        ..Fork::default()
+                    },
+                )
+                .unwrap();
+                db.switch_family(&name, None, &switch, None)
+                    .unwrap()
+                    .unwrap();
+            }
+            let newest = format!("fork_{}", forks - 1);
+
+            // Warm cached statements once before measuring.
+            assert_eq!(db.history_number("src", src_t1).unwrap(), 1);
+            assert_eq!(db.history_number(&newest, src_t1).unwrap(), 1);
+            assert_eq!(
+                db.history_number("other", src_t1).unwrap_err().code,
+                "turn_not_in_history"
+            );
+            assert_eq!(
+                db.history_number(&newest, other_t1).unwrap_err().code,
+                "turn_not_in_history"
+            );
+            assert_eq!(
+                db.history_number(&newest, 999_999_999).unwrap_err().code,
+                "turn_not_in_history"
+            );
+
+            let (seq, src_hit) =
+                count_vm_steps(&mut db, |db| db.history_number("src", src_t1).unwrap());
+            assert_eq!(seq, 1);
+
+            let (seq, fork_hit) =
+                count_vm_steps(&mut db, |db| db.history_number(&newest, src_t1).unwrap());
+            assert_eq!(seq, 1);
+
+            let (err, other_miss_copied) = count_vm_steps(&mut db, |db| {
+                db.history_number("other", src_t1).unwrap_err()
+            });
+            assert_eq!(err.code, "turn_not_in_history");
+
+            let (err, fork_miss_other) = count_vm_steps(&mut db, |db| {
+                db.history_number(&newest, other_t1).unwrap_err()
+            });
+            assert_eq!(err.code, "turn_not_in_history");
+
+            let (err, fork_miss_absent) = count_vm_steps(&mut db, |db| {
+                db.history_number(&newest, 999_999_999).unwrap_err()
+            });
+            assert_eq!(err.code, "turn_not_in_history");
+
+            (
+                src_hit,
+                fork_hit,
+                other_miss_copied,
+                fork_miss_other,
+                fork_miss_absent,
+            )
+        };
+
+        let (s32, f32, oc32, fo32, fa32) = measure(32);
+        let (s128, f128, oc128, fo128, fa128) = measure(128);
+        let (s512, f512, oc512, fo512, fa512) = measure(512);
+        assert!(
+            s128 == s32 && s512 == s32,
+            "source hit steps must be O(1) in switched forks: 32={s32}, 128={s128}, 512={s512}"
+        );
+        assert!(
+            f128 == f32 && f512 == f32,
+            "newest switched fork hit steps must be O(1) in switched forks: 32={f32}, 128={f128}, 512={f512}"
+        );
+        assert!(
+            oc128 == oc32 && oc512 == oc32,
+            "unrelated bot miss for copied turn must be O(1) in switched forks: 32={oc32}, 128={oc128}, 512={oc512}"
+        );
+        assert!(
+            fo128 == fo32 && fo512 == fo32,
+            "switched fork miss for unrelated turn must be O(1) in switched forks: 32={fo32}, 128={fo128}, 512={fo512}"
+        );
+        assert!(
+            fa128 == fa32 && fa512 == fa32,
+            "switched fork miss for absent turn must be O(1) in switched forks: 32={fa32}, 128={fa128}, 512={fa512}"
         );
     }
 }

@@ -225,7 +225,7 @@ class QueryPlanTests(unittest.TestCase):
             self.assertIn('SEARCH n USING INTEGER PRIMARY KEY (rowid=?)', steps)
 
             [number] = [q for q in all_queries
-                        if q == 'SELECT id,turn_seq FROM nodes WHERE turn=?1 AND turn_seq IS NOT NULL']
+                        if q == 'SELECT id,turn_seq FROM nodes WHERE turn=?1 AND turn_seq IS NOT NULL LIMIT 1']
             steps = [row[3] for row in conn.execute('EXPLAIN QUERY PLAN ' + number, (1,))]
             self.assertEqual(steps, ['SEARCH nodes USING INDEX nodes_turn (turn=?)'])
 

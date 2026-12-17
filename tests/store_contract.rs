@@ -31610,11 +31610,51 @@ fn history_lineage_walks_preserve_empty_tiny_forked_and_switched_invariants() {
         .unwrap();
     db.finish(pre_t3, None).unwrap();
 
+    // Another unrelated 2-turn bot: its turn 2 has ordinal 2 (< sw's 3),
+    // exercising the `seq < last_seq` turn_start mismatch path on `sw`.
+    db.create("sib", Some("/synthetic"), binding()).unwrap();
+    let sib_t1 = db
+        .begin(
+            "sib",
+            "b1",
+            "sib prompt 1",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    db.append(sib_t1, vec![assistant("sib reply 1")], &[], None)
+        .unwrap();
+    db.finish(sib_t1, None).unwrap();
+    let sib_t2 = db
+        .begin(
+            "sib",
+            "b2",
+            "sib prompt 2",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    db.append(sib_t2, vec![assistant("sib reply 2")], &[], None)
+        .unwrap();
+    db.finish(sib_t2, None).unwrap();
+
     assert_eq!(db.history_number("sw", sw_t1).unwrap(), 1);
     assert_eq!(db.history_number("sw", sw_t2).unwrap(), 2);
     assert_eq!(db.history_number("sw", sw_t3).unwrap(), 3);
     assert_eq!(
         db.history_number("sw", pre_t3).unwrap_err().code,
+        "turn_not_in_history"
+    );
+    assert_eq!(
+        db.history_number("sw", sib_t2).unwrap_err().code,
+        "turn_not_in_history"
+    );
+    assert_eq!(
+        db.history_number("sib", sw_t3).unwrap_err().code,
         "turn_not_in_history"
     );
     assert_eq!(db.history_number("pre_sw", sw_t1).unwrap(), 1);
