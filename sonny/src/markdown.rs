@@ -66,6 +66,9 @@ fn options() -> Options {
 pub(crate) struct Where {
     pub folder: Option<std::path::PathBuf>,
     pub document: bool,
+    /// A web link draws its words alone where the terminal opens them
+    /// ([`crate::term::link_words`]), as the margin's notes do.
+    pub link_words: bool,
 }
 
 /// Footnotes numbered in the order they are first named.
@@ -854,7 +857,7 @@ impl Draw<'_> {
             TagEnd::Link => {
                 self.styles.pop();
                 if let Some((url, at, shown)) = self.links.pop() {
-                    self.address(&url, at, shown);
+                    self.address(&url, at, shown, false);
                 }
             }
             TagEnd::Image => {
@@ -863,19 +866,29 @@ impl Draw<'_> {
                     self.spans.push(Span::styled("▣ ", base.dim()));
                     let at = self.spans.len();
                     self.spans.push(Span::styled(alt, base.underlined()));
-                    self.address(&src, at, true);
+                    self.address(&src, at, true, true);
                 }
             }
             _ => {}
         }
     }
 
-    /// A link's address after its words, when it says more than they do.
-    fn address(&mut self, url: &str, at: usize, shown: bool) {
+    /// A link's address after its words, when it says more than they do;
+    /// a web link's words alone, marked to open it, where they may be
+    /// ([`Where::link_words`]). A picture's address is always drawn.
+    fn address(&mut self, url: &str, at: usize, shown: bool, picture: bool) {
         let label: String = (self.spans[at.min(self.spans.len())..].iter())
             .map(|s| s.content.as_ref())
             .collect();
         if shown && !url.is_empty() && url != label && !url.starts_with('#') {
+            let words = !picture
+                && self.at.link_words
+                && !label.trim().is_empty()
+                && crate::term::link_words();
+            if let Some(end) = words.then(|| crate::links::words_end(url)).flatten() {
+                self.spans.push(end);
+                return;
+            }
             let base = self.styles.first().copied().unwrap_or_default();
             self.spans
                 .push(Span::styled(format!(" ({url})"), base.dim()));
@@ -1221,7 +1234,7 @@ impl Draw<'_> {
             match tag.name.as_str() {
                 "a" => {
                     if let Some(href) = href {
-                        self.address(&href, words_at, true);
+                        self.address(&href, words_at, true, false);
                     }
                 }
                 "kbd" => self.spans.push(Span::styled(" ", base)),
@@ -1826,10 +1839,17 @@ impl Markdown {
         Self {
             at: Where {
                 folder: Some(folder.to_owned()),
-                document: false,
+                ..Where::default()
             },
             ..Self::default()
         }
+    }
+
+    /// Web links drawn with their words alone where the terminal opens
+    /// them, as a margin note draws them.
+    pub fn link_words(mut self) -> Self {
+        self.at.link_words = true;
+        self
     }
 
     /// A Markdown file in `folder`, read as a document.

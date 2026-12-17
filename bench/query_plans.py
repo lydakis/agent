@@ -29,8 +29,8 @@ import sys
 from pathlib import Path
 
 # Clauses a listing formats in by name, each planned with every value it
-# takes: keep in step with `page`, `usage`, `turns` and `messages` in
-# src/store/db.rs.
+# takes: keep in step with `page`, `usage`, `turns`, `messages` and
+# `packed` in src/store/db.rs.
 OPTIONAL = {'{glob}': ('', " AND t.bot GLOB :pattern AND t.bot >= :prefix AND t.bot < :prefix || CAST(x'ff' AS TEXT)",
                        " AND t.bot GLOB :pattern AND t.bot >= :prefix AND t.bot < :prefix || CAST(x'ff' AS TEXT)"
                        ' AND t.started_ms < :until',
@@ -51,6 +51,7 @@ OPTIONAL = {'{glob}': ('', " AND t.bot GLOB :pattern AND t.bot >= :prefix AND t.
             '{pick}': ('bot=?1', 'bot GLOB ?1'),
             '{kinds}': ('', ' AND m.from_bot IS NULL AND m.origin IS NULL', ' AND m.from_bot IS NOT NULL'),
             '{quiet}': ('', ' AND running_turn IS NULL AND COALESCE(last_finished_ms,last_started_ms,-1) < ?5'),
+            '{column}': ('arguments', 'output'),
             '{text}': ('',),
             '{text_node}': ('',)}
 
@@ -60,7 +61,8 @@ STRUCTURAL_SCANS = {'SCAN CONSTANT ROW', 'SCAN c', 'SCAN chain', 'SCAN held', 'S
 
 def unpacked(name=''):
     """What `unpacked!` in src/store/db.rs writes: a node's item, read
-    through `unpack` when it is packed."""
+    through `unpack` when it is packed. (`unpacked!(text column)`, a step's
+    column, is written out in `expanded`.)"""
     n = f'{name}.' if name else ''
     return f'CASE WHEN {n}packed IS NULL THEN {n}item ELSE unpack({n}item,{n}packed) END'
 
@@ -73,6 +75,8 @@ def expanded(source):
             r'macro_rules! (\w+) \{\s*\(\$(\w+):expr\) => \{\s*concat!\((.*?)\)\s*\};\s*\}', source, re.S):
         source = re.sub(name + r'!\(((?:[^()]|\([^()]*\))*)\)',
                         lambda m, body=body, arg=arg: 'concat!(' + body.replace('$' + arg, m.group(1)) + ')', source)
+    source = re.sub(r'unpacked!\(text (\w+)\)', lambda m: '"CASE WHEN {0}_packed IS NULL THEN {0} ELSE '
+                    'CAST(unpack({0},{0}_packed) AS TEXT) END"'.format(m.group(1)), source)
     source = re.sub(r'unpacked!\((\w*)\)', lambda m: '"' + unpacked(m.group(1)) + '"', source)
 
     def joined(match):
@@ -85,7 +89,7 @@ def statements(source):
     source = expanded(source)
     constants = {name: value.replace('\\"', '"') for name, value in re.findall(
         r'const (COLUMNS|RELATION|AUTHOR|READING_ITEM|TURN_VIEW|PICTURELESS|REPLY_NODE|HELD|MESSAGE_FROM|MESSAGE_TEXT|MESSAGE_NODE|'
-        r'PREVIEW|PREVIEW_NODE|N_ITEM|WOKEN|KEYS): &str =\s*"((?:[^"\\]|\\.)*)";', source, re.S)}
+        r'PREVIEW|PREVIEW_NODE|N_ITEM|WOKEN|PACK_DUE|KEYS): &str =\s*"((?:[^"\\]|\\.)*)";', source, re.S)}
     literals = re.findall(r'r?#?"((?:[^"\\]|\\.)*)"#?', source, re.S)
     for literal in literals:
         text = re.sub(r'\s+', ' ', literal.replace('\\n', ' ')).strip()
