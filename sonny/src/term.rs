@@ -268,14 +268,16 @@ pub fn measured() -> bool {
 /// terminal Codex knows opens links, not through tmux, Zellij or screen,
 /// with stdout a terminal. Elsewhere the address stays, so the words never
 /// hide the only address there is to use. Always while rows are counted
-/// ([`measuring`]), so a count is the same everywhere.
+/// ([`measuring`]), so a count is the same everywhere; otherwise never in
+/// tests, whatever terminal runs them.
 pub fn link_words() -> bool {
     static DIRECT: OnceLock<bool> = OnceLock::new();
     measured()
-        || *DIRECT.get_or_init(|| {
-            use std::io::IsTerminal;
-            std::io::stdout().is_terminal() && opens_links(|key| std::env::var(key).ok())
-        })
+        || !cfg!(test)
+            && *DIRECT.get_or_init(|| {
+                use std::io::IsTerminal;
+                std::io::stdout().is_terminal() && opens_links(|key| std::env::var(key).ok())
+            })
 }
 
 /// Whether the terminal the environment `var` names opens links shown by

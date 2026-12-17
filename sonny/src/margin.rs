@@ -3409,7 +3409,7 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("\n")
         };
-        // This test's terminal is none Codex knows: every address shows.
+        // Drawn for a terminal Codex doesn't know: every address shows.
         let plain = draw();
         assert!(text(&plain).contains("(https://"), "{}", text(&plain));
         // One that opens links: the words alone, a file's address still.
