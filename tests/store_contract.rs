@@ -31308,3 +31308,335 @@ fn a_store_from_133_takes_metadata_and_what_a_way_back_kept() {
         [(json!({"app.title":"Fix the login page"}), None)]
     );
 }
+
+#[test]
+fn history_lineage_walks_preserve_empty_tiny_forked_and_switched_invariants() {
+    let mut db = db();
+
+    // 1. Empty bot (head = None): exact empty listing and exact error messages.
+    db.create("empty", Some("/synthetic"), binding()).unwrap();
+    assert_eq!(
+        db.history_turns("empty", 10).unwrap(),
+        json!({"bot": "empty", "turns": []})
+    );
+    let err = db.history_number("empty", 42).unwrap_err();
+    assert_eq!(err.code, "turn_not_in_history");
+    assert_eq!(
+        err.detail.as_deref(),
+        Some("empty/42 is not a message in empty's history")
+    );
+    let err = db.history_read("empty", 1, 0, 1024).unwrap_err();
+    assert_eq!(err.code, "turn_not_in_history");
+    assert_eq!(
+        err.detail.as_deref(),
+        Some(
+            "turn 1 counts empty's turns from 1, as its listing numbers them; \
+             a handle names a turn by the store's number"
+        )
+    );
+
+    // 2. Tiny 1-turn, 1-node bot (counter-workload: head IS turn 1's prompt).
+    db.create("tiny", Some("/synthetic"), binding()).unwrap();
+    let tiny_turn = db
+        .begin(
+            "tiny",
+            "t1",
+            "only prompt",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    let tiny_head = db.inspect("tiny").unwrap().head.unwrap();
+    assert!(db.omitted_turns(tiny_head, 48).unwrap().is_empty());
+    assert!(db.omitted_turns(tiny_head, 0).unwrap().is_empty());
+    assert_eq!(
+        db.history_turns("tiny", 0).unwrap(),
+        json!({"bot": "tiny", "turns": []})
+    );
+    let tiny_listed = db.history_turns("tiny", 10).unwrap();
+    assert_eq!(tiny_listed["turns"].as_array().unwrap().len(), 1);
+    assert_eq!(tiny_listed["turns"][0]["turn"], 1);
+    assert_eq!(tiny_listed["turns"][0]["prompt"], "only prompt");
+    assert_eq!(db.history_number("tiny", tiny_turn).unwrap(), 1);
+    let tiny_read = db.history_read("tiny", 1, 0, 1024).unwrap();
+    assert_eq!(tiny_read["items"], 1);
+    assert!(tiny_read["text"].as_str().unwrap().contains("only prompt"));
+    for bad in [0, -1, 2, i64::MAX] {
+        let err = db.history_read("tiny", bad, 0, 1024).unwrap_err();
+        assert_eq!(err.code, "turn_not_in_history");
+        assert_eq!(
+            err.detail.as_deref(),
+            Some(
+                format!(
+                    "turn {bad} counts tiny's turns from 1, as its listing numbers them; \
+                     a handle names a turn by the store's number"
+                )
+                .as_str()
+            )
+        );
+    }
+
+    // 3. Mid-turn fork + omitted_turns edge cases + deleted fork source.
+    db.create("src", Some("/synthetic"), binding()).unwrap();
+    let src_t1 = db
+        .begin(
+            "src",
+            "s1",
+            "src prompt 1",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    db.append(src_t1, vec![assistant("src reply 1")], &[], None)
+        .unwrap();
+    db.finish(src_t1, None).unwrap();
+
+    let src_t2 = db
+        .begin(
+            "src",
+            "s2",
+            "src prompt 2",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    db.append(src_t2, vec![assistant("src reply 2a")], &[], None)
+        .unwrap();
+    let mid_checkpoint = db.inspect("src").unwrap().head.unwrap();
+    // Non-prompt node passed to omitted_turns returns empty (turn_seq IS NULL).
+    assert!(db.omitted_turns(mid_checkpoint, 10).unwrap().is_empty());
+    db.append(
+        src_t2,
+        vec![assistant("src reply 2b"), assistant("src reply 2c")],
+        &[],
+        None,
+    )
+    .unwrap();
+    db.finish(src_t2, None).unwrap();
+
+    let src_t3 = db
+        .begin(
+            "src",
+            "s3",
+            "src prompt 3",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    let src_t3_start = db.inspect("src").unwrap().head.unwrap();
+    db.append(src_t3, vec![assistant("src reply 3")], &[], None)
+        .unwrap();
+    db.finish(src_t3, None).unwrap();
+
+    assert!(db.omitted_turns(src_t3_start, 0).unwrap().is_empty());
+    assert_eq!(
+        db.omitted_turns(src_t3_start, 1).unwrap(),
+        vec![(2, "src prompt 2".into())]
+    );
+    assert_eq!(
+        db.omitted_turns(src_t3_start, 10).unwrap(),
+        vec![(2, "src prompt 2".into()), (1, "src prompt 1".into())]
+    );
+
+    // Fork midway through turn 2.
+    db.fork(
+        "src",
+        "mid_fork",
+        Fork {
+            checkpoint: Some(mid_checkpoint),
+            workspace: Some("/synthetic"),
+            ..Fork::default()
+        },
+    )
+    .unwrap();
+    let mid_turns = db.history_turns("mid_fork", 10).unwrap();
+    let mid_arr = mid_turns["turns"].as_array().unwrap();
+    assert_eq!(mid_arr.len(), 2);
+    assert_eq!(mid_arr[0]["turn"], 2);
+    assert_eq!(mid_arr[1]["turn"], 1);
+    let mid_t2 = db.history_read("mid_fork", 2, 0, 65536).unwrap();
+    assert_eq!(mid_t2["items"], 2);
+    let mid_t2_text = mid_t2["text"].as_str().unwrap();
+    assert!(mid_t2_text.contains("src prompt 2") && mid_t2_text.contains("src reply 2a"));
+    assert!(!mid_t2_text.contains("src reply 2b"));
+    assert_eq!(db.history_number("mid_fork", src_t2).unwrap(), 2);
+    assert_eq!(
+        db.history_number("mid_fork", src_t3).unwrap_err().code,
+        "turn_not_in_history"
+    );
+
+    // Delete source bot; fork continues and retains source turns via LEFT JOIN.
+    db.delete_bot("src").unwrap();
+    let fork_t3 = db
+        .begin(
+            "mid_fork",
+            "f3",
+            "fork prompt 3",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    let fork_t3_start = db.inspect("mid_fork").unwrap().head.unwrap();
+    db.append(fork_t3, vec![assistant("fork reply 3")], &[], None)
+        .unwrap();
+    db.finish(fork_t3, None).unwrap();
+
+    let after_del = db.history_turns("mid_fork", 10).unwrap();
+    let after_arr = after_del["turns"].as_array().unwrap();
+    assert_eq!(after_arr.len(), 3);
+    assert_eq!(after_arr[0]["handle"], format!("mid_fork/{fork_t3}"));
+    assert!(after_arr[1]["handle"].is_null());
+    assert!(after_arr[1]["status"].is_null());
+    assert_eq!(after_arr[1]["prompt"], "src prompt 2");
+    assert!(after_arr[2]["handle"].is_null());
+    assert_eq!(db.history_number("mid_fork", src_t1).unwrap(), 1);
+    assert_eq!(db.history_number("mid_fork", fork_t3).unwrap(), 3);
+    assert!(
+        db.history_read("mid_fork", 1, 0, 65536).unwrap()["text"]
+            .as_str()
+            .unwrap()
+            .contains("src prompt 1")
+    );
+    assert_eq!(
+        db.omitted_turns(fork_t3_start, 10).unwrap(),
+        vec![(2, "src prompt 2".into()), (1, "src prompt 1".into())]
+    );
+
+    // 4. Switched-family bot: duplicate `turn` IDs across branches must resolve
+    //    to the node on each bot's own lineage.
+    db.create("sw", Some("/synthetic"), binding()).unwrap();
+    let sw_t1 = db
+        .begin(
+            "sw",
+            "w1",
+            "sw prompt 1",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    db.append(sw_t1, vec![assistant("sw reply 1")], &[], None)
+        .unwrap();
+    db.finish(sw_t1, None).unwrap();
+    let sw_t2 = db
+        .begin(
+            "sw",
+            "w2",
+            "sw prompt 2",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    db.append(sw_t2, vec![assistant("sw reply 2")], &[], None)
+        .unwrap();
+    db.finish(sw_t2, None).unwrap();
+
+    db.fork(
+        "sw",
+        "pre_sw",
+        Fork {
+            workspace: Some("/synthetic"),
+            ..Fork::default()
+        },
+    )
+    .unwrap();
+    db.switch_family(
+        "sw",
+        None,
+        &Switch {
+            provider: "anthropic",
+            model: "synthetic-claude",
+            effort: None,
+            family: Family::Anthropic,
+            custom: Default::default(),
+        },
+        None,
+    )
+    .unwrap()
+    .unwrap();
+    let sw_t3 = db
+        .begin(
+            "sw",
+            "w3",
+            "sw prompt 3",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    let sw_t3_start = db.inspect("sw").unwrap().head.unwrap();
+    db.append(
+        sw_t3,
+        vec![
+            serde_json::to_vec(&json!({
+                "role": "assistant",
+                "content": [{"type": "text", "text": "sw reply 3"}]
+            }))
+            .unwrap()
+            .into(),
+        ],
+        &[],
+        None,
+    )
+    .unwrap();
+    db.finish(sw_t3, None).unwrap();
+
+    let pre_t3 = db
+        .begin(
+            "pre_sw",
+            "p3",
+            "pre prompt 3",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    db.append(pre_t3, vec![assistant("pre reply 3")], &[], None)
+        .unwrap();
+    db.finish(pre_t3, None).unwrap();
+
+    assert_eq!(db.history_number("sw", sw_t1).unwrap(), 1);
+    assert_eq!(db.history_number("sw", sw_t2).unwrap(), 2);
+    assert_eq!(db.history_number("sw", sw_t3).unwrap(), 3);
+    assert_eq!(
+        db.history_number("sw", pre_t3).unwrap_err().code,
+        "turn_not_in_history"
+    );
+    assert_eq!(db.history_number("pre_sw", sw_t1).unwrap(), 1);
+    assert_eq!(db.history_number("pre_sw", pre_t3).unwrap(), 3);
+    assert_eq!(
+        db.history_number("pre_sw", sw_t3).unwrap_err().code,
+        "turn_not_in_history"
+    );
+    assert_eq!(
+        db.omitted_turns(sw_t3_start, 10).unwrap(),
+        vec![(2, "sw prompt 2".into()), (1, "sw prompt 1".into())]
+    );
+    assert!(
+        db.history_read("sw", 1, 0, 65536).unwrap()["text"]
+            .as_str()
+            .unwrap()
+            .contains("sw prompt 1")
+    );
+    assert!(
+        db.history_read("sw", 3, 0, 65536).unwrap()["text"]
+            .as_str()
+            .unwrap()
+            .contains("sw reply 3")
+    );
+}

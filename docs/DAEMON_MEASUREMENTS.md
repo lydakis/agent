@@ -19938,3 +19938,76 @@ request, which look up the digests only when a plan has any. Per idle bot
 and disk written per turn moved with the runner: two more footprint rounds
 gave main 1.44 to 1.64 KiB and 44.7 to 57.7 KiB, the change 1.51 to 1.82 KiB
 and 39.8 to 46.4 KiB.
+
+## History and omitted-turn walks on narrow lineage, 2026-12-17
+
+`omitted_turns`, `history_turns`, `history_number`, `history_read`, `lineage_from`,
+and `node_depth` in `src/store/db.rs` now walk the narrow `lineage` table
+(31 B/row vs `nodes`'s 3,195 B/row in `bench/load_profile.json`) instead of
+recursively scanning `nodes` node-by-node (`previous_turn_seq` stays on `nodes`
+because its only caller is the schema 6->7 migration before schema 73 creates
+`lineage`).
+
+Matched release builds (`cargo build --release --locked --bin agent` in one
+shared target dir, base `origin/main` `e7dad63`, binary SHA-256 `3d1b2189...`,
+vs this change, `ba37b15c...`), Linux x86_64, both binaries copied afresh into
+the run directory.
+
+### Targeted workload (200 turns × 50 nodes = 10,000 nodes, 61.15 MiB store) and tiny counter-workload (1 turn × 2 nodes)
+
+Four alternating ABBA rounds per side (`base, head, head, base, ...`), 16 calls
+per operation through the daemon socket protocol and a synthetic provider
+(`TCP_NODELAY`), with no `rustc` running (shared host had background load during
+the final rounds, reflected in the tiny-store ranges below). Medians and
+min–max ranges:
+
+| Measure | Base median (min–max) | Head median (min–max) | Change |
+| --- | ---: | ---: | ---: |
+| `deep` `omitted_turns` store sum (ms, 16 calls) | 379.5 (287–683) | 4.0 (4–23) | -98.9% (94.9×) |
+| `deep` `omitted_turns` wall (ms, 16 rounds) | 1,086.9 (943.0–1,759.4) | 737.6 (657.3–904.3) | -32.1% (1.47×) |
+| `deep` `history_turns` store sum (ms, 16 calls) | 168.5 (80–258) | 5.5 (5–10) | -96.7% (30.6×) |
+| `deep` `history_turns` wall (ms, 16 calls) | 610.6 (437.9–805.9) | 509.1 (495.1–542.8) | -16.6% |
+| `deep` `history_read(1)` store sum (ms, 16 calls) | 1,765.0 (785–2,427) | 218.5 (171–260) | -87.6% (8.1×) |
+| `deep` `history_read(1)` wall (ms, 16 calls) | 2,226.0 (1,079.3–2,924.0) | 689.8 (590.1–727.6) | -69.0% (3.23×) |
+| `deep` `history_number(1)` store sum (ms, 16 calls) | 916.0 (523–1,839) | 3.0 (2–3) | -99.7% (305×) |
+| `deep` `history_number(1)+read` wall (ms, 16 calls) | 2,202.3 (1,433.0–4,182.0) | 640.0 (582.3–772.5) | -70.9% (3.44×) |
+| `tiny` `history_turns` store sum (ms, 16 calls) | 1.0 (1–1) | 1.5 (1–4) | overlapping |
+| `tiny` `history_read(1)` store sum (ms, 16 calls) | 21.5 (13–37) | 27.0 (14–36) | overlapping |
+| `tiny` `history_number(1)` store sum (ms, 16 calls) | 1.0 (1–3) | 1.0 (1–1) | 0.0% |
+
+Deterministic SQLite VM steps (`set_progress_handler(1)`):
+- Turn-width scaling (`limit = 20`, 25 turns, width 16 / 32 / 64 nodes/turn):
+  `omitted_turns` base `8,513 / 16,577 / 32,705` vs head `986 / 986 / 986` (O(1) in turn width);
+  `history_turns` base `11,182 / 21,742 / 42,862` vs head `1,206 / 1,206 / 1,206` (O(1) in turn width).
+- Depth scaling (`D = 1,000 / 2,000 / 4,000` nodes, reading turn 1):
+  `history_number` base `27,013 / 54,013 / 108,013` vs head `94 / 94 / 104` (O(log D));
+  `history_read(1)` boundary base `31,508 / 63,008 / 126,008` vs head `2,790 / 3,622 / 4,544` (O(log² D), O(1) for latest two turns).
+- Tiny counter-workload (1 turn, 2 nodes): `omitted_turns(1)` `29 -> 9`,
+  `history_turns` `120 -> 87`, `history_number(1)` `67 -> 61`,
+  `history_read(1)` boundary `71 -> 33` VM steps.
+
+### Daemon `perf_gate` screen and `bench.long_history`
+
+Two alternating rounds per side (`bench.perf_gate`, daemon benches only; a
+background build was active on the host so absolute CPU times are elevated on
+both sides, with zero warnings or failures and identical store job counts):
+
+| Bench | Measure | Base | Head | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 72.217 | 76.742 | +6.3% |
+| admission | burst submit p99, ms | 29.944 | 31.823 | +6.3% |
+| completion | release to terminal p99, ms | 41.912 | 46.67 | +11.4% |
+| footprint | idle RSS, MiB | 20.793 | 20.744 | -0.2% |
+| footprint | per idle bot, KiB | 2.202 | 2.248 | +2.1% |
+| footprint | RSS after a turn each, MiB | 32.367 | 32.668 | +0.9% |
+| footprint | CPU per turn, ms | 1.328 | 1.47 | +10.7% |
+| footprint | written to disk per turn, KiB | 29.468 | 29.796 | +1.1% |
+| lifecycle (32 bots, socket echo) | CPU, s | 1.16 | 1.265 | +9.1% |
+| lifecycle (32 bots, socket echo) | p95 turn, ms | 674.971 | 694.062 | +2.8% |
+| lifecycle (32 bots, socket echo) | peak RSS, MiB | 30.939 | 30.791 | -0.5% |
+
+`bench.long_history --items 4000` (2 ABBA rounds per side, 6.8–8.5 MiB store):
+`history_read_turn_ms` median moved from `146.42 ms (144.25–148.59)` to
+`131.06 ms (114.87–147.24)` (-10.5%, overlapping under turn commit/fsync
+dominance on the small 200-byte-item fixture).
+
