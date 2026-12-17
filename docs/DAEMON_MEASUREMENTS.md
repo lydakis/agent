@@ -19643,6 +19643,78 @@ Sorting runs read back in order beats sorting millions of separate
 allocations, so the change is faster at both sizes; memory stays flat
 where main's grows with the events.
 
+## The steps of idle agents' scripts packed (schema 135), 2026-12-17
+
+Schema 135 packs what a script's steps ran with and printed (`step_calls`
+arguments and outputs) under the rule and in the pass that pack an idle
+agent's history: a bot with no turn running whose last turn ended a week
+ago, zstd level 3, each value only when that is smaller, 1 MiB batches
+while no turn runs. [STORAGE_GROWTH.md](STORAGE_GROWTH.md#the-steps-of-idle-agents-scripts-packed-schema-135)
+has the design.
+
+### 40,000 agents
+
+`bench/step_packing.py` on a `bench.store_gen` store of 40,000 agents and
+40,220 turns given 122,656 steps (1,408 MB of arguments and outputs, shaped
+as the load profile's box keeps them), every agent's last turn moved back
+eight days, release builds of main e27bc586 and this change, three rounds
+a side, Linux x86_64:
+
+| Measure | Main | Change |
+| --- | ---: | ---: |
+| Step bytes after the pass | 1,408 MB | 435 MB (3.24x smaller) |
+| File before | 1,591 MB | 1,591 MB |
+| File after the pass | 1,607 MB | 695 to 697 MB |
+| File after `store_shrink` | 1,581 MB | 590 MB |
+| The pass, s | 62.0 to 66.1 | 78.7 to 86.5 |
+| `store_shrink`'s VACUUM, s | 7.7 to 9.4 | 2.3 to 3.5 |
+| Ready, at the upgrade, s | 0.01 to 0.04 | 0.02 to 0.05 |
+
+The pass runs only while no turn runs, a batch at a time, so the 17 s more
+it takes never stand in a turn's way; on a store where some turn always
+runs it waits for a quiet moment, or `store shrink` packs at once.
+
+Reading one call's steps (`step_calls`), 2,000 calls whose outputs are 4
+to 500 KB, three passes, on each side's packed and vacuumed store with
+nothing else running, four rounds alternating which side goes first
+(`step_packing read`); the median of the rounds' medians, the range of the
+rounds in brackets:
+
+| ms | Main, plain | Change, packed |
+| --- | ---: | ---: |
+| p50 | 0.62 (0.60 to 0.70) | 0.74 (0.70 to 0.77) |
+| p90 | 1.52 (1.47 to 1.60) | 1.75 (1.70 to 1.80) |
+| p99 | 4.45 (4.39 to 4.50) | 5.03 (4.69 to 5.16) |
+
+Reading a packed step costs its decoding, about 0.1 ms at the median and
+0.6 ms at the p99, only for agents idle a week; the steps of a turn that
+ran in the last week are never packed.
+
+### The screen against main
+
+`bench.perf_gate` benches, release builds of main e27bc586 and this change,
+six rounds a side alternating which side goes first (the first two screens,
+each side always second, swung by 20 to 60% toward whichever ran second),
+the binaries' page cache dropped before each bench:
+
+| Bench | Measure | Main | Change |
+| --- | --- | ---: | ---: |
+| admission | lone submit CPU, ms | 36.6 | 35.7 |
+| admission | burst submit p99, ms | 4.21 | 4.18 |
+| completion | release to terminal p99, ms | 10.22 | 10.53 |
+| footprint | idle RSS, MiB | 25.2 | 25.4 |
+| footprint | per idle bot, KiB | 1.49 | 1.53 |
+| footprint | RSS after a turn each, MiB | 41.0 | 42.0 |
+| footprint | CPU per turn, ms | 0.904 | 0.838 |
+| footprint | written to disk per turn, KiB | 44.8 | 45.4 |
+| lifecycle | CPU, s | 0.59 | 0.605 |
+| lifecycle | p95 turn, ms | 577.9 | 579.4 |
+| lifecycle | peak RSS, MiB | 34.7 | 35.2 |
+
+Even: nothing on a turn's path changed, and every difference is inside
+the spread of single rounds (RSS after a turn read 40.4 to 44.6 MiB on
+the change across screens, 41.0 to 42.0 on main).
+
 ## Release 0.12.16 against 0.12.15
 
 0.12.16 is a patch release, cut on 12-16. It holds every pull request merged since 0.12.15 up to #1995, the release commit 48241e67, including the native Mac app (#1986, #1988, #1994) and agent metadata (#1978, #1995). The protocol moves from 139 to 142 (#1976, #1989, #1978), and the schema from 131 to 134 (#1778, #1976, #1978).

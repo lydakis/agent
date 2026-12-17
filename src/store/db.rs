@@ -5,10 +5,25 @@ use super::history_index::{Moment, race};
 use super::{artifact, audit};
 /// SQL for a node's item as it was written: a packed one (`packed` holds
 /// its length) unpacked, a plain one as it is. `unpacked!(n)` reads the
-/// node aliased `n`.
+/// node aliased `n`. `unpacked!(text output)` reads a step's `output` (or
+/// `arguments`) as the text it was, packed when `output_packed` holds its
+/// length.
 macro_rules! unpacked {
     () => {
         "CASE WHEN packed IS NULL THEN item ELSE unpack(item,packed) END"
+    };
+    (text $column:ident) => {
+        concat!(
+            "CASE WHEN ",
+            stringify!($column),
+            "_packed IS NULL THEN ",
+            stringify!($column),
+            " ELSE CAST(unpack(",
+            stringify!($column),
+            ",",
+            stringify!($column),
+            "_packed) AS TEXT) END"
+        )
     };
     ($n:ident) => {
         concat!(
@@ -5035,7 +5050,8 @@ pub enum Pack {
 /// to keep. Packing: its history's nodes after `after` through `through`,
 /// which its history then counts as packed through. Unpacking: its
 /// history's nodes after `through` through `after`, and it then counts as
-/// packed through `through` (0: none).
+/// packed through `through` (0: none). Packing also packs the steps of
+/// its turns: those past `steps_after` through `steps_through`.
 pub struct Packing {
     bot_id: i64,
     after: i64,
@@ -5043,15 +5059,29 @@ pub struct Packing {
     unpack: bool,
     /// Each node's id, its item as read, and that item as it is kept.
     items: Vec<(i64, Vec<u8>, Vec<u8>)>,
+    steps_after: StepsPacked,
+    steps_through: StepsPacked,
+    /// Each step's id, the column packed (`arguments` or `output`), its
+    /// text as read, and that text packed.
+    steps: Vec<(i64, &'static str, String, Vec<u8>)>,
+}
+/// How far packing has been through a bot's steps (`packed_turn`,
+/// `packed_step`): the steps of its turns through `turn` (0: none), and
+/// of the turn after it those through the key `step` ("": none).
+#[derive(Clone)]
+struct StepsPacked {
+    turn: i64,
+    step: String,
 }
 impl Packing {
     /// The bot this batch packs: where the pass goes on from.
     pub fn bot_id(&self) -> i64 {
         self.bot_id
     }
-    /// How many items it packs, or unpacks.
+    /// How many items it packs, or unpacks: nodes' items, and steps'
+    /// arguments and outputs.
     pub fn items(&self) -> usize {
-        self.items.len()
+        self.items.len() + self.steps.len()
     }
     /// Whether it unpacks a woken bot's items.
     pub fn unpacks(&self) -> bool {
@@ -5070,7 +5100,7 @@ pub struct Shrinkable {
     pub due_bots: i64,
     /// The bytes of the items of their histories not yet packed, from
     /// `total_bytes`: what packing reads, a fork's inherited part counted
-    /// with it, pictures left out.
+    /// with it, pictures and the steps of their turns left out.
     pub due_bytes: i64,
 }
 impl Shrinkable {
@@ -5152,7 +5182,7 @@ impl Database {
     /// before versioning, stores at versions 1 to 5 and stores from newer
     /// binaries are rejected; an older store from version 6 on is migrated
     /// forward, one version at a time, at open.
-    pub const SCHEMA: i32 = 134;
+    pub const SCHEMA: i32 = 135;
     /// The person's messages a compaction keeps verbatim, newest first:
     /// per-message text, and the total text plus `(ordinal, String)` entry
     /// metadata. Empty entries cost space too, so the retained list cannot
@@ -5521,7 +5551,8 @@ impl Database {
                 last_started_ms INTEGER, last_finished_ms INTEGER, last_error TEXT,
                 configure_pending TEXT, refused_summary TEXT, closed_ms INTEGER, profile TEXT,
                 family_start INTEGER, packed_node INTEGER, tool_choice TEXT, ending INTEGER,
-                context_tokens INTEGER, context_window INTEGER, metadata TEXT);
+                context_tokens INTEGER, context_window INTEGER, metadata TEXT, packed_turn INTEGER,
+                packed_step TEXT);
             CREATE UNIQUE INDEX IF NOT EXISTS bots_id ON bots(id);
             CREATE TABLE IF NOT EXISTS texts(id INTEGER PRIMARY KEY, digest TEXT NOT NULL UNIQUE,
                 text TEXT NOT NULL, events INTEGER NOT NULL DEFAULT 0);
@@ -5546,7 +5577,7 @@ impl Database {
             CREATE INDEX IF NOT EXISTS steps_running ON steps(turn,call_id) WHERE ended_ms IS NULL;
             CREATE TABLE IF NOT EXISTS step_calls(id INTEGER PRIMARY KEY, turn INTEGER NOT NULL,
                 call_id TEXT NOT NULL, name TEXT NOT NULL, arguments TEXT NOT NULL, output TEXT,
-                failed INTEGER);
+                failed INTEGER, arguments_packed INTEGER, output_packed INTEGER);
             CREATE UNIQUE INDEX IF NOT EXISTS step_calls_call ON step_calls(turn,call_id);
             CREATE TABLE IF NOT EXISTS stepped_calls(node INTEGER NOT NULL, call_id TEXT NOT NULL,
                 turn INTEGER NOT NULL, PRIMARY KEY(node,call_id)) WITHOUT ROWID;
@@ -15669,10 +15700,12 @@ impl Database {
             Some((name, output, failed)) => Some((name == "shell", output.to_owned(), failed)),
             None => self
                 .conn
-                .prepare_cached(
-                    "SELECT name='shell',output,failed FROM step_calls
-                     WHERE turn=? AND call_id=? AND output IS NOT NULL",
-                )?
+                .prepare_cached(concat!(
+                    "SELECT name='shell',",
+                    unpacked!(text output),
+                    ",failed FROM step_calls
+                     WHERE turn=? AND call_id=? AND output IS NOT NULL"
+                ))?
                 .query_row(params![turn, id], |r| {
                     Ok((
                         r.get(0)?,
@@ -19579,7 +19612,8 @@ impl Database {
     /// (no turn runs), the next items still plain in the history of the
     /// first bot from id `from` on with no turn running and its last
     /// ended [`super::pack::IDLE_MS`] or more before `now_ms`, oldest
-    /// first, until [`super::pack::BATCH_BYTES`] are read. A pass starts
+    /// first, until [`super::pack::BATCH_BYTES`] are read, after the
+    /// steps of its turns ([`Self::steps_to_pack`]). A pass starts
     /// at 0 and goes on from each batch's bot, so it reads each bot row
     /// once however many bots it packs; a bot it went past becomes due in
     /// a later pass. A bot's
@@ -19593,19 +19627,33 @@ impl Database {
         // One snapshot for the whole batch: a bot deleted meanwhile is
         // read as it was, and `packed` finds it gone.
         let _snapshot = self.conn.unchecked_transaction()?;
-        let due: Option<(i64, String, i64, i64, bool)> = self
+        type Due = (i64, String, i64, i64, bool, i64, StepsPacked);
+        let due: Option<Due> = self
             .conn
             .prepare_cached(&format!(
-                "SELECT id,name,COALESCE(packed_node,0),head,{WOKEN} FROM bots
+                "SELECT id,name,COALESCE(packed_node,0),head,{WOKEN},COALESCE(last_turn,0),
+                     COALESCE(packed_turn,0),COALESCE(packed_step,'') FROM bots
                  WHERE id>=?2 AND status!='deleting' AND ({WOKEN} OR (?3 AND running_turn IS NULL
-                   AND head>COALESCE(packed_node,0) AND last_finished_ms<=?1))
+                   AND {PACK_DUE} AND last_finished_ms<=?1))
                  ORDER BY id LIMIT 1"
             ))?
             .query_row(params![cutoff, from, quiet], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                let steps = StepsPacked {
+                    turn: r.get(6)?,
+                    step: r.get(7)?,
+                };
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    steps,
+                ))
             })
             .optional()?;
-        let Some((bot_id, name, after, head, woken)) = due else {
+        let Some((bot_id, name, after, head, woken, last_turn, steps)) = due else {
             return Ok(Pack::Due(self.pack_due(now_ms)?));
         };
         let mut batch = Packing {
@@ -19614,7 +19662,21 @@ impl Database {
             through: head,
             unpack: woken,
             items: Vec::new(),
+            steps_after: steps.clone(),
+            steps_through: steps,
+            steps: Vec::new(),
         };
+        // The steps of its turns first, then its history: a bot counts as
+        // packed once both are.
+        let read = if woken {
+            0
+        } else {
+            self.steps_to_pack(&mut batch, &name, last_turn)?
+        };
+        if read >= super::pack::BATCH_BYTES {
+            batch.through = after;
+            return Ok(Pack::Batch(batch));
+        }
         // Its first turn's first node: a fork's history above it is the
         // parent's, packed, if ever, with the parent.
         let first: Option<i64> = self
@@ -19692,7 +19754,7 @@ impl Database {
         let mut packer = super::pack::packer()?;
         // `total_bytes` leaves out what pictures weigh, so the bytes read
         // end the batch too.
-        let mut read = 0;
+        let mut read = read;
         for id in chain {
             if let Some(plain) = item
                 .query_row([id], |r| r.get::<_, Vec<u8>>(0))
@@ -19709,6 +19771,56 @@ impl Database {
             }
         }
         Ok(Pack::Batch(batch))
+    }
+    /// The steps of the bot `name`'s turns through `last_turn` that
+    /// packing has not been through, oldest first, packed into `batch`
+    /// until [`super::pack::BATCH_BYTES`] of their arguments and outputs
+    /// are read; how many were. A step's arguments and its output are
+    /// each packed only when that is smaller. Its turns run no more, so
+    /// their steps change no more: a woken bot's stay packed, and are
+    /// unpacked as they are read.
+    fn steps_to_pack(&self, batch: &mut Packing, name: &str, last_turn: i64) -> Result<usize> {
+        let mut turns = self
+            .conn
+            .prepare_cached("SELECT id FROM turns WHERE bot=?1 AND id>?2 AND id<=?3 ORDER BY id")?;
+        let mut steps = self.conn.prepare_cached(
+            "SELECT id,call_id,arguments,output,arguments_packed IS NULL,output_packed IS NULL
+             FROM step_calls WHERE turn=?1 AND call_id>?2 ORDER BY call_id",
+        )?;
+        let mut packer = super::pack::packer()?;
+        let (mut read, mut at) = (0, batch.steps_after.clone());
+        let mut turns = turns.query(params![name, at.turn, last_turn])?;
+        while let Some(turn) = turns.next()? {
+            let turn: i64 = turn.get(0)?;
+            let mut rows = steps.query(params![turn, at.step])?;
+            while let Some(row) = rows.next()? {
+                let id: i64 = row.get(0)?;
+                for (column, text, plain) in [("arguments", 2, 4), ("output", 3, 5)] {
+                    let text: Option<String> = row.get(text)?;
+                    let (Some(text), true) = (text, row.get::<_, bool>(plain)?) else {
+                        continue;
+                    };
+                    read += text.len();
+                    if let Some(packed) = super::pack::pack(&mut packer, text.as_bytes())? {
+                        batch.steps.push((id, column, text, packed));
+                    }
+                }
+                at.step = row.get(1)?;
+                if read >= super::pack::BATCH_BYTES {
+                    batch.steps_through = at;
+                    return Ok(read);
+                }
+            }
+            at = StepsPacked {
+                turn,
+                step: String::new(),
+            };
+        }
+        batch.steps_through = StepsPacked {
+            turn: last_turn,
+            step: String::new(),
+        };
+        Ok(read)
     }
     /// A woken bot's packed items, newest first from where its history
     /// counts as packed through (`batch.after`) down to its first turn,
@@ -19753,7 +19865,7 @@ impl Database {
         let next: Option<i64> = self.conn.query_row(
             &format!(
                 "SELECT MIN(CASE WHEN {WOKEN} THEN ?1
-                   WHEN head<=COALESCE(packed_node,0) THEN NULL
+                   WHEN NOT {PACK_DUE} THEN NULL
                    WHEN running_turn IS NOT NULL THEN ?2 ELSE last_finished_ms END)
                  FROM bots WHERE status!='deleting'"
             ),
@@ -19769,12 +19881,32 @@ impl Database {
     /// another way meanwhile (deleted, or packed by another pass) is left.
     pub fn packed(&mut self, batch: Packing) -> Result<bool> {
         let tx = self.conn.savepoint()?;
-        let held = tx
-            .prepare_cached(
-                "UPDATE bots SET packed_node=NULLIF(?3,0) WHERE id=?1 AND COALESCE(packed_node,0)=?2",
+        let (steps_after, steps_through) = (&batch.steps_after, &batch.steps_through);
+        let held =
+            tx.prepare_cached(
+                "UPDATE bots SET packed_node=NULLIF(?3,0),packed_turn=NULLIF(?5,0),
+                     packed_step=NULLIF(?7,'')
+                 WHERE id=?1 AND COALESCE(packed_node,0)=?2 AND COALESCE(packed_turn,0)=?4
+                     AND COALESCE(packed_step,'')=?6",
             )?
-            .execute(params![batch.bot_id, batch.after, batch.through])?
-            == 1;
+            .execute(params![
+                batch.bot_id,
+                batch.after,
+                batch.through,
+                steps_after.turn,
+                steps_through.turn,
+                steps_after.step,
+                steps_through.step
+            ])? == 1;
+        if held {
+            for (id, column, text, packed) in &batch.steps {
+                tx.prepare_cached(&format!(
+                    "UPDATE step_calls SET {column}=?2,{column}_packed=?3
+                     WHERE id=?1 AND {column}_packed IS NULL AND {column}=?4"
+                ))?
+                .execute(params![id, packed, text.len() as i64, text])?;
+            }
+        }
         if held && batch.unpack {
             let mut update = tx.prepare_cached(
                 "UPDATE nodes SET item=?2,packed=NULL WHERE id=?1 AND packed IS NOT NULL AND item=?3",
@@ -19813,10 +19945,12 @@ impl Database {
                 .query_row(&format!("PRAGMA {name}"), [], |r| r.get(0))?)
         };
         let (due_bots, due_bytes) = self.conn.query_row(
-            "SELECT COUNT(*),COALESCE(SUM(h.total_bytes-COALESCE(p.total_bytes,0)),0)
-             FROM bots b JOIN nodes h ON h.id=b.head LEFT JOIN nodes p ON p.id=b.packed_node
-             WHERE b.status!='deleting' AND b.running_turn IS NULL
-               AND b.head>COALESCE(b.packed_node,0) AND b.last_finished_ms<=?",
+            &format!(
+                "SELECT COUNT(*),COALESCE(SUM(h.total_bytes-COALESCE(p.total_bytes,0)),0)
+                 FROM bots b JOIN nodes h ON h.id=b.head LEFT JOIN nodes p ON p.id=b.packed_node
+                 WHERE b.status!='deleting' AND b.running_turn IS NULL AND {PACK_DUE}
+                   AND b.last_finished_ms<=?"
+            ),
             [now_ms - super::pack::IDLE_MS],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
@@ -22036,12 +22170,16 @@ impl Database {
             page.next = some.then(|| json!(0));
             return Ok(page);
         }
-        let mut read = self.conn.prepare_cached(
-            "SELECT id,call_id,name,arguments,output,failed FROM step_calls
+        let mut read = self.conn.prepare_cached(concat!(
+            "SELECT id,call_id,name,",
+            unpacked!(text arguments),
+            ",",
+            unpacked!(text output),
+            ",failed FROM step_calls
              WHERE turn=?1 AND call_id>=?2 AND call_id<?3 AND id>?4
                 AND (?6 IS NULL OR name IN (SELECT value FROM json_each(?6)))
-             ORDER BY id LIMIT ?5",
-        )?;
+             ORDER BY id LIMIT ?5"
+        ))?;
         let rows = read.query_map(
             params![
                 turn,
@@ -23123,6 +23261,10 @@ fn ended_by_call(conn: &Connection, bot: &str) -> Result<bool> {
         .flatten()
         .unwrap_or(false))
 }
+/// A bot with something packing has not been through: nodes of its
+/// history, or turns whose steps it has not packed.
+const PACK_DUE: &str =
+    "(head>COALESCE(packed_node,0) OR COALESCE(last_turn,0)>COALESCE(packed_turn,0))";
 /// A bot with packed items that works again: a turn running, or one
 /// ended since the cutoff (`?1`). Packing unpacks its items.
 const WOKEN: &str = "(packed_node IS NOT NULL
@@ -25438,7 +25580,7 @@ fn store_size(bytes: u64) -> String {
 /// copied before, as every step was.
 const ADDS_ONLY: &[i32] = &[
     110, 112, 115, 116, 117, 118, 119, 120, 121, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132,
-    133, 134,
+    133, 134, 135,
 ];
 
 /// Whether every step from `from` to [`Database::SCHEMA`] only adds.
@@ -27278,6 +27420,30 @@ fn migrate_since_73(conn: &Connection, from: i32) -> Result<()> {
     // back from it.
     if from < 134 {
         migrate_metadata(conn)?;
+    }
+    // 134 -> 135: a step's arguments and output may be packed, as a
+    // node's item is (`arguments_packed` and `output_packed`, their
+    // lengths), and a bot records how far packing has been through the
+    // steps of its turns (`packed_turn`, `packed_step`); none is yet. Each
+    // is added only when missing: a store from before 118 gets
+    // `step_calls` whole from the common DDL.
+    if from < 135 {
+        for (table, column, kind) in [
+            ("step_calls", "arguments_packed", "INTEGER"),
+            ("step_calls", "output_packed", "INTEGER"),
+            ("bots", "packed_turn", "INTEGER"),
+            ("bots", "packed_step", "TEXT"),
+        ] {
+            let missing: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name=?1)
+                    AND NOT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name=?2)",
+                [table, column],
+                |r| r.get(0),
+            )?;
+            if missing {
+                conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind}"))?;
+            }
+        }
     }
     Ok(())
 }
