@@ -105,7 +105,13 @@ pub fn at_start(scheduler: bool) -> Result<(), String> {
                 crate::scheduler::let_go_here(&home)
             }
         },
-        schedule: &crate::scheduler::at_start,
+        // The scheduler is running already; writing its job again would
+        // stop it here. The next window's start writes it.
+        schedule: &|| {
+            if !scheduler {
+                crate::scheduler::at_start()
+            }
+        },
     };
     move_in(&home, &outside, own_fire()).inspect_err(|error| {
         if scheduler {
@@ -165,7 +171,7 @@ fn carried_in(home: &Path, args: &[String]) -> Option<Vec<String>> {
         };
         match flag.as_str() {
             "--socket" => socket = Some(at + 1),
-            flag if PATH_FLAGS.contains(&flag) => {
+            flag if PATH_FLAGS.contains(&flag) || HANDED.contains(&flag) => {
                 if let Some(to) = moved(path) {
                     carried[at + 1] = to.to_string_lossy().into_owned();
                     if flag == "--store" {
@@ -516,7 +522,10 @@ fn finish(homes: &Homes, outside: &Outside, listed: &[(PathBuf, PathBuf)]) -> Re
     // The stores in the home, by their place in it: what the reactions'
     // files are named by.
     let inside: Vec<PathBuf> = (stores.iter())
-        .filter_map(|store| Some(store.strip_prefix(&homes.new).ok()?.to_owned()))
+        .filter_map(|store| {
+            let within = |(_, new): &(String, String)| store.strip_prefix(new).ok();
+            Some(homes.roots.iter().find_map(within)?.to_owned())
+        })
         .collect();
     let steps: [Step; 6] = [
         ("fold", "folding sonny/ into it", &|_| {
@@ -935,6 +944,10 @@ fn write(file: &Path, text: &str) -> Result<(), String> {
 /// The flags of an automation's program, and the job's own key, that hold
 /// a path; its `--if` is the writer's command, left as it is.
 const PATH_FLAGS: [&str; 5] = ["--store", "--socket", "--dir", "--commit", "--file"];
+
+/// The files a window hands the one it reopens as: its draft and its
+/// first message, kept beside the store.
+const HANDED: [&str; 2] = ["--draft-file", "--send-file"];
 
 /// Each automation's definition in `jobs` naming its paths in the new home:
 /// a socket that was its store's own is the moved store's own.
@@ -1514,6 +1527,9 @@ mod tests {
         move_in(&link, &outside, None).unwrap();
         let _ = std::fs::remove_file(&link);
         let new = home.new_home().join("state.sqlite");
+        // Its records are named by the moved store's real path.
+        let key = crate::reactions::key(&new, 7);
+        assert!(home.new_home().join(format!("reactions/{key}.json")).exists());
         assert_eq!(
             *asked.said.borrow(),
             [
@@ -1808,6 +1824,19 @@ mod tests {
             [("AGENT_STORE", path(&new))]
         );
         assert!(environment_in(&home.0, path(&new), Some(socket(&new))).is_empty());
+        // A reopened window's draft, beside its store.
+        home.put(".sonny/state.sqlite.drafts/1", "words");
+        let draft = |dir: &Path| -> Vec<String> {
+            let file = dir
+                .join("state.sqlite.drafts/1")
+                .to_string_lossy()
+                .into_owned();
+            ["sonny", "--draft-file", &file].map(String::from).to_vec()
+        };
+        assert_eq!(
+            carried_in(&home.0, &draft(&home.old())),
+            Some(draft(&home.new_home()))
+        );
         // A fire's folder too.
         let fire = |dir: &Path| -> Vec<String> {
             let dir = dir.to_string_lossy().into_owned();
