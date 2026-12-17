@@ -848,6 +848,7 @@ fn forget(marker: &Path, line: &str) {
 /// repository that was in the home is where `pairs` moved it.
 fn repair(worktrees: &Path, pairs: &[(String, String)]) -> Result<(), String> {
     let mut repositories: std::collections::BTreeMap<PathBuf, Vec<PathBuf>> = Default::default();
+    let mut admins = Vec::new();
     for entry in std::fs::read_dir(worktrees).into_iter().flatten().flatten() {
         let dir = entry.path();
         // A worktree's `.git` is a file naming its folder in the
@@ -865,6 +866,7 @@ fn repair(worktrees: &Path, pairs: &[(String, String)]) -> Result<(), String> {
             continue;
         };
         repositories.entry(common.to_owned()).or_default().push(dir);
+        admins.push(admin);
     }
     // Repaired from the repository's side, which mends both ends.
     for (common, worktrees) in &repositories {
@@ -884,7 +886,55 @@ fn repair(worktrees: &Path, pairs: &[(String, String)]) -> Result<(), String> {
             ));
         }
     }
+    // A submodule checked out in a worktree is kept in the worktree's
+    // folder in the repository, its `core.worktree` naming its checkout.
+    let mut configs: Vec<PathBuf> = admins.iter().map(|admin| admin.join("modules")).collect();
+    while let Some(dir) = configs.pop() {
+        for path in std::fs::read_dir(&dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+        {
+            if path.file_name().is_some_and(|name| name == "config") && path.is_file() {
+                let text = std::fs::read_to_string(&path).unwrap_or_default();
+                let moved = checkout_moved(&text, &dir, pairs);
+                if moved != text {
+                    write(&path, &moved)?;
+                }
+            } else if path.is_dir() && !path.is_symlink() {
+                configs.push(path);
+            }
+        }
+    }
     Ok(())
+}
+
+/// A submodule's git `config` in `dir` with its `core.worktree`, which git
+/// writes relative to `dir`, named where `pairs` moved it.
+fn checkout_moved(text: &str, dir: &Path, pairs: &[(String, String)]) -> String {
+    let lines = text.split_inclusive('\n').map(|line| {
+        let Some((key, value)) = line.split_once('=') else {
+            return line.to_owned();
+        };
+        if key.trim() != "worktree" {
+            return line.to_owned();
+        }
+        // The path as written, its `..` taken away: the checkout is gone
+        // from where it names.
+        let mut path = PathBuf::new();
+        for part in dir.join(value.trim()).components() {
+            match part {
+                std::path::Component::ParentDir => _ = path.pop(),
+                part => path.push(part),
+            }
+        }
+        match relocated(&path, pairs) {
+            Some(moved) => format!("{key}= {}\n", moved.display()),
+            None => line.to_owned(),
+        }
+    });
+    lines.collect()
 }
 
 /// The path values in the settings at `file` that name a place in the old
@@ -1237,6 +1287,18 @@ mod tests {
                 &["worktree", "add", "-q", worktree.to_str().unwrap()],
             );
             std::fs::write(worktree.join("a"), "2").unwrap();
+            // The task checks out a submodule, kept in the repository's
+            // folder for the worktree.
+            let sub = self.0.join("sub");
+            std::fs::create_dir_all(&sub).unwrap();
+            self.git(&sub, &["init", "-q"]);
+            self.git(&sub, &["commit", "-q", "--allow-empty", "-m", "one"]);
+            let url = sub.to_str().unwrap();
+            let allow = ["-c", "protocol.file.allow=always"];
+            self.git(
+                &worktree,
+                &[&allow[..], &["submodule", "-q", "add", url, "sub"]].concat(),
+            );
             // A task's own repository, in the home, and a task of it.
             let own = self.old().join("worktrees/own");
             std::fs::create_dir_all(&own).unwrap();
@@ -1358,7 +1420,14 @@ mod tests {
             assert!(new.join(&kept).exists(), "{kept}");
         }
         let worktree = new.join("worktrees/demo.fix");
-        assert_eq!(home.git(&worktree, &["status", "--porcelain"]), " M a\n");
+        assert_eq!(
+            home.git(&worktree.join("sub"), &["status", "--porcelain"]),
+            ""
+        );
+        assert_eq!(
+            home.git(&worktree, &["status", "--porcelain"]),
+            "A  .gitmodules\n M a\nA  sub\n"
+        );
         let listed = home.git(&home.0.join("repo"), &["worktree", "list", "--porcelain"]);
         assert!(
             listed.contains(&format!("worktree {}\n", worktree.display())),
@@ -1636,7 +1705,10 @@ mod tests {
                 .exists()
         );
         let worktree = home.old().join("worktrees/demo.fix");
-        assert_eq!(home.git(&worktree, &["status", "--porcelain"]), " M a\n");
+        assert_eq!(
+            home.git(&worktree, &["status", "--porcelain"]),
+            "A  .gitmodules\n M a\nA  sub\n"
+        );
         for kept in [format!("answered/{key}/1.json"), format!("zen/{key}")] {
             assert!(home.old().join("sonny").join(&kept).exists(), "{kept}");
         }
