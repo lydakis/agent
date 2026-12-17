@@ -3127,7 +3127,7 @@ impl CompactionPlan {
         };
         texts.push(format!("{label}\n{piece}"));
         texts.push(format!(
-            "[digest request] {which} is too large to summarize with the rest of its round. Write a digest of it, following your instructions, for the summary to read in its place: keep exact names, paths, commands, values, and error text, and leave out routine and repeated output. Reply with the digest only, within {} characters.",
+            "[digest request] {which} is too large to summarize with the rest of its round. Write a digest of it, following your instructions, for the summary to read in its place. Reply with the digest only, within {} characters.",
             Self::characters(bytes)
         ));
         family.user_item(&texts.join("\n\n"))
@@ -3147,13 +3147,16 @@ impl CompactionPlan {
 /// What a digest of a stored tool result is written from: the call it
 /// answers, as its tool's name and arguments, and its output. `kept` is
 /// the digest already written of it for the same summarizer, when the
-/// result goes in no more than the bytes asked for with it; `frame` is
-/// what the result weighs with no digest written yet.
+/// result goes in no more than the bytes asked for with it; `begun`, when
+/// none is, the digests of its pieces written so far, joined by line
+/// breaks, with the byte of the output they reach; `frame` is what the
+/// result weighs with no digest written yet.
 #[derive(Debug)]
 pub struct DigestSource {
     pub call: String,
     pub output: String,
     pub kept: Option<String>,
+    pub begun: Option<(usize, String)>,
     pub frame: usize,
 }
 /// Where compaction planning stands: a plan, or a backlog larger than the
@@ -5530,7 +5533,8 @@ impl Database {
             CREATE TABLE IF NOT EXISTS stubs(node INTEGER PRIMARY KEY REFERENCES nodes(id),
                 item BLOB NOT NULL);
             CREATE TABLE IF NOT EXISTS digests(node INTEGER NOT NULL REFERENCES nodes(id),
-                setup INTEGER NOT NULL, text TEXT NOT NULL, PRIMARY KEY(node,setup)) WITHOUT ROWID;
+                setup INTEGER NOT NULL, text TEXT NOT NULL, until INTEGER,
+                PRIMARY KEY(node,setup)) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS declined(node INTEGER PRIMARY KEY REFERENCES nodes(id),
                 item BLOB NOT NULL);
             CREATE TABLE IF NOT EXISTS stop_notes(node INTEGER PRIMARY KEY REFERENCES nodes(id));
@@ -10239,28 +10243,40 @@ impl Database {
             super::context::with_output(&result, text).ok_or(Error::new("storage_error"))
         };
         let frame = digested(&CompactionPlan::digest_text(output.len(), &[]))?.len();
-        let kept: Option<String> = self
+        let row: Option<(String, Option<i64>)> = self
             .conn
-            .prepare_cached("SELECT text FROM digests WHERE node=? AND setup=?")?
-            .query_row(params![node, setup as i64], |r| r.get(0))
+            .prepare_cached("SELECT text,until FROM digests WHERE node=? AND setup=?")?
+            .query_row(params![node, setup as i64], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?;
-        let kept = match kept {
-            Some(text) if digested(&text)?.len() <= bytes => Some(text),
-            _ => None,
+        let (kept, begun) = match row {
+            Some((text, None)) if digested(&text)?.len() <= bytes => (Some(text), None),
+            Some((text, Some(until))) => (None, Some((until as usize, text))),
+            _ => (None, None),
         };
         Ok(DigestSource {
             call,
             output,
             kept,
+            begun,
             frame,
         })
     }
     /// Keep a digest of the tool result `node` the summarizer `setup` wrote,
-    /// in place of any it wrote before.
-    pub fn put_digest(&mut self, node: i64, setup: u64, text: &str) -> Result<()> {
+    /// in place of any it wrote before: the whole digest, or with `until`,
+    /// the digests of its pieces so far, which reach that byte of the
+    /// output ([`DigestSource::begun`]).
+    pub fn put_digest(
+        &mut self,
+        node: i64,
+        setup: u64,
+        text: &str,
+        until: Option<usize>,
+    ) -> Result<()> {
         self.conn
-            .prepare_cached("INSERT OR REPLACE INTO digests(node,setup,text) VALUES (?,?,?)")?
-            .execute(params![node, setup as i64, text])?;
+            .prepare_cached(
+                "INSERT OR REPLACE INTO digests(node,setup,text,until) VALUES (?,?,?,?)",
+            )?
+            .execute(params![node, setup as i64, text, until.map(|at| at as i64)])?;
         Ok(())
     }
     /// The tool results `nodes`, each with the digest the summarizer `setup`
@@ -10269,7 +10285,8 @@ impl Database {
         let mut read = self.conn.prepare_cached(concat!(
             "SELECT ",
             unpacked!(n),
-            ",d.text FROM nodes n JOIN digests d ON d.node=n.id WHERE n.id=? AND d.setup=?"
+            ",d.text FROM nodes n JOIN digests d ON d.node=n.id",
+            " WHERE n.id=? AND d.setup=? AND d.until IS NULL"
         ))?;
         nodes
             .iter()

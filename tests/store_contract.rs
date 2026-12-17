@@ -17797,10 +17797,18 @@ fn a_round_larger_than_a_catch_up_step_goes_with_its_largest_results_as_digests(
         let source = db.digest_source(node, setup, bytes).unwrap();
         assert_eq!(source.output, lines(1, 400));
         assert_eq!(source.call, "shell {}");
-        assert!(source.kept.is_none());
+        assert!(source.kept.is_none() && source.begun.is_none());
+        // Pieces written so far are kept apart from a whole digest.
+        db.put_digest(node, setup, "a first piece", Some(100))
+            .unwrap();
+        let begun = db.digest_source(node, setup, bytes).unwrap();
+        assert!(begun.kept.is_none());
+        assert_eq!(begun.begun, Some((100, "a first piece".into())));
+        assert!(db.digest_items(&[node], setup).is_err());
         let text = CompactionPlan::digest_text(source.output.len(), &["digest of a result".into()]);
-        db.put_digest(node, setup, &text).unwrap();
-        assert!(db.digest_source(node, setup, bytes).unwrap().kept.is_some());
+        db.put_digest(node, setup, &text, None).unwrap();
+        let whole = db.digest_source(node, setup, bytes).unwrap();
+        assert!(whole.kept.is_some() && whole.begun.is_none());
         // Kept for that summarizer only, and only where it fits.
         assert!(
             db.digest_source(node, setup ^ 1, bytes)

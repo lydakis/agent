@@ -6070,7 +6070,8 @@ digests: the summarizer first reads each such result on its own, in pieces
 as large as its requests where the result is larger, and what it writes of
 it takes the result's place in the summary request, each digest an even
 share of the room the rest of the round leaves (schema 136 keeps them by
-result and summarizer, so a summary asked for again reuses them). Only a
+result and summarizer, each piece's as it is written, so a summary asked
+for again, or a turn parked part way, goes on from what is written). Only a
 round whose other items do not fit beside a digest of each result answers
 `compaction_span_limit`, with the sizes that did not fit. Catch-up
 converges while a step covers more than one round adds. The complete

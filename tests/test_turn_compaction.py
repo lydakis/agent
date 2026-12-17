@@ -76,6 +76,41 @@ class TurnCompactionTests(ModelFixture):
         client.request('create', bot='Bob', workspace=str(self.path), compaction_instructions='Summarize.')
         digested_round(self, client, 'Bob')
 
+    def test_a_digest_refused_part_way_goes_on_from_the_pieces_written(self):
+        client = self.client(tools='echo,shell', settings={'context_bytes': 262144})
+        client.request('create', bot='Bob', workspace=str(self.path), compaction_instructions='Summarize.')
+        calls = json.dumps([['shell', {'command': f'seq {k} {k + 10000}'}] for k in range(3)]
+                           + [['echo', {'text': 'ok'}]])
+        turn = client.request('submit', bot='Bob', request_id='wide', prompt=f'calls:{calls}')['result']['message']
+        self.assertEqual(client.finished(turn)['data']['status'], 'completed')
+        drain(self.model)
+        # The first piece's digest is written, then the provider refuses.
+        self.model.digests_first, self.model.compaction_refusals = 1, 64
+        self.model.compaction_retry_after = '0.001'
+        self.assertIn('result', client.request('configure', bot='Bob', settings={'context_bytes': 32768}))
+        turn = client.request('submit', bot='Bob', request_id='refused', prompt='next:' + 'x' * 400)['result']['message']
+        failed = client.receive(lambda m: m.get('turn') == turn and m.get('event') == 'compaction_failed', timeout=30)
+        self.assertEqual(failed['data']['error'], 'provider_http_429')
+        client.finished(turn)
+
+        def pieces(requests):
+            return [(re.search(r'\[tool call\] [^\n]*', text)[0], re.search(r'\[tool result, [^\]]*\]', text)[0])
+                    for text in ((r.get('input') or r.get('messages'))[0]['content'][-1]['text']
+                                 for r in requests if is_digest(r))]
+        before = pieces(drain(self.model))
+        written, refused = before[0], before[1]
+        self.assertIn('bytes 0 to', written[1])
+        self.model.compaction_refusals = 0
+        for n in range(4):
+            turn = client.request('submit', bot='Bob', request_id=f'n{n}', prompt=f'next {n}:' + 'x' * 400)['result']['message']
+            self.assertEqual(client.finished(turn)['data']['status'], 'completed')
+        after = pieces(drain(self.model))
+        # The piece written is not asked for again; the one refused is.
+        self.assertNotIn(written, after)
+        self.assertIn(refused, after)
+        compacted = [e['data'] for e in all_events(client, 'Bob') if e['event'] == 'compacted']
+        self.assertTrue(any(c['covered_turns'] == [1, 1] for c in compacted), compacted)
+
     def test_one_long_turn_crosses_several_compactions_and_finishes(self):
         # Forty rounds in 24 KiB: even as stubs, the turn's own calls and
         # stubs outgrow the budget several times over.

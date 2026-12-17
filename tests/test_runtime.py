@@ -190,7 +190,12 @@ class Model(http.server.BaseHTTPRequestHandler):
                 self.wfile.write(body)
                 self.wfile.flush()
                 return
-            if is_summary(request) and getattr(self.server, 'compaction_refusals', 0):
+            refused = is_summary(request) and getattr(self.server, 'compaction_refusals', 0)
+            if refused and is_digest(request) and getattr(self.server, 'digests_first', 0):
+                # Digests answered before the refusals start.
+                self.server.digests_first -= 1
+                refused = False
+            if refused:
                 self.server.compaction_refusals -= 1
                 body = b'{"error":{"message":"synthetic compaction rate limit"}}'
                 self.send_response(429)
