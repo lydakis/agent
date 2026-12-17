@@ -267,6 +267,15 @@ pub const SETTINGS: &[Setting] = &[
         default: "true",
     },
     Setting {
+        key: "sonny.agent_tools_in_scripts",
+        group: "Agents",
+        name: "agent tools in scripts",
+        label: "whether agents message agents and start tasks only from scripts",
+        about: "in code mode, whether agents reach their agent and task tools (send_message, spawn_agent, start_task, workflow and the rest) only from exec scripts too, as Codex's multi_agent_tools_in_code_mode; off, they stay direct calls; from each agent's next turn",
+        values: SWITCH,
+        default: "false",
+    },
+    Setting {
         key: "trailer",
         group: "Agents",
         name: "senders",
@@ -1136,7 +1145,7 @@ mod tests {
                 assert!(!setting.name.contains(['_', '.']), "{}", setting.name);
             }
         }
-        assert_eq!(listed().len(), 48);
+        assert_eq!(listed().len(), 49);
         // What only tunes stays in the file, and in the reference.
         for key in [
             "sonny.sky_haiku_daily",

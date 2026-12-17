@@ -80,36 +80,39 @@ pub fn sets() -> Vec<Set> {
     };
     let mut agent = own();
     agent.extend(crate::served::agent_tools());
+    let base = vec![crate::served::memory(), crate::problems::tool()];
+    let acts: Vec<Value> = (crate::browser::tool().into_iter())
+        .chain(crate::desktop::tool())
+        .collect();
+    let tasks = crate::served::task_tools();
+    let lead = vec![crate::served::project()];
+    // `exec` describes those of the rest code mode keeps for scripts.
+    let others: Vec<Value> = [&base, &acts, &agent, &tasks, &lead]
+        .into_iter()
+        .flatten()
+        .cloned()
+        .collect();
     vec![
-        set(BASE, vec![crate::served::memory(), crate::problems::tool()]),
-        set(
-            EXEC,
-            crate::exec::tool(false)
-                .map(sandboxed)
-                .into_iter()
-                .collect(),
-        ),
-        set(
-            ACTS,
-            (crate::browser::tool().into_iter())
-                .chain(crate::desktop::tool())
-                .collect(),
-        ),
+        set(BASE, base),
+        set(EXEC, exec(&others).into_iter().collect()),
+        set(ACTS, acts),
         set(AGENT, agent),
-        set(TASKS, crate::served::task_tools()),
-        set(LEAD, vec![crate::served::project()]),
+        set(TASKS, tasks),
+        set(LEAD, lead),
     ]
 }
 
-/// `exec` with the text an agent in a sandbox is shown, the shell's
-/// fields for leaving it, as `description_sandboxed`.
-fn sandboxed(mut exec: Value) -> Value {
-    if let Some(confined) = crate::exec::tool(true)
+/// `exec` as `others`, Sonny's other tools, have it described, with the
+/// text an agent in a sandbox is shown, the shell's fields for leaving
+/// it, as `description_sandboxed`.
+pub fn exec(others: &[Value]) -> Option<Value> {
+    let mut exec = crate::exec::tool(false, others)?;
+    if let Some(confined) = crate::exec::tool(true, others)
         && confined["description"] != exec["description"]
     {
         exec["description_sandboxed"] = confined["description"].clone();
     }
-    exec
+    Some(exec)
 }
 
 /// The tools a bot in `role` has of Sonny's sets, in the order it follows
@@ -546,10 +549,14 @@ mod tests {
     /// sandbox beside the other, which the daemon shows in its place.
     #[test]
     fn exec_carries_the_text_an_agent_in_a_sandbox_is_shown() {
-        let Some(open) = crate::exec::tool(false) else {
+        let others: Vec<Value> = (sets().into_iter())
+            .filter(|set| set.name != EXEC)
+            .flat_map(|set| set.tools)
+            .collect();
+        let Some(open) = crate::exec::tool(false, &others) else {
             return;
         };
-        let confined = crate::exec::tool(true).unwrap();
+        let confined = crate::exec::tool(true, &others).unwrap();
         let [exec] = &sets()
             .into_iter()
             .find(|set| set.name == EXEC)
