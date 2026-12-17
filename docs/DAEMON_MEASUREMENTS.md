@@ -19909,3 +19909,32 @@ The Perf workflow's daemon screens, two alternating rounds a side as it runs the
 | lifecycle (32 bots, socket echo) | peak RSS, MiB | 34.797 | 34.846 | +0.1% |
 
 - Even: no store work per turn added, and every move is inside the gate's 15%. None of these screens starts a detached command, as expected of a change off the turn path.
+
+## A round larger than a summary step goes with its largest results as digests, 2026-12-17
+
+Matched screen as the Perf workflow runs it (Sonny's screen left out: this
+container has no ALSA to build Sonny), two rounds alternating main 2aa45d3
+and this change, release builds in one target folder, Linux x86_64:
+
+| Bench | Measure | Main | Change |
+| --- | --- | ---: | ---: |
+| admission | lone submit CPU, ms | 44.0 | 38.5 |
+| admission | burst submit p99, ms | 4.65 | 5.03 |
+| completion | release to terminal p99, ms | 13.1 | 13.0 |
+| footprint | idle RSS, MiB | 21.7 | 21.8 |
+| footprint | per idle bot, KiB | 2.01 | 2.29 |
+| footprint | RSS after a turn each, MiB | 44.0 | 42.6 |
+| footprint | CPU per turn, ms | 1.04 | 1.03 |
+| footprint | written to disk per turn, KiB | 50.5 | 56.5 |
+| lifecycle | CPU, s | 0.63 | 0.64 |
+| lifecycle | p95 turn, ms | 600 | 589 |
+| lifecycle | peak RSS, MiB | 33.7 | 33.1 |
+
+Store work per turn counts the same on both sides. None of these benches
+compacts, so the change's own work (a digest request per piece of an
+oversized result, read once off the runtime thread, and one write per piece)
+does not run in them; what they cover is `items_sent` and the summary
+request, which look up the digests only when a plan has any. Per idle bot
+and disk written per turn moved with the runner: two more footprint rounds
+gave main 1.44 to 1.64 KiB and 44.7 to 57.7 KiB, the change 1.51 to 1.82 KiB
+and 39.8 to 46.4 KiB.

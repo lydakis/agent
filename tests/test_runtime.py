@@ -47,11 +47,24 @@ def input_tokens(server, request):
 
 def is_summary(request):
     """A summary request in either form: a copy of the bot's call, or a
-    request of its own over a span. Both end in the compaction request."""
+    request of its own over a span. Both end in the compaction request. A
+    request for a digest of a tool result, which ends in the digest
+    request, is answered as one too."""
     items = request.get('input') or request.get('messages') or []
     content = items[-1].get('content') if items else None
-    return (isinstance(content, list) and bool(content) and items[-1].get('role') == 'user'
-            and content[-1].get('text', '').startswith('[compaction request]'))
+    if not (isinstance(content, list) and bool(content) and items[-1].get('role') == 'user'):
+        return False
+    text = content[-1].get('text', '')
+    return text.startswith('[compaction request]') or is_digest(request)
+
+
+def is_digest(request):
+    """A request for a digest of a tool result too large for a summary
+    request with the rest of its round."""
+    items = request.get('input') or request.get('messages') or []
+    content = items[-1].get('content') if len(items) == 1 else None
+    return (isinstance(content, list) and bool(content)
+            and '\n[digest request] ' in content[-1].get('text', ''))
 
 def read_body(handler):
     """The request's body, or None when the daemon stopped while sending
@@ -177,7 +190,12 @@ class Model(http.server.BaseHTTPRequestHandler):
                 self.wfile.write(body)
                 self.wfile.flush()
                 return
-            if is_summary(request) and getattr(self.server, 'compaction_refusals', 0):
+            refused = is_summary(request) and getattr(self.server, 'compaction_refusals', 0)
+            if refused and is_digest(request) and getattr(self.server, 'digests_first', 0):
+                # Digests answered before the refusals start.
+                self.server.digests_first -= 1
+                refused = False
+            if refused:
                 self.server.compaction_refusals -= 1
                 body = b'{"error":{"message":"synthetic compaction rate limit"}}'
                 self.send_response(429)
@@ -1100,7 +1118,8 @@ class AnthropicModel(http.server.BaseHTTPRequestHandler):
                                {'type': 'tool_use', 'id': 'toolu_1', 'name': 'echo', 'input': {'text': user[9:]}}]
                     stop = 'tool_use'
                 else:
-                    blocks.append({'type': 'text', 'text': 'reply:' + user})
+                    text = 'A short synthetic digest.' if is_digest(request) else 'reply:' + user
+                    blocks.append({'type': 'text', 'text': text})
                     stop = 'max_tokens' if user == 'incomplete' else 'end_turn'
             # Past the model's window, as `context_full` says for a work
             # call: a reply cut at the window (`stop`), or a request past
