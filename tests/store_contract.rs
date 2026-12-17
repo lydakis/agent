@@ -139,6 +139,7 @@ fn result(output: &str) -> Outcome {
         files: Default::default(),
         dropped: Vec::new(),
         ends_turn: false,
+        metrics: None,
     }
 }
 
@@ -5985,6 +5986,7 @@ fn schema_40_gives_every_existing_bot_the_defaults_and_completes_parked_turns() 
             &[],
             None,
             None,
+            None,
         )
         .unwrap();
         turn
@@ -7151,6 +7153,7 @@ fn artifacts_are_scoped_to_the_owning_bot_and_lineage_checks_use_depth() {
         files: Default::default(),
         dropped: Vec::new(),
         ends_turn: false,
+        metrics: None,
     };
     let (_, entry) = db.tool_finish(turn, "c1", &outcome).unwrap();
     assert_eq!(entry["data"]["artifacts"][0], "stdout");
@@ -8615,6 +8618,7 @@ fn usage(input: u64, output: u64, model: &str) -> Usage {
         daemon_ms: 0,
         speed: None,
         tier: Default::default(),
+        ..Default::default()
     }
 }
 /// A model round whose request sent `added` input tokens new.
@@ -10341,6 +10345,7 @@ fn a_running_turn_forks_at_its_newest_finished_round() {
         &[],
         None,
         None,
+        None,
     )
     .unwrap();
     assert_eq!(fork_point(&mut db, "Bob", "f5").unwrap(), answered);
@@ -10626,6 +10631,7 @@ fn schema_36_ends_a_turn_in_flight_and_keeps_its_history() {
             None,
             false,
             &[],
+            None,
             None,
             None,
         )
@@ -13994,6 +14000,7 @@ fn cached_input_tokens_are_kept_per_turn_and_per_bot_with_their_ratio() {
         daemon_ms: 0,
         speed: None,
         tier: Default::default(),
+        ..Default::default()
     };
     let warm = Usage {
         input_tokens: 300,
@@ -14010,6 +14017,7 @@ fn cached_input_tokens_are_kept_per_turn_and_per_bot_with_their_ratio() {
         daemon_ms: 0,
         speed: None,
         tier: Default::default(),
+        ..Default::default()
     };
     db.append(turn, vec![assistant("one")], &[], Some(&cold))
         .unwrap();
@@ -14076,6 +14084,7 @@ fn cache_migration_rebuilds_retained_usage_or_rolls_back_when_pruned() {
                         daemon_ms: 0,
                         speed: None,
                         tier: Default::default(),
+                        ..Default::default()
                     }),
                 )
                 .unwrap();
@@ -14118,6 +14127,7 @@ fn cache_migration_rebuilds_retained_usage_or_rolls_back_when_pruned() {
                     daemon_ms: 0,
                     speed: None,
                     tier: Default::default(),
+                    ..Default::default()
                 },
                 100,
                 None,
@@ -14532,6 +14542,7 @@ fn schema_47_turns_take_their_own_token_cap() {
         daemon_ms: 0,
         speed: None,
         tier: Default::default(),
+        ..Default::default()
     };
     {
         let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
@@ -21997,6 +22008,7 @@ fn usage_sums_turns_by_bot_model_and_bucket_from_where_each_started() {
         daemon_ms: 0,
         speed: None,
         tier: Default::default(),
+        ..Default::default()
     };
     let hour = 3_600_000;
     let now = std::time::SystemTime::now()

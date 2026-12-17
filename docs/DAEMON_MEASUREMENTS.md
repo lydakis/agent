@@ -19713,6 +19713,46 @@ The busy runs' history readers served 1,510 to 1,620 a second on 0.12.16 against
 
 - Even at every size.
 
+## Metrics to choose perf work by, 2026-12-17
+
+Six measures ride on rows the daemon already writes, with no schema step:
+a `usage` event's `after_calls_ms`, `build_ms`, `send_ms` and `instance`;
+`metrics` on a foreground command's or a wait's `tool_completed` and a
+daemon step's `step_completed`; `behind` on a `queued` event; and
+`stalls` in each pool's `stats`, an in-memory count. A queued submission
+to a running bot reads one bot row by its name for `behind`; nothing else
+reads the store. Matched screen as the Perf workflow runs it (Sonny's
+screen left out: this container has no ALSA to build Sonny), three rounds
+alternating main e27bc58 and this change, release builds of
+`--bin agent` in separate target folders, binaries copied fresh before
+each round, Linux x86_64, 4 CPUs; medians of the gate's runs:
+
+| Bench | Measure | Main | Change |
+| --- | --- | ---: | ---: |
+| admission | lone submit CPU, ms | 40.1 | 40.6 |
+| admission | burst submit p99, ms | 5.60 | 6.35 |
+| completion | release to terminal p99, ms | 12.0 | 12.3 |
+| footprint | idle RSS, MiB | 21.8 | 21.9 |
+| footprint | per idle bot, KiB | 2.43 | 2.16 |
+| footprint | RSS after a turn each, MiB | 39.7 | 39.7 |
+| footprint | CPU per turn, ms | 0.95 | 0.95 |
+| footprint | written to disk per turn, KiB | 46.0 | 44.4 |
+| lifecycle | CPU, s | 0.65 | 0.70 |
+| lifecycle | p95 turn, ms | 592 | 583 |
+| lifecycle | peak RSS, MiB | 32.8 | 33.0 |
+
+The store's work per turn is the same on both sides, and the gate warns
+on nothing. Burst submit p99 overlaps in every round (main 5.0 to 14.7,
+the change 4.9 to 10.8), as does lifecycle CPU (0.64 to 0.72 on main,
+0.63 to 0.71 with the change).
+
+What the fields add to the store, at a day of 304k model calls, 454k
+shell commands and 27k waits, as JSON in the events they join: about
+50 bytes a call for the three timings (each left out at zero) and 30 more
+where a provider has several accounts, about 15 to 24 MB; about 70 bytes a
+command, 32 MB; about 55 bytes a wait, 1.5 MB; and about 17 bytes a
+queued message. Some 50 to 60 MB a day in all.
+
 ## Claude calls mark where the last call ended, and thinking binds to the tools, 2026-12-17
 
 Each Claude request now puts a cache breakpoint on the last block of the

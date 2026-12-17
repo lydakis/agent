@@ -32,7 +32,7 @@ use crate::{
     fail, fail_with,
     output::Reply,
     provider::{ToolCall, Usage},
-    tools::{Choice, Declared, Outcome, Select, Sets, ToolList, ToolSet},
+    tools::{Choice, Declared, Metrics, Outcome, Select, Sets, ToolList, ToolSet},
 };
 use bytes::Bytes;
 pub use relations::{Flag, Placed, RelatesTo};
@@ -2054,6 +2054,16 @@ pub struct Unproven {
     pub sent: (u64, u64),
     pub before: Option<(u64, u64)>,
 }
+/// What ends a parked wait that its handles' results do not show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WaitEnd {
+    /// It stopped its handles first, as `terminate` asks.
+    Terminate,
+    /// Given no time, it waits only on calls that yielded, so its time
+    /// is 10 s.
+    Yield,
+}
 /// A turn parked on handles; it holds no task or memory until they resolve.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct Waiting {
@@ -2138,6 +2148,9 @@ pub struct Waiting {
     /// output when it ends or its yield runs out.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub poll: bool,
+    /// What ends the wait that its results do not show, for its metrics.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ends: Option<WaitEnd>,
     /// Parked before `call_id`, the first of `pending`, which has not
     /// started: a command the daemon's load gate held back. The gate's
     /// next reading that lets it start wakes the turn, which runs it then.
@@ -2279,13 +2292,8 @@ impl Gate {
 /// An answered call's result when nobody answered it in time.
 pub fn unserved(detail: String) -> Outcome {
     Outcome {
-        output: json!({"error":"tool_unserved","detail":detail}).to_string(),
-        artifacts: Vec::new(),
-        files: Default::default(),
-        parts: Vec::new(),
         failed: true,
-        dropped: Vec::new(),
-        ends_turn: false,
+        ..Outcome::text(json!({"error":"tool_unserved","detail":detail}).to_string())
     }
 }
 /// The tools a gate may hold back: the daemon's a bot has and those its
@@ -5787,7 +5795,15 @@ impl Database {
             let now = epoch_ms().max(0) as u64;
             let tx = conn.unchecked_transaction()?;
             for (turn, id) in started {
-                step_ended(&tx, turn, &id, true, Some("tool_outcome_unknown"), now)?;
+                step_ended(
+                    &tx,
+                    turn,
+                    &id,
+                    true,
+                    None,
+                    Some("tool_outcome_unknown"),
+                    now,
+                )?;
             }
             tx.commit()?;
         }
@@ -12267,6 +12283,21 @@ impl Database {
                 false,
                 options.spoken,
             );
+            // What it waits behind, so the time until a turn takes it is
+            // told apart: the running turn in its model call or its calls,
+            // or parked as the bot's status says; else the bot's earlier
+            // work, or a free active slot.
+            if !attach {
+                data["behind"] = json!(match (bot.running_turn, bot.status.as_str()) {
+                    (Some(_), "running") => match calls_open(&tx, name)? {
+                        true => "calls",
+                        false => "model",
+                    },
+                    (Some(_), parked) => parked,
+                    (None, _) if busy => "line",
+                    (None, _) => "slot",
+                });
+            }
             (if attach { "attached" } else { "queued" }, data)
         };
         // Its event says what it relates to, and what it changed of the
@@ -13831,6 +13862,9 @@ impl Database {
         if outcome.failed {
             data["failed"] = json!(true);
         }
+        if let Some(metrics) = outcome.metrics {
+            data["metrics"] = metrics.to_json();
+        }
         if lifted && takes_steps {
             // Its script runs on past the handle that answers it now: the
             // steps it runs are kept with this node, which its end tells of
@@ -14178,6 +14212,7 @@ impl Database {
             retrying: None,
             held_since_ms: None,
             poll: false,
+            ends: None,
             load: false,
             refilled: false,
             standard: false,
@@ -14251,6 +14286,7 @@ impl Database {
             retrying: None,
             held_since_ms: None,
             poll: false,
+            ends: None,
             load: true,
             refilled: false,
             standard: false,
@@ -14339,16 +14375,12 @@ impl Database {
         let expires_ms = (!paused).then_some(expires_ms.max(0) as u64);
         Ok(match output {
             Some(output) => CallAnswer::Given(Outcome {
-                output,
-                artifacts: Vec::new(),
-                files: Default::default(),
                 parts: parts
                     .map(|json| serde_json::from_str(&json))
                     .transpose()?
                     .unwrap_or_default(),
                 failed,
-                dropped: Vec::new(),
-                ends_turn: false,
+                ..Outcome::text(output)
             }),
             None if expires_ms.is_some_and(|at| now_ms >= at) => {
                 CallAnswer::Given(unserved(format!("no answer from {tag} in time")))
@@ -14469,6 +14501,7 @@ impl Database {
             retrying: None,
             held_since_ms: None,
             poll: false,
+            ends: None,
             load: false,
             refilled: false,
             standard: false,
@@ -15609,7 +15642,16 @@ impl Database {
     ) -> Result<Option<Resumed>> {
         let parent = step_parent(id).ok_or(Error::new("invalid_step"))?;
         let tx = Quick::savepoint(&self.conn)?;
-        let Some(bot) = step_ended(&tx, turn, id, outcome.failed, error, now_ms)? else {
+        let ended = step_ended(
+            &tx,
+            turn,
+            id,
+            outcome.failed,
+            outcome.metrics,
+            error,
+            now_ms,
+        )?;
+        let Some(bot) = ended else {
             return Ok(None);
         };
         (self.held_steps).end(turn, id, &outcome.words(), outcome.failed);
@@ -18278,6 +18320,7 @@ impl Database {
         pending: &[ToolCall],
         route: Option<&str>,
         summary_retry_ms: Option<u64>,
+        ends: Option<WaitEnd>,
     ) -> Result<Value> {
         self.suspend_wait(
             turn,
@@ -18289,6 +18332,7 @@ impl Database {
             route,
             summary_retry_ms,
             false,
+            ends,
         )
     }
     /// `suspend`, for a terminal poll when `poll` is set.
@@ -18304,6 +18348,7 @@ impl Database {
         route: Option<&str>,
         summary_retry_ms: Option<u64>,
         poll: bool,
+        ends: Option<WaitEnd>,
     ) -> Result<Value> {
         let bot = self.active(turn)?;
         let executing: bool = self.conn.query_row(
@@ -18340,6 +18385,7 @@ impl Database {
             retrying: None,
             held_since_ms: None,
             poll,
+            ends,
             load: false,
             refilled: false,
             standard: false,
@@ -18423,6 +18469,7 @@ impl Database {
             retrying: retrying.filter(|_| blocked.is_none()),
             blocked,
             poll: false,
+            ends: None,
             load: false,
             refilled,
             standard,
@@ -18516,6 +18563,7 @@ impl Database {
             retrying: None,
             held_since_ms: None,
             poll: false,
+            ends: None,
             load: false,
             refilled,
             standard: false,
@@ -18828,6 +18876,7 @@ impl Database {
             retrying: Some("process_interrupted".into()),
             held_since_ms: None,
             poll: false,
+            ends: None,
             load: false,
             rulings: BTreeMap::new(),
         };
@@ -23873,16 +23922,17 @@ fn step_refused(
     Ok(())
 }
 /// End a daemon step: its row in the audit trail finished, and its
-/// `step_completed` event, which a judge of a later call reads. `error`
-/// names why the daemon ended it, when it did: one it stopped
-/// (`step_stopped`), or one its stop cut off (`tool_outcome_unknown`), was
-/// closed before its end, and its row says `interrupted`. Nothing when it
-/// was ended already.
+/// `step_completed` event, which a judge of a later call reads, with
+/// `metrics`, what the daemon measured of it. `error` names why the
+/// daemon ended it, when it did: one it stopped (`step_stopped`), or one
+/// its stop cut off (`tool_outcome_unknown`), was closed before its end,
+/// and its row says `interrupted`. Nothing when it was ended already.
 fn step_ended(
     tx: &Connection,
     turn: i64,
     id: &str,
     failed: bool,
+    metrics: Option<Metrics>,
     error: Option<&str>,
     now_ms: u64,
 ) -> Result<Option<String>> {
@@ -23910,6 +23960,9 @@ fn step_ended(
         "ms":(now_ms as i64 - started_ms).max(0)});
     if failed {
         data["failed"] = json!(true);
+    }
+    if let Some(metrics) = metrics {
+        data["metrics"] = metrics.to_json();
     }
     if let Some(error) = error {
         data["error"] = json!(error);
@@ -24323,6 +24376,7 @@ fn kept_answer(
         retrying: None,
         held_since_ms: None,
         poll: false,
+        ends: None,
         load: false,
         refilled: false,
         standard: false,
@@ -25124,6 +25178,13 @@ fn start_locked(
     )?
     .execute(params![head, turn, bot.name, now])?;
     Ok(Some(head))
+}
+/// Whether `bot`'s running turn has calls of its last round still
+/// without their results.
+fn calls_open(conn: &Connection, bot: &str) -> Result<bool> {
+    Ok(conn
+        .prepare_cached("SELECT COALESCE(open_calls,0)>0 FROM bots WHERE name=?")?
+        .query_row([bot], |r| r.get(0))?)
 }
 /// A turn takes message `message` in as node `node`: words of 4 KiB or
 /// more then live only there.

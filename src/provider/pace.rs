@@ -440,7 +440,8 @@ const RAMP_DONE: u32 = 1024;
 
 /// What a pool did to its calls, for `stats`: how many it admitted, how
 /// many of those waited in the gate and for how long in all, how many it
-/// parked, how often a refusal closed it, and the overloads refused.
+/// parked, how often a refusal closed it, the overloads refused, and the
+/// calls that stalled.
 #[derive(Default)]
 struct Counts {
     admitted: u64,
@@ -449,6 +450,7 @@ struct Counts {
     parked: u64,
     closed: u64,
     overloads: u64,
+    stalls: u64,
 }
 
 /// The scale of a counted-input share: parts per million.
@@ -1239,6 +1241,10 @@ impl Pace {
         }
         clustered
     }
+    /// A call stalled: the model sent nothing for the stall bound.
+    pub fn stalled(&self) {
+        self.state.lock().unwrap().counts.stalls += 1;
+    }
     /// Learn the allowance from headers that precede every call they could
     /// count, such as a WebSocket upgrade's. Outstanding reservations stay
     /// reserved and are settled by their own usage.
@@ -1385,6 +1391,7 @@ impl Pace {
             "parked": state.counts.parked,
             "closed": state.counts.closed,
             "overloads": state.counts.overloads,
+            "stalls": state.counts.stalls,
         })
     }
     #[cfg(test)]

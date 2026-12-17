@@ -898,6 +898,24 @@ pub struct Usage {
     pub first_token_ms: u64,
     #[serde(skip_serializing_if = "is_zero")]
     pub daemon_ms: u64,
+    /// Of `daemon_ms`, from the last result of the round before landing
+    /// to this call's start: steers taken, compaction checked, the
+    /// context read. What these three leave of it ran from the model's
+    /// last answer to its calls starting.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub after_calls_ms: u64,
+    /// Of `daemon_ms`, from this attempt's start to its request handed to
+    /// the provider.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub build_ms: u64,
+    /// Of `daemon_ms`, from the request handed to the provider to its
+    /// send, less pacing.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub send_ms: u64,
+    /// The instance the call went to, `NAME@ACCOUNT`, when its provider
+    /// has several. Set by the turn that knows it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instance: Option<Box<str>>,
     /// The tier that served the call: the one the provider says (Claude's
     /// `usage.speed`, OpenAI's `service_tier`), which can be standard
     /// though a faster one was asked, else the one the call asked for.
@@ -1405,6 +1423,10 @@ impl Provider {
     /// How much longer this model's pool is closed by a rate limit, if it is.
     pub fn blocked_for(&self, model: &str) -> Option<std::time::Duration> {
         self.pools.get(&self.pool_key(model)).blocked_for()
+    }
+    /// A call to `model` stalled, counted in its pool's `stats`.
+    pub fn stalled(&self, model: &str) {
+        self.pools.get(&self.pool_key(model)).stalled();
     }
 
     /// The quota calls to `model` draw on: Claude's fast mode has a rate
