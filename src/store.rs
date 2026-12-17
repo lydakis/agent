@@ -19,6 +19,7 @@ mod context;
 mod db;
 pub mod history_index;
 mod pack;
+mod rehome;
 pub use context::{
     ContextPrefix, ContextUsage, STOPPED, pinned_item, thinking_bytes, without_thinking,
 };
@@ -36,6 +37,7 @@ pub use db::{
     UsageQuery, WaitEnd, Waiting, Wake, Window, WindowStart, Work, cache_hit, glob, listed_command,
     metadata, share, unserved,
 };
+pub use rehome::{Rehomed, rehome};
 
 /// A read on a reader's connection, given what counts its reader free
 /// again: called before the read hands back its answer, a read asked next
@@ -131,6 +133,40 @@ fn checkpoints(
             own_counters.record("writer_checkpoint", None, started, started, failed)
         },
     )
+}
+
+/// Refuse a store that is also reached by another name (a hard link): its
+/// lock and SQLite's WAL sidecars go by name, so the other name would get
+/// a lock and a log of its own on the same file.
+fn single_link(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    match std::fs::metadata(path) {
+        Ok(metadata) => {
+            use std::os::unix::fs::MetadataExt;
+            if metadata.nlink() != 1 {
+                return crate::fail("store_hard_links_unsupported");
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
+/// The file whose lock says which process owns the store at `path`, its
+/// real path: a daemon holds it as long as the store is open.
+fn owner_lock(path: &Path) -> std::io::Result<File> {
+    // Append rather than replace the suffix, so distinct files sharing a
+    // stem still have distinct ownership locks.
+    let mut lock_path = path.as_os_str().to_os_string();
+    lock_path.push(".owner-lock");
+    OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .open(lock_path)
 }
 
 /// The store's main file readable and writable by its owner alone, made so
@@ -1123,17 +1159,7 @@ impl Store {
                         }
                         Err(error) => return Err(error.into()),
                     };
-                    let mut lock_path = path.as_os_str().to_os_string();
-                    lock_path.push(".owner-lock");
-                    // Append rather than replace the suffix, so distinct files
-                    // sharing a stem still have distinct ownership locks.
-                    let lock = OpenOptions::new()
-                        .create(true)
-                        .truncate(false)
-                        .read(true)
-                        .write(true)
-                        .mode(0o600)
-                        .open(lock_path)?;
+                    let lock = owner_lock(&path)?;
                     match lock.try_lock() {
                         Ok(()) => {}
                         Err(_) if wait.is_none() => return crate::fail("store_already_owned"),
@@ -1152,18 +1178,7 @@ impl Store {
                     if let Some(owned) = owned {
                         let _ = owned.send(());
                     }
-                    // SQLite WAL sidecars cannot safely follow hard-link aliases.
-                    #[cfg(unix)]
-                    match std::fs::metadata(&path) {
-                        Ok(metadata) => {
-                            use std::os::unix::fs::MetadataExt;
-                            if metadata.nlink() != 1 {
-                                return crate::fail("store_hard_links_unsupported");
-                            }
-                        }
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(error) => return Err(error.into()),
-                    }
+                    single_link(&path)?;
                     owner_only(&path)?;
                     let mut db = Database::initialize(Connection::open(&path)?)?;
                     db.durability(durability)?;
