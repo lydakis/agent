@@ -564,18 +564,27 @@ fn relocated_text(text: &str, pairs: &[(String, String)]) -> String {
     text
 }
 
-/// Each daemon the home's list of daemons names, by its store and socket,
+/// Each daemon the home's list of daemons names, as a release before
+/// 0.13.0 kept it, and each of the person's list whose store is in the
+/// home (one an upgrade started there already), by its store and socket;
 /// and the home's own store's when it has one and is not listed.
 fn daemons(home: &Path) -> Vec<(PathBuf, PathBuf)> {
-    let mut listed: Vec<(PathBuf, PathBuf)> = (std::fs::read_dir(home.join("run/daemons")))
+    let lists = [(home.join("run/daemons"), false)]
         .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|entry| entry.path().extension().is_some_and(|e| e == "json"))
-        .filter_map(|entry| {
-            let text = std::fs::read_to_string(entry.path()).ok()?;
-            let known: serde_json::Value = serde_json::from_str(&text).ok()?;
+        .chain(agent_client::config::daemons().map(|list| (list, true)));
+    let mut listed: Vec<(PathBuf, PathBuf)> = lists
+        .flat_map(|(list, shared)| {
+            let entries = std::fs::read_dir(list).into_iter().flatten().flatten();
+            entries.map(move |entry| (entry.path(), shared))
+        })
+        .filter(|(path, _)| path.extension().is_some_and(|e| e == "json"))
+        .filter_map(|(path, shared)| {
+            let known: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
             let store = PathBuf::from(known["store"].as_str()?);
+            if shared && !store.starts_with(home) {
+                return None;
+            }
             let socket = match known["socket"].as_str() {
                 Some(socket) => PathBuf::from(socket),
                 None => agent_client::socket::default_socket(&store).ok()?,
@@ -586,12 +595,12 @@ fn daemons(home: &Path) -> Vec<(PathBuf, PathBuf)> {
     let own = home.join("state.sqlite");
     if let Ok(store) = agent_client::socket::canonical_store(&own)
         && own.exists()
-        && !listed.iter().any(|(listed, _)| *listed == store)
         && let Ok(socket) = agent_client::socket::default_socket(&store)
     {
         listed.push((store, socket));
     }
     listed.sort();
+    listed.dedup_by(|a, b| a.0 == b.0);
     listed
 }
 
