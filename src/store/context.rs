@@ -354,6 +354,58 @@ pub(crate) fn without_blank_text(item: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// An Anthropic item with `mark`, a cache breakpoint's `,"cache_control":`
+/// field, on its last content block, so a request can read back the cache
+/// the previous request wrote where it ended. The API looks for an earlier
+/// entry only about 20 blocks back from each breakpoint, and every tool
+/// call and tool result is a block: a round of ten or more parallel calls
+/// otherwise misses all of it. A block that cannot take a breakpoint
+/// (thinking, blank text, one that has one) leaves the item as it is with
+/// spaces after it, as long as the mark, so the request keeps the length
+/// counted for it.
+pub(crate) fn anchored(item: &[u8], mark: &[u8]) -> Vec<u8> {
+    #[derive(serde::Deserialize)]
+    struct Message<'a> {
+        #[serde(borrow)]
+        content: &'a serde_json::value::RawValue,
+    }
+    #[derive(serde::Deserialize)]
+    struct Block<'a> {
+        #[serde(rename = "type", borrow)]
+        kind: std::borrow::Cow<'a, str>,
+        #[serde(borrow)]
+        text: Option<std::borrow::Cow<'a, str>>,
+        cache_control: Option<serde::de::IgnoredAny>,
+    }
+    let last = || -> Option<usize> {
+        let encoded = std::str::from_utf8(item).ok()?;
+        let message: Message<'_> = serde_json::from_str(encoded).ok()?;
+        let blocks: Vec<&serde_json::value::RawValue> =
+            serde_json::from_str(message.content.get()).ok()?;
+        let raw = blocks.last()?.get();
+        let block: Block<'_> = serde_json::from_str(raw).ok()?;
+        let takes = !matches!(&*block.kind, "thinking" | "redacted_thinking")
+            && block.cache_control.is_none()
+            && block.text.is_none_or(|text| !text.trim().is_empty());
+        // Where the block's closing brace sits in the item.
+        let end = raw.as_ptr() as usize - encoded.as_ptr() as usize + raw.len() - 1;
+        takes.then_some(end)
+    };
+    let mut out = Vec::with_capacity(item.len() + mark.len());
+    match last() {
+        Some(end) => {
+            out.extend_from_slice(&item[..end]);
+            out.extend_from_slice(mark);
+            out.extend_from_slice(&item[end..]);
+        }
+        None => {
+            out.extend_from_slice(item);
+            out.resize(item.len() + mark.len(), b' ');
+        }
+    }
+    out
+}
+
 /// Whether `encoded` may hold blank text. Most items and blocks have no
 /// text that could be: one starts with a quote (empty), an escape, a space
 /// or a character past ASCII. The search skips parsing the rest, pictures
@@ -877,6 +929,33 @@ pub fn pinned_item(family: Family, text: &str, hour: bool) -> Result<Vec<u8>> {
 mod tests {
     use super::*;
     use crate::codec::Image;
+
+    #[test]
+    fn an_anchor_marks_the_last_block_or_goes_as_spaces() {
+        let mark = br#","cache_control":{"type":"ephemeral"}"#;
+        let marked = |item: serde_json::Value| {
+            let item = item.to_string().into_bytes();
+            let sent = anchored(&item, mark);
+            assert_eq!(sent.len(), item.len() + mark.len());
+            serde_json::from_slice::<serde_json::Value>(&sent).unwrap()
+        };
+        let result = json!({"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"a","content":"x"},
+            {"type":"tool_result","tool_use_id":"b","content":"y"}]});
+        let sent = marked(result.clone());
+        assert_eq!(sent["content"][0], result["content"][0]);
+        assert_eq!(sent["content"][1]["cache_control"], json!({"type":"ephemeral"}));
+        // A block the API takes no breakpoint on, one already marked, and
+        // content that is no list go unmarked, padded to the same length.
+        for item in [
+            json!({"role":"assistant","content":[{"type":"thinking","thinking":"t","signature":"s"}]}),
+            json!({"role":"user","content":[{"type":"text","text":" \n"}]}),
+            json!({"role":"user","content":[{"type":"text","text":"x","cache_control":{"type":"ephemeral"}}]}),
+            json!({"role":"user","content":"x"}),
+        ] {
+            assert_eq!(marked(item.clone()), item);
+        }
+    }
 
     #[test]
     fn only_a_call_that_awaits_its_result_calls_a_tool() {

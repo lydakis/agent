@@ -1687,6 +1687,15 @@ impl Provider {
         self.cache_hour && self.takes_cache_hour(model)
     }
 
+    /// The bytes that put a cache breakpoint on a Claude block, with this
+    /// call's lifetime; `None` for Responses, which caches any prefix.
+    pub fn cache_mark(&self, model: &str) -> Option<Bytes> {
+        (self.family == Family::Anthropic).then(|| {
+            let cache = crate::codec::cache_control(self.cache_hour_for(model));
+            format!(",\"cache_control\":{cache}").into()
+        })
+    }
+
     /// Whether a call to `model` here may ask for the hour-long cache at
     /// all, whatever a bot's setting.
     pub fn takes_cache_hour(&self, model: &str) -> bool {

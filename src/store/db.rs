@@ -10661,6 +10661,7 @@ impl Database {
             false,
             elided,
             &[],
+            None,
             &mut Joined::default(),
         )
     }
@@ -10676,6 +10677,7 @@ impl Database {
         reasoning: bool,
         elided: i64,
         marks: &[(i64, bytes::Bytes)],
+        anchor: Option<(i64, &[u8])>,
         joined: &mut Joined,
     ) -> Result<Vec<u8>> {
         let mut statement = self.conn.prepare_cached(concat!(
@@ -10688,36 +10690,48 @@ impl Database {
             .conn
             .prepare_cached("SELECT item FROM stubs WHERE node=?")?;
         let mut out = Vec::new();
-        for id in ids {
-            if let Ok(at) = marks.binary_search_by_key(id, |(id, _)| *id) {
+        for &id in ids {
+            if let Ok(at) = marks.binary_search_by_key(&id, |(id, _)| *id) {
                 joined.send(&mut out, &marks[at].1);
             }
-            if *id <= elided
+            // The anchor's mark goes into its item, or as spaces when the
+            // item can't take it, so the item's length counts it either way.
+            let mark = anchor.and_then(|(at, mark)| (at == id).then_some(mark));
+            let send = |joined: &mut Joined, out: &mut Vec<u8>, item: &[u8]| match mark {
+                Some(mark) => joined.send(out, &super::context::anchored(item, mark)),
+                None => joined.send(out, item),
+            };
+            if id <= elided
                 && let Some(stub) = stubs
                     .query_row([id], |r| Ok(r.get_ref(0)?.as_blob()?.to_vec()))
                     .optional()?
             {
-                joined.send(&mut out, &stub);
+                send(joined, &mut out, &stub);
                 continue;
             }
+            let padding = mark.map_or(0, <[u8]>::len);
             statement.query_row([id], |r| {
                 let item = r.get_ref(0)?.as_blob()?;
-                if reasoning && strip.strips(*id) && super::context::reasoning(item) {
+                if reasoning && strip.strips(id) && super::context::reasoning(item) {
+                    out.resize(out.len() + padding, b' ');
                     return Ok(());
                 }
-                let item = match (strip.strips(*id) && r.get::<_, i64>(1)? > 0)
+                let item = match (strip.strips(id) && r.get::<_, i64>(1)? > 0)
                     .then(|| super::without_thinking(item))
                     .flatten()
                 {
                     // Thinking was all it held: left out.
-                    Some(kept) if kept.is_empty() => return Ok(()),
+                    Some(kept) if kept.is_empty() => {
+                        out.resize(out.len() + padding, b' ');
+                        return Ok(());
+                    }
                     Some(kept) => std::borrow::Cow::Owned(kept),
                     None => std::borrow::Cow::Borrowed(item),
                 };
                 match super::context::without_blank_text(&item) {
-                    Some(kept) if kept.is_empty() => joined.skip(&mut out, item.len()),
-                    Some(kept) => joined.send(&mut out, &kept),
-                    None => joined.send(&mut out, &item),
+                    Some(kept) if kept.is_empty() => joined.skip(&mut out, item.len() + padding),
+                    Some(kept) => send(joined, &mut out, &kept),
+                    None => send(joined, &mut out, &item),
                 }
                 Ok(())
             })?;
