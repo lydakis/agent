@@ -698,8 +698,10 @@ fn daemons(home: &Path) -> Vec<(PathBuf, PathBuf)> {
         })
         .collect();
     let own = home.join("state.sqlite");
+    // Only when not listed: a listed one keeps the socket it was given.
     if let Ok(store) = agent_client::socket::canonical_store(&own)
         && own.exists()
+        && !listed.iter().any(|(listed, _)| *listed == store)
         && let Ok(socket) = agent_client::socket::default_socket(&store)
     {
         listed.push((store, socket));
@@ -1529,7 +1531,11 @@ mod tests {
         let new = home.new_home().join("state.sqlite");
         // Its records are named by the moved store's real path.
         let key = crate::reactions::key(&new, 7);
-        assert!(home.new_home().join(format!("reactions/{key}.json")).exists());
+        assert!(
+            home.new_home()
+                .join(format!("reactions/{key}.json"))
+                .exists()
+        );
         assert_eq!(
             *asked.said.borrow(),
             [
