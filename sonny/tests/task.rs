@@ -1431,6 +1431,50 @@ fn an_agent_given_other_work_moves_to_a_fresh_worktree_and_leaves_its_folder() {
 }
 
 #[test]
+fn an_open_agent_given_other_work_stops_hearing_the_board_it_worked_from() {
+    let lab = Lab::new("give-board");
+    let (ok, said) = lab.task(false, false);
+    assert!(ok, "{said}");
+    let old = lab.home.join(".agent/worktrees/demo.fix");
+    let bot = serde_json::json!({"name": "demo.fix", "bot_id": 4,
+        "created_by": "demo.lead", "workspace": old});
+    std::fs::write(lab.scratch.join("run.log.inspect"), bot.to_string()).unwrap();
+    std::fs::write(
+        lab.scratch.join("run.log.ls"),
+        serde_json::json!([bot]).to_string(),
+    )
+    .unwrap();
+    // Sonny's follow of its task's board, a thread it holds work in there,
+    // and one it added itself.
+    let follows = lab.store().with_extension("sqlite.lookout");
+    std::fs::create_dir_all(&follows).unwrap();
+    let file = follows.join("demo.fix.json");
+    std::fs::write(
+        &file,
+        serde_json::json!({"subscriptions": [
+            {"name": "board.demo.a", "sources": ["commons"], "bot_id": 4,
+                "filter": {"board": ["demo/a"], "event": ["opened", "dropped"]},
+                "about": "you work from the board demo/a"},
+            {"name": "commons.t1", "sources": ["commons"], "bot_id": 4,
+                "filter": {"thread": ["t1"]}, "about": "you hold this work"},
+            {"name": "ci", "sources": ["commons"], "bot_id": 4},
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let call = serde_json::json!({"name": "docs", "agent": "demo.fix",
+        "title": "Write the docs", "brief": "write the docs", "reason": "it knows the code"});
+    let (ok, said) = lab.tool(&lab.repo.join("src"), "start_task", call, false);
+    assert!(ok, "{said}");
+    let kept: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    let names: Vec<&str> = (kept["subscriptions"].as_array().unwrap().iter())
+        .map(|sub| sub["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["commons.t1", "ci"], "{kept}");
+}
+
+#[test]
 fn a_task_s_name_has_no_at() {
     let lab = Lab::new("at");
     let start =
