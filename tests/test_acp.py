@@ -276,7 +276,7 @@ class AcpTests(ModelFixture):
         # as is the lookout.
         companions = self.daemon.request('companions')['result']['companions']
         # Each runs by a name of its own, which is Sonny's program.
-        names = self.path / '.agent/sonny/programs/names'
+        names = self.path / '.agent/programs/names'
         self.assertEqual(sorted((c['name'], c['command'], c['args'][0]) for c in companions),
                          [('sonny-lookout', str(names / 'sonny-lookout'), 'lookout'),
                           ('sonny-tool-host', str(names / 'sonny-tool-host'), 'tool-host')])
@@ -331,7 +331,7 @@ class AcpTests(ModelFixture):
         reacted, _ = child.answer_of(child.ask('_sonny/react', {
             'sessionId': child_session, 'messageId': said[-1]['messageId'], 'emoji': '👍'}))
         self.assertEqual(reacted.get('result'), {}, reacted)
-        kept = self.path / '.agent/sonny/t3/sessions' / child_session
+        kept = self.path / '.agent/t3/sessions' / child_session
         fix = self.daemon.request('inspect', bot='calc.fix')['result']
         # The thread is the task by its identity and store, not its name alone.
         pinned = json.loads(kept.read_text())

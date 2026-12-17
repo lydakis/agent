@@ -82,7 +82,7 @@ def bulk_calls(root, index, mib, rounds):
     name = f'bulk{index}.pdf'
     raw = bytes([index + 1]) * (mib << 20)
     upload = message('open', {'file': {'name': name}}, raw)
-    opened = root / 'lender/.agent/sonny/links/opened'
+    opened = root / 'lender/.agent/linked/opened'
     (peer / 'ready').touch()
     wait_for(root / 'go')
     ends = []

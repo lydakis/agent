@@ -665,11 +665,11 @@ class BurstLedgerTests(unittest.TestCase):
         self.assertTrue(inside(json.dumps({'path': '/r/shop/.gitignore'}), repo))
         self.assertTrue(inside(json.dumps({'input': '*** Begin Patch\n*** Add File: shop/clock.py\n'}), repo))
         self.assertFalse(inside(json.dumps({'path': '$SONNY_STATE/handoff.md', 'content': 'gitignore'}), repo))
-        self.assertFalse(inside(json.dumps({'path': '/h/.agent/sonny/state/notes.md'}), repo))
+        self.assertFalse(inside(json.dumps({'path': '/h/.agent/state/notes.md'}), repo))
         # The trail cuts long arguments at 256 characters: a cut preview
         # still tells by the paths it names, and one naming none is unknown.
         cut = lambda args: json.dumps(args)[:256]
-        note = {'path': '/h/.agent/sonny/state/notes.md', 'content': 'gitignore ' * 40}
+        note = {'path': '/h/.agent/state/notes.md', 'content': 'gitignore ' * 40}
         self.assertFalse(inside(cut(note), repo))
         self.assertTrue(inside(cut({'path': 'shop/clock.py', 'content': 'x' * 400}), repo))
         self.assertTrue(inside(cut({'input': '*** Begin Patch\n*** Update File: shop/clock.py\n' + 'x' * 400}), repo))
