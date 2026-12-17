@@ -389,7 +389,7 @@ fn move_now(homes: &Homes, outside: &Outside, mine: Option<(u64, u64)>) -> Resul
                     store.display()
                 ))
             })?;
-            stopped.push(store);
+            stopped.push((store, socket));
         }
     }
     if let Some((store, _)) = running(true) {
@@ -408,13 +408,12 @@ fn move_now(homes: &Homes, outside: &Outside, mine: Option<(u64, u64)>) -> Resul
         ))
     })?;
     finish(homes, outside, &listed)?;
-    // What it stopped starts again where it is now, on its store's socket.
-    for store in stopped
-        .into_iter()
-        .filter_map(|store| relocated(store, &homes.pairs))
-    {
-        if let Ok(socket) = agent_client::socket::default_socket(&store) {
-            let _ = (outside.start)(&store, &socket);
+    // What it stopped starts again where it is now, on its socket.
+    for (store, socket) in stopped {
+        if let Some(moved) = relocated(store, &homes.pairs)
+            && let Some(socket) = moved_socket(store, socket, &homes.pairs)
+        {
+            let _ = (outside.start)(&moved, &socket);
         }
     }
     (outside.schedule)();
@@ -516,7 +515,11 @@ type Step<'a> = (
 fn undo(homes: &Homes, outside: &Outside, steps: &[Step]) -> Result<(), String> {
     let marker = homes.new.join(MARKER);
     let back = homes.back(&marker);
+    // The marker says what is still done as each is undone: a step's line
+    // goes first, as doing it again is harmless, and a store's or a
+    // folded name's once it is back. An undo cut short resumes forward.
     for (name, _, step) in steps.iter().rev() {
+        forget(&marker, name);
         match *name {
             "fold" => unfold(&homes.new, &marker)?,
             "worktrees" => {}
@@ -525,6 +528,7 @@ fn undo(homes: &Homes, outside: &Outside, steps: &[Step]) -> Result<(), String> 
                 for line in crate::upgrade::lines(&marker) {
                     if let Some(store) = line.strip_prefix(REHOMED) {
                         (outside.rehome)(Path::new(store), &back)?;
+                        forget(&marker, &line);
                     }
                 }
             }
@@ -538,6 +542,17 @@ fn undo(homes: &Homes, outside: &Outside, steps: &[Step]) -> Result<(), String> 
     }
     let _ = std::fs::remove_file(homes.old.join(MARKER));
     Ok(())
+}
+
+/// Where the daemon of `store`, which listened on `socket`, listens once
+/// moved: its new store's own socket when `socket` was the old's, else
+/// `socket`, moved with the home when it was in it.
+fn moved_socket(store: &Path, socket: &Path, pairs: &[(String, String)]) -> Option<PathBuf> {
+    let default = |store: &Path| agent_client::socket::default_socket(store).ok();
+    match default(store).is_some_and(|own| own == socket) {
+        true => default(&relocated(store, pairs)?),
+        false => Some(relocated(socket, pairs).unwrap_or_else(|| socket.to_owned())),
+    }
 }
 
 /// `path` under the `to` of the pair whose `from` it is at or under.
@@ -622,17 +637,27 @@ fn held(store: &Path) -> bool {
 /// The lock of the automation whose fire this process is, by its file's
 /// device and inode, which the move does not wait on.
 fn own_fire() -> Option<(u64, u64)> {
+    fire_lock(
+        std::env::var(crate::scheduler::LOCK_FD)
+            .ok()?
+            .parse()
+            .ok()?,
+    )
+}
+
+/// [`own_fire`] of the descriptor `fd`.
+fn fire_lock(fd: i32) -> Option<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
-    let fd: i32 = std::env::var(crate::scheduler::LOCK_FD)
-        .ok()?
-        .parse()
-        .ok()?;
     // SAFETY: the descriptor is only looked at, through a File that is
     // never dropped, so it stays this process's.
     let file = std::mem::ManuallyDrop::new(unsafe {
         <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(fd)
     });
     let meta = file.metadata().ok()?;
+    // Kept from what the move starts, a daemon above all, which would
+    // hold the automation's lock for as long as it runs.
+    // SAFETY: a flag set on a descriptor this process has.
+    unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
     Some((meta.dev(), meta.ino()))
 }
 
@@ -712,8 +737,21 @@ fn unfold(home: &Path, marker: &Path) -> Result<(), String> {
         }
         std::fs::create_dir_all(&inner).map_err(|e| format!("{}: {e}", inner.display()))?;
         std::fs::rename(&from, inner.join(name)).map_err(|e| format!("{}: {e}", from.display()))?;
+        forget(marker, &line);
     }
     Ok(())
+}
+
+/// `line` taken out of the marker `marker`.
+fn forget(marker: &Path, line: &str) {
+    let lines = crate::upgrade::lines(marker);
+    if lines.iter().any(|kept| kept == line) {
+        let text: String = (lines.iter())
+            .filter(|kept| *kept != line)
+            .map(|kept| format!("{kept}\n"))
+            .collect();
+        let _ = std::fs::write(marker, text);
+    }
 }
 
 /// Git's links to each worktree in `worktrees` made again where it is now,
@@ -839,25 +877,42 @@ fn automations(jobs: &Path, pairs: &[(String, String)]) -> Result<(), String> {
             Some(PathBuf::from(program.get(at + 1)?.as_str()?))
         };
         let store = value(program, "--store");
-        let own_socket = store.as_deref().and_then(|store| {
-            let socket = value(program, "--socket")?;
-            let new = moved(&store.to_string_lossy())?;
-            (agent_client::socket::default_socket(store).ok()? == socket)
-                .then(|| agent_client::socket::default_socket(&new).ok())
-                .flatten()
-        });
+        let socket = |socket: &str| match &store {
+            Some(store) => moved_socket(store, Path::new(socket), pairs),
+            None => moved(socket),
+        };
         let mut changed = false;
         for at in 1..program.len() {
             let Some(flag) = program[at - 1].as_str().filter(|f| PATH_FLAGS.contains(f)) else {
                 continue;
             };
-            let now = match (flag, &own_socket) {
-                ("--socket", Some(socket)) => Some(socket.clone()),
+            let now = match flag {
+                "--socket" => program[at].as_str().and_then(socket),
                 _ => program[at].as_str().and_then(moved),
             };
-            if let Some(now) = now {
+            if let Some(now) = now.filter(|now| program[at] != now.to_string_lossy().as_ref()) {
                 program[at] = serde_json::json!(now);
                 changed = true;
+            }
+        }
+        // The daemon a job reaches by its environment (the memory
+        // cleanup's): its store and socket, as by the flags.
+        let store = job["environment"]["AGENT_STORE"]
+            .as_str()
+            .map(PathBuf::from);
+        if let Some(environment) = job["environment"].as_object_mut() {
+            for (name, value) in environment.iter_mut() {
+                let Some(was) = value.as_str() else {
+                    continue;
+                };
+                let now = match (name.as_str(), &store) {
+                    ("AGENT_SOCKET", Some(store)) => moved_socket(store, Path::new(was), pairs),
+                    _ => moved(was),
+                };
+                if let Some(now) = now.filter(|now| now.as_os_str() != was) {
+                    *value = serde_json::json!(now);
+                    changed = true;
+                }
             }
         }
         if let Some(now) = job["watch"].as_str().and_then(moved) {
@@ -1050,6 +1105,16 @@ mod tests {
                 "environment": {}, "calendar": [],
             });
             self.put(".agent/automations/jobs/a.json", &format!("{job}\n"));
+            let socket = agent_client::socket::default_socket(Path::new(&store)).unwrap();
+            let cleanup = serde_json::json!({
+                "program": ["/bin/sonny", "memory", "cleanup", "run"],
+                "environment": {"AGENT_STORE": store, "AGENT_SOCKET": socket, "LANG": "C"},
+                "calendar": [],
+            });
+            self.put(
+                ".agent/automations/jobs/cleanup.json",
+                &format!("{cleanup}\n"),
+            );
             self.put(".agent/worktrees/.stores/demo.fix", &format!("{store}\n"));
             let key = crate::reactions::key(Path::new(&store), 7);
             for kept in [
@@ -1088,6 +1153,8 @@ mod tests {
         /// A store's rehome to the new home fails while its path holds
         /// this.
         refuse: RefCell<Option<String>>,
+        /// A store's rehome back fails while its path holds this.
+        refuse_back: RefCell<Option<String>>,
         /// The detached commands each daemon says it runs.
         detached: RefCell<Vec<String>>,
     }
@@ -1107,8 +1174,12 @@ mod tests {
             rehome: &|store, pairs| {
                 say(format!("rehome {} {}", store.display(), said(pairs)));
                 let forward = pairs[0].1.starts_with(home.new_home());
-                match asked.refuse.borrow().as_deref() {
-                    Some(text) if forward && store.to_string_lossy().contains(text) => {
+                let refuse = match forward {
+                    true => asked.refuse.borrow().clone(),
+                    false => asked.refuse_back.borrow().clone(),
+                };
+                match refuse {
+                    Some(text) if store.to_string_lossy().contains(&text) => {
                         Err("store_busy".into())
                     }
                     _ => Ok(()),
@@ -1146,6 +1217,15 @@ mod tests {
             "{job}"
         );
         assert!(job.contains(&format!("{}/worktrees/demo.fix", new.display())));
+        let cleanup: serde_json::Value =
+            serde_json::from_str(&home.read(".sonny/automations/jobs/cleanup.json")).unwrap();
+        let socket = agent_client::socket::default_socket(Path::new(&store)).unwrap();
+        assert_eq!(cleanup["environment"]["AGENT_STORE"], store);
+        assert_eq!(
+            cleanup["environment"]["AGENT_SOCKET"],
+            socket.to_string_lossy().as_ref()
+        );
+        assert_eq!(cleanup["environment"]["LANG"], "C");
         assert!(
             job.contains("test -f ~/.agent/flag"),
             "the writer's command stays"
@@ -1253,17 +1333,21 @@ mod tests {
         let store = home.old().join("state.sqlite");
         let lock = std::fs::File::create(home.0.join(".agent/state.sqlite.owner-lock")).unwrap();
         lock.lock().unwrap();
+        // Its socket is one the person chose, inside the home.
+        let socket = home.old().join("run/mine.sock");
+        let entry = serde_json::json!({"store": store, "socket": socket});
+        home.put(".agent/run/daemons/1.json", &entry.to_string());
         let asked = Asked::default();
         let say = |line: String| asked.said.borrow_mut().push(line);
         let outside = Outside {
             detached: &|_, _| Ok(Vec::new()),
-            stop: &|store, _| {
+            stop: &|store, socket| {
                 lock.unlock().unwrap();
-                say(format!("stop {}", store.display()));
+                say(format!("stop {} {}", store.display(), socket.display()));
                 Ok(())
             },
-            start: &|store, _| {
-                say(format!("start {}", store.display()));
+            start: &|store, socket| {
+                say(format!("start {} {}", store.display(), socket.display()));
                 Ok(())
             },
             rehome: &|_, _| Ok(()),
@@ -1275,8 +1359,12 @@ mod tests {
         assert_eq!(
             *asked.said.borrow(),
             [
-                format!("stop {}", store.display()),
-                format!("start {}", new.display())
+                format!("stop {} {}", store.display(), socket.display()),
+                format!(
+                    "start {} {}",
+                    new.display(),
+                    home.new_home().join("run/mine.sock").display()
+                )
             ]
         );
     }
@@ -1444,6 +1532,54 @@ mod tests {
         let names = [&other, &own, &other].map(|store| store.display().to_string());
         assert_eq!(rehomed, names);
         assert!(!home.new_home().exists());
+    }
+
+    #[test]
+    fn an_undo_cut_short_resumes_forward_from_what_is_still_done() {
+        let home = Home::new("undo");
+        home.shared_install();
+        let other = home.old().join("other.sqlite");
+        std::fs::write(&other, "").unwrap();
+        let entry = serde_json::json!({"store": other, "socket": home.0.join("o.sock")});
+        home.put(".agent/run/daemons/1.json", &entry.to_string());
+        let asked = Asked::default();
+        *asked.refuse.borrow_mut() = Some("state.sqlite".into());
+        *asked.refuse_back.borrow_mut() = Some("other.sqlite".into());
+        let stuck = moved(&home, &asked).unwrap_err();
+        assert!(stuck.contains("moving it back failed too"), "{stuck}");
+        // `other` is still rewritten, and the marker says so.
+        let marker = crate::upgrade::lines(&home.new_home().join(MARKER));
+        let line = format!(
+            "{REHOMED}{}",
+            home.new_home().join("other.sqlite").display()
+        );
+        assert!(marker.contains(&line), "{marker:?}");
+        *asked.refuse.borrow_mut() = None;
+        *asked.refuse_back.borrow_mut() = None;
+        asked.said.take();
+        moved(&home, &asked).unwrap();
+        assert_moved(&home);
+        // Only the store not rewritten is rewritten at the resume.
+        let rehomed: Vec<String> = (asked.said.take().into_iter())
+            .filter_map(|line| Some(line.strip_prefix("rehome ")?.split(' ').next()?.to_owned()))
+            .collect();
+        assert_eq!(
+            rehomed,
+            [home.new_home().join("state.sqlite").display().to_string()]
+        );
+    }
+
+    #[test]
+    fn a_fire_s_lock_is_kept_from_what_the_move_starts() {
+        use std::os::fd::AsRawFd;
+        let file = std::fs::File::open("/dev/null").unwrap();
+        let fd = file.as_raw_fd();
+        // SAFETY: flags of a descriptor this test owns.
+        unsafe { libc::fcntl(fd, libc::F_SETFD, 0) };
+        assert!(fire_lock(fd).is_some());
+        // SAFETY: as above.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        assert_eq!(flags & libc::FD_CLOEXEC, libc::FD_CLOEXEC);
     }
 
     #[test]
