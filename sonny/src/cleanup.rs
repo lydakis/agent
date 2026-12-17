@@ -14,7 +14,7 @@
 //! The agent's name is one of Sonny's own (`.memory-cleanup-N`), so the
 //! person's lists leave it out. One that failed stays open. No budget caps
 //! its turn. What it did, and the agent under way, is
-//! `~/.agent/sonny/memory-cleanup.json`, written before each step, so a
+//! `~/.sonny/memory-cleanup.json`, written before each step, so a
 //! night cut short is carried on by the next: the same agent, the same
 //! request, which the daemon takes once.
 //!
@@ -47,7 +47,7 @@ const NIGHTLY: &str = "30 3 * * *";
 const RUN_WAIT_MS: u64 = 86_400_000;
 pub const USAGE: &str = "memory schedule [--model PROVIDER/MODEL [--effort LEVEL] [--speed SPEED]] [--cron 'MIN HOUR DAY MONTH WEEKDAY']\n         each night starts an agent on --model; without it, the model scheduled before\n       memory unschedule";
 
-/// `sonny memory schedule|unschedule`, as `~/.agent/memory` runs them:
+/// `sonny memory schedule|unschedule`, as `~/.sonny/memory` runs them:
 /// the person's, from their shell, on its daemon.
 pub fn cli(verb: &str, args: &[String]) -> i32 {
     let done = (|| {
@@ -82,7 +82,7 @@ fn job(places: &Places) -> PathBuf {
 
 /// What its nights did, and the agent under way.
 fn state_path(home: &Path) -> PathBuf {
-    crate::own::folder_in(home).join("memory-cleanup.json")
+    agent_client::config::home_in(home).join("memory-cleanup.json")
 }
 
 fn memory_root(home: &Path) -> PathBuf {
@@ -776,7 +776,7 @@ pub fn by_default(lead: &Value, store: &Path, socket: &Path) {
         socket: Some(socket.to_owned()),
     };
     std::thread::spawn(move || {
-        let record = crate::own::folder_in(&home).join("migrated");
+        let record = agent_client::config::home_in(&home).join("migrated");
         if !crate::upgrade::once(&record, MOVED, || moved(&home, &sonny, model.as_deref())) {
             return;
         }
@@ -794,7 +794,7 @@ pub fn by_default(lead: &Value, store: &Path, socket: &Path) {
 /// Where why Sonny could not schedule the nightly cleanup is kept, until
 /// it can.
 pub(crate) fn unscheduled_path(home: &Path) -> PathBuf {
-    crate::own::folder_in(home).join("cleanup-not-scheduled.json")
+    agent_client::config::home_in(home).join("cleanup-not-scheduled.json")
 }
 
 /// Keep why the cleanup could not be scheduled, or, once it was, forget it.

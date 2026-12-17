@@ -17,7 +17,7 @@ const WINDOW_HEIGHT: u32 = 1600;
 /// put a link in a file's place for the browser or Sonny to follow, or a
 /// file of its own where Sonny looks for one it kept.
 pub fn pages() -> PathBuf {
-    match crate::own::folder() {
+    match agent_client::config::home() {
         Some(folder) => folder.join("pages"),
         None => std::env::temp_dir().join("sonny-pages"),
     }

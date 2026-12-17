@@ -1830,7 +1830,7 @@ impl View {
                     );
                 } else if item.kind == Kind::Setup {
                     self.notice = Some(
-                        "it goes once the cleanup is scheduled: `~/.agent/memory schedule --model PROVIDER/MODEL`"
+                        "it goes once the cleanup is scheduled: `~/.sonny/memory schedule --model PROVIDER/MODEL`"
                             .into(),
                     );
                 } else {
@@ -4981,11 +4981,11 @@ pub(crate) mod tests {
     fn a_cleanup_sonny_could_not_schedule_is_a_failure_in_every_window() {
         let home = std::env::temp_dir().join(format!("bg-unscheduled-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
-        std::fs::create_dir_all(home.join(".agent/sonny")).unwrap();
+        std::fs::create_dir_all(agent_client::config::home_in(&home)).unwrap();
         assert_eq!(unscheduled(crate::cleanup::unscheduled(&home)), None);
         let at = now_ms() / 1000 - 120;
         std::fs::write(
-            home.join(".agent/sonny/cleanup-not-scheduled.json"),
+            agent_client::config::home_in(&home).join("cleanup-not-scheduled.json"),
             json!({"why": "automations_unsupported: no scheduler here", "at": at}).to_string(),
         )
         .unwrap();

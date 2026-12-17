@@ -1447,8 +1447,8 @@ impl Margin {
     /// The margin kept under `key`, the bot's [`crate::reactions::key`];
     /// none kept, or no key, is an empty one.
     pub fn load(key: Option<&str>) -> Self {
-        let file =
-            key.and_then(|key| Some(crate::own::folder()?.join(format!("margin/{key}.json"))));
+        let file = key
+            .and_then(|key| Some(agent_client::config::home()?.join(format!("margin/{key}.json"))));
         let kept = (file.as_ref())
             .and_then(|file| std::fs::read(file).ok())
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())

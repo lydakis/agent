@@ -543,7 +543,7 @@ pub fn start(here: &Path, project: &str, starter: &str, start: &Start) -> Result
         }
     };
     let store = started_on(start);
-    // Which daemon's task its folder in `~/.agent/worktrees` is, so no
+    // Which daemon's task its folder in `~/.sonny/worktrees` is, so no
     // other daemon's lead takes it over or counts it gone.
     if let Some(store) = &store
         && home_dir().is_ok_and(|home| place.dir.starts_with(worktrees_in(&home)))
@@ -1781,7 +1781,7 @@ fn record_of(name: &str) -> Result<PathBuf, String> {
 }
 
 /// Where Sonny records which daemon's task each folder it made in
-/// `~/.agent/worktrees` is, by the store that daemon serves: task names
+/// `~/.sonny/worktrees` is, by the store that daemon serves: task names
 /// are a project's and a task's, the same on every daemon of the person's,
 /// and their folders one place for all.
 fn store_record_of(name: &str) -> Result<PathBuf, String> {
@@ -2050,7 +2050,7 @@ pub(crate) enum Lost {
 
 /// The worktree of the task `name`, removed past `[sonny] task_worktrees`
 /// with its branch kept, made again at its path in `home`'s
-/// `~/.agent/worktrees` from the branch `agent/NAME`, as the Codex app
+/// `~/.sonny/worktrees` from the branch `agent/NAME`, as the Codex app
 /// restores a worktree it cleaned up: `workspace` is the folder in it its
 /// agent works at, made too when the branch's last commit has none. The
 /// branch is looked for in the repository Sonny recorded the task made of,
@@ -2380,7 +2380,7 @@ fn within(copy: &Path, prefix: &Path) -> PathBuf {
 
 /// The provider credentials this process may hold, as the daemon keeps
 /// them from a bot's shell: the well-known keys, Bedrock's, the key a
-/// provider in `AGENT_PROVIDER` names, and what `~/.agent/keys/env` sets.
+/// provider in `AGENT_PROVIDER` names, and what `~/.sonny/keys/env` sets.
 pub(crate) fn kept_keys() -> Vec<String> {
     let mut keys: Vec<String> = [
         "ANTHROPIC_API_KEY",
@@ -2746,7 +2746,7 @@ impl Found {
     }
 }
 
-/// The folders of `store`'s tasks in `home`'s `~/.agent/worktrees`, but
+/// The folders of `store`'s tasks in `home`'s `~/.sonny/worktrees`, but
 /// `new`'s: each by name, and whether a record says it is `store`'s (one
 /// made before records were kept has none). Read from the folder and
 /// its records alone, so the count is cheap however many agents the

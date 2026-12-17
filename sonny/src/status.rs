@@ -1732,7 +1732,7 @@ pub fn held_cause(code: &str, detail: Option<&str>) -> (String, String) {
     {
         return (
             format!("{key} not set"),
-            format!("set {key} in ~/.agent/keys/env and restart the daemon"),
+            format!("set {key} in ~/.sonny/keys/env and restart the daemon"),
         );
     }
     let fix = match code {
@@ -1747,12 +1747,12 @@ pub fn held_cause(code: &str, detail: Option<&str>) -> (String, String) {
             }
         }
         "provider_key_unavailable" => {
-            "set the key in ~/.agent/keys/env and restart the daemon".to_owned()
+            "set the key in ~/.sonny/keys/env and restart the daemon".to_owned()
         }
-        "provider_http_401" => "fix the key in ~/.agent/keys/env and restart the daemon".to_owned(),
+        "provider_http_401" => "fix the key in ~/.sonny/keys/env and restart the daemon".to_owned(),
         "provider_http_403" => "check the account's access, then agent retry".to_owned(),
         "provider_unavailable" => format!(
-            "add {} to ~/.agent/config.toml and restart the daemon",
+            "add {} to ~/.sonny/config.toml and restart the daemon",
             detail.unwrap_or("it")
         ),
         "workspace_required" => "give the agent a folder, then agent retry".to_owned(),
@@ -2184,7 +2184,7 @@ mod tests {
             held_cause("provider_key_unavailable", Some(detail)),
             (
                 "OPENAI_API_KEY not set".to_owned(),
-                "set OPENAI_API_KEY in ~/.agent/keys/env and restart the daemon".to_owned()
+                "set OPENAI_API_KEY in ~/.sonny/keys/env and restart the daemon".to_owned()
             )
         );
         // A detail with no variable first still says what and how.
@@ -2291,7 +2291,7 @@ mod tests {
             {"name": "helper", "running": true, "started_ms": now - 5_000, "restarts": 1,
                 "last_exit": {"code": null, "signal": 9}},
         ]);
-        let alerts = companion_alerts(&listed, now, "~/.agent/state.sqlite.companions");
+        let alerts = companion_alerts(&listed, now, "~/.sonny/state.sqlite.companions");
         let said: Vec<&str> = alerts.iter().map(|a| a.said.as_str()).collect();
         assert_eq!(
             said,
@@ -2302,7 +2302,7 @@ mod tests {
         );
         assert_eq!(
             alerts[0].detail,
-            "its log: ~/.agent/state.sqlite.companions/sonny-reviewer.log"
+            "its log: ~/.sonny/state.sqlite.companions/sonny-reviewer.log"
         );
         let lines = alert_lines(&alerts[0], 80);
         let mark = (lines[0].spans.iter())
@@ -2312,7 +2312,7 @@ mod tests {
         assert_eq!(mark.style.fg, Some(Color::Red));
         assert_eq!(
             lines[1].to_string(),
-            "  its log: ~/.agent/state.sqlite.companions/sonny-reviewer.log"
+            "  its log: ~/.sonny/state.sqlite.companions/sonny-reviewer.log"
         );
     }
 
@@ -2373,7 +2373,7 @@ mod tests {
         assert!(
             alerts[1]
                 .detail
-                .contains("add anthropic to ~/.agent/config.toml")
+                .contains("add anthropic to ~/.sonny/config.toml")
         );
         // Counted in all, named as far as the page goes.
         let many = serde_json::json!({"held": [

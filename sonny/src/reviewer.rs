@@ -105,7 +105,7 @@ fn epoch_ms() -> i64 {
 const USAGE: &str = "usage: sonny reviewer [--tag TAG] [--model PROVIDER/MODEL] [--effort LEVEL] [--speed SPEED] [--note FILE] [--store PATH] [--socket PATH]";
 
 /// `sonny reviewer`: the flags over the person's `[reviewer]` in
-/// ~/.agent/config.toml, then `AGENT_MODEL` for the model, and
+/// ~/.sonny/config.toml, then `AGENT_MODEL` for the model, and
 /// `AGENT_REVIEWER_NOTE` for the note.
 pub fn run(args: &[String]) -> std::result::Result<(), String> {
     let env = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
@@ -276,7 +276,7 @@ async fn serve(settings: Settings) -> Result<i32> {
         judge::pick(settings.model.as_deref(), settings.caller.as_deref()).ok_or_else(|| {
             Error::with(
                 "model_required",
-                "auto needs a reviewer model: pass --model PROVIDER/MODEL, or set [reviewer] model in ~/.agent/config.toml or AGENT_MODEL",
+                "auto needs a reviewer model: pass --model PROVIDER/MODEL, or set [reviewer] model in ~/.sonny/config.toml or AGENT_MODEL",
             )
         })?;
     // An approver the daemon refuses the tag never replaces the base of

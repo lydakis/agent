@@ -2,7 +2,7 @@
 //! or renames what is in them, and nothing read for an agent outside its
 //! sandbox (the daemon's `read` tool, a client's template `file()`) gives
 //! it back. `~/.agent/keys`, the keys the CLI starts the daemon with and
-//! the ChatGPT sign-ins, is always one, and so is `~/.agent/sonny/programs`, the programs Sonny's
+//! the ChatGPT sign-ins, is always one, and so is `~/.sonny/programs`, the programs Sonny's
 //! tool host runs as the person; the person adds more as
 //! `[sandbox] unreadable`.
 use std::path::PathBuf;

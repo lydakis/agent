@@ -99,7 +99,7 @@ fn own(name: &str, row: &Permissions) -> Option<Mode> {
     let mut mode = builtin(&row.extends)?;
     mode.name = intern(name);
     mode.about = (row.description.clone())
-        .unwrap_or_else(|| format!("Like {}, as ~/.agent/config.toml changes it", mode.label));
+        .unwrap_or_else(|| format!("Like {}, as ~/.sonny/config.toml changes it", mode.label));
     // Its name, written as the list writes Sonny's: a capital first.
     let mut chars = name.chars();
     mode.label = chars
@@ -880,7 +880,7 @@ pub fn shown(prefix: &[String]) -> String {
 }
 
 /// Allows `prefix` for good, outside every agent's sandbox: an allow rule
-/// in the person's `~/.agent/rules/default.rules`, which the daemon reads
+/// in the person's `~/.sonny/rules/default.rules`, which the daemon reads
 /// as each agent's next turn starts.
 pub fn allow_always(prefix: &[String]) -> Result<(), String> {
     let folder = agent_client::config::rules().ok_or("no HOME to keep it in")?;
@@ -1079,7 +1079,7 @@ impl Reach {
 /// their own, as an agent's sandbox wall tells it to ask (Codex has no
 /// shared folder either).
 pub const SHARED: &str =
-    "No folder is shared by default; a row of your own in ~/.agent/config.toml adds one (writable)";
+    "No folder is shared by default; a row of your own in ~/.sonny/config.toml adds one (writable)";
 
 /// The line under `/permissions`' rows saying what a pick reaches: the
 /// agent `name`, those it made (and those they made) and any new ones,
@@ -1473,7 +1473,7 @@ mod tests {
         assert_eq!(modes[5].about, "Offline, commits ask");
         assert_eq!(
             modes[4].about,
-            "Like Ask me, as ~/.agent/config.toml changes it"
+            "Like Ask me, as ~/.sonny/config.toml changes it"
         );
         let reviewing = json!([{"tag": "auto", "tools": ["shell"]}]);
         let record = |mode: &Mode, gates: &Value| json!({"gates": gates, "workspace": dir, "settings": fields(mode, &dir)});

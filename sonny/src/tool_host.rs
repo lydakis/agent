@@ -366,7 +366,7 @@ const CONFIG_EVERY: Duration = Duration::from_secs(5);
 /// Keep Sonny's agents on what `config.toml` gives an agent when it is
 /// made: each model's fallback, the tiers and context windows models
 /// have, the price sheet's long-context thresholds, and whether senders
-/// are named, and on the command rules in `~/.agent/rules`. Read at first
+/// are named, and on the command rules in `~/.sonny/rules`. Read at first
 /// and whenever any of them changes. The daemon takes the rules alone from an agent at work, for
 /// its next round; the rest it is asked again until it is idle, since
 /// `configure` otherwise waits for the turn to end.
