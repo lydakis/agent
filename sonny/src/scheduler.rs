@@ -526,6 +526,14 @@ pub(crate) fn let_go(scheduler: Scheduler, dir: &Path, label: &str) {
     }
 }
 
+/// The system lets go of the scheduler of HOME `home`, for the move of
+/// Sonny's home; [`at_start`] sets it up again.
+pub(crate) fn let_go_here(home: &Path) {
+    let scheduler = Scheduler::here();
+    let file = job_file(scheduler, home);
+    let_go(scheduler, file.parent().unwrap_or(home), &label(home));
+}
+
 /// At Sonny's start: the job under its own label, runs this Sonny, when
 /// it ran one from elsewhere (an install that keeps each version in its
 /// own folder), even while the old one still answers its doorbell; and

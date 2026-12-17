@@ -306,7 +306,7 @@ every = "{every}s"
 
 [context_windows]
 "{model}" = {window}
-''')
+''', own / 'sonny')
     env = {'HOME': str(home), 'AGENT_HOME': str(home / role_eval.build_home(own / 'sonny')),
            'PATH': f'{own}:/usr/bin:/bin:/usr/sbin:/sbin',
            'GIT_CONFIG_GLOBAL': str(root / 'gitconfig'), 'AGENT_BIN': str(own / 'agent'),

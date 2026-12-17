@@ -363,7 +363,7 @@ def run(build, args, rich):
     fleet.sonny = build['sonny']
     # Nothing in this HOME reaches for a scheduler: no away scheduling, no
     # start at boot, and no user manager to find.
-    sonny_settings(fleet.home, 'away_minutes = 0\nstart_at_boot = false\nauto_update = false\n')
+    sonny_settings(fleet.home, 'away_minutes = 0\nstart_at_boot = false\nauto_update = false\n', fleet.sonny)
     (fleet.work / 'run').mkdir(mode=0o700)
     fleet.env['XDG_RUNTIME_DIR'] = str(fleet.work / 'run')
     result = {'build': build['name'], 'cold': [], 'laps': [], 'switches': []}

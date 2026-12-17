@@ -236,10 +236,8 @@ impl Policy {
             .collect();
         paths.sort_by_key(|path| (depth(path), path.clone()));
         paths.dedup();
-        let others = match &daemon.known {
-            Some(folder) => known::others(folder, daemon.store.as_deref()),
-            None => Default::default(),
-        };
+        let given = daemon;
+        let (daemon, others) = &daemon.with_others()?;
         let mut daemons: Vec<PathBuf> = (others.iter())
             .filter_map(|other| other.socket.clone())
             .filter(|socket| Some(socket) != daemon.socket.as_ref())
@@ -260,11 +258,11 @@ impl Policy {
             .and_then(|(file, _)| gitdir(&file));
         let mut roots = Vec::new();
         for path in paths {
-            roots.push(root(&path, daemon, &others, own.as_deref())?);
+            roots.push(root(&path, daemon, others, own.as_deref())?);
         }
         let rebuild = {
             let (workspace, writable) = (workspace.map(Path::to_owned), writable.to_vec());
-            let daemon = daemon.clone();
+            let daemon = given.clone();
             Rebuild(std::sync::Arc::new(move || {
                 Policy::new(
                     Some(mode),
@@ -1116,8 +1114,8 @@ pub struct Daemon {
     /// a rename, as one is saved whole, would take its Linux mask with it.
     pub unreadable: Vec<PathBuf>,
     /// Where the person's daemons list themselves ([`known`]), whose
-    /// stores and sockets every root and policy keeps out of reach as it
-    /// does this daemon's own.
+    /// stores, sockets and kept folders every root and policy keeps as it
+    /// keeps this daemon's own.
     pub known: Option<PathBuf>,
 }
 
@@ -1140,6 +1138,38 @@ impl std::fmt::Debug for Listening {
 }
 
 impl Daemon {
+    /// This daemon with every other listed daemon's unreadable, walled and
+    /// protected folders added to its own, and those daemons ([`known`]):
+    /// so a daemon keeps another home's keys and settings as it keeps its
+    /// own. Fails with `sandbox_unavailable` when the list can't be read.
+    pub fn with_others(&self) -> Result<(Daemon, std::sync::Arc<Vec<known::Known>>)> {
+        let others = match &self.known {
+            Some(folder) => known::others(folder, self.store.as_deref()).or_else(|error| {
+                fail_with(
+                    "sandbox_unavailable",
+                    format!("{}: {error}", folder.display()),
+                )
+            })?,
+            None => Default::default(),
+        };
+        let joined = |own: &[PathBuf], theirs: fn(&known::Known) -> &[PathBuf]| {
+            let mut all = own.to_vec();
+            for path in others.iter().flat_map(theirs) {
+                if !all.contains(path) {
+                    all.push(path.clone());
+                }
+            }
+            all
+        };
+        let daemon = Daemon {
+            unreadable: joined(&self.unreadable, |other| &other.unreadable),
+            walled: joined(&self.walled, |other| &other.walled),
+            protected_paths: joined(&self.protected_paths, |other| &other.protected),
+            ..self.clone()
+        };
+        Ok((daemon, others))
+    }
+
     /// Bot `bot`'s own socket, opened on first use, with a share that keeps
     /// it listening; `None` when the daemon has no socket for a sandboxed
     /// command to use.
@@ -3535,6 +3565,7 @@ mod tests {
             let listed = known::Known {
                 store: store.clone(),
                 socket: Some(socket),
+                ..known::Known::default()
             };
             known::record(&folder, &listed).unwrap();
         }
@@ -3624,6 +3655,103 @@ mod tests {
         }
         // Where it is outside the test's folder.
         let _ = std::fs::remove_dir(&bots);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    /// Two daemons with different homes, as Sonny's and a standalone
+    /// agent's, list themselves in one place and each keeps the other's
+    /// home as its own: its store and socket, its keys unread, its
+    /// clients' sockets walled off and its settings read-only. The list
+    /// itself is walled off from both.
+    #[test]
+    fn a_daemon_with_another_home_keeps_that_home_as_its_own() {
+        let base = std::env::temp_dir().join(format!("agent-sandbox-homes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let base = std::fs::canonicalize(&base).unwrap();
+        let list = base.join("daemons");
+        let daemon = |home: &str| {
+            let home = base.join(home);
+            for folder in ["keys", "run"] {
+                std::fs::create_dir_all(home.join(folder)).unwrap();
+            }
+            std::fs::write(home.join("state.sqlite"), "").unwrap();
+            std::fs::write(home.join("keys/env"), "KEY=1").unwrap();
+            let daemon = Daemon {
+                store: Some(home.join("state.sqlite")),
+                socket: Some(home.join("agent.sock")),
+                unreadable: vec![home.join("keys")],
+                walled: vec![home.join("run")],
+                protected_paths: vec![home.clone()],
+                known: Some(list.clone()),
+                ..protecting()
+            };
+            let known = known::Known {
+                store: home.join("state.sqlite"),
+                socket: daemon.socket.clone(),
+                unreadable: daemon.unreadable.clone(),
+                walled: daemon.walled.clone(),
+                protected: daemon.protected_paths.clone(),
+            };
+            known::record(&list, &known).unwrap();
+            (home, daemon)
+        };
+        let (sonny, agent) = (daemon(".sonny"), daemon(".agent"));
+        for ((_, own), (theirs, _)) in [(&sonny, &agent), (&agent, &sonny)] {
+            let own = Daemon {
+                walled: [own.walled.clone(), vec![list.clone()]].concat(),
+                ..own.clone()
+            };
+            let policy = Policy::new(Some(Mode::WorkspaceWrite), Some(&base), &[], true, &own)
+                .unwrap()
+                .unwrap();
+            assert_eq!(policy.daemons, [theirs.join("agent.sock")]);
+            assert!(!policy.can_read(&theirs.join("keys/env")));
+            assert!(policy.walled.contains(&theirs.join("run")));
+            assert!(policy.walled.contains(&list));
+            for kept in [
+                theirs.join("state.sqlite"),
+                theirs.join("config.toml"),
+                list.join("x.json"),
+            ] {
+                assert!(!policy.can_write(&kept), "{}", kept.display());
+            }
+            assert!(policy.can_write(&base.join("notes.md")));
+            // The daemon's own reads keep the other's keys too.
+            let (joined, _) = own.with_others().unwrap();
+            assert!(!Policy::reads(&joined).can_read(&theirs.join("keys/env")));
+            let (profile, params) = seatbelt(&policy);
+            let key = |path: &Path| {
+                let (key, _) = params.iter().find(|(_, named)| named == path).unwrap();
+                key.clone()
+            };
+            assert!(profile.contains(&format!(
+                "(deny file-read* (subpath (param \"{}\")))",
+                key(&theirs.join("keys"))
+            )));
+            for walled in [theirs.join("run"), list.clone()] {
+                assert!(profile.contains(&format!(
+                    "(deny network-outbound (remote unix-socket (subpath (param \"{}\"))))",
+                    key(&walled)
+                )));
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let args = linux::args(&policy, false);
+                let masked = |folder: &Path, perms: &str| {
+                    args.windows(4)
+                        .any(|w| w == ["--perms", perms, "--tmpfs", &*folder.to_string_lossy()])
+                };
+                assert!(masked(&theirs.join("keys"), "000"));
+                assert!(masked(&theirs.join("run"), "555"));
+                assert!(masked(&list, "555"));
+            }
+        }
+        // A list that is not there is no list to trust: no sandbox starts.
+        std::fs::remove_dir_all(&list).unwrap();
+        let (_, own) = &sonny;
+        let refused = Policy::new(Some(Mode::WorkspaceWrite), Some(&base), &[], true, own);
+        assert_eq!(refused.unwrap_err().code, "sandbox_unavailable");
         std::fs::remove_dir_all(base).unwrap();
     }
 

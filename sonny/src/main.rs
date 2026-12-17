@@ -57,6 +57,7 @@ mod herdr;
 mod highlight;
 mod hint;
 mod home;
+mod home_move;
 mod html;
 mod image;
 mod js;
@@ -3593,6 +3594,19 @@ fn replaces(kept: &Value, start: Companions, version: &str) -> bool {
             .is_some_and(|theirs| update::parse_version(version).is_some_and(|ours| theirs < ours))
 }
 
+/// [`start_companions`] adding to the daemon at `socket`, from where no
+/// runtime runs yet.
+fn add_companions(socket: &Path) -> Result<(), String> {
+    let runtime = (tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build())
+    .map_err(|e| e.to_string())?;
+    runtime.block_on(async {
+        let client = Client::connect(socket).await.map_err(|e| e.to_string())?.0;
+        start_companions(&client, Companions::Add).await
+    })
+}
+
 /// This Sonny's release.
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -4158,6 +4172,33 @@ fn main() -> std::process::ExitCode {
     // a new agent's instructions.
     agent_client::memory::fill_with(&template::Live);
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Before anything reads a setting or starts a daemon.
+    let scheduler = matches!(args.as_slice(), [verb] if verb == scheduler::VERB);
+    if let Err(error) = home_move::at_start(scheduler) {
+        // A scheduler that failed has said so and let go of its own job,
+        // which its system would start again were it to fail.
+        if scheduler {
+            return std::process::ExitCode::SUCCESS;
+        }
+        eprintln!("sonny: {error}");
+        return std::process::ExitCode::FAILURE;
+    }
+    // What this process was given in the old home, where the move put it.
+    let args = match home_move::carried(&std::env::args().collect::<Vec<_>>()) {
+        Some(moved) => {
+            let given = moved[1..].to_vec();
+            *ARGS.lock().unwrap_or_else(|e| e.into_inner()) = moved;
+            given
+        }
+        None => args,
+    };
+    // SAFETY: one thread again: the move's runtime, if it ran one, has
+    // ended with its threads.
+    unsafe {
+        for (name, value) in home_move::carried_environment() {
+            std::env::set_var(name, value);
+        }
+    }
     let result = match args.split_first() {
         // The tool host runs this for each call of a tool Sonny answers.
         Some((tool, rest)) if tool == "tool" => {
@@ -10869,6 +10910,12 @@ impl App {
         }
         if let Some(said) = updated_notice(&self.options) {
             self.notice = Some(said);
+        }
+        if let Some(moved) = home_move::notice() {
+            self.notice = Some(match self.notice.take() {
+                Some(said) => format!("{said} · {moved}"),
+                None => moved,
+            });
         }
         // The first message `/new` was given, sent as the person wrote it:
         // a message as it is, never a command or a shell line typed anew.

@@ -62,7 +62,7 @@ class McpExecThrough(ServedFixture):
     def test_round_trip(self):
         server = Path(__file__).resolve().parent.parent / 'tests/mcp_server.py'
         sonny_settings(self.path, f'[sonny.mcp_servers.test]\ncommand = {json.dumps(sys.executable)}\n'
-                                  f'args = [{json.dumps(str(server))}]\n')
+                                  f'args = [{json.dumps(str(server))}]\n', self.sonny)
         tool = json.loads(subprocess.run([str(self.sonny), 'mcp', 'tool'], env={**clean_env(), 'HOME': str(self.path)},
                                          check=True, capture_output=True, text=True).stdout)
         began = time.monotonic()

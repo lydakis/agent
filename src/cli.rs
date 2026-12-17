@@ -155,9 +155,9 @@ const COMMANDS: &[Command] = &[
     },
     Command {
         name: "store",
-        about: "Shrink the store now, losslessly: pack every agent idle a week, then rewrite the file without its empty room; first says how long and how much disk",
-        usage: "store shrink [--dry-run]",
-        flags: "--dry-run --pretty --no-spawn",
+        about: "Shrink the store now, losslessly: pack every agent idle a week, then rewrite the file without its empty room; first says how long and how much disk. Or, with no daemon on it, point the paths it keeps at a folder that moved",
+        usage: "store shrink [--dry-run] | store rehome (--from PATH --to PATH)...",
+        flags: "--dry-run --from --to --pretty --no-spawn",
         settings: "",
         startup: true,
     },
@@ -717,8 +717,12 @@ fn print_flags(flags: &str) {
                 "For close, only the bots a pattern names that run no turn and ran none in this long",
             ),
             "--from" => (
-                "KINDS",
-                "Only messages from these senders, comma-separated: person, bot, client",
+                "KINDS|PATH",
+                "For messages, only messages from these senders, comma-separated: person, bot, client; for store rehome, a folder that moved, as an absolute path; repeat with --to for more",
+            ),
+            "--to" => (
+                "PATH",
+                "For store rehome, where the --from in its place moved to: each path the store keeps in that --from goes to the same place under it",
             ),
             "--bucket" => (
                 "DURATION",
@@ -857,6 +861,7 @@ pub fn prepare(args: Vec<String>) -> Result<Option<Vec<String>>> {
     let mut iter = args.into_iter().skip(1);
     let mut flags = Vec::new();
     let mut positional = 0;
+    let mut word = None;
     while let Some(arg) = iter.next() {
         if arg == "--" {
             if matches!(c.name, "run" | "wait" | "companion" | "sandbox") {
@@ -874,6 +879,7 @@ pub fn prepare(args: Vec<String>) -> Result<Option<Vec<String>>> {
         }
         if !arg.starts_with('-') || arg == "-" {
             positional += 1;
+            word.get_or_insert_with(|| arg.clone());
             out.push(arg);
             continue;
         }
@@ -890,7 +896,9 @@ pub fn prepare(args: Vec<String>) -> Result<Option<Vec<String>>> {
         if !allowed {
             return fail_with("usage", format!("{} does not accept {flag}", c.name));
         }
+        // `store rehome` takes a `--to` for each `--from`.
         if flags.iter().any(|f| f == flag)
+            && !(c.name == "store" && matches!(flag, "--from" | "--to"))
             && !matches!(
                 flag,
                 "--provider"
@@ -1046,8 +1054,26 @@ pub fn prepare(args: Vec<String>) -> Result<Option<Vec<String>>> {
             return fail_with("usage", "tool needs a tool's name and its arguments");
         }
     } else if c.name == "store" {
-        if positional != 1 {
-            return fail_with("usage", "store needs one word: shrink");
+        let rehome = word.as_deref() == Some("rehome");
+        if positional != 1 || !(rehome || word.as_deref() == Some("shrink")) {
+            return fail_with("usage", "store needs one word: shrink or rehome");
+        }
+        // `rehome` runs with no daemon, so it takes nothing for one.
+        let count = |f: &str| flags.iter().filter(|seen| *seen == f).count();
+        if rehome && (count("--from") == 0 || count("--from") != count("--to")) {
+            return fail_with(
+                "usage",
+                "store rehome needs --from PATH and --to PATH, as many of each",
+            );
+        }
+        if let Some(flag) = flags.iter().find(|f| match rehome {
+            true => !matches!(f.as_str(), "--from" | "--to" | "--store" | "--pretty"),
+            false => matches!(f.as_str(), "--from" | "--to"),
+        }) {
+            return fail_with(
+                "usage",
+                format!("store {} does not take {flag}", word.unwrap_or_default()),
+            );
         }
     } else if c.name == "audit" && positional != 0 {
         // `audit trim` deletes what it names and nothing else.
@@ -1236,5 +1262,49 @@ mod tests {
         assert!(prepare(words(&["sandbox", "--model", "m", "--", "ls"])).is_err());
         // With the network off, it reaches no socket, the daemon's least.
         assert!(prepare(words(&["sandbox", "--network", "--", "ls"])).is_err());
+    }
+
+    #[test]
+    fn store_rehome_takes_only_its_paths() {
+        let prepared = |args: &[&str]| prepare(args.iter().map(|a| a.to_string()).collect());
+        assert!(prepared(&["store", "rehome", "--from", "/a", "--to=/b", "--store", "s"]).is_ok());
+        assert!(
+            prepared(&[
+                "store",
+                "rehome",
+                "--from=/a",
+                "--to=/b",
+                "--from=/c",
+                "--to=/d"
+            ])
+            .is_ok()
+        );
+        for refused in [
+            &["store", "rehome", "--from", "/a"][..],
+            &["store", "rehome", "--from=/a", "--to=/b", "--from=/c"],
+            &[
+                "store",
+                "rehome",
+                "--from",
+                "/a",
+                "--to",
+                "/b",
+                "--no-spawn",
+            ],
+            &[
+                "store",
+                "rehome",
+                "--from",
+                "/a",
+                "--to",
+                "/b",
+                "--provider",
+                "p",
+            ],
+            &["store", "shrink", "--from", "/a"],
+            &["store", "move", "--from", "/a", "--to", "/b"],
+        ] {
+            assert_eq!(prepared(refused).unwrap_err().code, "usage", "{refused:?}");
+        }
     }
 }
