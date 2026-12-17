@@ -109,6 +109,28 @@ pub fn at_start(scheduler: bool) -> Result<(), String> {
     })
 }
 
+/// `args` with a `--store` from before the move, and its `--socket`,
+/// where the move put them: a window reopened as it was, by a Sonny from
+/// before or by one that ran before the move, still names the old home.
+pub fn carried(args: &[String]) -> Option<Vec<String>> {
+    carried_in(Path::new(&std::env::var_os("HOME")?), args)
+}
+
+/// [`carried`], for `home`.
+fn carried_in(home: &Path, args: &[String]) -> Option<Vec<String>> {
+    let pairs = Homes::of(home).pairs;
+    let at = |flag: &str| Some(args.iter().position(|arg| arg == flag)? + 1);
+    let store = PathBuf::from(args.get(at("--store")?)?);
+    let moved = relocated(&store, &pairs).filter(|moved| !store.exists() && moved.exists())?;
+    let mut args = args.to_vec();
+    if let Some(socket) = at("--socket").and_then(|at| args.get_mut(at)) {
+        let moved = moved_socket(&store, Path::new(socket), &pairs)?;
+        *socket = moved.to_string_lossy().into_owned();
+    }
+    args[at("--store")?] = moved.to_string_lossy().into_owned();
+    Some(args)
+}
+
 /// What a window says once after the move, the first to ask.
 pub fn notice() -> Option<String> {
     let home = PathBuf::from(std::env::var_os("HOME")?);
@@ -430,9 +452,10 @@ fn finish(homes: &Homes, outside: &Outside, listed: &[(PathBuf, PathBuf)]) -> Re
         true => daemons(&homes.new),
         false => listed.to_owned(),
     };
+    // Where each store is once moved; one in Sonny's own folder is there
+    // only once it is folded.
     let mut stores: Vec<PathBuf> = (listed.iter())
         .map(|(store, _)| relocated(store, &homes.pairs).unwrap_or_else(|| store.clone()))
-        .filter(|store| store.exists())
         .collect();
     stores.sort();
     stores.dedup();
@@ -454,7 +477,7 @@ fn finish(homes: &Homes, outside: &Outside, listed: &[(PathBuf, PathBuf)]) -> Re
         // once, and undone alone.
         ("stores", "rewriting the paths the stores keep", &|pairs| {
             let done = crate::upgrade::lines(&marker);
-            for store in &stores {
+            for store in stores.iter().filter(|store| store.exists()) {
                 let line = format!("{REHOMED}{}", store.display());
                 if !done.contains(&line) {
                     (outside.rehome)(store, &Homes::paths(pairs).collect::<Vec<_>>())?;
@@ -935,7 +958,7 @@ fn records(home: &Path, stores: &[PathBuf], pairs: &[(String, String)]) -> Resul
         .flatten()
         .flatten()
         .map(|entry| entry.path())
-        .chain([home.join("away"), home.join("haiku.json")]);
+        .chain(["away", "haiku.json", "haikus.jsonl"].map(|name| home.join(name)));
     for file in kept {
         let Ok(text) = std::fs::read_to_string(&file) else {
             continue;
@@ -1116,6 +1139,8 @@ mod tests {
                 &format!("{cleanup}\n"),
             );
             self.put(".agent/worktrees/.stores/demo.fix", &format!("{store}\n"));
+            let haiku = serde_json::json!({"socket": socket, "text": "snow"});
+            self.put(".agent/sonny/haikus.jsonl", &format!("{haiku}\n{haiku}\n"));
             let key = crate::reactions::key(Path::new(&store), 7);
             for kept in [
                 format!("reactions/{key}.json"),
@@ -1233,6 +1258,11 @@ mod tests {
         assert_eq!(
             home.read(".sonny/worktrees/.stores/demo.fix"),
             format!("{store}\n")
+        );
+        let haiku = serde_json::json!({"socket": socket, "text": "snow"});
+        assert_eq!(
+            home.read(".sonny/haikus.jsonl"),
+            format!("{haiku}\n{haiku}\n")
         );
         let key = crate::reactions::key(Path::new(&store), 7);
         for kept in [
@@ -1580,6 +1610,73 @@ mod tests {
         // SAFETY: as above.
         let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
         assert_eq!(flags & libc::FD_CLOEXEC, libc::FD_CLOEXEC);
+    }
+
+    #[test]
+    fn a_store_in_sonny_s_own_folder_is_rewritten_where_it_is_folded() {
+        let home = Home::new("folded");
+        home.shared_install();
+        let store = home.old().join("sonny/lookout.sqlite");
+        std::fs::write(&store, "").unwrap();
+        let entry = serde_json::json!({"store": store, "socket": home.0.join("l.sock")});
+        home.put(".agent/run/daemons/1.json", &entry.to_string());
+        let asked = Asked::default();
+        moved(&home, &asked).unwrap();
+        let folded = home.new_home().join("lookout.sqlite").display().to_string();
+        assert!(
+            (asked.said.borrow().iter()).any(|line| line.starts_with(&format!("rehome {folded} "))),
+            "{:?}",
+            asked.said.borrow()
+        );
+    }
+
+    #[test]
+    fn a_window_reopened_on_the_old_home_opens_on_the_new() {
+        let home = Home::new("carried");
+        let old = home.old().join("state.sqlite");
+        let new = home.new_home().join("state.sqlite");
+        let socket = |store: &Path| {
+            let socket = agent_client::socket::default_socket(store).unwrap();
+            socket.to_string_lossy().into_owned()
+        };
+        let given = |store: &Path, socket: String| -> Vec<String> {
+            let store = store.to_string_lossy().into_owned();
+            [
+                "sonny",
+                "--store",
+                &store,
+                "--socket",
+                &socket,
+                "--agent",
+                "calc.lead",
+            ]
+            .map(String::from)
+            .to_vec()
+        };
+        home.put(".sonny/state.sqlite", "store");
+        assert_eq!(
+            carried_in(&home.0, &given(&old, socket(&old))),
+            Some(given(&new, socket(&new)))
+        );
+        // A socket the person chose moves with the home.
+        let mine = home
+            .old()
+            .join("run/mine.sock")
+            .to_string_lossy()
+            .into_owned();
+        let theirs = home
+            .new_home()
+            .join("run/mine.sock")
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            carried_in(&home.0, &given(&old, mine)),
+            Some(given(&new, theirs))
+        );
+        // Nothing to move: the new home's, or an old one still there.
+        assert_eq!(carried_in(&home.0, &given(&new, socket(&new))), None);
+        home.put(".agent/state.sqlite", "store");
+        assert_eq!(carried_in(&home.0, &given(&old, socket(&old))), None);
     }
 
     #[test]
