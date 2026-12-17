@@ -53,6 +53,9 @@ type Rehome<'a> = dyn Fn(&Path, &[Pair]) -> Result<(), String> + 'a;
 pub(crate) struct Outside<'a> {
     /// Shut down the daemon holding `store`, which listens on `socket`.
     pub stop: &'a dyn Fn(&Path, &Path) -> Result<(), String>,
+    /// The detached commands the daemon of `store` on `socket` runs, each
+    /// as `agent ps` names it.
+    pub detached: &'a dyn Fn(&Path, &Path) -> Result<Vec<String>, String>,
     /// Start the daemon of `store` on `socket` again.
     pub start: &'a dyn Fn(&Path, &Path) -> Result<(), String>,
     /// Rewrite the paths `store` keeps from under each `from` to under its
@@ -82,6 +85,7 @@ pub fn at_start(scheduler: bool) -> Result<(), String> {
     }
     let outside = Outside {
         stop: &stop,
+        detached: &detached,
         start: &|store, socket| {
             crate::start_daemon(store, socket, false).map_err(|e| e.to_string())
         },
@@ -351,6 +355,25 @@ fn move_now(homes: &Homes, outside: &Outside, mine: Option<(u64, u64)>) -> Resul
     };
     if let Some((store, _)) = running(false) {
         return Err(still(store));
+    }
+    // A detached command outlives its daemon, walled off by the old
+    // paths alone: it would reach the daemon started again at the new.
+    for (store, socket) in &listed {
+        if store.starts_with(&homes.old) && held(store) {
+            let detached = (outside.detached)(store, socket).map_err(&not_moved)?;
+            if let Some(first) = detached.first() {
+                return Err(not_moved(format!(
+                    "{} detached command{} still run{} on {} ({first}); stop {} (agent ps --store \
+                     {} lists them, agent stop ends one) and start Sonny again",
+                    detached.len(),
+                    if detached.len() == 1 { "" } else { "s" },
+                    if detached.len() == 1 { "s" } else { "" },
+                    store.display(),
+                    if detached.len() == 1 { "it" } else { "them" },
+                    store.display()
+                )));
+            }
+        }
     }
     let mut stopped = Vec::new();
     for (store, socket) in &listed {
@@ -893,6 +916,37 @@ fn stop(store: &Path, socket: &Path) -> Result<(), String> {
     )
 }
 
+/// The detached commands of the daemon of `store` on `socket`, by `agent
+/// ps`: those with a process of their own, which outlives the daemon.
+fn detached(store: &Path, socket: &Path) -> Result<Vec<String>, String> {
+    let agent = crate::agent_bin_or_missing()?;
+    let out = agent_client::process::output(
+        std::process::Command::new(&agent)
+            .args(["ps", "--no-spawn", "--store"])
+            .arg(store)
+            .arg("--socket")
+            .arg(socket),
+    )
+    .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
+    }
+    let listed: serde_json::Value =
+        serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())?;
+    let processes = listed["processes"].as_array().into_iter().flatten();
+    Ok(processes
+        .filter(|process| !process["pid"].is_null())
+        .map(|process| {
+            format!(
+                "{} of {}: {}",
+                process["handle"].as_str().unwrap_or_default(),
+                process["bot"].as_str().unwrap_or_default(),
+                process["command"].as_str().unwrap_or_default()
+            )
+        })
+        .collect())
+}
+
 /// `agent store rehome` on `store`, for each pair.
 fn rehome(store: &Path, pairs: &[Pair]) -> Result<(), String> {
     let agent = crate::agent_bin_or_missing()?;
@@ -1029,11 +1083,14 @@ mod tests {
         /// A store's rehome to the new home fails while its path holds
         /// this.
         refuse: RefCell<Option<String>>,
+        /// The detached commands each daemon says it runs.
+        detached: RefCell<Vec<String>>,
     }
 
     fn moved(home: &Home, asked: &Asked) -> Result<(), String> {
         let say = |line: String| asked.said.borrow_mut().push(line);
         let outside = Outside {
+            detached: &|_, _| Ok(asked.detached.borrow().clone()),
             stop: &|store, _| {
                 say(format!("stop {}", store.display()));
                 Ok(())
@@ -1194,6 +1251,7 @@ mod tests {
         let asked = Asked::default();
         let say = |line: String| asked.said.borrow_mut().push(line);
         let outside = Outside {
+            detached: &|_, _| Ok(Vec::new()),
             stop: &|store, _| {
                 lock.unlock().unwrap();
                 say(format!("stop {}", store.display()));
@@ -1216,6 +1274,25 @@ mod tests {
                 format!("start {}", new.display())
             ]
         );
+    }
+
+    #[test]
+    fn a_detached_command_stops_the_move_before_anything_changes() {
+        let home = Home::new("detached");
+        home.shared_install();
+        let lock = std::fs::File::create(home.0.join(".agent/state.sqlite.owner-lock")).unwrap();
+        lock.lock().unwrap();
+        let asked = Asked::default();
+        *asked.detached.borrow_mut() = vec!["proc:3 of calc.lead: serve".into()];
+        let error = moved(&home, &asked).unwrap_err();
+        assert!(
+            error.contains("1 detached command still runs")
+                && error.contains("proc:3 of calc.lead"),
+            "{error}"
+        );
+        // Nothing stopped, nothing moved; the automations wait.
+        assert_eq!(*asked.said.borrow(), ["let go"]);
+        assert!(home.old().join("sonny").exists() && !home.new_home().exists());
     }
 
     #[test]
