@@ -19768,3 +19768,21 @@ A stop on a sandboxed detached command now kills its pid namespace's init, so wh
 
 - Even. A first version that looked at the init once a second recorded sandboxed ends 0.6 s later (12.71 against 13.32 s); waiting on the pipe removed that.
 - Before the binaries were copied together, the change's binary, built last, read 1.4 MiB more RSS in every round: page-cache fault-around on the newer file, not the code.
+
+The Perf workflow's daemon screens, two alternating rounds a side as it runs them, main 228ec97 against this change (merged with it), both binaries copied and their page cache dropped (`bench.perf_gate`, medians):
+
+| Bench | Measure | main | This change | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 48.602 | 47.513 | -2.2% |
+| admission | burst submit p99, ms | 7.046 | 7.37 | +4.6% |
+| completion | release to terminal p99, ms | 15.358 | 15.822 | +3.0% |
+| footprint | idle RSS, MiB | 25.285 | 24.922 | -1.4% |
+| footprint | per idle bot, KiB | 1.804 | 1.704 | -5.5% |
+| footprint | RSS after a turn each, MiB | 45.459 | 43.715 | -3.8% |
+| footprint | CPU per turn, ms | 1.19 | 1.102 | -7.4% |
+| footprint | written to disk per turn, KiB | 51.21 | 51.148 | -0.1% |
+| lifecycle (32 bots, socket echo) | CPU, s | 0.77 | 0.765 | -0.6% |
+| lifecycle (32 bots, socket echo) | p95 turn, ms | 594.664 | 601.352 | +1.1% |
+| lifecycle (32 bots, socket echo) | peak RSS, MiB | 34.797 | 34.846 | +0.1% |
+
+- Even: no store work per turn added, and every move is inside the gate's 15%. None of these screens starts a detached command, as expected of a change off the turn path.
