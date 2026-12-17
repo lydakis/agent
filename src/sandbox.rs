@@ -258,7 +258,7 @@ impl Policy {
             .and_then(|(file, _)| gitdir(&file));
         let mut roots = Vec::new();
         for path in paths {
-            roots.push(root(&path, daemon, &others, own.as_deref())?);
+            roots.push(root(&path, daemon, others, own.as_deref())?);
         }
         let rebuild = {
             let (workspace, writable) = (workspace.map(Path::to_owned), writable.to_vec());
