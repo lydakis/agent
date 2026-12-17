@@ -2346,14 +2346,18 @@ holds. `submit` takes it too, made in the same commit as the message, and
 the message's event (`accepted`, `queued` or `attached`) carries the
 changes as sent; a keyed resend with other changes is an
 `idempotency_conflict`. `run --metadata JSON` sends it on `create` for a
-new bot, on `submit` for one that exists. A fork copies its source's, and
+new bot and on its first message too, on `submit` for one that exists. A fork copies its source's, and
 its `forked` event carries it. `inspect`, the record and `bots` pages
 carry what a bot holds, and leave it out when it holds none. `bots` takes
 `metadata`, one key and its value (`{"app.team": "billing"}`), and lists
 only the bots that hold it, read from the index first; anything else is
 `invalid_bot_filter`. Every change is kept in `metadata_changes`: one sent
 with a message by the message's id, one made alone, or a fork's copy, as a
-row of its own, with when it was written. A deleted bot's metadata and its
+row of its own, with when it was written. `history_items` lists a
+message's item, and `prompts` a message, with the changes it was sent with, as its event carried
+them, under `metadata`, so a client reads again what it kept on a message
+once the event is gone, as Pi keeps a custom message's `details` (protocol
+143). A deleted bot's metadata and its
 changes go with it. `list_agents` gives an agent the same: each agent's
 metadata, and `metadata` with one key and value to list only those holding
 it; `spawn_agent` takes `metadata` for a new agent, and a fork refuses it.

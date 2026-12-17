@@ -17475,6 +17475,13 @@ impl Database {
         if !quotes.is_empty() {
             entry["quotes"] = json!(quotes);
         }
+        // The metadata changes it was sent with, as `history_items` lists
+        // them, counted against the budget as its words are.
+        if let Some(changes) = metadata::of_message(&self.conn, turn)? {
+            let changes = metadata::echoed(&changes)?;
+            *left = left.saturating_sub(crate::output::encoded_len(&changes)?);
+            entry["metadata"] = changes;
+        }
         Ok(entry)
     }
     /// The newest text a turn streamed between two events: calls and
@@ -22218,7 +22225,8 @@ impl Database {
         let mut query = self.conn.prepare_cached(&format!(
             "SELECT CASE WHEN length(n.item)<=?2 THEN n.item END,s.bot,s.turn,s.bot_id,s.origin,
                 s.person,s.quotes,n.written_ms,s.attached,n.message,m.bot,x.node IS NOT NULL,
-                s.spoken IS NOT NULL
+                s.spoken IS NOT NULL,
+                (SELECT c.changes FROM metadata_changes c WHERE c.message=n.message)
              FROM (SELECT id,{PICTURELESS} AS item,written_ms,message FROM
                 (SELECT n.id,COALESCE(d.item,{N_ITEM}) AS item,n.written_ms,n.message FROM nodes n LEFT JOIN declined d ON d.node=n.id WHERE n.id=?1)) n
              LEFT JOIN senders s ON s.node=n.id LEFT JOIN messages m ON m.id=n.message
@@ -22242,6 +22250,7 @@ impl Database {
                 Option<String>,
                 bool,
                 bool,
+                Option<String>,
             );
             let (
                 raw,
@@ -22257,6 +22266,7 @@ impl Database {
                 to,
                 stop_note,
                 spoken,
+                metadata,
             ): Row = query.query_row(params![node, maximum as i64], |r| {
                 Ok((
                     r.get(0)?,
@@ -22272,6 +22282,7 @@ impl Database {
                     r.get(10)?,
                     r.get(11)?,
                     r.get(12)?,
+                    r.get(13)?,
                 ))
             })?;
             let mut entry = match raw {
@@ -22293,6 +22304,11 @@ impl Database {
             if let (Some(message), Some(to)) = (message, to) {
                 entry["message"] = json!(message);
                 entry["handle"] = json!(format!("{to}/{message}"));
+            }
+            // The metadata changes it was sent with, as its event carried
+            // them, so a client reads again what it kept on the message.
+            if let Some(changes) = metadata {
+                entry["metadata"] = serde_json::from_str(&changes)?;
             }
             // The note a stopped turn left for the model, which no one
             // sent: a client shows it or not as it likes.

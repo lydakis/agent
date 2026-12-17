@@ -30653,6 +30653,63 @@ fn metadata_sent_with_a_message_lands_with_it_or_not_at_all() {
     );
 }
 
+/// Protocol 143: the history and `prompts` list a message with the
+/// metadata changes it was sent with, as its event carried them, once the
+/// event is gone; a message sent with none lists none.
+#[test]
+fn the_history_lists_a_message_with_the_metadata_it_was_sent_with() {
+    let mut db = db();
+    db.create("Bob", Some("/synthetic"), binding()).unwrap();
+    let titled = TurnOptions {
+        metadata: Some(metadata(
+            json!({"app.title":"Fix the login page","app.board":null}),
+        )),
+        ..TurnOptions::default()
+    };
+    let started = db
+        .begin(
+            "Bob",
+            "r1",
+            "fix the login page",
+            true,
+            &titled,
+            allow_provider,
+        )
+        .unwrap();
+    let node = started.entry.unwrap()["data"]["node"].as_i64().unwrap();
+    let read = db.history_items("Bob", &[node]).unwrap();
+    assert_eq!(
+        read["items"][0]["metadata"],
+        json!({"app.title":"Fix the login page","app.board":null})
+    );
+    let prompts = db.prompts("Bob", started.turn, 64 * 1024).unwrap();
+    assert_eq!(
+        prompts["prompts"][0]["metadata"],
+        json!({"app.title":"Fix the login page","app.board":null})
+    );
+    db.finish(started.turn, None).unwrap();
+    let plain = db
+        .begin(
+            "Bob",
+            "r2",
+            "and the signup page",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap();
+    let node = plain.entry.unwrap()["data"]["node"].as_i64().unwrap();
+    let read = db.history_items("Bob", &[node]).unwrap();
+    assert!(read["items"][0].get("metadata").is_none(), "{read}");
+    let prompts = db.prompts("Bob", plain.turn, 64 * 1024).unwrap();
+    assert!(prompts["prompts"][0].get("metadata").is_none(), "{prompts}");
+    // The earlier message keeps its own, listed among the earlier.
+    assert_eq!(
+        prompts["earlier"][0]["metadata"]["app.title"],
+        json!("Fix the login page")
+    );
+}
+
 /// Schema 134: `bots` finds the bots whose metadata holds one key's value,
 /// read by the metadata's index, in name order and paged as any page, with
 /// the page's other filters.
