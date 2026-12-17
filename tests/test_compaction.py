@@ -7,7 +7,7 @@ import threading
 import time
 from contextlib import closing
 from unittest import skipUnless
-from tests.test_runtime import AnthropicModel, ModelFixture, is_summary, lift_instructions
+from tests.test_runtime import AnthropicModel, ModelFixture, is_summary, lift_instructions, unmarked
 from bench.runtime_client import Client
 from bench.targets import clean_env
 
@@ -45,7 +45,7 @@ class AnthropicCompactionTests(ModelFixture):
         self.assertNotIn('tool_choice', first)
         self.assertEqual(first['thinking'], before['thinking'])
         copied = first['messages'][:-1]
-        self.assertEqual(copied, before['messages'][:len(copied)])
+        self.assertEqual(unmarked(copied), unmarked(before['messages'][:len(copied)]))
         self.assertTrue(first['messages'][-1]['content'][-1]['text'].endswith('Summarize.'))
         blocks = [b for m in first['messages'] for b in m['content']]
         self.assertTrue(any(b['type'] == 'tool_use' for b in blocks))
@@ -303,9 +303,10 @@ class AnthropicCompactionTests(ModelFixture):
             # beside the boundary's own call reached the model second.
             summary = requests[index]
             calls = [r for r in requests[max(0, index - 2):index] if not is_summary(r)]
-            call = next((c for c in reversed(calls) if c['messages'] == summary['messages'][:-1]), calls[-1])
+            call = next((c for c in reversed(calls)
+                         if unmarked(c['messages']) == unmarked(summary['messages'][:-1])), calls[-1])
             self.assertEqual((summary['system'], summary['tools']), (call['system'], call['tools']))
-            self.assertEqual(summary['messages'][:-1], call['messages'])
+            self.assertEqual(unmarked(summary['messages'][:-1]), unmarked(call['messages']))
             self.assertTrue(summary['messages'][-1]['content'][-1]['text'].endswith('Summarize.'))
         events = client.request('events', bot='Bob', after=0, limit=256)['result']['events']
         requested = [e['data']['request'] for e in events if e['event'] == 'compacted']
@@ -365,12 +366,12 @@ class AnthropicCompactionTests(ModelFixture):
             # tools, its messages that call's, through some node.
             summary = requests[index]
             sent = [r for r in requests[:index] if not is_summary(r)
-                    and r['messages'][:len(summary['messages']) - 1] == summary['messages'][:-1]]
+                    and unmarked(r['messages'][:len(summary['messages']) - 1]) == unmarked(summary['messages'][:-1])]
             self.assertTrue(sent, f'summary {index} copies no call sent before it')
             self.assertEqual((summary['system'], summary['tools']), (sent[-1]['system'], sent[-1]['tools']))
         # Nothing the paced copy covered is missing from the retry.
         covered = requests[paced]['messages'][:-1]
-        self.assertEqual(requests[retry]['messages'][:len(covered)], covered)
+        self.assertEqual(unmarked(requests[retry]['messages'][:len(covered)]), unmarked(covered))
         events = client.request('events', bot='Bob', after=0, limit=256)['result']['events']
         requested = [e['data']['request'] for e in events if e['event'] == 'compacted']
         self.assertTrue(requested)

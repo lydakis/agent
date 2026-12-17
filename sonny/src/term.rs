@@ -263,6 +263,93 @@ pub fn measured() -> bool {
     MEASURING.get()
 }
 
+/// Whether a web link may show its words alone, the terminal opening them
+/// on a click, as Codex decides it (`web_link_display`): run straight in a
+/// terminal Codex knows opens links, not through tmux, Zellij or screen,
+/// with stdout a terminal. Elsewhere the address stays, so the words never
+/// hide the only address there is to use. Always while rows are counted
+/// ([`measuring`]), so a count is the same everywhere; otherwise never in
+/// tests, whatever terminal runs them.
+pub fn link_words() -> bool {
+    static DIRECT: OnceLock<bool> = OnceLock::new();
+    measured()
+        || !cfg!(test)
+            && *DIRECT.get_or_init(|| {
+                use std::io::IsTerminal;
+                std::io::stdout().is_terminal() && opens_links(|key| std::env::var(key).ok())
+            })
+}
+
+/// Whether the terminal the environment `var` names opens links shown by
+/// their words: Codex's terminals, found as Codex finds them.
+fn opens_links(var: impl Fn(&str) -> Option<String>) -> bool {
+    let set = |key: &str| var(key).is_some_and(|value| !value.trim().is_empty());
+    let term = var("TERM").unwrap_or_default();
+    let multiplexed = [
+        "TMUX",
+        "TMUX_PANE",
+        "ZELLIJ",
+        "ZELLIJ_SESSION_NAME",
+        "ZELLIJ_VERSION",
+    ];
+    if var("STY").is_some()
+        || multiplexed.into_iter().any(set)
+        || term == "dumb"
+        || term.starts_with("screen")
+        || term.starts_with("tmux")
+    {
+        return false;
+    }
+    if let Some(program) =
+        var("TERM_PROGRAM").filter(|p| !p.trim().is_empty() && !p.eq_ignore_ascii_case("tmux"))
+    {
+        let name: String = (program.trim().chars())
+            .filter(|c| !matches!(c, ' ' | '-' | '_' | '.'))
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        return matches!(
+            name.as_str(),
+            "ghostty"
+                | "rex"
+                | "orca"
+                | "iterm"
+                | "iterm2"
+                | "itermapp"
+                | "vscode"
+                | "wezterm"
+                | "kitty"
+                | "alacritty"
+                | "konsole"
+                | "gnometerminal"
+                | "vte"
+                | "windowsterminal"
+        );
+    }
+    let named = [
+        "WEZTERM_VERSION",
+        "ITERM_SESSION_ID",
+        "ITERM_PROFILE",
+        "ITERM_PROFILE_NAME",
+        "KITTY_WINDOW_ID",
+        "ALACRITTY_SOCKET",
+        "KONSOLE_VERSION",
+        "GNOME_TERMINAL_SCREEN",
+        "VTE_VERSION",
+        "WT_SESSION",
+    ];
+    set("GHOSTTY_RESOURCES_DIR")
+        || named.into_iter().any(|key| var(key).is_some())
+        || term.contains("kitty")
+        || [
+            "alacritty",
+            "xterm-ghostty",
+            "xterm-rex",
+            "wezterm",
+            "wezterm-mux",
+        ]
+        .contains(&&*term)
+}
+
 /// A cell's size in pixels: as the terminal gives it now with the window
 /// size, else as it answered at start (Rex answers 8×16 for a block it has
 /// not laid out yet, and the real size once it has); 8×16 while rows are
@@ -733,6 +820,59 @@ mod tests {
             check(true, &[rex, block, (key, "nested")], true, true);
             check(true, &[rex, block, (key, "")], false, true);
         }
+    }
+
+    #[test]
+    fn links_show_their_words_alone_only_where_codex_knows_the_terminal_opens_them() {
+        let opens = |vars: &[(&str, &str)]| {
+            opens_links(|key| {
+                (vars.iter())
+                    .find(|(name, _)| key == *name)
+                    .map(|(_, value)| (*value).to_owned())
+            })
+        };
+        for program in [
+            "ghostty",
+            "rex",
+            "iTerm.app",
+            "vscode",
+            "WezTerm",
+            "gnome-terminal",
+        ] {
+            assert!(opens(&[("TERM_PROGRAM", program)]), "{program}");
+        }
+        for program in ["Apple_Terminal", "WarpTerminal", "dumb", "something"] {
+            assert!(!opens(&[("TERM_PROGRAM", program)]), "{program}");
+        }
+        // A name the program gives hides what else is set, as in Codex.
+        assert!(!opens(&[
+            ("TERM_PROGRAM", "Apple_Terminal"),
+            ("KITTY_WINDOW_ID", "1")
+        ]));
+        assert!(opens(&[("TERM_PROGRAM", ""), ("KITTY_WINDOW_ID", "1")]));
+        assert!(opens(&[("TERM_PROGRAM", "tmux"), ("WT_SESSION", "x")]));
+        assert!(opens(&[("ITERM_SESSION_ID", "")]));
+        assert!(!opens(&[("GHOSTTY_RESOURCES_DIR", "")]));
+        assert!(opens(&[("TERM", "xterm-ghostty")]));
+        assert!(opens(&[("TERM", "xterm-kitty")]));
+        assert!(!opens(&[("TERM", "xterm-256color")]));
+        assert!(!opens(&[]));
+        // Behind a multiplexer, never: the address may be all there is.
+        let ghostty = ("TERM_PROGRAM", "ghostty");
+        for (key, value) in [
+            ("TMUX", "/tmp/tmux"),
+            ("TMUX_PANE", "%1"),
+            ("ZELLIJ", "0"),
+            ("STY", ""),
+            ("TERM", "screen-256color"),
+            ("TERM", "tmux-256color"),
+            ("TERM", "dumb"),
+        ] {
+            assert!(!opens(&[ghostty, (key, value)]), "{key}={value}");
+        }
+        assert!(opens(&[ghostty, ("TMUX", " ")]));
+        // Counted rows show words alone wherever they are counted.
+        assert!(measuring(link_words));
     }
 
     #[test]
