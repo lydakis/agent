@@ -502,7 +502,7 @@ fn print_flags(flags: &str) {
             ),
             "--stall-timeout" => (
                 "DURATION",
-                "Retry a provider stream with no content this long; default 10m",
+                "Retry a provider stream with no content this long; default 5m",
             ),
             "--cache-ttl" => (
                 "5m|1h|12h",

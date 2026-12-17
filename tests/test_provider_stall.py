@@ -86,3 +86,6 @@ class ProviderStallTests(unittest.TestCase):
             self.assertEqual(server.calls, 2)
             self.assertEqual(client.request('turns', bot='Bob')['result']['turns'][0]['retries'], 1)
             self.assertNotIn('silent_ms', client.request('bots')['result']['bots'][0])
+            # The model's pool counts the call that stalled.
+            (pool,) = client.request('stats')['result']['providers']['fixture']['pools'].values()
+            self.assertEqual(pool['stalls'], 1, pool)

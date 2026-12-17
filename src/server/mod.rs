@@ -8858,13 +8858,8 @@ impl Service {
                             );
                         }
                         Outcome {
-                            output: json!({"error":code,"detail":detail}).to_string(),
-                            artifacts: Vec::new(),
-                            files: Default::default(),
-                            parts: Vec::new(),
                             failed: true,
-                            dropped: Vec::new(),
-                            ends_turn: false,
+                            ..Outcome::text(json!({"error":code,"detail":detail}).to_string())
                         }
                     }
                     _ => {
@@ -11466,6 +11461,7 @@ mod tests {
                     &[],
                     None,
                     None,
+                    None,
                 )?;
                 Ok(turn)
             })
@@ -12828,8 +12824,18 @@ mod tests {
                 .into();
                 db.append(bob, vec![item], std::slice::from_ref(&call), None)?;
                 db.tool_start(bob, &call, false, false)?;
-                db.suspend(bob, &call.call_id, &[parked], None, false, &[], None, None)
-                    .map(|_| ())
+                db.suspend(
+                    bob,
+                    &call.call_id,
+                    &[parked],
+                    None,
+                    false,
+                    &[],
+                    None,
+                    None,
+                    None,
+                )
+                .map(|_| ())
             })
             .await
             .unwrap();
@@ -15239,6 +15245,7 @@ mod tests {
                     None,
                     false,
                     &[],
+                    None,
                     None,
                     None,
                 )

@@ -1016,10 +1016,15 @@ async fn called(reach: &Reach, invocation: &Invocation, name: &str, arguments: &
             let titled = |bot: &Value| {
                 let name = bot["name"].as_str().unwrap_or_default();
                 let status = bot["status"].as_str().unwrap_or("idle");
-                match crate::title::given(store.as_deref(), bot) {
+                let mut said = match crate::title::given(store.as_deref(), bot) {
                     Some(title) => format!("{name} ({status}): {title}"),
                     None => format!("{name} ({status})"),
+                };
+                let earlier: Vec<&str> = crate::title::earlier(bot).collect();
+                if !earlier.is_empty() {
+                    said.push_str(&format!(" (earlier: {})", earlier.join("; ")));
                 }
+                said
             };
             let reason = text("reason").filter(|reason| !reason.trim().is_empty());
             // One of the starter's agents, given this work instead of a new
@@ -1068,7 +1073,7 @@ async fn called(reach: &Reach, invocation: &Invocation, name: &str, arguments: &
                             ),
                         ));
                     }
-                    Some(given)
+                    Some((given, record))
                 }
                 None => None,
             };
@@ -1142,7 +1147,7 @@ async fn called(reach: &Reach, invocation: &Invocation, name: &str, arguments: &
                     ),
                 ));
             }
-            if let Some(given) = &given {
+            if let Some((given, record)) = &given {
                 let theirs = [
                     "agents",
                     "profile",
@@ -1182,8 +1187,15 @@ async fn called(reach: &Reach, invocation: &Invocation, name: &str, arguments: &
                     providers: Value::Null,
                     board: board.clone(),
                 };
-                let said = crate::task::give(&line.folder, &line.project, given, &whole, &start)
-                    .map_err(|e| ("task_not_started", e))?;
+                // The title it had goes first among those it had before.
+                let earlier: Vec<String> = (crate::title::given(store.as_deref(), record))
+                    .into_iter()
+                    .chain(crate::title::earlier(record).map(str::to_owned))
+                    .take(crate::title::EARLIER_KEPT)
+                    .collect();
+                let said =
+                    crate::task::give(&line.folder, &line.project, given, &whole, &start, &earlier)
+                        .map_err(|e| ("task_not_started", e))?;
                 if let Some(board) = &board
                     && let Ok((store, _)) = invocation.daemon()
                 {

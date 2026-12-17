@@ -25,11 +25,11 @@ use agent_runtime::{
         AfterTurn, Answer, ArtifactLines, Bot, CallAnswer, Charge, ContextPrefix, ContextUsage,
         Database, DetachedRow, ElisionPlan, Gated, Halt, Halted, Joined, Lifted, LiftedRun, Limit,
         LostRow, ProcessKind, Retained, Settings, Slot, Spend, Store, Strip, TURN_VIEW_ACCOUNTING,
-        Waiting, Window, listed_command, unserved,
+        WaitEnd, Waiting, Window, listed_command, unserved,
     },
     tools::{
-        Agents, Cord, Files, HISTORY_PAGE_BYTES, MAX_FOREGROUND_MS, Outcome, POLL_YIELD_MS, Place,
-        Prepared, ReadSource, Registry, Spill, Stopper,
+        Agents, Cord, Files, HISTORY_PAGE_BYTES, MAX_FOREGROUND_MS, Metrics, Outcome,
+        POLL_YIELD_MS, Place, Prepared, ReadSource, Registry, Spill, Stopper,
     },
 };
 use bytes::Bytes;
@@ -809,6 +809,9 @@ struct Accounting {
     /// that went to the calls it ran, and what summaries had held the turn
     /// when it began. A summary's own accounting keeps none.
     since: Option<(tokio::time::Instant, std::time::Duration, u64)>,
+    /// When the calls since the model's last answer ended, their last
+    /// result landed, and what summaries had held the turn by then.
+    calls_ended: Option<(tokio::time::Instant, u64)>,
 }
 impl Accounting {
     /// Where a refusal's recovery was as the turn parked: a refusal still
@@ -860,12 +863,15 @@ impl Accounting {
             std::time::Duration::ZERO,
             held_ms,
         ));
+        self.calls_ended = None;
     }
-    /// Time from `started` went to calls the daemon ran, not to itself.
-    fn ran_calls(&mut self, started: tokio::time::Instant) {
+    /// Time from `started` went to calls the daemon ran, not to itself;
+    /// they ended now, with summaries having held the turn `held_ms`.
+    fn ran_calls(&mut self, started: tokio::time::Instant, held_ms: u64) {
         if let Some((_, aside, _)) = &mut self.since {
             *aside += started.elapsed();
         }
+        self.calls_ended = Some((tokio::time::Instant::now(), held_ms));
     }
     fn begin(&mut self, retrying: bool) {
         (self.retries, self.paced_ms) = self.totals();
@@ -3822,7 +3828,7 @@ impl Turn {
                             accounting.summary_retry(),
                         )
                         .await;
-                    accounting.ran_calls(ran);
+                    accounting.ran_calls(ran, self.side.summary_ms.load(Relaxed));
                     self.set_ruled(None);
                     if let Some(stop) = stop? {
                         return Ok(stop.round());
@@ -3955,6 +3961,13 @@ impl Turn {
                             .await
                             .unwrap_or(false)
                     };
+                    let metrics = waited_metrics(
+                        &waiting.handles,
+                        &results,
+                        waiting.any,
+                        steered,
+                        waiting.ends,
+                    );
                     let mut results = for_model(results);
                     // Pictures run to megabytes, and a result another
                     // waiter shares is copied to take them: off the
@@ -3978,6 +3991,7 @@ impl Turn {
                     }
                     let mut outcome = Outcome::text(result.to_string());
                     outcome.parts = parts;
+                    outcome.metrics = Some(metrics);
                     let id = waiting.call_id.clone();
                     self.store
                         .op("tool_finish", move |db| {
@@ -4007,7 +4021,7 @@ impl Turn {
                         accounting.summary_retry(),
                     )
                     .await;
-                accounting.ran_calls(ran);
+                accounting.ran_calls(ran, self.side.summary_ms.load(Relaxed));
                 self.set_ruled(None);
                 if let Some(stop) = stop? {
                     return Ok(stop.round());
@@ -4824,7 +4838,7 @@ impl Turn {
                     summary_retry,
                 )
                 .await;
-            accounting.ran_calls(ran);
+            accounting.ran_calls(ran, self.side.summary_ms.load(Relaxed));
             if let Some(stop) = stop? {
                 return Ok(stop.round());
             }
@@ -5018,13 +5032,19 @@ impl Turn {
         // turn. A summary's call counts its own preparing alone: the
         // turn's next call counts the time around it.
         let held_ms = self.side.summary_ms.load(Relaxed);
-        let before = (accounting.since).filter(|_| !summary).map_or(
-            std::time::Duration::ZERO,
-            |(since, aside, held)| {
-                let held = std::time::Duration::from_millis(held_ms.saturating_sub(held));
-                since.elapsed().saturating_sub(aside + held)
-            },
-        );
+        let since = |(at, held): (tokio::time::Instant, u64)| {
+            let held = std::time::Duration::from_millis(held_ms.saturating_sub(held));
+            at.elapsed().saturating_sub(held)
+        };
+        let before = (accounting.since)
+            .filter(|_| !summary)
+            .map_or(std::time::Duration::ZERO, |(at, aside, held)| {
+                since((at, held)).saturating_sub(aside)
+            });
+        let after_calls = (accounting.calls_ended)
+            .filter(|_| !summary)
+            .map_or(std::time::Duration::ZERO, since)
+            .min(before);
         let mut attempt = std::mem::take(&mut accounting.call_attempts);
         let prior_spent =
             std::time::Duration::from_millis(std::mem::take(&mut accounting.call_spent_ms));
@@ -5232,6 +5252,7 @@ impl Turn {
                 true => agent_runtime::provider::Sent::default(),
                 false => agent_runtime::provider::Sent::watched(self.trace.progress.clone()),
             };
+            let built = tokio::time::Instant::now();
             let call = provider.complete_accounted(
                     ModelRequest {
                         model,
@@ -5327,10 +5348,15 @@ impl Turn {
                     if let Some(usage) = &mut completion.usage {
                         usage.sent_ms = sent_ms;
                         usage.context_window = self.window.get().copied().unwrap_or(0);
+                        usage.instance = provider.instance_name().map(Into::into);
                         if let Some((took, began)) = sent.timing() {
+                            let build = built.saturating_duration_since(prepared).min(preparing);
                             usage.model_ms = took.as_millis() as u64;
                             usage.first_token_ms = began.map_or(0, |b| b.as_millis() as u64);
                             usage.daemon_ms = (before + preparing).as_millis() as u64;
+                            usage.after_calls_ms = after_calls.as_millis() as u64;
+                            usage.build_ms = build.as_millis() as u64;
+                            usage.send_ms = (preparing - build).as_millis() as u64;
                         }
                         self.tokens.add(usage);
                     }
@@ -5419,6 +5445,9 @@ impl Turn {
                 accounting.report.usage = Some(priced_at(usage, &to.name, &to.model));
             }
             let paced_ms = accounting.totals().1 - paced_before;
+            if error.code == "provider_stream_stalled" {
+                provider.stalled(model);
+            }
             if silence(&error.code)
                 && let Some(sent_at) = sent.get()
             {
@@ -5444,6 +5473,7 @@ impl Turn {
             let mut failed = Charge::Aside;
             if let Some(usage) = &mut accounting.report.usage {
                 usage.sent_ms = sent_ms;
+                usage.instance = provider.instance_name().map(Into::into);
                 self.tokens.add(usage);
                 *model_rounds += 1;
                 let charge = match body {
@@ -7987,6 +8017,33 @@ pub(super) async fn wait_checked(
     Ok(Ok(()))
 }
 
+/// What a wait on `handles` measured, given their `results`: what
+/// ended it, a steer or `ends` before its results, then them all
+/// resolved, or the first with `any`, else its time running out.
+pub(super) fn waited_metrics(
+    handles: &[String],
+    results: &BTreeMap<String, Arc<Value>>,
+    any: bool,
+    steered: bool,
+    ends: Option<WaitEnd>,
+) -> Metrics {
+    let procs = handles.iter().filter(|h| h.starts_with("proc:")).count();
+    let pending = results.values().filter(|r| r["pending"] == true).count();
+    let ended = match ends {
+        _ if steered => "steer",
+        Some(WaitEnd::Terminate) => "terminate",
+        _ if pending == 0 => "resolved",
+        _ if any && pending < results.len() => "first",
+        Some(WaitEnd::Yield) => "yield",
+        None => "timeout",
+    };
+    Metrics::Wait {
+        procs,
+        messages: handles.len() - procs,
+        ended,
+    }
+}
+
 /// What a script's wait step reads once its handles resolved or its time
 /// ran out: each handle's result as a turn's wait tells it, pictures
 /// among its parts. Off the runtime thread: pictures run to megabytes.
@@ -8154,6 +8211,10 @@ impl Turn {
                     .read("yielded_calls", move |db| db.yielded_calls(&handles))
                     .await?
             };
+        let ends = match terminate {
+            true => Some(WaitEnd::Terminate),
+            false => (yielded && timeout_ms.is_none()).then_some(WaitEnd::Yield),
+        };
         let timeout_ms = if person || anyone && !yielded {
             Some(0)
         } else if yielded {
@@ -8180,6 +8241,7 @@ impl Turn {
                     &pending,
                     route.as_deref(),
                     summary_retry_ms,
+                    ends,
                 )?;
                 db.next_lapse(turn)
             })
@@ -8229,6 +8291,7 @@ impl Turn {
                     route.as_deref(),
                     summary_retry_ms,
                     true,
+                    None,
                 )?;
                 db.next_lapse(turn)
             })
@@ -10352,13 +10415,8 @@ pub(super) fn commands_environment(
 
 fn failure(error: Error) -> Outcome {
     Outcome {
-        output: json!({"error":error.code,"detail":error.detail}).to_string(),
-        artifacts: Vec::new(),
-        files: Files::default(),
-        parts: Vec::new(),
         failed: true,
-        dropped: Vec::new(),
-        ends_turn: false,
+        ..Outcome::text(json!({"error":error.code,"detail":error.detail}).to_string())
     }
 }
 
