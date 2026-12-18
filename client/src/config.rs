@@ -767,6 +767,10 @@ pub struct Sonny {
     /// next window on it, as Claude Code updates itself; on by default.
     /// Off, `sonny upgrade` still updates.
     pub auto_update: bool,
+    /// Whether this machine is kept from idle sleep while it runs a call
+    /// lent over a link, as Codex's "Prevent sleep while running" keeps it
+    /// while a turn runs; on by default. A Mac only.
+    pub prevent_idle_sleep: bool,
     /// Whether agents have the commons: its tool, skill and the roles'
     /// lines about it.
     pub commons: bool,
@@ -1268,6 +1272,7 @@ impl Default for Sonny {
             drag_width: false,
             start_at_boot: false,
             auto_update: true,
+            prevent_idle_sleep: true,
             margin_opens: MarginOpens::default(),
             margin_notes: MARGIN_NOTES,
             margin_note_lines: MARGIN_NOTE_LINES,
@@ -2195,6 +2200,7 @@ fn parse(text: &str) -> Result<Config, String> {
                 "suggest_ideas",
                 "start_at_boot",
                 "auto_update",
+                "prevent_idle_sleep",
                 "commons",
                 "code_mode",
                 "agent_tools_in_scripts",
@@ -2319,6 +2325,7 @@ fn parse(text: &str) -> Result<Config, String> {
                 "commons_pointer" => Some(&mut config.sonny.commons_pointer),
                 "start_at_boot" => Some(&mut config.sonny.start_at_boot),
                 "auto_update" => Some(&mut config.sonny.auto_update),
+                "prevent_idle_sleep" => Some(&mut config.sonny.prevent_idle_sleep),
                 "sky_haikus" => Some(&mut config.sonny.sky_haikus),
                 "project_colors" => Some(&mut config.sonny.project_colors),
                 _ => None,
