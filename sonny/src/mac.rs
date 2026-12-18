@@ -1,9 +1,10 @@
 //! The Mac's own frameworks, called in the process where Sonny would
 //! otherwise start a program for each: the appearance, read through
 //! CoreFoundation as `defaults` reads it, and a sound played through
-//! AudioToolbox as `afplay` plays it. Every window asks for the appearance
-//! every few seconds, and a program started that often is noise to the
-//! security software that watches each one start.
+//! AudioToolbox as `afplay` plays it, and the Mac kept from idle sleep
+//! through IOKit as `caffeinate -i` keeps it. Every window asks for the
+//! appearance every few seconds, and a program started that often is noise
+//! to the security software that watches each one start.
 use std::ffi::{CStr, c_char, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -40,23 +41,80 @@ unsafe extern "C" {
     fn AudioServicesPlaySystemSound(id: u32);
 }
 
+#[link(name = "IOKit", kind = "framework")]
+unsafe extern "C" {
+    fn IOPMAssertionCreateWithName(
+        kind: CFTypeRef,
+        level: u32,
+        name: CFTypeRef,
+        id: *mut u32,
+    ) -> i32;
+    fn IOPMAssertionRelease(id: u32) -> i32;
+}
+
 const UTF8: u32 = 0x0800_0100;
+/// `kIOPMAssertionLevelOn`.
+const ASSERTION_ON: u32 = 255;
+
+/// `text` as a CoreFoundation string, null when it cannot be made; the
+/// caller releases it.
+fn cf_string(text: &str) -> CFTypeRef {
+    // SAFETY: the bytes outlive the call that copies them, and their
+    // length is passed with them.
+    unsafe {
+        CFStringCreateWithBytes(
+            std::ptr::null(),
+            text.as_ptr(),
+            text.len() as isize,
+            UTF8,
+            0,
+        )
+    }
+}
+
+/// The Mac kept from idle sleep while this is held, as Codex's "Prevent
+/// sleep while running" keeps it: a `PreventUserIdleSystemSleep` assertion,
+/// `name` its reason in `pmset -g assertions`. Closing the lid still sleeps
+/// it, and the assertion goes with the process however it ends.
+pub struct Awake(u32);
+
+impl Awake {
+    /// None when IOKit refuses it.
+    pub fn new(name: &str) -> Option<Self> {
+        let (kind, name) = (cf_string("PreventUserIdleSystemSleep"), cf_string(name));
+        let mut id = 0;
+        // SAFETY: both strings are checked for null before use and released
+        // once; `id` outlives the call that fills it.
+        let made = unsafe {
+            let made = !kind.is_null()
+                && !name.is_null()
+                && IOPMAssertionCreateWithName(kind, ASSERTION_ON, name, &mut id) == 0;
+            for string in [kind, name] {
+                if !string.is_null() {
+                    CFRelease(string);
+                }
+            }
+            made
+        };
+        made.then_some(Self(id))
+    }
+}
+
+impl Drop for Awake {
+    fn drop(&mut self) {
+        // SAFETY: the id is the one IOKit made, released only here, once.
+        unsafe { IOPMAssertionRelease(self.0) };
+    }
+}
 
 /// Whether the Mac is in Dark Mode: the global `AppleInterfaceStyle` says
 /// `Dark`, read fresh each time.
 pub fn dark() -> bool {
-    let name = b"AppleInterfaceStyle";
+    let key = cf_string("AppleInterfaceStyle");
     // SAFETY: each CoreFoundation object made or copied here is checked
     // for null before use and released once; the buffer outlives the call
     // that fills it, and its size is passed with it.
     unsafe {
-        let key = CFStringCreateWithBytes(
-            std::ptr::null(),
-            name.as_ptr(),
-            name.len() as isize,
-            UTF8,
-            0,
-        );
         if key.is_null() {
             return false;
         }

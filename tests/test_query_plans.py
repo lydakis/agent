@@ -155,6 +155,112 @@ class QueryPlanTests(unittest.TestCase):
             'SEARCH forks USING PRIMARY KEY (bot_id=?)',
         ], steps)
 
+    def test_chunked_bot_deletion_seeks_by_bot(self):
+        # Bot deletion chunks events, turns (with bounded step_calls cleanup),
+        # and messages through their covering indexes with no table scans or
+        # temporary B-trees.
+        root = Path(__file__).resolve().parent.parent
+        source = (root / 'src/store/db.rs').read_text().split('#[cfg(test)]', 1)[0]
+        ddl = source.split('tx.execute_batch("', 1)[1].split('")?;', 1)[0]
+        queries = set(statements(source))
+        conn = connect(':memory:')
+        try:
+            conn.executescript(ddl)
+            event_matches = [q for q in queries
+                             if q.startswith('DELETE FROM events WHERE id IN (SELECT id FROM events WHERE bot=?1 LIMIT ?2)')]
+            self.assertEqual(len(event_matches), 1, event_matches)
+            steps = [row[3] for row in conn.execute('EXPLAIN QUERY PLAN ' + event_matches[0], ('Bob', 1024))]
+            self.assertTrue(any('INDEX events_bot_cursor (bot=?)' in step for step in steps), steps)
+            self.assertFalse(any('SCAN ' in step or 'TEMP B-TREE' in step for step in steps), steps)
+
+            select_upto = 'SELECT id FROM turns WHERE bot=?1 ORDER BY id LIMIT 1 OFFSET ?2'
+            self.assertIn(select_upto, queries)
+            steps = [row[3] for row in conn.execute('EXPLAIN QUERY PLAN ' + select_upto, ('Bob', 511))]
+            self.assertTrue(any('INDEX turns_bot_id (bot=?)' in step for step in steps), steps)
+            self.assertFalse(any('SCAN ' in step or 'TEMP B-TREE' in step for step in steps), steps)
+
+            step_matches = [q for q in queries
+                            if q.startswith('DELETE FROM step_calls WHERE id IN (SELECT s.id FROM turns t JOIN step_calls s ON s.turn=t.id WHERE t.bot=?1 AND t.id<=?2')]
+            self.assertEqual(len(step_matches), 1, step_matches)
+            steps = [row[3] for row in conn.execute('EXPLAIN QUERY PLAN ' + step_matches[0], ('Bob', 512, 256))]
+            self.assertTrue(any('INDEX turns_bot_id (bot=? AND id<?)' in step for step in steps), steps)
+            self.assertTrue(any('INDEX step_calls_call (turn=?)' in step for step in steps), steps)
+            self.assertTrue(any('INDEX stepped_calls_turn (turn=?)' in step for step in steps), steps)
+            self.assertFalse(any('SCAN ' in step or 'TEMP B-TREE' in step for step in steps), steps)
+
+            delete_turns = 'DELETE FROM turns WHERE bot=?1 AND id<=?2'
+            self.assertIn(delete_turns, queries)
+            steps = [row[3] for row in conn.execute('EXPLAIN QUERY PLAN ' + delete_turns, ('Bob', 512))]
+            self.assertTrue(any('INDEX turns_bot_id (bot=? AND id<?)' in step for step in steps), steps)
+            self.assertFalse(any('SCAN ' in step or 'TEMP B-TREE' in step for step in steps), steps)
+
+            delete_messages = 'DELETE FROM messages WHERE id IN (SELECT id FROM messages WHERE bot=?1 AND id<=?2 LIMIT ?3)'
+            self.assertIn(delete_messages, queries)
+            steps = [row[3] for row in conn.execute('EXPLAIN QUERY PLAN ' + delete_messages, ('Bob', 512, 512))]
+            self.assertTrue(any('INDEX messages_bot_id (bot=? AND id<?)' in step for step in steps), steps)
+            self.assertFalse(any('SCAN ' in step or 'TEMP B-TREE' in step for step in steps), steps)
+        finally:
+            conn.close()
+
+    def test_chunked_bot_deletion_vm_steps_scale_linearly(self):
+        # Running the production chunked deletion queries via SQLite's progress
+        # handler must scale linearly (~2x on doubling), never quadratically.
+        root = Path(__file__).resolve().parent.parent
+        source = (root / 'src/store/db.rs').read_text().split('#[cfg(test)]', 1)[0]
+        ddl = source.split('tx.execute_batch("', 1)[1].split('")?;', 1)[0]
+        queries = set(statements(source))
+        select_upto = 'SELECT id FROM turns WHERE bot=?1 ORDER BY id LIMIT 1 OFFSET ?2'
+        [delete_steps] = [q for q in queries
+                          if q.startswith('DELETE FROM step_calls WHERE id IN (SELECT s.id FROM turns t JOIN step_calls s ON s.turn=t.id WHERE t.bot=?1 AND t.id<=?2')]
+        delete_turns = 'DELETE FROM turns WHERE bot=?1 AND id<=?2'
+        delete_messages = 'DELETE FROM messages WHERE id IN (SELECT id FROM messages WHERE bot=?1 AND id<=?2 LIMIT ?3)'
+
+        def measure(turns):
+            conn = connect(':memory:')
+            try:
+                conn.executescript(ddl)
+                conn.execute('PRAGMA foreign_keys=OFF')
+                conn.executemany(
+                    "INSERT INTO messages(id,bot,request_id,delivery,status,text) VALUES (?,'Bob','r'||?,'queue','taken','hi')",
+                    [(i, i) for i in range(1, turns + 1)],
+                )
+                conn.executemany(
+                    "INSERT INTO turns(id,bot,status,started_ms) VALUES (?,'Bob','completed',?)",
+                    [(i, i) for i in range(1, turns + 1)],
+                )
+                conn.commit()
+                conn.execute('PRAGMA foreign_keys=ON')
+                vm_steps = [0]
+
+                def progress():
+                    vm_steps[0] += 1
+                    return 0
+
+                conn.set_progress_handler(progress, 1)
+                turn_budget = 512
+                step_budget = 256
+                while True:
+                    row = conn.execute(select_upto, ('Bob', turn_budget - 1)).fetchone()
+                    upto = row[0] if row else (1 << 62)
+                    if conn.execute(delete_steps, ('Bob', upto, step_budget)).rowcount == step_budget:
+                        continue
+                    conn.execute(delete_turns, ('Bob', upto))
+                    msgs = conn.execute(delete_messages, ('Bob', upto, turn_budget)).rowcount
+                    if row is None and msgs < turn_budget:
+                        break
+                conn.set_progress_handler(None, 0)
+                return vm_steps[0]
+            finally:
+                conn.close()
+
+        s2k = measure(2048)
+        s4k = measure(4096)
+        s8k = measure(8192)
+        r1 = s4k / s2k
+        r2 = s8k / s4k
+        self.assertLess(r1, 2.2, (s2k, s4k, r1))
+        self.assertLess(r2, 2.2, (s4k, s8k, r2))
+
     def test_current_schema_passes_and_missing_indexes_fail(self):
         root = Path(__file__).resolve().parent.parent
         source = (root / 'src/store/db.rs').read_text()
@@ -199,6 +305,45 @@ class QueryPlanTests(unittest.TestCase):
             self.assertEqual(plan('SELECT id FROM bots WHERE name GLOB ?1 AND ?2 IS NOT NULL'), 'SCAN bots')
             self.assertIn('(name>? AND name<?)', plan(
                 "SELECT id FROM bots WHERE name GLOB ?1 AND name >= ?2 AND name < ?2 || CAST(x'ff' AS TEXT)"))
+            conn.close()
+
+    def test_history_and_omitted_walks_use_narrow_lineage_table(self):
+        # History and omitted-turn walks must stay on the narrow `lineage`
+        # table (31 B/row) and `nodes_turn` index instead of walking `nodes`.
+        root = Path(__file__).resolve().parent.parent
+        source = (root / 'src/store/db.rs').read_text().split('#[cfg(test)]', 1)[0]
+        ddl = source.split('tx.execute_batch("', 1)[1].split('")?;', 1)[0]
+        all_queries = list(statements(source))
+        conn = connect(':memory:')
+        try:
+            conn.executescript(ddl)
+            [omitted] = [q for q in all_queries if 'JOIN lineage t ON t.node=p.start' in q
+                         and 'FROM openings WHERE node=c.id' in q]
+            steps = [row[3] for row in conn.execute('EXPLAIN QUERY PLAN ' + omitted, (1, 5, 1))]
+            self.assertFalse(any('nodes' in s for s in steps), steps)
+            self.assertIn('SEARCH openings USING INTEGER PRIMARY KEY (rowid=?)', steps)
+
+            [turns] = [q for q in all_queries if 'JOIN lineage t ON t.node=h.start' in q
+                       and 'LEFT JOIN turns t ON t.id=n.turn' in q]
+            steps = [row[3] for row in conn.execute('EXPLAIN QUERY PLAN ' + turns, (1, 20))]
+            self.assertIn('SEARCH h USING INTEGER PRIMARY KEY (rowid=?)', steps)
+            self.assertIn('SEARCH t USING INTEGER PRIMARY KEY (rowid=?)', steps)
+            self.assertIn('SEARCH n USING INTEGER PRIMARY KEY (rowid=?)', steps)
+
+            [number] = [q for q in all_queries
+                        if q == 'SELECT id,turn_seq FROM nodes WHERE turn=?1 AND turn_seq IS NOT NULL LIMIT 1']
+            steps = [row[3] for row in conn.execute('EXPLAIN QUERY PLAN ' + number, (1,))]
+            self.assertEqual(steps, ['SEARCH nodes USING INDEX nodes_turn (turn=?)'])
+
+            lineage_walks = [q for q in all_queries
+                             if 'SELECT node,parent,depth FROM lineage WHERE node=?1' in q]
+            self.assertEqual(len(lineage_walks), 2)
+            for query in lineage_walks:
+                steps = [row[3] for row in conn.execute('EXPLAIN QUERY PLAN ' + query, (10, 1))]
+                self.assertIn('SEARCH lineage USING INTEGER PRIMARY KEY (rowid=?)', steps)
+                self.assertIn('SEARCH l USING INTEGER PRIMARY KEY (rowid=?)', steps)
+                self.assertFalse(any('nodes' in s for s in steps), steps)
+        finally:
             conn.close()
 
 
