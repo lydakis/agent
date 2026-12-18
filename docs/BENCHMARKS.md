@@ -820,6 +820,51 @@ The window's key-to-paint under the profile's busiest event rate is
 per key, the milliseconds to its paint, the events told between, the
 frames drawn and the cells they changed.
 
+## Typing during a streaming reply
+
+```sh
+CARGO_PROFILE_TEST_DEBUG=0 cargo test --locked -p sonny --bin sonny -- \
+  --ignored --exact tests::streaming_key_latency --nocapture --test-threads 1
+```
+
+An accepted turn is already on screen in a 100 × 24 Ratatui test
+terminal. Each of 24 frames applies one synthetic `text_delta`, types
+one character in the composer and draws once. Every frame checks the
+draft and the incoming text. The table case checks that new rows wait
+until the table closes, then verifies their appearance outside the timer.
+Each `stream_us` line reports the fixture, frame number and two elapsed
+times in microseconds, from key dispatch through draw and from delta
+application through that same draw.
+
+The short and long paragraphs begin with 110 and 16,500 bytes. The
+16,800-byte formatted paragraph has bold words and inline code. All
+three grow by ordinary words. The mixed case starts with the same
+formatted paragraph and adds a bold span every fourth frame. The
+other fixtures add complete lines to a 200-line Rust fence and a
+200-row table. Each timing excludes
+initial layout, event queue delay, network and terminal transport,
+physical display and final commit. A change to inline markup can
+still require a full preview.
+
+Linux, Rust 1.100.0, 2026-12-18, unoptimized test profile. Compare
+`45a9222` (benchmark alone on `9e5cf4c`) with the preview change. Run
+before, after, after, before ten times for 480 frames per fixture
+per build. Times in ms, p95 at sorted observation 456.
+
+| Streaming fixture | Key through draw, median | Key through draw, p95 | Delta through draw, median |
+|---|---:|---:|---:|
+| Short paragraph | 0.701 → 0.626 | 3.074 → 2.920 | 0.713 → 0.638 |
+| Long paragraph | 5.963 → 1.121 | 7.515 → 1.331 | 5.980 → 1.135 |
+| Formatted paragraph | 5.456 → 1.249 | 7.219 → 1.457 | 5.469 → 1.261 |
+| Changing formatting | 5.550 → 1.392 | 9.784 → 5.770 | 5.565 → 1.408 |
+| Rust fence | 1.137 → 1.141 | 1.311 → 1.307 | 1.286 → 1.295 |
+| Held table | 0.528 → 0.530 | 0.622 → 0.612 | 0.546 → 0.547 |
+
+In the mixed fixture, median key time for the 360 frames adding ordinary
+words fell from 5.540 to 1.290 ms. The 120 frames adding bold text still
+required a full parse (5.567 → 5.577 ms median). Fence and table
+frames do not take the paragraph shortcut.
+
 ## Turn ledger
 
 `python3 -m bench.turn_ledger STORE [--days 3]` reads a store read-only

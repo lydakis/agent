@@ -1819,6 +1819,80 @@ struct Shown {
     first: bool,
     most: usize,
     rows: Vec<Line<'static>>,
+    tail: Tail,
+}
+
+/// Whether the last soft-wrapped row can grow without parsing again.
+#[derive(Clone, Copy, PartialEq)]
+enum Tail {
+    Redraw,
+    CheckProse,
+    Words,
+}
+
+impl Shown {
+    fn append_words(&mut self, partial: &str) -> bool {
+        if self.tail == Tail::Redraw {
+            return false;
+        }
+        let Some(extra) = partial.strip_prefix(&self.partial) else {
+            return false;
+        };
+        // The old preview trimmed trailing spaces. Once words follow
+        // them those spaces belong to the row again.
+        let before = self.partial.trim_end();
+        let added = &partial[before.len()..];
+        if !added.is_ascii() || added.contains(INLINE_MARKS) || added.contains('\n') {
+            return false;
+        }
+        // Start at a soft wrap, never in a cut word or on the bullet.
+        let Some(last) = self.rows.last() else {
+            return false;
+        };
+        if last.alignment == Some(crate::transcript::CUT)
+            || crate::transcript::lead(last) != Some(2)
+            || last.spans.get(1).is_none_or(|s| s.content != "  ")
+        {
+            return false;
+        }
+        // Check the prefix once, only when plain words actually follow.
+        // Links, HTML, escapes and math can change earlier spans.
+        if self.tail == Tail::CheckProse
+            && before.bytes().any(|b| {
+                matches!(
+                    b,
+                    b'[' | b']' | b'<' | b'>' | b'&' | b'\\' | b'$' | b'|' | b'^'
+                )
+            })
+        {
+            return false;
+        }
+        let mut line = last.clone();
+        // Keep the invisible continuation mark so copying across the
+        // join still works. wrap_lines supplies the two spaces again.
+        line.spans.remove(1);
+        let Some(span) = line.spans.last_mut() else {
+            return false;
+        };
+        if span.style != Style::new()
+            || span.content.is_empty()
+            || !before.ends_with(span.content.as_ref())
+        {
+            return false;
+        }
+        span.content.to_mut().push_str(added.trim_end());
+        self.rows.pop();
+        self.rows.extend(wrap_lines(
+            line,
+            self.width,
+            Line::from("  "),
+            Line::from("  "),
+        ));
+        self.rows.drain(..self.rows.len().saturating_sub(self.most));
+        self.partial.push_str(extra);
+        self.tail = Tail::Words;
+        true
+    }
 }
 
 #[derive(Clone)]
@@ -2401,7 +2475,7 @@ impl Markdown {
         width: usize,
         first: bool,
         most: usize,
-    ) -> Option<Vec<Line<'static>>> {
+    ) -> Option<(Vec<Line<'static>>, Tail)> {
         // The rows kept are drawn at the width they were read at.
         if width != self.fed && self.last.len() > self.given {
             return None;
@@ -2436,7 +2510,7 @@ impl Markdown {
             }
             bullet(&mut out, first && !self.any);
             out.drain(..out.len().saturating_sub(most));
-            return Some(out);
+            return Some((out, Tail::Redraw));
         }
         if let Some((gap, lead)) = &self.nest {
             if !self.nested_words(partial) {
@@ -2452,7 +2526,7 @@ impl Markdown {
             out.extend(shown);
             bullet(&mut out, first && !self.any);
             out.drain(..out.len().saturating_sub(most));
-            return Some(out);
+            return Some((out, Tail::Redraw));
         }
         if !self.words_alone(partial) {
             return None;
@@ -2467,7 +2541,16 @@ impl Markdown {
             Some(_) => &self.last[self.given.min(self.last.len())..],
             None => &[],
         };
-        let shown = prose_rows(&closed(partial), width);
+        let words = closed(partial);
+        // A synthetic closing mark or a delimiter at the edge can
+        // change earlier spans as more text arrives.
+        let tail =
+            if words.len() == partial.trim_end().len() && !words.ends_with(['*', '_', '~', '`']) {
+                Tail::CheckProse
+            } else {
+                Tail::Redraw
+            };
+        let shown = prose_rows(&words, width);
         let mut out = Vec::with_capacity(rows.len() + shown.len() + 1);
         if gap && self.any && !(self.prose.is_some() && self.gapped) {
             out.push(Line::from("  "));
@@ -2476,7 +2559,7 @@ impl Markdown {
         out.extend(shown);
         bullet(&mut out, first && !self.any);
         out.drain(..out.len().saturating_sub(most));
-        Some(out)
+        Some((out, tail))
     }
 
     /// Rows going out, after a blank row when one was written before them.
@@ -2512,15 +2595,17 @@ impl Markdown {
         let partial = if self.held.is_some() { "" } else { partial };
         let landed = crate::drawing::landed();
         let colored = self.coloring.landed();
-        if let Some(shown) = &*self.shown.borrow()
+        let mut cache = self.shown.borrow_mut();
+        if let Some(shown) = cache.as_mut()
             && (shown.landed, shown.colored) == (landed, colored)
-            && shown.partial == partial
             && (shown.width, shown.first, shown.most) == (width, first, most)
+            && (shown.partial == partial || shown.append_words(partial))
         {
             return shown.rows.clone();
         }
-        let rows = self.preview(partial, width, first, most);
-        *self.shown.borrow_mut() = Some(Shown {
+        let (rows, tail) = self.preview(partial, width, first, most);
+        *cache = Some(Shown {
+            tail,
             landed,
             colored,
             partial: partial.to_owned(),
@@ -2532,7 +2617,13 @@ impl Markdown {
         rows
     }
 
-    fn preview(&self, partial: &str, width: usize, first: bool, most: usize) -> Vec<Line<'static>> {
+    fn preview(
+        &self,
+        partial: &str,
+        width: usize,
+        first: bool,
+        most: usize,
+    ) -> (Vec<Line<'static>>, Tail) {
         let mut out = Vec::new();
         if let Some(open) = &self.fence {
             if open.picture.is_none() && !partial.is_empty() {
@@ -2557,7 +2648,7 @@ impl Markdown {
             }
             bullet(&mut out, first && !self.any);
             out.drain(..out.len().saturating_sub(most));
-            return out;
+            return (out, Tail::Redraw);
         }
         // A table is drawn as its lines end: the line still coming waits
         // for its own end, so no column widens and narrows as it is typed.
@@ -2571,12 +2662,12 @@ impl Markdown {
             }
             out.extend(rows[from.saturating_sub(gap)..].iter().cloned());
             bullet(&mut out, from == 0 && first && !self.any);
-            return out;
+            return (out, Tail::Redraw);
         }
         if let Some(rows) = self.prose_line(partial, width, first, most) {
             return rows;
         }
-        self.redrawn(partial, width, first, most)
+        (self.redrawn(partial, width, first, most), Tail::Redraw)
     }
 
     /// The open blocks drawn again from their text, with `partial`.
@@ -3497,6 +3588,77 @@ mod tests {
     }
 
     #[test]
+    fn extending_a_prose_preview_keeps_the_same_rows_styles_and_copy_marks() {
+        let mut extended = false;
+        for base in [
+            "The release is ready. ",
+            "The **release** is `ready`. ",
+            "The last word is 界 and a café",
+            "Keep the spaces before a word.\t",
+            "An extraordinarilylongwordthatwillbecut",
+            "A word with an unfinished **mark",
+            "A link to [the release](https://example.org",
+        ] {
+            for width in [10, 15, 20, 27, 40] {
+                for most in [1, 3, usize::MAX] {
+                    let markdown = Markdown::default();
+                    let mut partial = format!("A paragraph that wraps onto more rows. {base}");
+                    markdown.open_last(&partial, width, true, most);
+                    for piece in [
+                        "o",
+                        "ne",
+                        " ",
+                        "  ",
+                        "word",
+                        "s",
+                        " plus three more",
+                        " **bold",
+                        "**.",
+                        " 界",
+                        " end",
+                    ] {
+                        partial.push_str(piece);
+                        let expected = markdown.preview(&partial, width, true, most).0;
+                        let mut previous = markdown.shown.borrow().clone().unwrap();
+                        if previous.append_words(&partial) {
+                            extended = true;
+                            assert_eq!(previous.rows, expected, "{partial:?} at {width} × {most}");
+                        }
+                        assert_eq!(markdown.open_last(&partial, width, true, most), expected);
+                    }
+                }
+            }
+        }
+        assert!(extended);
+    }
+
+    #[test]
+    fn a_streaming_preview_follows_resize_replacement_and_commit() {
+        let mut markdown = Markdown::default();
+        let mut partial = "Some words to fill multiple rows of the reply. ".repeat(4);
+        for (width, most, first) in [(20, 3, true), (20, 3, true), (37, 3, true), (37, 5, false)] {
+            partial.push_str("more ");
+            let expected = markdown.preview(&partial, width, first, most).0;
+            assert_eq!(markdown.open_last(&partial, width, first, most), expected);
+        }
+        partial.replace_range(..4, "More");
+        assert_eq!(
+            markdown.open_last(&partial, 37, false, 5),
+            markdown.preview(&partial, 37, false, 5).0
+        );
+        let mut fresh = Markdown::default();
+        assert_eq!(
+            markdown.feed(&partial, 37, true),
+            fresh.feed(&partial, 37, true)
+        );
+        assert_eq!(
+            markdown.open("Next", 37, false),
+            fresh.open("Next", 37, false)
+        );
+        assert_eq!(markdown.end(37, false), fresh.end(37, false));
+    }
+
+    #[test]
     fn a_line_going_on_as_words_is_drawn_as_the_whole_would_draw_it() {
         let replies: [&[&str]; 10] = [
             &[],
@@ -3527,7 +3689,7 @@ mod tests {
                     for line in lines {
                         markdown.feed(line, 40, first);
                     }
-                    if let Some(rows) = markdown.prose_line(partial, 40, first, usize::MAX) {
+                    if let Some((rows, _)) = markdown.prose_line(partial, 40, first, usize::MAX) {
                         drawn += 1;
                         assert_eq!(
                             rows,
@@ -3574,7 +3736,7 @@ mod tests {
                     for line in lines {
                         rows.extend(markdown.feed(line, 40, first));
                     }
-                    if let Some(shown) = markdown.prose_line(partial, 40, first, usize::MAX) {
+                    if let Some((shown, _)) = markdown.prose_line(partial, 40, first, usize::MAX) {
                         drawn += 1;
                         assert_eq!(
                             shown,

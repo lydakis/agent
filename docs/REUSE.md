@@ -52,6 +52,30 @@ upstream change before a long-lived fork. State unknowns and the experiment
 that would resolve them. Do not declare that nothing suitable exists from this
 bounded candidate review alone.
 
+## Sonny terminal streaming
+
+Source review on 2026-12-18. [Codex's prose preview](https://github.com/openai/codex/blob/0fc835be7b8dc3d381674ac11816ffc5c6010f17/codex-rs/tui/src/streaming/prose_preview.rs#L17-L114)
+tracks the unfinished line, limits preview input to 8 KiB and commits from
+the original source. [Pi's Markdown component](https://github.com/badlogic/pi-mono/blob/ae0b01d516105dd4b77c98b4c9f87251d24ddcae/packages/tui/src/components/markdown.ts#L413-L432)
+reuses rendered blocks when their source is unchanged. Sonny already
+hands off completed rows. The remaining cost is inside a single growing
+paragraph, where each new piece changes the block.
+
+Keep the original text for final layout. Reuse the previous frame's
+visible rows when appending ordinary words, wrapping again from the
+last soft break. This preserves the existing wrapping and copy markers
+without introducing a byte cutoff. The [terminal benchmark](BENCHMARKS.md#typing-during-a-streaming-reply)
+compares identical Sonny workloads before and after the change. It
+leaves physical terminal latency and relative performance across
+clients unmeasured.
+
+[Pi schedules one pending frame](https://github.com/badlogic/pi-mono/blob/ae0b01d516105dd4b77c98b4c9f87251d24ddcae/packages/tui/src/tui.ts#L1476-L1493).
+[Codex adjusts commit batches](https://github.com/openai/codex/blob/0fc835be7b8dc3d381674ac11816ffc5c6010f17/codex-rs/tui/src/streaming/chunking.rs#L1-L36)
+to queue depth and age. Sonny already [coalesces daemon redraws and
+lets keys bypass that limit](https://github.com/lydakis/agent/blob/9e5cf4cd0cb63922ad7a3b27cf010e93f5ae789c/sonny/src/main.rs#L10887-L10915).
+Keep that policy. This benchmark measures work within a frame, so it
+cannot establish whether changing queue policy would help.
+
 ## Measurement tools
 
 2026-09-26 follow-up: the completion-burst probe reuses the existing synthetic
