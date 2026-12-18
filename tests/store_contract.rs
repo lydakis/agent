@@ -32306,3 +32306,175 @@ fn history_lineage_walks_preserve_empty_tiny_forked_and_switched_invariants() {
             .contains("sw reply 3")
     );
 }
+
+#[test]
+fn batched_lineage_checks_preserve_errors_order_and_duplicate_calls() {
+    let mut db = db();
+    db.create("empty", Some("/synthetic"), binding()).unwrap();
+    db.create("main", Some("/synthetic"), binding()).unwrap();
+
+    // First turn on main.
+    let t1 = db
+        .begin(
+            "main",
+            "r1",
+            "first",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    db.append(
+        t1,
+        vec![assistant("a1"), assistant("a2"), assistant("a3")],
+        &[],
+        None,
+    )
+    .unwrap();
+    db.finish(t1, None).unwrap();
+
+    // Fork at t1, then advance the fork first so its IDs sit BELOW main's later turns.
+    db.fork("main", "sibling", Fork::default()).unwrap();
+    let tf = db
+        .begin(
+            "sibling",
+            "rf1",
+            "fork turn",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    db.append(tf, vec![assistant("f1"), assistant("f2")], &[], None)
+        .unwrap();
+    db.finish(tf, None).unwrap();
+    let fork_older_node = db.inspect("sibling").unwrap().head.unwrap();
+
+    // Advance main past the fork so main has nodes with IDs > fork_older_node.
+    let t2 = db
+        .begin(
+            "main",
+            "r2",
+            "second",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    db.append(t2, vec![assistant("m1"), assistant("m2")], &[], None)
+        .unwrap();
+    db.finish(t2, None).unwrap();
+
+    // Advance sibling again so it also has a node with ID > main's head.
+    let tf2 = db
+        .begin(
+            "sibling",
+            "rf2",
+            "fork turn 2",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    db.append(tf2, vec![assistant("f3")], &[], None).unwrap();
+    db.finish(tf2, None).unwrap();
+    let fork_newer_node = db.inspect("sibling").unwrap().head.unwrap();
+
+    let main_ids: Vec<i64> = db.history_nodes("main", None, 100, None, false).unwrap()["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["node"].as_i64().unwrap())
+        .collect();
+    assert!(main_ids.len() >= 6);
+
+    // Unsorted, ascending, and descending batches all succeed and preserve exact caller order.
+    let unsorted = vec![
+        main_ids[3],
+        main_ids[0],
+        *main_ids.last().unwrap(),
+        main_ids[1],
+    ];
+    let items = db.history_items("main", &unsorted).unwrap()["items"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let got_ids: Vec<i64> = items
+        .iter()
+        .map(|row| row["node"].as_i64().unwrap())
+        .collect();
+    assert_eq!(got_ids, unsorted);
+
+    // `calls_steps` accepts duplicate node IDs (multiple calls on the same node) in caller order.
+    let dup_calls = vec![
+        (main_ids[2], "c1".into()),
+        (main_ids[0], "c2".into()),
+        (main_ids[2], "c3".into()),
+        (*main_ids.last().unwrap(), "c4".into()),
+    ];
+    let pages = db.calls_steps("main", &dup_calls, None, 10).unwrap()["calls"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let got_calls: Vec<(i64, String)> = pages
+        .iter()
+        .map(|p| {
+            (
+                p["node"].as_i64().unwrap(),
+                p["call_id"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(got_calls, dup_calls);
+
+    // Sibling fork nodes (both < head and > head) at index 0, middle, and last all fail with
+    // exact error code `item_not_in_bot_history` for both `history_items` and `calls_steps`.
+    for bad in [fork_older_node, fork_newer_node, 999_999] {
+        for batch in [
+            vec![bad, main_ids[0], *main_ids.last().unwrap()],
+            vec![main_ids[0], bad, *main_ids.last().unwrap()],
+            vec![main_ids[0], *main_ids.last().unwrap(), bad],
+        ] {
+            let err = db.history_items("main", &batch).unwrap_err();
+            assert_eq!(err.code, "item_not_in_bot_history");
+            let calls: Vec<(i64, String)> = batch
+                .iter()
+                .enumerate()
+                .map(|(i, &n)| (n, format!("c{i}")))
+                .collect();
+            let err = db.calls_steps("main", &calls, None, 10).unwrap_err();
+            assert_eq!(err.code, "item_not_in_bot_history");
+        }
+    }
+
+    // Empty bot (`head == None`) rejects both single and multi-node batches cleanly.
+    assert_eq!(
+        db.history_items("empty", &[main_ids[0]]).unwrap_err().code,
+        "item_not_in_bot_history"
+    );
+    assert_eq!(
+        db.history_items("empty", &main_ids[..2]).unwrap_err().code,
+        "item_not_in_bot_history"
+    );
+    assert_eq!(
+        db.calls_steps("empty", &[(main_ids[0], "c1".into())], None, 10)
+            .unwrap_err()
+            .code,
+        "item_not_in_bot_history"
+    );
+    assert_eq!(
+        db.calls_steps(
+            "empty",
+            &[(main_ids[0], "c1".into()), (main_ids[1], "c2".into())],
+            None,
+            10
+        )
+        .unwrap_err()
+        .code,
+        "item_not_in_bot_history"
+    );
+}
