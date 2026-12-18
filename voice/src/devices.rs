@@ -27,23 +27,33 @@ const APM_FRAME: usize = MIC_RATE as usize / 100;
 /// via [`Wake::notify`].
 const IDLE_PARK: Duration = Duration::from_millis(50);
 
-/// Opens the mic and speaker `opening` names, else the system's own, and
-/// starts the audio half, holding the machine's mic lock, which its `name`
-/// (the agent the window shows) is left with for a helper it takes the mic
-/// from. Fails with a code the window knows.
+/// Opens the mic and speaker `opening` names, else the system's own, or
+/// the speaker alone, and starts the audio half, holding the machine's mic
+/// lock with the mic, which its `name` (the agent the window shows) is left
+/// with for a helper it takes the mic from. Fails with a code the window
+/// knows.
 pub fn open(opening: &Opening) -> Result<AudioLink, (&'static str, String)> {
     let (link, end) = AudioLink::pair(256);
-    let moved = lock::moved().map_err(|e| ("device_lost", e.to_string()))?;
-    let path = agent_client::config::home()
-        .map(|home| home.join("sonny/voice.lock"))
-        .ok_or(("device_lost", "HOME is not set".to_owned()))?;
-    let held = lock::take(&path, opening.name.as_deref()).map_err(|why| ("device_lost", why))?;
+    // Speaker only, the mic lock is not taken: a newer `/voice` needs none
+    // of what this holds.
+    let held = match opening.speaker_only {
+        true => None,
+        false => {
+            let moved = lock::moved().map_err(|e| ("device_lost", e.to_string()))?;
+            let path = agent_client::config::home()
+                .map(|home| home.join("sonny/voice.lock"))
+                .ok_or(("device_lost", "HOME is not set".to_owned()))?;
+            let held =
+                lock::take(&path, opening.name.as_deref()).map_err(|why| ("device_lost", why))?;
+            let to_session = end.to.clone();
+            tokio::spawn(async move {
+                moved.await;
+                let _ = to_session.send(FromAudio::Moved(lock::taker(&path))).await;
+            });
+            Some(held)
+        }
+    };
     let opening = opening.clone();
-    let to_session = end.to.clone();
-    tokio::spawn(async move {
-        moved.await;
-        let _ = to_session.send(FromAudio::Moved(lock::taker(&path))).await;
-    });
     let inbox = Arc::new(CommandInbox::new());
     let (wake_tx, wake_rx) = std::sync::mpsc::channel::<Arc<Wake>>();
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
@@ -296,7 +306,7 @@ fn run(
 ) {
     // While the person is asked, the session runs on and the window says
     // the voice waits for them; what opening comes to follows as a frame.
-    let asking = unasked();
+    let asking = !opening.speaker_only && unasked();
     if asking {
         let _ = to_session.try_send(FromAudio::Asking);
         let _ = ready.send(Ok(()));
@@ -312,19 +322,25 @@ fn run(
         let _ = lost.try_send(FromAudio::DeviceError(code, e.to_string()));
     };
     let streams = (|| -> Result<_, Failed> {
-        let mic = device(&host, true, opening.microphone.as_deref())?;
+        let input = match opening.speaker_only {
+            true => None,
+            false => {
+                let mic = device(&host, true, opening.microphone.as_deref())?;
+                let mic_config = mic.default_input_config().map_err(failed("no_mic"))?;
+                let input = input_stream(
+                    &mic,
+                    &mic_config,
+                    Arc::clone(&shared),
+                    Arc::clone(&wake),
+                    on_error.clone(),
+                )?;
+                Some((input, mic_config.sample_rate()))
+            }
+        };
         let speaker = device(&host, false, opening.speaker.as_deref())?;
-        let mic_config = mic.default_input_config().map_err(failed("no_mic"))?;
         let speaker_config = speaker
             .default_output_config()
             .map_err(failed("no_speaker"))?;
-        let input = input_stream(
-            &mic,
-            &mic_config,
-            Arc::clone(&shared),
-            Arc::clone(&wake),
-            on_error.clone(),
-        )?;
         let output = output_stream(
             &speaker,
             &speaker_config,
@@ -332,16 +348,13 @@ fn run(
             Arc::clone(&wake),
             on_error,
         )?;
-        input.play().map_err(failed("no_mic"))?;
+        if let Some((input, _)) = &input {
+            input.play().map_err(failed("no_mic"))?;
+        }
         output.play().map_err(failed("no_speaker"))?;
-        Ok((
-            input,
-            output,
-            mic_config.sample_rate(),
-            speaker_config.sample_rate(),
-        ))
+        Ok((input, output, speaker_config.sample_rate()))
     })();
-    let (_input, _output, mic_rate, speaker_rate) = match streams {
+    let (input, _output, speaker_rate) = match streams {
         Ok(streams) => streams,
         Err((code, detail)) if asking => {
             let _ = to_session.try_send(FromAudio::Answered);
@@ -360,6 +373,8 @@ fn run(
     }
     // Opening can wait on the person's answer to the mic prompt.
     shared.lock().unwrap_or_else(|e| e.into_inner()).pulled = Instant::now();
+    // With no mic, what the speaker played cancels no echo.
+    let mic_rate = input.as_ref().map(|(_, rate)| *rate);
     process_loop(to_session, inbox, wake, shared, mic_rate, speaker_rate);
 }
 
@@ -368,9 +383,11 @@ fn process_loop(
     inbox: Arc<CommandInbox>,
     wake: Arc<Wake>,
     shared: Arc<Mutex<Shared>>,
-    mic_rate: u32,
+    mic_rate: Option<u32>,
     speaker_rate: u32,
 ) {
+    let mic = mic_rate.is_some();
+    let mic_rate = mic_rate.unwrap_or(MIC_RATE);
     let mut processor = Processor::new(mic_rate, speaker_rate);
     let mut local_speaks: VecDeque<Vec<i16>> = VecDeque::new();
     let mut captured = Vec::new();
@@ -419,7 +436,9 @@ fn process_loop(
         }
         if !played.is_empty() {
             did_work = true;
-            processor.played(&played);
+            if mic {
+                processor.played(&played);
+            }
             played.clear();
         }
         if !captured.is_empty() {
@@ -471,7 +490,7 @@ impl SyntheticDevices {
                     thread_inbox,
                     wake,
                     thread_shared,
-                    mic_rate,
+                    Some(mic_rate),
                     speaker_rate,
                 );
             })

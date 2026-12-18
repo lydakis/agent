@@ -4742,7 +4742,7 @@ mod tests {
         let helper = dir.join("sonny-voice");
         std::fs::write(
             &helper,
-            "#!/bin/sh\nprintf '%s|%s|%s' \"$SONNY_VOICE_NAME\" \"$SONNY_VOICE_MICROPHONE\" \"$SONNY_VOICE_SPEAKER\" > \"$0.name\"\nexec cat\n",
+            "#!/bin/sh\nprintf '%s|%s|%s|%s' \"$SONNY_VOICE_NAME\" \"$SONNY_VOICE_MICROPHONE\" \"$SONNY_VOICE_SPEAKER\" \"$SONNY_VOICE_SPEAKER_ONLY\" > \"$0.name\"\nexec cat\n",
         )
         .unwrap();
         std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -4753,7 +4753,7 @@ mod tests {
         let (to, down) = mpsc::unbounded_channel();
         let program = helper.clone();
         let lent = tokio::spawn(async move {
-            let payload = json!({"name": "lead", "microphone": "USB Mic"});
+            let payload = json!({"name": "lead", "microphone": "USB Mic", "speaker_only": "1"});
             voice::lend_with(&program, 4, &payload, down, &out).await
         });
         to.send(Message::with_bin(
@@ -4766,7 +4766,7 @@ mod tests {
         assert_eq!(msg.bin, [1, 2, 3]);
         assert_eq!(
             std::fs::read_to_string(dir.join("sonny-voice.name")).unwrap(),
-            "lead|USB Mic|"
+            "lead|USB Mic||1"
         );
         // The call let go here ends it, the helper with it.
         drop(to);

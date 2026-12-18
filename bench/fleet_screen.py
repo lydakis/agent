@@ -88,11 +88,18 @@ class Screen:
         return self.client
 
     def sample(self, label):
+        def size(path):
+            # SQLite removes a journal it is done with, maybe between the
+            # listing and this read.
+            try:
+                return path.stat().st_size
+            except FileNotFoundError:
+                return 0
         try:
             info = self.process.memory_info()
             return dict(label=label, rss_mib=round(info.rss / 2**20, 2), threads=self.process.num_threads(),
                         fds=self.process.num_fds(),
-                        store_mib=round(sum(p.stat().st_size for p in self.out.glob('state.sqlite*')) / 2**20, 2))
+                        store_mib=round(sum(size(p) for p in self.out.glob('state.sqlite*')) / 2**20, 2))
         except psutil.Error:
             return dict(label=label)
 
