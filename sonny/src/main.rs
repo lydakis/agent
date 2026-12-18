@@ -215,11 +215,10 @@ const IDLE_FRAME: Duration = Duration::from_secs(1);
 /// template's blanks read: a margin's file poll's pace.
 const SOURCES_FRESH: Duration = Duration::from_secs(1);
 /// How often a window looks round (its jobs' answers, what it reads now
-/// and then, what moves) while something on it moves or it heard from the
-/// person or the daemon within [`LIVELY_FOR`]; otherwise once a frame, so
-/// an idle window wakes once a second, not ten times.
+/// and then, what moves) while something on it moves ([`App::moving`]);
+/// otherwise once a frame, so a still window wakes once a second, not ten
+/// times. Keys and the daemon's events wake it at once either way.
 const LIVELY_TICK: Duration = Duration::from_millis(100);
-const LIVELY_FOR: Duration = Duration::from_secs(5);
 
 /// The terminal's keys, mouse and answers, sent on as they come until the
 /// window lets go of `keys`. The read blocks until the terminal says
@@ -249,22 +248,6 @@ async fn read_keys(keys: tokio::sync::mpsc::UnboundedSender<Event>) {
     }
 }
 
-/// How long a window waits before it looks round again: [`LIVELY_TICK`]
-/// while something on it moves or it heard from the person or the daemon
-/// within [`LIVELY_FOR`], `quiet` ago; otherwise a frame.
-fn tick_every(moving: bool, quiet: Duration) -> Duration {
-    match moving || quiet < LIVELY_FOR {
-        true => LIVELY_TICK,
-        false => IDLE_FRAME,
-    }
-}
-
-/// Whether looking round redraws the window: while something moves, on an
-/// idle window's tick, which is its frame and moves its clocks on, and
-/// once a frame has passed since the last draw (`drawn` ago).
-fn tick_draws(moving: bool, lively: bool, drawn: Option<Duration>) -> bool {
-    moving || !lively || drawn.is_none_or(|ago| ago >= IDLE_FRAME)
-}
 /// How much history a window reads in its first batch: about a
 /// screenful, drawn at once; the pages above it are read beside the loop
 /// and drawn as they come ([`App::older`]), as on scrolling up.
@@ -10920,7 +10903,6 @@ impl App {
         mut keys: tokio::sync::mpsc::UnboundedReceiver<Event>,
     ) -> Result<(), String> {
         let mut ticked = Instant::now();
-        let mut heard = Instant::now();
         // A terminal waking with the Mac can be slow to answer the cursor
         // query a resize makes, and a draw then fails; the next tick draws
         // again, and only a terminal that keeps failing ends the client.
@@ -11021,14 +11003,15 @@ impl App {
                 }
                 return Ok(());
             }
-            let every = tick_every(self.moving(), heard.elapsed());
-            let lively = every == LIVELY_TICK;
+            let every = match self.moving() {
+                true => LIVELY_TICK,
+                false => IDLE_FRAME,
+            };
             let next_tick = ticked + every;
             // The event the last burst of the wheel's notches stopped at,
             // before any newer.
             if let Some(key) = held.take() {
                 keyed = true;
-                heard = Instant::now();
                 self.key(key).await;
                 continue;
             }
@@ -11036,7 +11019,6 @@ impl App {
             // any key typed after.
             if self.switching_to.is_none() && !self.typed_ahead.is_empty() {
                 keyed = true;
-                heard = Instant::now();
                 self.key_typed_ahead().await;
                 continue;
             }
@@ -11049,7 +11031,6 @@ impl App {
                 biased;
                 Some(key) = keys.recv() => {
                     keyed = true;
-                    heard = Instant::now();
                     let (wheel, chat) = (is_wheel(&key), self.over_chat(&key));
                     self.key(key).await;
                     if wheel {
@@ -11084,7 +11065,6 @@ impl App {
                         continue;
                     }
                     changed = true;
-                    heard = Instant::now();
                     match event {
                         Some(event) => self.unheard = Some(event),
                         None => self.cut = true,
@@ -11102,7 +11082,6 @@ impl App {
                     }
                 } => {
                     changed = true;
-                    heard = Instant::now();
                     // What the layout's worker said, between the daemon's events.
                     let event = match news {
                         Ok(event) => event,
@@ -11174,8 +11153,10 @@ impl App {
                     changed |= (self.voice.as_mut()).is_some_and(|voice| voice.meter.advance(Instant::now()));
                 }
                 _ = tokio::time::sleep_until(next_tick.into()) => {
+                    // Each tick is a frame: what moves moves on, and a
+                    // still window's clocks count on.
                     ticked = Instant::now();
-                    changed |= tick_draws(self.moving(), lively, drawn.map(|at| at.elapsed()));
+                    changed = true;
                 }
                 _ = tokio::time::sleep_until(sign_due.unwrap_or(next_tick).into()), if sign_due.is_some() => {
                     sign_due = None;
@@ -11183,7 +11164,6 @@ impl App {
                 }
                 _ = self.woken.notified() => {
                     changed = true;
-                    heard = Instant::now();
                 }
                 Some(error) = self.web.failure() => {
                     self.notice = Some(error);
@@ -46735,30 +46715,6 @@ mod tests {
             written.last().unwrap(),
             "• The pay step is the regression at p95."
         );
-    }
-
-    #[test]
-    fn an_idle_window_looks_round_once_a_frame_and_a_lively_one_ten_times_as_often() {
-        // Quiet past LIVELY_FOR with nothing moving: once a second.
-        assert_eq!(tick_every(false, LIVELY_FOR), IDLE_FRAME);
-        assert_eq!(tick_every(false, Duration::from_secs(600)), IDLE_FRAME);
-        // A key, a daemon event, or a fleet line just now: lively again.
-        assert_eq!(tick_every(false, Duration::ZERO), LIVELY_TICK);
-        assert_eq!(
-            tick_every(false, LIVELY_FOR - Duration::from_millis(1)),
-            LIVELY_TICK
-        );
-        // Something moving on it (a running turn, a shell, a pulse) keeps
-        // it lively however long it has been quiet.
-        assert_eq!(tick_every(true, Duration::from_secs(600)), LIVELY_TICK);
-        // An idle tick is the window's frame: it always redraws, so its
-        // clocks move on; a lively one redraws only for what moves or once
-        // a frame has passed.
-        assert!(tick_draws(false, false, Some(Duration::ZERO)));
-        assert!(!tick_draws(false, true, Some(Duration::from_millis(100))));
-        assert!(tick_draws(false, true, Some(IDLE_FRAME)));
-        assert!(tick_draws(false, true, None));
-        assert!(tick_draws(true, true, Some(Duration::ZERO)));
     }
 
     #[tokio::test]
