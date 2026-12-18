@@ -4776,6 +4776,15 @@ const SEARCH_CONTAINS: &str = concat!(
     unpacked!(n),
     ") AS item FROM nodes n LEFT JOIN declined d ON d.node=n.id WHERE n.id=?1)"
 );
+/// Item size and whether node `?1`'s item may hold `?2`, lowercased, read in
+/// one primary-key lookup on `nodes` for unindexed history walks.
+const SEARCH_NODE_CONTAINS: &str = concat!(
+    "SELECT size,instr(item,x'0a')>0 OR instr(item,x'0d')>0
+        OR instr(lower(CAST(item AS TEXT)),?2)>0
+     FROM (SELECT COALESCE(n.packed,length(n.item),0) AS size,COALESCE(d.item,",
+    unpacked!(n),
+    ") AS item FROM nodes n LEFT JOIN declined d ON d.node=n.id WHERE n.id=?1)"
+);
 /// Text shown on each side of a history search's match.
 const HISTORY_AROUND_BYTES: usize = 160;
 
@@ -4797,6 +4806,50 @@ fn around(text: &str, at: usize, len: usize) -> String {
         end += 1;
     }
     text[start..end].to_owned()
+}
+
+/// The statement that reads a node's pictureless history view and item type,
+/// deciding whether a candidate match is visible in `history_read`.
+fn prepare_reading(conn: &Connection) -> Result<rusqlite::CachedStatement<'_>> {
+    Ok(conn.prepare_cached(&format!(
+        "SELECT CAST({READING_ITEM} AS TEXT),json_extract(CAST(item AS TEXT),'$.type')
+         FROM (SELECT {PICTURELESS} AS item FROM
+            (SELECT COALESCE(d.item,{N_ITEM}) AS item FROM nodes n LEFT JOIN declined d ON d.node=n.id WHERE n.id=?))"
+    ))?)
+}
+
+/// Read node `id`'s view via `reading` and return `(type, snippet)` when it
+/// holds `needle` (already ASCII-lowercased).
+fn read_match(
+    reading: &mut rusqlite::Statement,
+    id: i64,
+    needle: &str,
+) -> Result<Option<(Option<String>, String)>> {
+    let (text, kind): (String, Option<String>) =
+        reading.query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    Ok(text
+        .to_ascii_lowercase()
+        .find(needle)
+        .map(|pos| (kind, around(&text, pos, needle.len()))))
+}
+
+/// Resolve and cache `(turn, turn_seq)` for a turn's `start` node.
+fn cached_node_turn(
+    stmt: &mut rusqlite::Statement,
+    cache: &mut HashMap<i64, Option<(i64, i64)>>,
+    start: i64,
+) -> Result<Option<(i64, i64)>> {
+    if let Some(&info) = cache.get(&start) {
+        return Ok(info);
+    }
+    let info = stmt
+        .query_row([start], |r| {
+            Ok(r.get::<_, Option<i64>>(0)?.zip(r.get::<_, Option<i64>>(1)?))
+        })
+        .optional()?
+        .flatten();
+    cache.insert(start, info);
+    Ok(info)
 }
 
 /// An offset must start a character: page from a returned `next_offset`.
@@ -11489,51 +11542,163 @@ impl Database {
             .query_row([name], |r| r.get(0))
             .optional()?
             .ok_or(Error::new("bot_not_found"))?;
-        let needle = query.to_ascii_lowercase();
-        // Ordered by depth, the walk yields the head first and ends at the
-        // root, so a search that finds enough stops early. It is read a
-        // piece of `SEARCH_PIECE` nodes at a time, each piece and its
-        // items in a read of its own (`search_piece`).
-        let mut chain = self.conn.prepare_cached(
-            "WITH RECURSIVE chain(id,parent,depth,turn_seq,size,walked) AS (
-                SELECT id,parent,depth,turn_seq,COALESCE(packed,length(item),0),1 FROM nodes WHERE id=?1
-                UNION ALL SELECT n.id,n.parent,n.depth,n.turn_seq,COALESCE(n.packed,length(n.item),0),c.walked+1
-                FROM nodes n JOIN chain c ON n.id=c.parent WHERE c.walked<?2 ORDER BY 3 DESC)
-             SELECT id,turn_seq,size,parent FROM chain",
-        )?;
-        let mut contains = self.conn.prepare_cached(SEARCH_CONTAINS)?;
-        // The raw item may match only in what the view leaves out, such as
-        // a picture's bytes, so a match counts once the view has it too.
-        let mut reading = self.conn.prepare_cached(&format!(
-            "SELECT CAST({READING_ITEM} AS TEXT),json_extract(CAST(item AS TEXT),'$.type')
-             FROM (SELECT {PICTURELESS} AS item FROM
-                (SELECT COALESCE(d.item,{N_ITEM}) AS item FROM nodes n LEFT JOIN declined d ON d.node=n.id WHERE n.id=?))"
-        ))?;
+        let Some(head) = head else {
+            if before.is_some() {
+                return fail("turn_not_in_history");
+            }
+            return Ok(json!({"bot":name,"query":query,"matches":[],
+                "done":true,"next_before":Value::Null}));
+        };
         // Nodes the index reaches are searched in it.
         let mut indexed = match super::history_index::query(query) {
             Some(fts) => super::history_index::indexed_to(&self.conn)?.map(|to| (fts, to)),
             None => None,
         };
-        let mut skipping = own || before.is_some();
+        let mut snapshot = None;
+        // Skip the caller's own turn or turns from `before` via narrow
+        // `lineage` skip pointers rather than walking wide `nodes` rows.
+        let mut next: Option<i64> = if own || before.is_some() {
+            snapshot = Some(self.conn.unchecked_transaction()?);
+            let Some(top) = place(&self.conn, head)? else {
+                search_piece(snapshot.take().expect("snapshot open"))?;
+                if before.is_some() {
+                    return fail("turn_not_in_history");
+                }
+                return Ok(json!({"bot":name,"query":query,"matches":[],
+                    "done":true,"next_before":Value::Null}));
+            };
+            match (own, before) {
+                (_, Some(before)) => match self.turn_start(head, top.depth, before)? {
+                    Some(start) => place(&self.conn, start)?.and_then(|p| p.parent),
+                    None => {
+                        search_piece(snapshot.take().expect("snapshot open"))?;
+                        return fail("turn_not_in_history");
+                    }
+                },
+                (true, None) => match top.start {
+                    Some(start) => place(&self.conn, start)?.and_then(|p| p.parent),
+                    None => None,
+                },
+                (false, None) => Some(head),
+            }
+        } else {
+            Some(head)
+        };
+        let Some(first_at) = next else {
+            if let Some(snapshot) = snapshot {
+                search_piece(snapshot)?;
+            }
+            return Ok(json!({"bot":name,"query":query,"matches":[],
+                "done":true,"next_before":Value::Null}));
+        };
+        // Fast handoff when the starting node is already covered by the index,
+        // avoiding preparing unindexed walk statements or taking a walk snapshot.
+        if let Some((_, to)) = &indexed
+            && first_at <= *to
+        {
+            if let Some(snapshot) = snapshot.take() {
+                search_piece(snapshot)?;
+            }
+            race(Moment::HandingOff);
+            let read = self.conn.unchecked_transaction()?;
+            if super::history_index::indexed_to(&self.conn)?.is_some_and(|now| first_at <= now)
+                && let Some((fts, _)) = &indexed
+            {
+                race(Moment::Asking);
+                let mut contains = self.conn.prepare_cached(SEARCH_CONTAINS)?;
+                let mut reading = prepare_reading(&self.conn)?;
+                let searched = self.search_indexed(
+                    name,
+                    query,
+                    fts,
+                    first_at,
+                    Vec::new(),
+                    Vec::new(),
+                    looks,
+                    (&mut contains, &mut reading),
+                );
+                read.commit()?;
+                return searched;
+            }
+            snapshot = Some(read);
+            indexed = None;
+        }
+        let needle = query.to_ascii_lowercase();
+        // Walk narrow `lineage` rows (31 B/row vs ~3.2 KiB/row in `nodes`),
+        // stopping each piece at `indexed_to`, and read each node's size and
+        // text check in one `nodes` lookup.
+        let mut chain = self.conn.prepare_cached(
+            "WITH RECURSIVE chain(id,parent,start,walked) AS (
+                SELECT node,parent,start,1 FROM lineage WHERE node=?1
+                UNION ALL SELECT l.node,l.parent,l.start,c.walked+1
+                FROM lineage l JOIN chain c ON l.node=c.parent
+                WHERE c.walked<?2 AND l.node>?3)
+             SELECT id,start,parent FROM chain",
+        )?;
+        let mut node_contains = self.conn.prepare_cached(SEARCH_NODE_CONTAINS)?;
+        // The raw item may match only in what the view leaves out, such as
+        // a picture's bytes, so a match counts once the view has it too.
+        let mut reading = prepare_reading(&self.conn)?;
+        let mut seq = self
+            .conn
+            .prepare_cached("SELECT turn_seq FROM nodes WHERE id=?")?;
         let mut found: Vec<Value> = Vec::new(); // In the turn being walked.
         let mut matches: Vec<Value> = Vec::new();
         let mut searched = 0_u64;
         let mut next_before = None;
-        let mut piece: std::collections::VecDeque<(i64, Option<i64>, i64, Option<i64>)> =
+        let mut piece: std::collections::VecDeque<(i64, Option<i64>, Option<i64>)> =
             Default::default();
-        let mut next = head;
-        let mut snapshot = None;
+        let mut first_piece = snapshot.is_some();
         loop {
             if piece.is_empty() {
-                // The last piece's read ends before the next one's begins.
-                if let Some(snapshot) = snapshot.take() {
-                    search_piece(snapshot)?;
-                }
                 let Some(at) = next else { break };
-                snapshot = Some(self.conn.unchecked_transaction()?);
+                if let Some((_, to)) = &indexed
+                    && at <= *to
+                {
+                    if let Some(snapshot) = snapshot.take() {
+                        search_piece(snapshot)?;
+                    }
+                    // The index is read in one snapshot from here, with how far
+                    // it reaches: one built again since `to` was read (another
+                    // layout, or a store put back) may not hold this node yet,
+                    // and the walk goes on in that snapshot instead.
+                    race(Moment::HandingOff);
+                    let read = self.conn.unchecked_transaction()?;
+                    if super::history_index::indexed_to(&self.conn)?.is_some_and(|now| at <= now)
+                        && let Some((fts, _)) = &indexed
+                    {
+                        race(Moment::Asking);
+                        let mut contains = self.conn.prepare_cached(SEARCH_CONTAINS)?;
+                        let searched = self.search_indexed(
+                            name,
+                            query,
+                            fts,
+                            at,
+                            matches,
+                            found,
+                            looks,
+                            (&mut contains, &mut reading),
+                        );
+                        read.commit()?;
+                        return searched;
+                    }
+                    snapshot = Some(read);
+                    indexed = None;
+                    first_piece = true;
+                }
+                if first_piece {
+                    first_piece = false;
+                } else {
+                    // The last piece's read ends before the next one's begins.
+                    if let Some(snapshot) = snapshot.take() {
+                        search_piece(snapshot)?;
+                    }
+                    snapshot = Some(self.conn.unchecked_transaction()?);
+                }
+                let stop_at = indexed.as_ref().map_or(0, |(_, to)| *to);
                 piece = chain
-                    .query_map(params![at, SEARCH_PIECE], |r| {
-                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                    .query_map(params![at, SEARCH_PIECE, stop_at], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
                     })?
                     .collect::<rusqlite::Result<_>>()?;
                 // A node freed since the last piece (its bot deleted, or
@@ -11543,76 +11708,48 @@ impl Database {
                     continue;
                 }
             }
-            let (id, turn, size, _) = piece.pop_front().expect("a piece has its nodes");
-            if let Some((_, to)) = &indexed
-                && id <= *to
-                && let Some(head) = head
-            {
-                if let Some(snapshot) = snapshot.take() {
-                    search_piece(snapshot)?;
+            let (id, start, _) = piece.pop_front().expect("a piece has its nodes");
+            let Some(start) = start else { continue };
+            if matches.len() + found.len() < HISTORY_MATCHES {
+                let (size, maybe): (i64, bool) =
+                    node_contains.query_row(params![id, needle], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                searched += size as u64;
+                if maybe && let Some((kind, text)) = read_match(&mut reading, id, &needle)? {
+                    found.push(json!({"type":kind,"text":text}));
                 }
-                // The index is read in one snapshot from here, with how far
-                // it reaches: one built again since `to` was read (another
-                // layout, or a store put back) may not hold this node yet,
-                // and the walk goes on in that snapshot instead.
-                race(Moment::HandingOff);
-                let read = self.conn.unchecked_transaction()?;
-                if super::history_index::indexed_to(&self.conn)?.is_some_and(|now| id <= now)
-                    && let Some((fts, _)) = &indexed
-                {
-                    race(Moment::Asking);
-                    let searched = self.search_indexed(
-                        name,
-                        query,
-                        fts,
-                        head,
-                        before,
-                        skipping,
-                        id,
-                        matches,
-                        found,
-                        looks,
-                        (&mut contains, &mut reading),
-                    );
-                    read.commit()?;
-                    return searched;
-                }
-                snapshot = Some(read);
-                indexed = None;
             }
-            if skipping {
-                if let Some(turn) = turn
-                    && before.is_none_or(|before| before == turn)
-                {
-                    skipping = false;
+            if matches.len() + found.len() >= HISTORY_MATCHES {
+                let turn: i64 = seq
+                    .query_row([start], |r| r.get::<_, Option<i64>>(0))?
+                    .ok_or_else(|| Error::new("storage_error"))?;
+                matches.extend(found.drain(..).map(|mut found| {
+                    found["turn"] = json!(turn);
+                    found
+                }));
+                if turn > 1 {
+                    next_before = Some(turn);
                 }
+                break;
+            }
+            if id != start {
                 continue;
             }
-            searched += size as u64;
-            if matches.len() + found.len() < HISTORY_MATCHES
-                && contains.query_row(params![id, needle], |r| r.get::<_, bool>(0))?
-            {
-                let (text, kind): (String, Option<String>) =
-                    reading.query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))?;
-                if let Some(at) = text.to_ascii_lowercase().find(&needle) {
-                    found.push(json!({"type":kind,"text":around(&text, at, needle.len())}));
+            if !found.is_empty() || searched >= HISTORY_SEARCH_BYTES {
+                let turn: i64 = seq
+                    .query_row([start], |r| r.get::<_, Option<i64>>(0))?
+                    .ok_or_else(|| Error::new("storage_error"))?;
+                matches.extend(found.drain(..).map(|mut found| {
+                    found["turn"] = json!(turn);
+                    found
+                }));
+                if turn > 1 && searched >= HISTORY_SEARCH_BYTES {
+                    next_before = Some(turn);
+                    break;
                 }
-            }
-            let Some(turn) = turn else { continue };
-            matches.extend(found.drain(..).map(|mut found| {
-                found["turn"] = json!(turn);
-                found
-            }));
-            if turn > 1 && (matches.len() >= HISTORY_MATCHES || searched >= HISTORY_SEARCH_BYTES) {
-                next_before = Some(turn);
-                break;
             }
         }
         if let Some(snapshot) = snapshot {
             search_piece(snapshot)?;
-        }
-        if skipping && before.is_some() {
-            return fail("turn_not_in_history");
         }
         Ok(json!({"bot":name,"query":query,"matches":matches,
             "done":next_before.is_none(),"next_before":next_before}))
@@ -11623,8 +11760,7 @@ impl Database {
     /// query, of every bot, newest first; one counts when it is in this
     /// bot's chain and its view holds the query, as the walk decides.
     /// `matches` and `found` are what the walk found above `at`;
-    /// `skipping`, whether it was still passing over the caller's turn or
-    /// the turns from `before`; `contains` and `reading`, its statements.
+    /// `contains` and `reading`, its statements.
     /// Once `looks` nodes the index named are looked at, the search ends at
     /// the start of a turn, as the walk ends once `HISTORY_SEARCH_BYTES`
     /// are read, naming that turn to go on from.
@@ -11634,16 +11770,20 @@ impl Database {
         name: &str,
         query: &str,
         fts: &str,
-        head: i64,
-        before: Option<i64>,
-        skipping: bool,
         at: i64,
         mut matches: Vec<Value>,
         found: Vec<Value>,
         looks: usize,
         (contains, reading): (&mut rusqlite::Statement, &mut rusqlite::Statement),
     ) -> Result<Value> {
-        let top = place(&self.conn, head)?.ok_or_else(|| Error::new("storage_error"))?;
+        let Some(at_place) = place(&self.conn, at)? else {
+            return Ok(json!({"bot":name,"query":query,"matches":matches,
+                "done":true,"next_before":Value::Null}));
+        };
+        let Some(newest_start) = at_place.start else {
+            return Ok(json!({"bot":name,"query":query,"matches":matches,
+                "done":true,"next_before":Value::Null}));
+        };
         let needle = query.to_ascii_lowercase();
         let mut seq = self
             .conn
@@ -11652,45 +11792,29 @@ impl Database {
             seq.query_row([start], |r| r.get::<_, Option<i64>>(0))?
                 .ok_or_else(|| Error::new("storage_error"))
         };
-        // The nodes below `limit` are searched, in turns up to `newest`.
-        let (limit, newest) = match (skipping, before) {
-            (false, _) => {
-                let start = place(&self.conn, at)?.and_then(|p| p.start);
-                (at + 1, start.map(&mut turn_of).transpose()?)
-            }
-            (true, Some(before)) => match self.turn_start(head, top.depth, before)? {
-                Some(start) => (start, Some(before - 1)),
-                None => return fail("turn_not_in_history"),
-            },
-            (true, None) => match top.start {
-                Some(start) => (start, Some(turn_of(start)? - 1)),
-                None => (0, None),
-            },
-        };
+        let newest = turn_of(newest_start)?;
         // What the walk found since the last turn start it passed is of the
         // turn `at` is in.
-        let mut walking = None;
-        if !skipping && let Some(turn) = newest {
-            matches.extend(found.into_iter().map(|mut found| {
-                found["turn"] = json!(turn);
-                found
-            }));
-            walking = Some(turn);
-        }
+        matches.extend(found.into_iter().map(|mut found| {
+            found["turn"] = json!(newest);
+            found
+        }));
+        let mut walking = Some(newest);
         // A chain's nodes are newer than its root, so older ones are not
         // looked at.
-        let root = ancestor(&self.conn, head, top.depth, 1)?.unwrap_or(head);
+        let root = ancestor(&self.conn, at, at_place.depth, 1)?.unwrap_or(at);
         let mut candidates = self.conn.prepare_cached(
             "SELECT rowid FROM history_index.trigrams WHERE trigrams MATCH ?1
                 AND rowid<?2 AND rowid>=?3 ORDER BY rowid DESC",
         )?;
-        let mut rows = candidates.query(params![fts, limit, root])?;
         // The deepest node of the chain whose ID is at most the last one the
         // index named: a node between it and the next deeper is another
         // bot's, known without reading the store.
-        let mut chain = (head, top.depth);
+        let mut chain = (at, at_place.depth);
+        let mut rows = candidates.query(params![fts, at + 1, root])?;
         let mut looked = 0;
         let mut next_before = None;
+        let mut last_turn = (newest_start, newest);
         while let Some(row) = rows.next()? {
             let id: i64 = row.get(0)?;
             if id < chain.0 {
@@ -11698,19 +11822,43 @@ impl Database {
             }
             looked += 1;
             if looked > looks {
-                looked = 0;
-                // Every turn after the one this node is in is searched.
-                let start = place(&self.conn, chain.0)?.and_then(|p| p.start);
-                if let Some(turn) = start.map(&mut turn_of).transpose()?
-                    && newest.is_some_and(|newest| turn < newest)
-                {
-                    while matches
-                        .last()
-                        .is_some_and(|m| m["turn"].as_i64() <= Some(turn))
+                if chain.0 < newest_start {
+                    // Every turn after the one `chain.0` is in is searched.
+                    let start = place(&self.conn, chain.0)?.and_then(|p| p.start);
+                    if let Some(turn) = start.map(&mut turn_of).transpose()?
+                        && turn < newest
                     {
-                        matches.pop();
+                        while matches
+                            .last()
+                            .is_some_and(|m| m["turn"].as_i64() <= Some(turn))
+                        {
+                            matches.pop();
+                        }
+                        next_before = Some(turn + 1);
+                        break;
                     }
-                    next_before = Some(turn + 1);
+                } else {
+                    // Still inside `newest` after `looks` index rows (e.g. a
+                    // long-running turn spanning many other bots' nodes): walk
+                    // the remaining nodes of `newest` directly so the search
+                    // stays bounded and pagination still advances.
+                    drop(rows);
+                    let mut cur = Some(chain.0);
+                    while let Some(node) = cur
+                        && node >= newest_start
+                        && matches.len() < HISTORY_MATCHES
+                    {
+                        if contains.query_row(params![node, needle], |r| r.get::<_, bool>(0))?
+                            && let Some((kind, text)) = read_match(reading, node, &needle)?
+                        {
+                            matches.push(json!({"type":kind,"text":text,"turn":newest}));
+                        }
+                        if node == newest_start {
+                            break;
+                        }
+                        cur = place(&self.conn, node)?.and_then(|p| p.parent);
+                    }
+                    next_before = (newest > 1).then_some(newest);
                     break;
                 }
             }
@@ -11720,7 +11868,13 @@ impl Database {
             let Some(start) = place(&self.conn, id)?.and_then(|p| p.start) else {
                 continue;
             };
-            let turn = turn_of(start)?;
+            let turn = if start == last_turn.0 {
+                last_turn.1
+            } else {
+                let t = turn_of(start)?;
+                last_turn = (start, t);
+                t
+            };
             if walking != Some(turn) {
                 if let Some(walked) = walking
                     && matches.len() >= HISTORY_MATCHES
@@ -11737,11 +11891,8 @@ impl Database {
             {
                 continue;
             }
-            let (text, kind): (String, Option<String>) =
-                reading.query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))?;
-            if let Some(at) = text.to_ascii_lowercase().find(&needle) {
-                matches
-                    .push(json!({"type":kind,"text":around(&text, at, needle.len()),"turn":turn}));
+            if let Some((kind, text)) = read_match(reading, id, &needle)? {
+                matches.push(json!({"type":kind,"text":text,"turn":turn}));
             }
         }
         Ok(json!({"bot":name,"query":query,"matches":matches,
@@ -11790,10 +11941,9 @@ impl Database {
     /// once the merge reaches its head. `skip` is the turn the search runs
     /// in, left out. With `before`, only older nodes are searched. Once
     /// `HISTORY_MATCHES` matches are listed or `HISTORY_SEARCH_BYTES` of
-    /// items searched, `next_before` says where to go on from. The walks
-    /// read the store `SEARCH_PIECE` nodes at a time, each piece a read of
-    /// its own, as `history_search` does: a node freed meanwhile (its bot
-    /// deleted, its history switched away) ends the walk that reached it.
+    /// items searched, `next_before` says where to go on from. Nodes the
+    /// history index reaches are searched through it, looking at up to
+    /// `HISTORY_SEARCH_NODES` index rows before stopping with `next_before`.
     pub fn history_search_bots(
         &self,
         pattern: &str,
@@ -11801,7 +11951,7 @@ impl Database {
         before: Option<i64>,
         skip: Option<i64>,
     ) -> Result<Value> {
-        self.search_bots(pattern, query, before, skip)
+        self.search_bots(pattern, query, before, skip, HISTORY_SEARCH_NODES)
     }
     fn search_bots(
         &self,
@@ -11809,6 +11959,7 @@ impl Database {
         query: &str,
         before: Option<i64>,
         skip: Option<i64>,
+        looks: usize,
     ) -> Result<Value> {
         if query.is_empty() || query.len() > HISTORY_QUERY_BYTES {
             return fail_with(
@@ -11822,6 +11973,125 @@ impl Database {
                 "bot is a GLOB pattern of 1 to 256 bytes",
             );
         }
+        if before.is_some_and(|b| b <= 1) {
+            return Ok(json!({"bots":pattern,"query":query,"matches":[],
+                "done":true,"next_before":Value::Null}));
+        }
+        let prefix = glob_prefix(pattern);
+        let needle = query.to_ascii_lowercase();
+        let mut matches: Vec<Value> = Vec::new();
+        let mut searched = 0_u64;
+        let mut walk_before = before;
+        // When all matching bots fit within one walk piece (`SEARCH_PIECE`
+        // nodes total), walking them directly avoids global FTS5 scan overhead
+        // across unrelated bots' matches.
+        let mut small: Vec<(i64, String, i64, i64)> = self
+            .conn
+            .prepare_cached(
+                "SELECT b.id,b.name,b.head,l.depth FROM bots b JOIN lineage l ON l.node=b.head
+                 WHERE b.name GLOB ?1 AND b.name >= ?2 AND b.name < ?2 || CAST(x'ff' AS TEXT)
+                   AND b.head IS NOT NULL AND b.status!='deleting' LIMIT ?3",
+            )?
+            .query_map(params![pattern, prefix, SEARCH_PIECE + 1], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        if small.is_empty() {
+            return Ok(json!({"bots":pattern,"query":query,"matches":[],
+                "done":true,"next_before":Value::Null}));
+        }
+        if small.len() <= SEARCH_PIECE as usize
+            && small.iter().map(|&(.., depth)| depth).sum::<i64>() <= SEARCH_PIECE
+        {
+            small.sort_unstable_by_key(|(id, ..)| *id);
+            let bots: Vec<(String, i64)> = small
+                .into_iter()
+                .map(|(_, name, head, _)| (name, head))
+                .collect();
+            let next_before = self.search_bots_walk(
+                &bots,
+                &needle,
+                walk_before,
+                skip,
+                0,
+                &mut matches,
+                &mut searched,
+            )?;
+            return Ok(json!({"bots":pattern,"query":query,"matches":matches,
+                "done":next_before.is_none(),"next_before":next_before}));
+        }
+        let indexed = match super::history_index::query(query) {
+            Some(fts) => super::history_index::indexed_to(&self.conn)?.map(|to| (fts, to)),
+            None => None,
+        };
+        if let Some((fts, to)) = indexed {
+            // Phase 1: walk only the unindexed tail (`id > to`), if `before`
+            // reaches past `to`. Only bots with `head > to` can hold nodes
+            // above `to`.
+            if before.is_none_or(|b| b > to + 1) {
+                let tail_bots: Vec<(String, i64)> = if prefix.is_empty() {
+                    self.conn
+                        .prepare_cached(
+                            "SELECT name,head FROM bots WHERE head>?1 AND name GLOB ?2
+                                AND status!='deleting' ORDER BY id",
+                        )?
+                        .query_map(params![to, pattern], |r| Ok((r.get(0)?, r.get(1)?)))?
+                        .collect::<rusqlite::Result<_>>()?
+                } else {
+                    self.conn
+                        .prepare_cached(
+                            "SELECT name,head FROM bots WHERE name GLOB ?1
+                                AND name >= ?2 AND name < ?2 || CAST(x'ff' AS TEXT)
+                                AND head>?3 AND status!='deleting' ORDER BY id",
+                        )?
+                        .query_map(params![pattern, prefix, to], |r| Ok((r.get(0)?, r.get(1)?)))?
+                        .collect::<rusqlite::Result<_>>()?
+                };
+                if !tail_bots.is_empty()
+                    && let Some(next_before) = self.search_bots_walk(
+                        &tail_bots,
+                        &needle,
+                        before,
+                        skip,
+                        to,
+                        &mut matches,
+                        &mut searched,
+                    )?
+                {
+                    return Ok(json!({"bots":pattern,"query":query,"matches":matches,
+                        "done":false,"next_before":next_before}));
+                }
+            }
+            // Phase 2: hand off nodes `<= to` (and `< before`) to the history
+            // index in one snapshot, verifying `indexed_to` still reaches `to`.
+            let limit = before.map_or(to + 1, |b| b.min(to + 1));
+            if limit <= 1 {
+                return Ok(json!({"bots":pattern,"query":query,"matches":matches,
+                    "done":true,"next_before":Value::Null}));
+            }
+            race(Moment::HandingOff);
+            let read = self.conn.unchecked_transaction()?;
+            if super::history_index::indexed_to(&self.conn)?.is_some_and(|now| to <= now) {
+                race(Moment::Asking);
+                let next_before = self.search_bots_indexed(
+                    pattern,
+                    prefix,
+                    &fts,
+                    &needle,
+                    limit,
+                    skip,
+                    looks,
+                    &mut matches,
+                )?;
+                read.commit()?;
+                return Ok(json!({"bots":pattern,"query":query,"matches":matches,
+                    "done":next_before.is_none(),"next_before":next_before}));
+            }
+            read.commit()?;
+            // Index was rebuilt or emptied during handoff: continue unindexed
+            // from `limit` with the matches already collected from the tail.
+            walk_before = Some(limit);
+        }
         let bots: Vec<(String, i64)> = self
             .conn
             .prepare_cached(
@@ -11829,78 +12099,56 @@ impl Database {
                     AND name >= ?2 AND name < ?2 || CAST(x'ff' AS TEXT)
                     AND head IS NOT NULL AND status!='deleting' ORDER BY id",
             )?
-            .query_map([pattern, glob_prefix(pattern)], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })?
+            .query_map([pattern, prefix], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?;
-        #[derive(Clone, Copy)]
-        struct Node {
-            parent: Option<i64>,
-            /// The turn a turn's first node starts, and its number in the
-            /// lineage.
-            starts: Option<(i64, i64)>,
-            size: i64,
-        }
-        // It reads no item.
-        let mut node = self.conn.prepare_cached(
-            "SELECT parent,turn,turn_seq,COALESCE(packed,length(item),0) FROM nodes WHERE id=?",
+        let next_before = self.search_bots_walk(
+            &bots,
+            &needle,
+            walk_before,
+            skip,
+            0,
+            &mut matches,
+            &mut searched,
         )?;
-        let mut read = |id: i64| -> Result<Option<Node>> {
-            Ok(node
-                .query_row([id], |r| {
-                    Ok(Node {
-                        parent: r.get(0)?,
-                        starts: r.get::<_, Option<i64>>(1)?.zip(r.get::<_, Option<i64>>(2)?),
-                        size: r.get(3)?,
-                    })
-                })
-                .optional()?)
-        };
-        /// Its matches whose turn its walk has not reached the start of
-        /// yet, with their node IDs and the bots they are of.
-        type Found = Vec<(i64, usize, Value)>;
-        // The node each walk is at, newest first and, at one node, the
-        // oldest bot's first.
+        Ok(json!({"bots":pattern,"query":query,"matches":matches,
+            "done":next_before.is_none(),"next_before":next_before}))
+    }
+    /// Unindexed multi-bot heap walk over `bots` (oldest first), searching
+    /// nodes strictly below `before` and strictly above `stop_at`. Jumps past
+    /// `before` through `lineage` skip pointers, resolves turns via
+    /// `lineage.start`, and reads each node's size and text check in one
+    /// `nodes` lookup. Returns `Some(next_before)` when stopping early due to
+    /// `HISTORY_MATCHES` or `HISTORY_SEARCH_BYTES`.
+    #[allow(clippy::too_many_arguments)]
+    fn search_bots_walk(
+        &self,
+        bots: &[(String, i64)],
+        needle: &str,
+        before: Option<i64>,
+        skip: Option<i64>,
+        stop_at: i64,
+        matches: &mut Vec<Value>,
+        searched: &mut u64,
+    ) -> Result<Option<i64>> {
+        if bots.is_empty() {
+            return Ok(None);
+        }
         let mut heap: std::collections::BinaryHeap<(i64, std::cmp::Reverse<usize>)> = bots
             .iter()
             .enumerate()
             .map(|(walk, (_, head))| (*head, std::cmp::Reverse(walk)))
             .collect();
-        let mut found: Vec<Found> = vec![Vec::new(); bots.len()];
-        let needle = query.to_ascii_lowercase();
-        // As `history_search` reads: the view decides what matches.
-        let mut contains = self.conn.prepare_cached(SEARCH_CONTAINS)?;
-        let mut reading = self.conn.prepare_cached(&format!(
-            "SELECT CAST({READING_ITEM} AS TEXT),json_extract(CAST(item AS TEXT),'$.type')
-             FROM (SELECT {PICTURELESS} AS item FROM
-                (SELECT COALESCE(d.item,{N_ITEM}) AS item FROM nodes n LEFT JOIN declined d ON d.node=n.id WHERE n.id=?))"
-        ))?;
-        // A walk at a turn's start names the turn of the matches it found
-        // since; those of the turn being searched are dropped.
-        let mut listed = 0;
-        let mut matches: Vec<(i64, Value)> = Vec::new();
-        let mut name = |found: &mut Found, at: &Node, listed: &mut usize| {
-            let Some((turn, number)) = at.starts else {
-                return;
-            };
-            for (node, bot, mut found) in found.drain(..) {
-                if Some(turn) == skip {
-                    *listed -= 1;
-                    continue;
-                }
-                found["turn"] = json!(number);
-                found["handle"] = json!(format!("{}/{turn}", bots[bot].0));
-                matches.push((node, found));
-            }
-        };
-        let mut searched = 0_u64;
+        let mut node_contains = self.conn.prepare_cached(SEARCH_NODE_CONTAINS)?;
+        let mut reading = prepare_reading(&self.conn)?;
+        let mut node_turn = self
+            .conn
+            .prepare_cached("SELECT turn,turn_seq FROM nodes WHERE id=?")?;
+        let mut turn_cache: HashMap<i64, Option<(i64, i64)>> = HashMap::new();
         let mut next_before = None;
         let mut snapshot = Some(self.conn.unchecked_transaction()?);
         let mut walked = 0;
         while let Some((top, std::cmp::Reverse(walk))) = heap.pop() {
-            if listed >= HISTORY_MATCHES || searched >= HISTORY_SEARCH_BYTES {
-                heap.push((top, std::cmp::Reverse(walk)));
-                next_before = Some(top + 1);
+            if top <= stop_at {
                 break;
             }
             walked += 1;
@@ -11910,66 +12158,287 @@ impl Database {
                 snapshot = Some(self.conn.unchecked_transaction()?);
             }
             // The other walks here end in this one, the oldest bot's.
-            while let Some(&(id, std::cmp::Reverse(other))) = heap.peek()
+            while let Some(&(id, _)) = heap.peek()
                 && id == top
             {
                 heap.pop();
-                let theirs = std::mem::take(&mut found[other]);
-                found[walk].extend(theirs);
             }
-            let Some(at) = read(top)? else {
-                // Freed since its walk got here: the walk ends, and what it
-                // found in a turn it never reached the start of goes too.
-                listed -= found[walk].len();
-                found[walk].clear();
+            if let Some(before) = before
+                && top >= before
+            {
+                let Some(p) = place(&self.conn, top)? else {
+                    continue;
+                };
+                if let Some((jumped, _)) =
+                    deepest_at_most_opt(&self.conn, (top, p.depth), before - 1)?
+                    && jumped > stop_at
+                {
+                    heap.push((jumped, std::cmp::Reverse(walk)));
+                }
+                continue;
+            }
+            if matches.len() >= HISTORY_MATCHES || *searched >= HISTORY_SEARCH_BYTES {
+                next_before = Some(top + 1);
+                break;
+            }
+            let Some(p) = place(&self.conn, top)? else {
                 continue;
             };
-            if before.is_none_or(|before| top < before) {
-                searched += at.size as u64;
-                if contains.query_row(params![top, needle], |r| r.get::<_, bool>(0))? {
-                    let (text, kind): (String, Option<String>) =
-                        reading.query_row([top], |r| Ok((r.get(0)?, r.get(1)?)))?;
-                    if let Some(at) = text.to_ascii_lowercase().find(&needle) {
-                        let bot = &bots[walk].0;
-                        found[walk].push((
-                            top,
-                            walk,
-                            json!({"bot":bot,"type":kind,"text":around(&text, at, needle.len())}),
-                        ));
-                        listed += 1;
-                    }
-                }
-            }
-            name(&mut found[walk], &at, &mut listed);
-            if let Some(parent) = at.parent {
+            if let Some(parent) = p.parent
+                && parent > stop_at
+            {
                 heap.push((parent, std::cmp::Reverse(walk)));
             }
-        }
-        // Matches whose turn starts further down: read on to its start.
-        for (mut id, std::cmp::Reverse(walk)) in heap.into_vec() {
-            while !found[walk].is_empty() {
-                walked += 1;
-                if walked % SEARCH_PIECE == 0 {
-                    search_piece(snapshot.take().expect("a piece is being read"))?;
-                    snapshot = Some(self.conn.unchecked_transaction()?);
-                }
-                let Some(at) = read(id)? else {
-                    found[walk].clear();
-                    break;
-                };
-                name(&mut found[walk], &at, &mut listed);
-                // A history's first nodes may start no turn.
-                match at.parent {
-                    Some(parent) => id = parent,
-                    None => found[walk].clear(),
-                }
+            let Some(start) = p.start else { continue };
+            let Some((turn, number)) = cached_node_turn(&mut node_turn, &mut turn_cache, start)?
+            else {
+                continue;
+            };
+            if Some(turn) == skip {
+                continue;
+            }
+            let (size, maybe): (i64, bool) =
+                node_contains.query_row(params![top, needle], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            *searched += size as u64;
+            if maybe && let Some((kind, text)) = read_match(&mut reading, top, needle)? {
+                let bot = &bots[walk].0;
+                matches.push(json!({"bot":bot,"type":kind,"text":text,
+                    "turn":number,"handle":format!("{bot}/{turn}")}));
             }
         }
         search_piece(snapshot.take().expect("a piece is being read"))?;
-        matches.sort_unstable_by_key(|(node, _)| std::cmp::Reverse(*node));
-        let matches: Vec<Value> = matches.into_iter().map(|(_, found)| found).collect();
-        Ok(json!({"bots":pattern,"query":query,"matches":matches,
-            "done":next_before.is_none(),"next_before":next_before}))
+        Ok(next_before)
+    }
+    /// Indexed multi-bot search across every bot matching `pattern`: resolves
+    /// each FTS5 candidate's oldest matching owner in O(1) via `lineage.start`
+    /// -> `messages(node)` -> `bots` (avoiding `nodes` reads on unrelated
+    /// bots' turns), falling back to `nodes` + `turns` + `forks` for deleted
+    /// fork sources and switched histories.
+    #[allow(clippy::too_many_arguments)]
+    fn search_bots_indexed(
+        &self,
+        pattern: &str,
+        prefix: &str,
+        fts: &str,
+        needle: &str,
+        limit: i64,
+        skip: Option<i64>,
+        looks: usize,
+        matches: &mut Vec<Value>,
+    ) -> Result<Option<i64>> {
+        let max_head: Option<i64> = if prefix.is_empty() {
+            self.conn
+                .prepare_cached(
+                    "SELECT head FROM bots WHERE head IS NOT NULL ORDER BY head DESC LIMIT 1",
+                )?
+                .query_row([], |r| r.get(0))
+                .optional()?
+        } else {
+            self.conn
+                .prepare_cached(
+                    "SELECT MAX(head) FROM bots WHERE name GLOB ?1
+                        AND name >= ?2 AND name < ?2 || CAST(x'ff' AS TEXT)
+                        AND head IS NOT NULL AND status!='deleting'",
+                )?
+                .query_row([pattern, prefix], |r| r.get(0))?
+        };
+        let Some(max_head) = max_head else {
+            return Ok(None);
+        };
+        let upper = limit.min(max_head + 1);
+        if upper <= 1 {
+            return Ok(None);
+        }
+        let fork_rows: Vec<(i64, i64, String, i64)> = if prefix.is_empty() {
+            self.conn
+                .prepare_cached(
+                    "SELECT forks.source,b.id,b.name,b.head FROM forks JOIN bots b ON b.id=forks.bot_id
+                     WHERE b.name GLOB ?1 AND b.head IS NOT NULL AND b.status!='deleting'
+                     ORDER BY b.id",
+                )?
+                .query_map([pattern], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                .collect::<rusqlite::Result<_>>()?
+        } else {
+            self.conn
+                .prepare_cached(
+                    "SELECT forks.source,b.id,b.name,b.head FROM forks JOIN bots b ON b.id=forks.bot_id
+                     WHERE b.name >= ?2 AND b.name < ?2 || CAST(x'ff' AS TEXT)
+                       AND b.name GLOB ?1 AND b.head IS NOT NULL AND b.status!='deleting'
+                     ORDER BY b.id",
+                )?
+                .query_map([pattern, prefix], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        let mut matching_forks: Vec<(String, i64)> = Vec::new();
+        let mut fork_idx: HashMap<i64, usize> = HashMap::new();
+        let mut forks_by_source: HashMap<i64, Vec<usize>> = HashMap::new();
+        for (source, bot_id, name, head) in fork_rows {
+            let idx = *fork_idx.entry(bot_id).or_insert_with(|| {
+                let idx = matching_forks.len();
+                matching_forks.push((name, head));
+                idx
+            });
+            forks_by_source.entry(source).or_default().push(idx);
+        }
+        let mut candidates = self.conn.prepare_cached(
+            "SELECT rowid FROM history_index.trigrams WHERE trigrams MATCH ?1
+                AND rowid<?2 AND rowid>=?3 ORDER BY rowid DESC",
+        )?;
+        let mut contains = self.conn.prepare_cached(SEARCH_CONTAINS)?;
+        let mut reading = prepare_reading(&self.conn)?;
+        let mut msg_owner = self.conn.prepare_cached(
+            "SELECT m.id,b.id,b.name,b.head,
+                    b.status!='deleting' AND b.head IS NOT NULL AND b.name GLOB ?2
+             FROM messages m JOIN bots b ON b.name=m.bot WHERE m.node=?1",
+        )?;
+        let mut node_seq = self
+            .conn
+            .prepare_cached("SELECT turn_seq FROM nodes WHERE id=?")?;
+        let mut node_turn = self
+            .conn
+            .prepare_cached("SELECT turn,turn_seq FROM nodes WHERE id=?")?;
+        let mut turn_owner = self.conn.prepare_cached(
+            "SELECT b.id,b.name,b.head,
+                    b.status!='deleting' AND b.head IS NOT NULL AND b.name GLOB ?2
+             FROM turns t JOIN bots b ON b.name=t.bot WHERE t.id=?1",
+        )?;
+        struct CachedTurn {
+            turn: i64,
+            number: i64,
+            creator: Option<(i64, String, Option<i64>, bool)>,
+        }
+        let mut turn_cache: HashMap<i64, Option<CachedTurn>> = HashMap::new();
+        let mut head_depth: HashMap<i64, i64> = HashMap::new();
+        let mut rows = candidates.query(params![fts, upper, 1_i64])?;
+        let mut looked = 0;
+        let mut next_before = None;
+        while let Some(row) = rows.next()? {
+            let id: i64 = row.get(0)?;
+            if matches.len() >= HISTORY_MATCHES {
+                next_before = Some(id + 1);
+                break;
+            }
+            looked += 1;
+            if let Some(p) = place(&self.conn, id)?
+                && let Some(start) = p.start
+            {
+                let cached = match turn_cache.entry(start) {
+                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        let entry = if let Some((turn, bot_id, name, head, matched)) = msg_owner
+                            .query_row(params![start, pattern], |r| {
+                                Ok((
+                                    r.get::<_, i64>(0)?,
+                                    r.get::<_, i64>(1)?,
+                                    r.get::<_, String>(2)?,
+                                    r.get::<_, Option<i64>>(3)?,
+                                    r.get::<_, bool>(4)?,
+                                ))
+                            })
+                            .optional()?
+                        {
+                            if Some(turn) == skip
+                                || (!matched && !forks_by_source.contains_key(&bot_id))
+                            {
+                                None
+                            } else {
+                                node_seq
+                                    .query_row([start], |r| r.get::<_, Option<i64>>(0))
+                                    .optional()?
+                                    .flatten()
+                                    .map(|number| CachedTurn {
+                                        turn,
+                                        number,
+                                        creator: Some((bot_id, name, head, matched)),
+                                    })
+                            }
+                        } else {
+                            // Deleted source bot or translated post-switch turn start.
+                            let info: Option<(i64, i64)> = node_turn
+                                .query_row([start], |r| {
+                                    Ok(r.get::<_, Option<i64>>(0)?.zip(r.get::<_, Option<i64>>(1)?))
+                                })
+                                .optional()?
+                                .flatten();
+                            match info {
+                                Some((turn, number)) if Some(turn) != skip => {
+                                    let creator = turn_owner
+                                        .query_row(params![turn, pattern], |r| {
+                                            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                                        })
+                                        .optional()?;
+                                    Some(CachedTurn {
+                                        turn,
+                                        number,
+                                        creator,
+                                    })
+                                }
+                                _ => None,
+                            }
+                        };
+                        e.insert(entry)
+                    }
+                };
+                if let Some(cached) = cached.as_ref() {
+                    let mut owner: Option<&str> = None;
+                    if let Some((_, name, Some(head), true)) = &cached.creator
+                        && in_lineage_at(&self.conn, &mut head_depth, *head, id, p.depth)?
+                    {
+                        owner = Some(name.as_str());
+                    }
+                    if owner.is_none() {
+                        match &cached.creator {
+                            Some((source_id, ..)) => {
+                                for &idx in forks_by_source
+                                    .get(source_id)
+                                    .map_or(&[][..], Vec::as_slice)
+                                {
+                                    let (name, head) = &matching_forks[idx];
+                                    if in_lineage_at(
+                                        &self.conn,
+                                        &mut head_depth,
+                                        *head,
+                                        id,
+                                        p.depth,
+                                    )? {
+                                        owner = Some(name.as_str());
+                                        break;
+                                    }
+                                }
+                            }
+                            None => {
+                                for (name, head) in &matching_forks {
+                                    if in_lineage_at(
+                                        &self.conn,
+                                        &mut head_depth,
+                                        *head,
+                                        id,
+                                        p.depth,
+                                    )? {
+                                        owner = Some(name.as_str());
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(bot) = owner
+                        && contains.query_row(params![id, needle], |r| r.get::<_, bool>(0))?
+                        && let Some((kind, text)) = read_match(&mut reading, id, needle)?
+                    {
+                        matches.push(json!({"bot":bot,"type":kind,"text":text,
+                            "turn":cached.number,"handle":format!("{bot}/{}", cached.turn)}));
+                    }
+                }
+            }
+            if looked > looks {
+                next_before = (id > 1).then_some(id);
+                break;
+            }
+        }
+        Ok(next_before)
     }
 
     /// Bounds for submissions waiting to start; zero is unbounded.
@@ -29864,36 +30333,71 @@ pub(super) fn history_views(
     Ok(views)
 }
 /// The deepest ancestor of `node`, at `depth`, whose ID is at most `id`,
-/// and its depth: IDs only grow down a chain. It looks one depth up, then
-/// two, four and so on, then halves what is left, so a near one costs a
-/// lookup and a far one the log of the distance in skip-pointer steps.
-fn deepest_at_most(conn: &Connection, (node, depth): (i64, i64), id: i64) -> Result<(i64, i64)> {
-    let at = |d: i64| -> Result<i64> {
-        ancestor(conn, node, depth, d)?.ok_or_else(|| Error::new("storage_error"))
-    };
-    // The ancestor at depth `past` is newer than `id`; the one at `fits`,
-    // `fitting`, is not (depth 0 stands for none).
-    let (mut past, mut step) = (depth, 1);
-    let (mut fits, mut fitting) = loop {
-        let d = depth - step;
-        if d < 1 {
-            break (0, None);
+/// and its depth, or `None` when the whole chain is newer than `id`: IDs
+/// only grow down a chain. Walks `lineage` skip pointers directly so a near
+/// target costs one lookup and a far one O((log depth)^2) with a small
+/// constant instead of calling `ancestor` per binary-search probe.
+fn deepest_at_most_opt(
+    conn: &Connection,
+    (mut node, mut depth): (i64, i64),
+    id: i64,
+) -> Result<Option<(i64, i64)>> {
+    if node <= id {
+        return Ok(Some((node, depth)));
+    }
+    loop {
+        let p = place(conn, node)?.ok_or_else(|| Error::new("storage_error"))?;
+        if let Some(skip) = p.skip
+            && skip >= id
+        {
+            (node, depth) = (skip, skip_depth(depth));
+            if node == id {
+                return Ok(Some((node, depth)));
+            }
+            continue;
         }
-        let n = at(d)?;
-        if n <= id {
-            break (d, Some(n));
-        }
-        (past, step) = (d, step * 2);
-    };
-    while past - fits > 1 {
-        let mid = (past + fits) / 2;
-        let n = at(mid)?;
-        match n <= id {
-            true => (fits, fitting) = (mid, Some(n)),
-            false => past = mid,
+        let Some(parent) = p.parent else {
+            return Ok(None);
+        };
+        (node, depth) = (parent, depth - 1);
+        if node <= id {
+            return Ok(Some((node, depth)));
         }
     }
-    Ok((fitting.ok_or_else(|| Error::new("storage_error"))?, fits))
+}
+/// [`deepest_at_most_opt`], requiring `id` to be at least the chain's root.
+fn deepest_at_most(conn: &Connection, start: (i64, i64), id: i64) -> Result<(i64, i64)> {
+    deepest_at_most_opt(conn, start, id)?.ok_or_else(|| Error::new("storage_error"))
+}
+/// Whether `node` (at `node_depth`) is in the lineage ending at `head`,
+/// caching each `head`'s depth in `head_depth`.
+fn in_lineage_at(
+    conn: &Connection,
+    head_depth: &mut HashMap<i64, i64>,
+    head: i64,
+    node: i64,
+    node_depth: i64,
+) -> Result<bool> {
+    if head < node {
+        return Ok(false);
+    }
+    if head == node {
+        return Ok(true);
+    }
+    let depth = match head_depth.get(&head) {
+        Some(&depth) => depth,
+        None => {
+            let Some(p) = place(conn, head)? else {
+                return Ok(false);
+            };
+            head_depth.insert(head, p.depth);
+            p.depth
+        }
+    };
+    if depth < node_depth {
+        return Ok(false);
+    }
+    Ok(ancestor(conn, head, depth, node_depth)? == Some(node))
 }
 
 // Last in the file: bench.query_plans audits the statements above the first
@@ -30868,6 +31372,740 @@ mod tests {
             }
         }
         drop((reader, writer));
+    }
+
+    fn search_bots_pages(
+        db: &Database,
+        pattern: &str,
+        query: &str,
+        skip: Option<i64>,
+        looks: usize,
+    ) -> (Vec<Value>, usize) {
+        let (mut all, mut pages, mut before) = (Vec::new(), 0, None);
+        loop {
+            let page = db.search_bots(pattern, query, before, skip, looks).unwrap();
+            pages += 1;
+            all.extend(page["matches"].as_array().unwrap().iter().cloned());
+            match page["next_before"].as_i64() {
+                Some(next) => before = Some(next),
+                None => return (all, pages),
+            }
+        }
+    }
+
+    fn test_binding(tools: &[String]) -> Binding<'_> {
+        Binding {
+            provider: "openai",
+            family: Family::Responses,
+            model: "synthetic-model",
+            instructions: "test",
+            effort: None,
+            budget_tokens: None,
+            budget_counts: Default::default(),
+            tools,
+            created_by: None,
+            created_by_id: None,
+            compaction_instructions: None,
+            compaction_model: None,
+            fallback: None,
+            gate: None,
+            settings: Default::default(),
+            declared: None,
+            sets: None,
+            select: None,
+            request_id: None,
+            starts_line: false,
+            profile: None,
+            metadata: None,
+        }
+    }
+
+    fn assistant_bytes(text: &str) -> Bytes {
+        serde_json::to_vec(&json!({"type":"message","role":"assistant",
+            "content":[{"type":"output_text","text":text}]}))
+        .unwrap()
+        .into()
+    }
+
+    /// Count SQLite VM ticks (in units of 100 opcodes) executed on `db` during `f`.
+    fn count_db_ticks<T>(db: &mut Database, f: impl FnOnce(&Database) -> T) -> (T, u64) {
+        let ticks = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let counter = ticks.clone();
+        db.conn
+            .progress_handler(
+                100,
+                Some(move || {
+                    counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    false
+                }),
+            )
+            .unwrap();
+        let out = f(db);
+        db.conn.progress_handler(0, None::<fn() -> bool>).unwrap();
+        (out, ticks.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    #[test]
+    fn deepest_at_most_opt_matches_linear_walk_and_scales_sublinearly() {
+        let tools = vec!["read".to_owned()];
+        let mut steps_at = Vec::new();
+        for n in [256_i64, 512, 1024] {
+            let mut db = Database::initialize(Connection::open_in_memory().unwrap()).unwrap();
+            db.create("Bob", Some("/synthetic"), test_binding(&tools))
+                .unwrap();
+            let turn = db
+                .begin(
+                    "Bob",
+                    "k1",
+                    "root",
+                    true,
+                    &TurnOptions::default(),
+                    |_, _| Ok(()),
+                )
+                .unwrap()
+                .turn;
+            let mut ids = vec![db.inspect("Bob").unwrap().head.unwrap()];
+            for i in 1..n {
+                db.append(turn, vec![assistant_bytes(&format!("m{i}"))], &[], None)
+                    .unwrap();
+                ids.push(db.inspect("Bob").unwrap().head.unwrap());
+            }
+            db.finish(turn, None).unwrap();
+            let head = *ids.last().unwrap();
+            let root = ids[0];
+            assert_eq!(
+                deepest_at_most_opt(&db.conn, (head, n), root - 1).unwrap(),
+                None
+            );
+            assert_eq!(
+                deepest_at_most_opt(&db.conn, (head, n), root).unwrap(),
+                Some((root, 1))
+            );
+            assert_eq!(
+                deepest_at_most_opt(&db.conn, (head, n), head).unwrap(),
+                Some((head, n))
+            );
+            assert_eq!(
+                deepest_at_most_opt(&db.conn, (head, n), head + 5).unwrap(),
+                Some((head, n))
+            );
+            let target_idx = (n / 3) as usize;
+            let target_id = ids[target_idx];
+            let (got, ticks) = count_db_ticks(&mut db, |db| {
+                deepest_at_most_opt(&db.conn, (head, n), target_id).unwrap()
+            });
+            assert_eq!(got, Some((target_id, target_idx as i64 + 1)));
+            // Also verify a target ID strictly between two chain nodes lands on the lower one.
+            let prev = ids[target_idx - 1];
+            if target_id > prev + 1 {
+                assert_eq!(
+                    deepest_at_most_opt(&db.conn, (head, n), target_id - 1).unwrap(),
+                    Some((prev, target_idx as i64))
+                );
+            }
+            steps_at.push(ticks);
+        }
+        // 4x chain depth must stay sublinear (<< 2.5x ticks).
+        assert!(
+            steps_at[2] <= steps_at[0].saturating_mul(3) + 20,
+            "deepest_at_most_opt scaled super-logarithmically: {steps_at:?}"
+        );
+    }
+
+    #[test]
+    fn an_indexed_search_bounds_looks_inside_newest_turn_and_reseeks_gaps() {
+        use super::super::history_index::Indexer;
+        let tools = vec!["read".to_owned()];
+        // Part 1: newest turn spans 120 matching nodes of another bot, with looks=10.
+        // Previously `looked = 0` reset kept scanning all 120 rows without stopping.
+        let root = agent_client::test_home::Scratch::new().unwrap();
+        let path = root.path().join("state.sqlite");
+        let mut writer = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+        writer.conn.execute_batch("PRAGMA synchronous=OFF").unwrap();
+        writer
+            .create("lead", Some("/synthetic"), test_binding(&tools))
+            .unwrap();
+        writer
+            .create("busy", Some("/synthetic"), test_binding(&tools))
+            .unwrap();
+        let t1 = writer
+            .begin(
+                "lead",
+                "l1",
+                "old needle",
+                true,
+                &TurnOptions::default(),
+                |_, _| Ok(()),
+            )
+            .unwrap()
+            .turn;
+        writer.finish(t1, None).unwrap();
+        let t2 = writer
+            .begin(
+                "lead",
+                "l2",
+                "newest prompt needle",
+                true,
+                &TurnOptions::default(),
+                |_, _| Ok(()),
+            )
+            .unwrap()
+            .turn;
+        for i in 0..60 {
+            let bt = writer
+                .begin(
+                    "busy",
+                    &format!("b{i}"),
+                    &format!("busy needle {i}"),
+                    true,
+                    &TurnOptions::default(),
+                    |_, _| Ok(()),
+                )
+                .unwrap()
+                .turn;
+            writer
+                .append(
+                    bt,
+                    vec![assistant_bytes(&format!("busy reply needle {i}"))],
+                    &[],
+                    None,
+                )
+                .unwrap();
+            writer.finish(bt, None).unwrap();
+        }
+        writer
+            .append(t2, vec![assistant_bytes("newest mid needle")], &[], None)
+            .unwrap();
+        for i in 60..120 {
+            let bt = writer
+                .begin(
+                    "busy",
+                    &format!("b{i}"),
+                    &format!("busy needle {i}"),
+                    true,
+                    &TurnOptions::default(),
+                    |_, _| Ok(()),
+                )
+                .unwrap()
+                .turn;
+            writer
+                .append(
+                    bt,
+                    vec![assistant_bytes(&format!("busy reply needle {i}"))],
+                    &[],
+                    None,
+                )
+                .unwrap();
+            writer.finish(bt, None).unwrap();
+        }
+        writer
+            .append(t2, vec![assistant_bytes("newest end needle")], &[], None)
+            .unwrap();
+        writer.finish(t2, None).unwrap();
+        let indexer = Indexer::open(&path).unwrap();
+        while indexer.step().unwrap() {}
+        drop(indexer);
+        let mut reader =
+            Database::reader(Connection::open(&path).unwrap(), writer.shared()).unwrap();
+        let walked = search_pages(&writer, false, usize::MAX).0;
+        assert_eq!(walked.len(), 4);
+        let (indexed, pages) = search_pages(&reader, false, 10);
+        assert_eq!(indexed, walked);
+        assert_eq!(pages, 2, "must stop after newest turn and paginate cleanly");
+        // Verify page 1 stopped cleanly instead of scanning all 240 busy nodes.
+        let (page1, ticks_small_looks) = count_db_ticks(&mut reader, |reader| {
+            reader.search("lead", "needle", None, false, 10).unwrap()
+        });
+        assert_eq!(page1["next_before"], 2);
+        assert_eq!(page1["matches"].as_array().unwrap().len(), 3);
+        let (_, ticks_large_looks) = count_db_ticks(&mut reader, |reader| {
+            reader
+                .search("lead", "needle", None, false, usize::MAX)
+                .unwrap()
+        });
+        assert!(
+            ticks_small_looks < ticks_large_looks,
+            "bounded looks ({ticks_small_looks}) should do less work than full scan ({ticks_large_looks})"
+        );
+        drop((reader, writer));
+
+        // Part 2: indexed pattern search filters unrelated bots' turns via
+        // `messages_node` without reading `nodes` (`SELECT turn_seq FROM nodes`
+        // and `SEARCH_CONTAINS` VM steps stay constant as unrelated hits grow).
+        let mut node_seq_steps = Vec::new();
+        for noise_turns in [50_usize, 100, 200] {
+            let root = agent_client::test_home::Scratch::new().unwrap();
+            let path = root.path().join("state.sqlite");
+            let mut writer = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+            writer.conn.execute_batch("PRAGMA synchronous=OFF").unwrap();
+            writer
+                .create("target.a", Some("/synthetic"), test_binding(&tools))
+                .unwrap();
+            writer
+                .create("noise.b", Some("/synthetic"), test_binding(&tools))
+                .unwrap();
+            let t1 = writer
+                .begin(
+                    "target.a",
+                    "t1",
+                    "target needle",
+                    true,
+                    &TurnOptions::default(),
+                    |_, _| Ok(()),
+                )
+                .unwrap()
+                .turn;
+            // Exceed SEARCH_PIECE (256) so `target.*` takes the indexed path.
+            for j in 0..260 {
+                writer
+                    .append(t1, vec![assistant_bytes(&format!("pad {j}"))], &[], None)
+                    .unwrap();
+            }
+            writer.finish(t1, None).unwrap();
+            for i in 0..noise_turns {
+                let bt = writer
+                    .begin(
+                        "noise.b",
+                        &format!("g{i}"),
+                        &format!("other needle {i}"),
+                        true,
+                        &TurnOptions::default(),
+                        |_, _| Ok(()),
+                    )
+                    .unwrap()
+                    .turn;
+                writer
+                    .append(
+                        bt,
+                        vec![assistant_bytes(&format!("other needle reply {i}"))],
+                        &[],
+                        None,
+                    )
+                    .unwrap();
+                writer.finish(bt, None).unwrap();
+            }
+            let t2 = writer
+                .begin(
+                    "target.a",
+                    "t2",
+                    "recent plain",
+                    true,
+                    &TurnOptions::default(),
+                    |_, _| Ok(()),
+                )
+                .unwrap()
+                .turn;
+            writer.finish(t2, None).unwrap();
+            let indexer = Indexer::open(&path).unwrap();
+            while indexer.step().unwrap() {}
+            drop(indexer);
+            let reader =
+                Database::reader(Connection::open(&path).unwrap(), writer.shared()).unwrap();
+            let res = reader
+                .history_search_bots("target.*", "needle", None, None)
+                .unwrap();
+            assert_eq!(res["done"], true);
+            assert_eq!(res["matches"].as_array().unwrap().len(), 1);
+            assert_eq!(res["matches"][0]["bot"], "target.a");
+            assert_eq!(res["matches"][0]["turn"], 1);
+            let seq_vm = reader
+                .conn
+                .prepare_cached("SELECT turn_seq FROM nodes WHERE id=?")
+                .unwrap()
+                .get_status(rusqlite::StatementStatus::VmStep);
+            node_seq_steps.push(seq_vm);
+            drop((reader, writer));
+        }
+        assert_eq!(node_seq_steps[0], node_seq_steps[1], "{node_seq_steps:?}");
+        assert_eq!(node_seq_steps[1], node_seq_steps[2], "{node_seq_steps:?}");
+    }
+
+    #[test]
+    fn history_search_short_query_skips_before_via_lineage() {
+        let tools = vec!["read".to_owned()];
+        let mut node_steps = Vec::new();
+        for skipped_turns in [50_i64, 100, 200] {
+            let mut db = Database::initialize(Connection::open_in_memory().unwrap()).unwrap();
+            db.conn.execute_batch("PRAGMA synchronous=OFF").unwrap();
+            db.create("Bob", Some("/synthetic"), test_binding(&tools))
+                .unwrap();
+            let t1 = db
+                .begin(
+                    "Bob",
+                    "k1",
+                    "first xy hit",
+                    true,
+                    &TurnOptions::default(),
+                    |_, _| Ok(()),
+                )
+                .unwrap()
+                .turn;
+            db.finish(t1, None).unwrap();
+            for n in 2..=(skipped_turns + 1) {
+                let t = db
+                    .begin(
+                        "Bob",
+                        &format!("k{n}"),
+                        &format!("filler {n}"),
+                        true,
+                        &TurnOptions::default(),
+                        |_, _| Ok(()),
+                    )
+                    .unwrap()
+                    .turn;
+                db.append(t, vec![assistant_bytes("ok")], &[], None)
+                    .unwrap();
+                db.finish(t, None).unwrap();
+            }
+            // Reset statement counters by preparing once, then run short (<3 char) query before turn 2.
+            let _ = db.conn.prepare_cached(SEARCH_NODE_CONTAINS).unwrap();
+            let res = db.history_search("Bob", "xy", Some(2), false).unwrap();
+            assert_eq!(res["done"], true);
+            assert_eq!(res["matches"].as_array().unwrap().len(), 1);
+            assert_eq!(res["matches"][0]["turn"], 1);
+            let vm = db
+                .conn
+                .prepare_cached(SEARCH_NODE_CONTAINS)
+                .unwrap()
+                .get_status(rusqlite::StatementStatus::VmStep);
+            node_steps.push(vm);
+        }
+        // `before=Some(2)` jumps over all N skipped turns via `lineage`, so
+        // `nodes` reads for turn 1 stay identical across N=50, 100, 200.
+        assert_eq!(node_steps[0], node_steps[1], "{node_steps:?}");
+        assert_eq!(node_steps[1], node_steps[2], "{node_steps:?}");
+    }
+
+    #[test]
+    fn tiny_store_history_search_and_pattern_search() {
+        use super::super::history_index::Indexer;
+        let tools = vec!["read".to_owned()];
+        let root = agent_client::test_home::Scratch::new().unwrap();
+        let path = root.path().join("state.sqlite");
+        let mut writer = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+        writer
+            .create("solo", Some("/synthetic"), test_binding(&tools))
+            .unwrap();
+        let t1 = writer
+            .begin(
+                "solo",
+                "k1",
+                "ab alpha",
+                true,
+                &TurnOptions::default(),
+                |_, _| Ok(()),
+            )
+            .unwrap()
+            .turn;
+        writer.finish(t1, None).unwrap();
+        let t2 = writer
+            .begin(
+                "solo",
+                "k2",
+                "ab beta",
+                true,
+                &TurnOptions::default(),
+                |_, _| Ok(()),
+            )
+            .unwrap()
+            .turn;
+        writer.finish(t2, None).unwrap();
+        let indexer = Indexer::open(&path).unwrap();
+        while indexer.step().unwrap() {}
+        drop(indexer);
+        let reader = Database::reader(Connection::open(&path).unwrap(), writer.shared()).unwrap();
+        for q in ["ab", "alpha", "beta", "missing"] {
+            for own in [false, true] {
+                for before in [None, Some(1), Some(2)] {
+                    assert_eq!(
+                        reader.history_search("solo", q, before, own).unwrap(),
+                        writer.history_search("solo", q, before, own).unwrap(),
+                        "q={q} own={own} before={before:?}"
+                    );
+                }
+            }
+            assert_eq!(
+                reader
+                    .history_search("solo", q, Some(3), false)
+                    .unwrap_err()
+                    .code,
+                "turn_not_in_history"
+            );
+            for skip in [None, Some(t1), Some(t2)] {
+                assert_eq!(
+                    reader.history_search_bots("*", q, None, skip).unwrap(),
+                    writer.history_search_bots("*", q, None, skip).unwrap(),
+                    "pattern q={q} skip={skip:?}"
+                );
+            }
+        }
+        drop((reader, writer));
+    }
+
+    #[test]
+    fn indexed_history_search_bots_matches_walk_across_small_large_forks_and_races() {
+        use super::super::history_index::{Indexer, RACE, path as index_path};
+        let tools = vec!["read".to_owned()];
+        let root = agent_client::test_home::Scratch::new().unwrap();
+        let path = root.path().join("state.sqlite");
+        let mut writer = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+        writer.conn.execute_batch("PRAGMA synchronous=OFF").unwrap();
+        // Create > BOTS_HEAP_LIMIT (128) bots so `*` exercises owner-lookup mode
+        // while `f.*` and `p.*` exercise heap mode.
+        writer
+            .create("src", Some("/synthetic"), test_binding(&tools))
+            .unwrap();
+        let src_turn = writer
+            .begin(
+                "src",
+                "s1",
+                "shared prompt needle",
+                true,
+                &TurnOptions::default(),
+                |_, _| Ok(()),
+            )
+            .unwrap()
+            .turn;
+        let mut heads = Vec::new();
+        for text in ["alpha needle", "between needle", "omega needle"] {
+            writer
+                .append(src_turn, vec![assistant_bytes(text)], &[], None)
+                .unwrap();
+            heads.push(writer.inspect("src").unwrap().head.unwrap());
+        }
+        writer.finish(src_turn, None).unwrap();
+        for (name, head) in [("f.one", heads[0]), ("f.two", heads[1])] {
+            writer
+                .fork(
+                    "src",
+                    name,
+                    Fork {
+                        checkpoint: Some(head),
+                        workspace: Some("/synthetic"),
+                        ..Fork::default()
+                    },
+                )
+                .unwrap();
+        }
+        // Fork of a fork, plus a bot whose source gets deleted while its fork survives.
+        writer
+            .fork(
+                "f.two",
+                "f.three",
+                Fork {
+                    workspace: Some("/synthetic"),
+                    ..Fork::default()
+                },
+            )
+            .unwrap();
+        let f3_t = writer
+            .begin(
+                "f.three",
+                "ft1",
+                "f3 own needle",
+                true,
+                &TurnOptions::default(),
+                |_, _| Ok(()),
+            )
+            .unwrap()
+            .turn;
+        // Exceed SEARCH_PIECE (256) so both `f.*` and `*` exercise the indexed path
+        // and rebuild races, while `b.0*` (<= 256 nodes) exercises direct walk.
+        for j in 0..260 {
+            writer
+                .append(
+                    f3_t,
+                    vec![assistant_bytes(&format!("f3 pad {j}"))],
+                    &[],
+                    None,
+                )
+                .unwrap();
+        }
+        writer.finish(f3_t, None).unwrap();
+        writer
+            .create("gone.src", Some("/synthetic"), test_binding(&tools))
+            .unwrap();
+        let gone_t = writer
+            .begin(
+                "gone.src",
+                "g1",
+                "inherited from deleted needle",
+                true,
+                &TurnOptions::default(),
+                |_, _| Ok(()),
+            )
+            .unwrap()
+            .turn;
+        writer.finish(gone_t, None).unwrap();
+        writer
+            .fork(
+                "gone.src",
+                "f.survivor",
+                Fork {
+                    workspace: Some("/synthetic"),
+                    ..Fork::default()
+                },
+            )
+            .unwrap();
+        writer.delete_bot("gone.src").unwrap();
+        // Add 135 more bots (`b.000`..`b.134`), every 15th holding "needle".
+        let mut skip_turn = None;
+        for i in 0..135 {
+            let name = format!("b.{i:03}");
+            writer
+                .create(&name, Some("/synthetic"), test_binding(&tools))
+                .unwrap();
+            let prompt = if i % 15 == 0 {
+                format!("bot {i} needle")
+            } else {
+                format!("bot {i} plain")
+            };
+            let t = writer
+                .begin(
+                    &name,
+                    "k1",
+                    &prompt,
+                    true,
+                    &TurnOptions::default(),
+                    |_, _| Ok(()),
+                )
+                .unwrap()
+                .turn;
+            if i == 120 {
+                skip_turn = Some(t);
+            }
+            writer.finish(t, None).unwrap();
+        }
+        let indexer = Indexer::open(&path).unwrap();
+        while indexer.step().unwrap() {}
+        let reader = Database::reader(Connection::open(&path).unwrap(), writer.shared()).unwrap();
+        for pattern in ["*", "f.*", "b.0*", "nobody*"] {
+            for skip in [None, skip_turn, Some(src_turn)] {
+                let walked = search_bots_pages(&writer, pattern, "needle", skip, usize::MAX).0;
+                for lag in [0_i64, 5, 50] {
+                    indexer
+                        .conn
+                        .execute(
+                            "UPDATE history_index.progress SET indexed_to=max(0,indexed_to-?)",
+                            [lag],
+                        )
+                        .unwrap();
+                    for looks in [1, 4, 20, usize::MAX] {
+                        let got = search_bots_pages(&reader, pattern, "needle", skip, looks).0;
+                        assert_eq!(
+                            got, walked,
+                            "pattern={pattern} skip={skip:?} lag={lag} looks={looks}"
+                        );
+                    }
+                    indexer
+                        .conn
+                        .execute(
+                            "UPDATE history_index.progress SET indexed_to=indexed_to+?",
+                            [lag],
+                        )
+                        .unwrap();
+                }
+            }
+        }
+        drop(indexer);
+        // Rebuild races on both small-set (`f.*`) and large-set (`*`) indexed pattern searches.
+        let index = index_path(&path);
+        for pattern in ["f.*", "*"] {
+            let walked = search_bots_pages(&writer, pattern, "needle", None, usize::MAX).0;
+            for at in [Moment::Reading, Moment::HandingOff, Moment::Asking] {
+                for kept in [None, Some(0), Some(1), Some(usize::MAX)] {
+                    let fired = std::rc::Rc::new(std::cell::Cell::new(false));
+                    RACE.with(|race| {
+                        let (fired, path, index) = (fired.clone(), path.clone(), index.clone());
+                        *race.borrow_mut() = Some(Box::new(move |now| {
+                            if now != at || fired.get() {
+                                return;
+                            }
+                            fired.set(true);
+                            let Some(kept) = kept else {
+                                let conn = Connection::open(&index).unwrap();
+                                conn.set_db_config(DbConfig::SQLITE_DBCONFIG_RESET_DATABASE, true)
+                                    .unwrap();
+                                conn.execute_batch("VACUUM").unwrap();
+                                return;
+                            };
+                            Connection::open(&index)
+                                .unwrap()
+                                .execute_batch("PRAGMA user_version=1")
+                                .unwrap();
+                            let indexer = Indexer::open(&path).unwrap();
+                            for _ in 0..kept {
+                                if !indexer.step().unwrap() {
+                                    break;
+                                }
+                            }
+                        }));
+                    });
+                    let got = search_bots_pages(&reader, pattern, "needle", None, 4).0;
+                    assert!(fired.get(), "{pattern} {at:?} kept={kept:?}");
+                    assert_eq!(got, walked, "{pattern} {at:?} kept={kept:?}");
+                    RACE.with(|race| *race.borrow_mut() = None);
+                    let indexer = Indexer::open(&path).unwrap();
+                    while indexer.step().unwrap() {}
+                }
+            }
+        }
+        drop((reader, writer));
+
+        // Deterministic N, 2N, 4N scaling for `*` indexed search on a rare token:
+        // must stay O(1) in total bot count instead of scanning all N bots.
+        let mut ticks_by_n = Vec::new();
+        for n_bots in [150_usize, 300, 600] {
+            let root = agent_client::test_home::Scratch::new().unwrap();
+            let path = root.path().join("state.sqlite");
+            let mut writer = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+            writer.conn.execute_batch("PRAGMA synchronous=OFF").unwrap();
+            for i in 0..n_bots {
+                let name = format!("w.{i:04}");
+                writer
+                    .create(&name, Some("/synthetic"), test_binding(&tools))
+                    .unwrap();
+                let prompt = if i == 10 {
+                    "rare_unique_token_999"
+                } else {
+                    "ordinary filler turn"
+                };
+                let t = writer
+                    .begin(
+                        &name,
+                        "k1",
+                        prompt,
+                        true,
+                        &TurnOptions::default(),
+                        |_, _| Ok(()),
+                    )
+                    .unwrap()
+                    .turn;
+                writer
+                    .append(t, vec![assistant_bytes("ordinary reply")], &[], None)
+                    .unwrap();
+                writer.finish(t, None).unwrap();
+            }
+            let indexer = Indexer::open(&path).unwrap();
+            while indexer.step().unwrap() {}
+            drop(indexer);
+            let mut reader =
+                Database::reader(Connection::open(&path).unwrap(), writer.shared()).unwrap();
+            let (res, ticks) = count_db_ticks(&mut reader, |reader| {
+                reader
+                    .history_search_bots("*", "rare_unique_token_999", None, None)
+                    .unwrap()
+            });
+            assert_eq!(res["matches"].as_array().unwrap().len(), 1);
+            assert_eq!(res["matches"][0]["bot"], "w.0010");
+            assert_eq!(res["done"], true);
+            ticks_by_n.push(ticks);
+            drop((reader, writer));
+        }
+        assert!(
+            ticks_by_n[2] <= ticks_by_n[0].saturating_mul(2) + 50,
+            "indexed pattern search scaled linearly with bot count: {ticks_by_n:?}"
+        );
     }
 
     #[test]
