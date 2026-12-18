@@ -300,6 +300,7 @@ fn start() -> Start {
         }],
         audio: json!("local"),
         context: String::new(),
+        listen: None,
     }
 }
 
@@ -348,6 +349,16 @@ fn run(mock: &Mock, timing: Timing) -> Run {
 }
 
 fn run_with(mock: &Mock, timing: Timing, start: Start) -> Run {
+    run_reading(mock, timing, start, None)
+}
+
+/// A session that reads aloud through `polly`, when given.
+fn run_reading(
+    mock: &Mock,
+    timing: Timing,
+    start: Start,
+    polly: Option<crate::polly::Endpoint>,
+) -> Run {
     let endpoint = Endpoint {
         base: url::Url::parse(&format!("http://127.0.0.1:{}", mock.port)).unwrap(),
         http: sonic::client().unwrap(),
@@ -356,7 +367,11 @@ fn run_with(mock: &Mock, timing: Timing, start: Start) -> Run {
     let (link, audio): (AudioLink, AudioEnd) = AudioLink::pair(64);
     let (seen_tx, seen) = mpsc::unbounded_channel();
     let (window, window_rx) = mpsc::unbounded_channel();
-    let session = Session::new(start, Arc::new(endpoint), timing, seen_tx, link);
+    let reader = polly.map(|polly| {
+        let speaker = link.to.clone();
+        crate::listen::Reader::new(Arc::new(polly), "Matthew".into(), seen_tx.clone(), speaker)
+    });
+    let session = Session::new(start, Arc::new(endpoint), timing, seen_tx, link, reader);
     let done = tokio::spawn(session.run(window_rx));
     Run {
         window,
@@ -2021,6 +2036,7 @@ async fn synthetic_voice_latency() {
             Timing::default(),
             seen_tx,
             link,
+            None,
         );
         let done = tokio::spawn(session.run(window_rx));
         assert_eq!(
@@ -2062,7 +2078,7 @@ async fn synthetic_voice_latency() {
         switch_by: Duration::from_secs(900),
         quiet: Duration::from_millis(1),
     };
-    let session = Session::new(start(), Arc::new(endpoint), timing, seen_tx, link);
+    let session = Session::new(start(), Arc::new(endpoint), timing, seen_tx, link, None);
     let done = tokio::spawn(session.run(window_rx));
     let _ = seen.recv().await;
     dev.stamp_pulled();
@@ -2145,4 +2161,97 @@ async fn synthetic_voice_latency() {
     );
     let _ = window.send(FromWindow::Stop);
     let _ = done.await;
+}
+
+#[tokio::test]
+async fn a_reading_and_the_voice_never_talk_at_once_and_the_person_speaking_stops_it() {
+    use crate::frames::Reading;
+    use crate::listen_tests::Say;
+    let mut mock = mock(None).await;
+    let mut polly = crate::listen_tests::mock(None).await;
+    let mut run = run_reading(&mock, Timing::default(), start(), Some(polly.endpoint()));
+    run.mic(0).await;
+    let mut taken = mock.take().await;
+    setup(&mut taken).await;
+    run.seen().await;
+    run.seen().await;
+    let reading = |id: &str, state| ToWindow::Reading {
+        id: id.into(),
+        state,
+    };
+    // The voice talking: a reading drops its speech still to play.
+    let speech: Vec<i16> = (0..2400).map(|n| (n % 100) as i16).collect();
+    let say_speech = |taken: &Taken| {
+        taken
+            .say(json!({"contentStart": {"contentId": "a", "type": "AUDIO", "role": "ASSISTANT"}}));
+        taken.say(json!({"audioOutput": {"contentId": "a",
+            "content": B64.encode(crate::audio::to_bytes(&speech))}}));
+        taken.say(
+            json!({"contentEnd": {"contentId": "a", "type": "AUDIO", "stopReason": "END_TURN"}}),
+        );
+    };
+    say_speech(&taken);
+    assert_eq!(run.heard_by_audio().await, ToAudio::Speak(speech.clone()));
+    let read = |id: &str| FromWindow::Read {
+        id: id.into(),
+        text: "Hello there.".into(),
+    };
+    run.window.send(read("1")).unwrap();
+    assert_eq!(run.heard_by_audio().await, ToAudio::Flush);
+    let mut stream = polly.take().await;
+    assert_eq!(stream.texts().await, ["Hello there."]);
+    // While it plays, the voice's speech is not played and the window's
+    // words for it wait.
+    stream.say(Say::Audio(vec![3000; 8_000]));
+    assert!(matches!(run.heard_by_audio().await, ToAudio::Speak(_)));
+    while run.seen().await != reading("1", Reading::Started) {}
+    let inject = FromWindow::Inject {
+        text: "[agent] Done.".into(),
+        reply: true,
+    };
+    run.window.send(inject).unwrap();
+    say_speech(&taken);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    while let Ok(event) = taken.events.try_recv() {
+        assert!(event["event"].get("audioInput").is_some(), "{event}");
+    }
+    stream.say(Say::Closed);
+    while let Ok(played) = run.audio.from.try_recv() {
+        assert_ne!(played, ToAudio::Speak(speech.clone()));
+    }
+    // Once it has played, they go.
+    assert_eq!(run.seen().await, reading("1", Reading::Ended));
+    taken.next_not_audio().await;
+    assert_eq!(
+        taken.next_not_audio().await["event"]["textInput"]["content"],
+        "[agent] Done."
+    );
+    // The person speaking stops a reading, the speech not yet played
+    // dropped.
+    run.window.send(read("2")).unwrap();
+    let mut stream = polly.take().await;
+    stream.texts().await;
+    stream.say(Say::Audio(vec![3000; 160_000]));
+    while run.seen().await != reading("2", Reading::Started) {}
+    while let Ok(played) = run.audio.from.try_recv() {
+        assert!(matches!(played, ToAudio::Speak(_) | ToAudio::Flush));
+    }
+    user_final(&taken, "u");
+    assert_eq!(run.heard_by_audio().await, ToAudio::Flush);
+    assert_eq!(run.seen().await, reading("2", Reading::Stopped));
+}
+
+#[tokio::test]
+async fn a_read_from_a_window_that_set_no_listen_is_passed_over() {
+    let mut mock = mock(None).await;
+    let (mut run, _first) = listening(&mut mock, Timing::default()).await;
+    let read = FromWindow::Read {
+        id: "1".into(),
+        text: "Hello.".into(),
+    };
+    run.window.send(read).unwrap();
+    assert_eq!(
+        run.seen().await,
+        ToWindow::error("skipped", "a read from a window that set no listen")
+    );
 }

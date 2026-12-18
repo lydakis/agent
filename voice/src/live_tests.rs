@@ -197,6 +197,7 @@ fn start() -> Start {
         tools: vec![],
         audio: json!("local"),
         context: "<startup_context>\nUser:\nWhy is CI red?\n</startup_context>".into(),
+        listen: None,
     }
 }
 
@@ -258,18 +259,28 @@ fn run(port: u16) -> Run {
 }
 
 fn run_gated(port: u16, gate: Option<Arc<Gate>>) -> Run {
+    run_reading(port, gate, None)
+}
+
+/// A session that reads aloud through `polly`, when given.
+fn run_reading(port: u16, gate: Option<Arc<Gate>>, polly: Option<crate::polly::Endpoint>) -> Run {
     let url = url::Url::parse(&format!("ws://127.0.0.1:{port}/v1/live/sessions")).unwrap();
     let mut endpoint = Endpoint::at(url, "sk-test".into()).unwrap();
     endpoint.gate = gate;
     let (link, audio): (AudioLink, AudioEnd) = AudioLink::pair(64);
     let (seen_tx, seen) = mpsc::unbounded_channel();
     let (window, window_rx) = mpsc::unbounded_channel();
+    let reader = polly.map(|polly| {
+        let speaker = link.to.clone();
+        crate::listen::Reader::new(Arc::new(polly), "Matthew".into(), seen_tx.clone(), speaker)
+    });
     let live = Live::new(
         start(),
         "gpt-live-1.1".into(),
         Arc::new(endpoint),
         seen_tx,
         link,
+        reader,
     );
     let done = tokio::spawn(live.run(window_rx));
     Run {
@@ -1078,6 +1089,7 @@ async fn synthetic_live_latency() {
             Arc::new(endpoint),
             seen_tx,
             link,
+            None,
         );
         let done = tokio::spawn(live.run(window_rx));
         assert_eq!(
@@ -1124,6 +1136,7 @@ async fn synthetic_live_latency() {
         Arc::new(endpoint),
         seen_tx,
         link,
+        None,
     );
     let done = tokio::spawn(live.run(window_rx));
     let _ = seen.recv().await;
@@ -1362,4 +1375,57 @@ async fn what_the_voice_says_as_it_delegates_goes_with_that_delegation() {
         }
     };
     assert_eq!(talk, "user: And the docs.");
+}
+
+#[tokio::test]
+async fn a_reading_holds_what_the_voice_is_to_say_and_the_person_speaking_stops_it() {
+    use crate::frames::Reading;
+    use crate::listen_tests::Say;
+    let (port, mut taken) = mock(None).await;
+    let mut polly = crate::listen_tests::mock(None).await;
+    let mut run = run_reading(port, None, Some(polly.endpoint()));
+    let (mut session, _) = started(&mut run, &mut taken).await;
+    let reading = |id: &str, state| ToWindow::Reading {
+        id: id.into(),
+        state,
+    };
+    let read = |id: &str| FromWindow::Read {
+        id: id.into(),
+        text: "Hello there.".into(),
+    };
+    run.window.send(read("1")).unwrap();
+    assert_eq!(run.heard_by_audio().await, ToAudio::Flush);
+    let mut stream = polly.take().await;
+    stream.texts().await;
+    stream.say(Say::Audio(vec![3000; 8_000]));
+    while run.seen().await != reading("1", Reading::Started) {}
+    // While it plays, the window's words for the voice wait, and the
+    // voice's speech is not played.
+    let inject = FromWindow::Inject {
+        text: "[agent] Done.".into(),
+        reply: true,
+    };
+    run.window.send(inject).unwrap();
+    let speech: Vec<u8> = std::iter::repeat_n(8192i16.to_le_bytes(), 2400)
+        .flatten()
+        .collect();
+    session.say(json!({"type": "session.output_audio.delta", "delta": B64.encode(&speech)}));
+    stream.say(Say::Closed);
+    while run.seen().await != reading("1", Reading::Ended) {}
+    while let Ok(played) = run.audio.from.try_recv() {
+        assert_ne!(played, ToAudio::Speak(crate::audio::from_bytes(&speech)));
+    }
+    // Once it has played, they go.
+    let said = session.next_not_audio().await;
+    assert_eq!(said["type"], "session.commentary.append");
+    assert_eq!(said["content"], "[agent] Done.");
+    // The person speaking stops a reading.
+    run.window.send(read("2")).unwrap();
+    let mut stream = polly.take().await;
+    stream.texts().await;
+    stream.say(Say::Audio(vec![3000; 160_000]));
+    while run.seen().await != reading("2", Reading::Started) {}
+    session
+        .say(json!({"type": "session.input_transcript.delta", "delta": "Wait.", "start_ms": 100}));
+    while run.seen().await != reading("2", Reading::Stopped) {}
 }
