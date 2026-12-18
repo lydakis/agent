@@ -225,9 +225,12 @@ impl Recorder {
     }
 }
 
+/// Who hears of the hosts is no part of what a sandbox lets through: a
+/// terminal a call started keeps its sandbox when a later call, with a
+/// recorder of its own, writes to it.
 impl PartialEq for Recorder {
-    fn eq(&self, other: &Self) -> bool {
-        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    fn eq(&self, _: &Self) -> bool {
+        true
     }
 }
 impl Eq for Recorder {}
@@ -1048,6 +1051,13 @@ mod tests {
         (heard.iter())
             .map(|r| (r.protocol, r.host.clone(), r.port, r.reason))
             .collect()
+    }
+
+    /// Two calls' recorders leave their sandboxes equal, so a terminal one
+    /// call started is not cut by the next call that writes to it.
+    #[test]
+    fn who_hears_is_no_part_of_a_sandbox() {
+        assert_eq!(recorder().0, recorder().0);
     }
 
     /// A lone `*` lets every host through, as Codex's allowlist takes it,

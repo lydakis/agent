@@ -441,18 +441,22 @@ pub fn read(conn: &Connection, query: &Query) -> Result<Value> {
 /// Each row of a page, newest first, with `hosts`: the hosts its
 /// commands' proxy let through or refused, as Codex's audit events name
 /// them, in the order first reached. A row whose commands reached none
-/// has no `hosts`. One indexed look a row of the page.
+/// has no `hosts`. A page holds at most [`PAGE`] of them in all, so a call
+/// that reached thousands of hosts keeps its page small: a row past that
+/// says how many it left out in `hosts_more`.
 fn attach_hosts(conn: &Connection, rows: &mut [Value]) -> Result<()> {
     let mut found = conn.prepare_cached(
         "SELECT host,port,protocol,reason,first_ms,last_ms,count FROM audit_hosts
-         WHERE audit=? ORDER BY first_ms",
+         WHERE audit=? ORDER BY first_ms LIMIT ?",
     )?;
+    let mut counted = conn.prepare_cached("SELECT COUNT(*) FROM audit_hosts WHERE audit=?")?;
+    let mut room = PAGE;
     for row in rows.iter_mut() {
         let Some(id) = row["id"].as_i64() else {
             continue;
         };
         let reached = found
-            .query_map([id], |r| {
+            .query_map(params![id, room as i64], |r| {
                 let reason: String = r.get(3)?;
                 Ok(json!({
                     "host": r.get::<_, String>(0)?,
@@ -466,6 +470,13 @@ fn attach_hosts(conn: &Connection, rows: &mut [Value]) -> Result<()> {
                 }))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        if reached.len() == room {
+            let all: i64 = counted.query_row([id], |r| r.get(0))?;
+            if all > room as i64 {
+                row["hosts_more"] = (all - room as i64).into();
+            }
+        }
+        room -= reached.len();
         if !reached.is_empty() {
             row["hosts"] = Value::Array(reached);
         }

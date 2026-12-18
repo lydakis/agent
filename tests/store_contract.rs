@@ -25031,6 +25031,37 @@ fn the_hosts_a_call_reached_are_kept_with_its_row_of_the_trail() {
     assert!(trail(&db).is_empty());
 }
 
+/// A page holds at most `PAGE` hosts in all: a call that reached more says
+/// how many it left out.
+#[test]
+fn a_page_of_the_trail_holds_a_bounded_number_of_hosts() {
+    use agent_runtime::sandbox::proxy::Reached;
+    use agent_runtime::store::audit::PAGE;
+    let mut db = db();
+    let turn = tooled_turn(&mut db);
+    let (item, shell) = shell_call("fc_1", "s1", "crawl");
+    db.append(turn, vec![item], std::slice::from_ref(&shell), None)
+        .unwrap();
+    db.tool_start(turn, &shell, true, false).unwrap();
+    let heard: Vec<_> = (0..PAGE + 7)
+        .map(|n| {
+            let reached = Reached {
+                at_ms: n as i64,
+                protocol: "https_connect",
+                host: format!("h{n}.example"),
+                port: 443,
+                reason: "allow",
+            };
+            (turn, "s1".to_owned(), reached)
+        })
+        .collect();
+    db.audit_hosts(&heard).unwrap();
+    let rows = trail(&db);
+    assert_eq!(rows[0]["hosts"].as_array().map(Vec::len), Some(PAGE));
+    assert_eq!(rows[0]["hosts"][0]["host"], "h0.example");
+    assert_eq!(rows[0]["hosts_more"], 7);
+}
+
 /// A step's hosts can come to be kept after its call answered, which
 /// drops the step's row of `steps`: they still go with the step's row of
 /// the trail.
