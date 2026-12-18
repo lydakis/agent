@@ -6354,10 +6354,15 @@ impl Turn {
                 Ok(
                     Prepared::Shell { .. } | Prepared::Detach { .. } | Prepared::Terminal { .. },
                 ) if plan.escapes() => Err(agent_runtime::tools::escalation_refused()),
-                Ok(prepared) if confined => self.sandbox(record, workspace).await.map(|policy| {
-                    sandbox = policy;
-                    prepared
-                }),
+                Ok(prepared) if confined => (self.sandbox(record, workspace).await)
+                    .and_then(|policy| {
+                        let daemon = self.registry.daemon();
+                        Policy::for_call(policy, daemon, self.turn, &call.call_id)
+                    })
+                    .map(|policy| {
+                        sandbox = policy;
+                        prepared
+                    }),
                 // A sandboxed bot's read, which the daemon does outside any
                 // sandbox, keeps out of the folders no sandboxed bot reads.
                 Ok(prepared @ Prepared::Read { .. }) if record.sandboxed() => {
@@ -6921,7 +6926,8 @@ impl Turn {
             );
             return (call_id, Ok(failure(stopped)));
         }
-        let sandbox = match sandbox {
+        let daemon = self.registry.daemon();
+        let sandbox = match sandbox.and_then(|s| Policy::for_call(s, daemon, self.turn, &call_id)) {
             Ok(sandbox) => sandbox,
             Err(error) => return (call_id, Ok(failure(error))),
         };
@@ -9014,8 +9020,11 @@ impl Lifts {
                 .await
                 .map_err(|_| Error::new("sandbox_unavailable"))
                 .flatten()
-                {
-                    Ok(policy) => policy.map(Arc::new),
+                .and_then(|policy| {
+                    let daemon = self.registry.daemon();
+                    Policy::for_call(policy.map(Arc::new), daemon, turn, &call.call_id)
+                }) {
+                    Ok(policy) => policy,
                     Err(error) => {
                         self.collect(
                             &bot.name,

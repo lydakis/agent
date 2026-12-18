@@ -788,7 +788,7 @@ when it sets either.
 | `quiet_background` (`--quiet-background`) | The end of a background command no wait collected is left for a wait, untold (see [deferred tool results](#deferred-tool-results)): for a client that collects results itself. Protocol 46. | off |
 | `outputs` (`--outputs`) | An absolute folder that holds each tool output stream cut for the model whole, one file per stream, in place of the store's copy (see [retained outputs](#retained-outputs)). The daemon makes it, owner-only, and writes there only while the bot's sandbox cannot write it; otherwise the stream stays in the store. `agent run --new` and Sonny name `outputs` beside the store unless told otherwise. | none |
 | `unix_sockets` (`--unix-socket`, repeatable) | Absolute Unix sockets, or folders of them, the only ones a sandboxed bot's commands reach, such as a Docker or SSH agent socket (see [sandbox](#sandbox)). Each is stored by its real path while it exists. At most 64. | none |
-| `domains` (`--domain PATTERN[=deny]`, repeatable) | With `network`, the hosts its commands and `web_fetch` reach, each pattern `allow` or `deny`, through the daemon's proxy (see [domains](#domains)), as Codex's network proxy takes its `domains`: `example.com`, `*.example.com` (its subdomains), `**.example.com` (both). A bot another made whose creator names some reaches only those. At most 256, 16 KiB as JSON. Protocol 101. | none: every host |
+| `domains` (`--domain PATTERN[=deny]`, repeatable) | With `network`, the hosts its commands and `web_fetch` reach, each pattern `allow` or `deny`, through the daemon's proxy (see [domains](#domains)), as Codex's network proxy takes its `domains`: `example.com`, `*.example.com` (its subdomains), `**.example.com` (both), `*` (every host, allowed only; each host still recorded in the audit trail). A bot another made whose creator names some reaches only those. At most 256, 16 KiB as JSON. Protocol 101. | none: every host |
 | `rules` (none) | The bot's [command rules](#command-rules), as its client read them: `prefix_rules`, `host_executables`, or `invalid` with why they couldn't be read. A bot another made takes its creator's, always. At most 256 KiB as JSON. | none |
 | `namespace` (`--namespace`) | The group its client puts the bot in: its daemon tools list `NAMESPACE.*` when they name no bots, and `spawn_agent` names a bot it makes `NAMESPACE.NAME` when the name has no dot. 1 to 128 of `A-Z a-z 0-9 . _ -`, as a bot name. A bot made by another takes its creator's unless its client sets one; a fork keeps its source's. Sonny sets each agent's to its name up to the first dot. Schema 108 gives every bot made before its name up to the first dot, the group the daemon used to read from the name. Protocol 96. | none: those tools list every bot and take names whole |
 | `env` (none) | Variables its commands get beside the daemon's environment, as a map of name to value, as Codex's `shell_environment_policy.set` sets them for every shell: a client names a fact for its bots' shells, such as Sonny's `SONNY_STATE`. Names are a letter or `_`, then letters, digits and `_`; `AGENT_` ones are the daemon's own and refused. A bot another made takes its creator's, always, and a change reaches the bots it made, as `rules` do, so no bot plants a variable (`PATH`, `LD_PRELOAD`) that changes what a command approved to leave its sandbox runs. `inspect` shows the values, so they hold no secrets. At most 16 KiB as JSON. Protocol 53. | none |
@@ -4350,24 +4350,49 @@ A bot with `network` and `domains` reaches only the hosts they let
 through, as Codex's network proxy lets them: a deny wins over every allow,
 with no allow nothing goes, and a pattern is an exact host, `*.example.com`
 (its subdomains), `**.example.com` (the domain and its subdomains), with
-`?` one byte and `*` inside a label any run of its bytes; a lone `*` is
-refused. A local or private address is reached only by its own literal
-(`127.0.0.1`, `[::1]`) or `localhost` allowed, and a name that resolves to
-one never is. Its commands run as with the network off (no network of
-their own, only the Unix sockets `unix_sockets` names) and reach the
-daemon's HTTP proxy alone: their `HTTP_PROXY`, `HTTPS_PROXY`, `WS_PROXY`
-and `WSS_PROXY` (and lowercase) name it. The proxy forwards `http://`
-requests and tunnels the rest with `CONNECT`, never opening them, and
-answers a host the list keeps out with `403` and `x-proxy-error`
-(`blocked-by-allowlist`, `blocked-by-denylist`,
-`blocked-by-local-network`). It connects to the addresses it checked, so a
-name resolved again can't take it elsewhere. On Linux the command runs
+`?` one byte and `*` inside a label any run of its bytes; a lone `*` lets
+every host through, as an allow only (`*` denied is refused, as Codex
+refuses it: no network is `network` off). A local or private address is
+reached only by its own literal (`127.0.0.1`, `[::1]`) or `localhost`
+allowed, and a name that resolves to one never is, `*` or not. Its
+commands run as with the network off (no network of their own, only the
+Unix sockets `unix_sockets` names) and reach the daemon's proxy alone:
+their `HTTP_PROXY`, `HTTPS_PROXY`, `WS_PROXY` and `WSS_PROXY` (and
+lowercase) name it as an HTTP proxy, and `ALL_PROXY` and `FTP_PROXY` (and
+lowercase) as SOCKS5 (`socks5h://`), as Codex sets them. The proxy
+forwards `http://` requests and tunnels the rest with `CONNECT`, never
+opening them, and answers a host the list keeps out with `403` and
+`x-proxy-error` (`blocked-by-allowlist`, `blocked-by-denylist`,
+`blocked-by-local-network`). The same port answers SOCKS5, told apart by a
+connection's first byte: `CONNECT` with no authentication, to a host the
+same list lets through, else reply `2` (not allowed); `UDP ASSOCIATE` is
+refused (reply `7`), where Codex relays it, since a command's datagrams have
+no way to the proxy on Linux. On macOS, as Codex does, a command whose
+environment names no `GIT_SSH_COMMAND` gets one that has ssh reach its host
+through the SOCKS5 (`ssh -o ProxyCommand='nc -X 5 -x 127.0.0.1:PORT %h
+%p'`), so git over ssh goes by the list; on Linux, as Codex's default,
+ssh has no way out. It connects to the addresses it checked, so a
+name resolved again can't take it elsewhere.
+
+Every host the proxy lets through or refuses for a command of a call is
+kept with that call's row of the [audit trail](#audit-trail) (schema 137),
+with the fields of Codex's audit event: the host, the port, the protocol
+(`http`, `https_connect` or `socks5_tcp`), the decision (`allow` or
+`deny`) and its reason (`allow`, `denied`, `not_allowed`,
+`not_allowed_local`), one entry for each, counting how often and when
+first and last. So `*` records where a command went without keeping it
+from anywhere. The proxy tells a daemon task, which writes what it heard
+while its last write ran in one job of at most 4,096, folded by call and
+host, off every turn's path. A step's row is found by its call and step
+(an index of the trail's step rows). A trim deletes hosts a piece at a
+time, before their rows. On Linux the command runs
 under a bridge, the agent binary (`--agent-run-as-proxy`), that listens on
 the sandbox's own loopback and hands each connection to the proxy by a
 descriptor, as the bot's socket is handed; loopback stays the sandbox's
 own (`NO_PROXY`). On macOS the proxy listens on one loopback port per
-list while a command or fetch of a bot naming it runs, and Seatbelt lets
-the command reach that port and nothing else. `web_fetch` goes by the same proxy, its
+call while its commands run (one per list for `web_fetch`), so each
+connection is known to be the call's, and Seatbelt lets the command reach
+that port and nothing else. `web_fetch` goes by the same proxy, its
 redirects too; `web_search`, which the provider answers, is offered as
 with the network on. A confined write reaches no network. `agent tool`
 takes `--domain` too.
@@ -5563,6 +5588,7 @@ sees and only that; nothing is guessed. A row holds:
 | `access` | `read` or `write` only where the tool declares which (the daemon's file, web and agents tools; a client's step); `unknown` otherwise, and always for a shell command |
 | `ms`, `outcome` | How long it ran and how it ended: `completed`, `failed`, `denied`, `interrupted` (an interrupt, a pause, a park, a daemon stop or a crash closed it before its end, so it may have had effects; `ms` runs to the close), or `unknown` while it runs, or for a client's step its client never told |
 | `preview` | The first 256 characters of its arguments |
+| `hosts` | Only on a call or step whose commands reached the network through the [domains](#domains) proxy (protocol 144): each host it let through or refused, oldest first, as `{host, port, protocol, decision, reason, first_ms, last_ms, count}`. A page holds at most 500 hosts in all; a row past that has `hosts_more`, how many it left out |
 
 A call's row is written in the commit that starts it (or denies it), and
 its end updates the row in the commit that records the result: no store job
