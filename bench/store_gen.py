@@ -73,9 +73,10 @@ IDS = {
     'relations': {'id': 'relation', 'bot_id': 'bot', 'node': 'node', 'at': 'node', 'message': 'message'},
 }
 # Kept once for the whole store, never copied: counters, shared lists, and
-# what no bot owns.
+# what no bot owns (a permissions block is kept once for every turn that
+# names it, whichever bot's).
 SHARED = {'store', 'node_sequence', 'message_sequence', 'bot_sequence', 'sqlite_sequence', 'tool_lists',
-          'tool_sets', 'texts', 'event_retention'}
+          'tool_sets', 'texts', 'event_retention', 'permissions'}
 # Which of a table's rows a copy takes: those of the bots copied, found
 # through the column that names the bot, or through the turns and nodes
 # those bots own.

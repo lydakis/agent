@@ -827,7 +827,7 @@ class SocketAndCliTests(ModelFixture):
 
     def test_daemon_limits_match_on_startup_and_attach_and_bots_keep_their_settings(self):
         flags = ['--idle-exit', '0', '--stall-timeout', '30s', '--durability', 'normal']
-        self.agent('run', *self.common, *flags, '--context-bytes', '1024', '--context-items', '2',
+        self.agent('run', *self.common, *flags, '--context-bytes', '1024', '--context-items', '3',
                    '--cache-ttl', '1h', '--new', '--bot', 'Bob', 'hi')
         self.agent('run', *self.again, *flags, '--bot', 'Bob', 'again')
         control = Connection(self.socket)
@@ -835,7 +835,7 @@ class SocketAndCliTests(ModelFixture):
         settings = control.request('inspect', bot='Bob')['result']['settings']
         self.assertEqual((settings['context_bytes'], settings['context_items'], settings['compact_at'],
                           settings['cache_ttl'], settings['max_output_tokens']),
-                         (1024, 2, 75, '1h', None))
+                         (1024, 3, 75, '1h', None))
         # The daemon checks each setting's range and creates nothing it refuses.
         small = self.agent('run', *self.common, '--context-bytes', '512', '--new', '--bot', 'Small', 'hi', check=False)
         self.assertEqual(small.returncode, 1)
