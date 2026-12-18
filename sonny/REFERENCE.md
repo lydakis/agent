@@ -415,7 +415,7 @@ skills and memory of the folder are the same for all of them.
 ## Provider setup
 
 - **Credentials:** `~/.agent/keys/env` (`KEY=VALUE`, mode `0600`), applied whenever `agent` starts a daemon (`AGENT_*` variables are ignored here—put `provider` in `~/.agent/config.toml`).
-- **Settings:** `~/.agent/config.toml` holds `provider`, `model`, and `[sonny]` / `[reviewer]` settings.
+- **Settings:** `~/.agent/config.toml` holds `provider`, `model`, and `[sonny]` / `[reviewer]` settings. `[sonny]` is Sonny's alone: Sonny checks it and tells every `agent` process it starts to leave it alone (`AGENT_CLIENT_TABLE=sonny`), so a mistake there stops Sonny, never `agent` or the daemon.
 - **Model resolution for a new project:** `--model` → `.agents/project.toml` or profile → `AGENT_MODEL` → `config.toml` `model` → newest agent's model → interactive ranked picker.
 - **Model catalog:** Daemon startup refreshes `~/.agent/models.discovered`. Add/prioritize models or hide them (`-PROVIDER/MODEL`) in `~/.agent/models`.
 

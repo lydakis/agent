@@ -10,16 +10,16 @@ pub struct Settings {
     pub chime: bool,
     /// What the conversation shows: words (the default), steps, or every
     /// tool call.
-    pub view: agent_client::config::View,
+    pub view: crate::config_file::View,
     /// The widest the conversation is written; 0 for the window's whole
     /// width.
     pub text_width: u64,
     /// Whether a drag on the line beside the conversation sets its width.
     pub drag_width: bool,
     /// When a note opens the margin; `/config` changes it.
-    pub margin_opens: agent_client::config::MarginOpens,
+    pub margin_opens: crate::config_file::MarginOpens,
     /// Where a click on an agent's name takes the person.
-    pub agent_opens: agent_client::config::AgentOpens,
+    pub agent_opens: crate::config_file::AgentOpens,
     /// The most notes a margin holds.
     pub margin_notes: u64,
     /// The most lines a margin note runs to.
@@ -35,7 +35,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self::from(agent_client::config::Sonny::default())
+        Self::from(crate::config_file::Sonny::default())
     }
 }
 
@@ -47,7 +47,7 @@ impl Settings {
     /// [`Settings::load`], and why the config did not read when it did
     /// not: Sonny opens on its defaults, and says so.
     pub fn load_said() -> (Self, Option<String>) {
-        match agent_client::config::load() {
+        match crate::config_file::load() {
             Ok(config) => (Self::from(config.sonny), None),
             Err(error) => (
                 Self::from(Default::default()),
@@ -56,7 +56,7 @@ impl Settings {
         }
     }
 
-    fn from(sonny: agent_client::config::Sonny) -> Self {
+    fn from(sonny: crate::config_file::Sonny) -> Self {
         Settings {
             chime: sonny.chime,
             view: sonny.view,
@@ -87,16 +87,16 @@ mod tests {
 
     #[test]
     fn the_config_says_what_rings_and_what_is_drawn() {
-        let sonny = agent_client::config::Sonny::default;
+        let sonny = crate::config_file::Sonny::default;
         assert_eq!(Settings::from(sonny()), Settings::default());
         assert!(!Settings::default().chime);
-        let loud = agent_client::config::Sonny {
+        let loud = crate::config_file::Sonny {
             chime: true,
-            view: agent_client::config::View::Verbose,
+            view: crate::config_file::View::Verbose,
             ..sonny()
         };
         let settings = Settings::from(loud);
         assert!(settings.chime);
-        assert_eq!(settings.view, agent_client::config::View::Verbose);
+        assert_eq!(settings.view, crate::config_file::View::Verbose);
     }
 }

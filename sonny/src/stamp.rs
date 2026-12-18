@@ -11,7 +11,7 @@ use agent_client::clock::{DAYS, MONTHS, local};
 
 /// What the line after each message names for the model of an agent
 /// Sonny makes: the config's `trailer`, else who sent it and when.
-pub fn trailer(config: &agent_client::config::Config) -> Vec<String> {
+pub fn trailer(config: &crate::config_file::Config) -> Vec<String> {
     match &config.trailer {
         Some(trailer) => trailer.clone(),
         None => vec!["sender".into(), "time".into()],

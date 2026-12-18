@@ -180,7 +180,7 @@ async fn refresh_streams_each_page_and_retries_a_partial_pass() {
         json!({"declared":[]})
     })
     .await;
-    let config = agent_client::config::Config::default();
+    let config = crate::config_file::Config::default();
     let mut pending = Pending::default();
     let mut tally = Tally::default();
     refresh(&client, &config, None, None, &mut pending, &mut tally).await;
@@ -246,7 +246,7 @@ async fn a_failed_inspect_retries_only_that_incarnation() {
         json!({"declared":[]})
     })
     .await;
-    let config = agent_client::config::Config::default();
+    let config = crate::config_file::Config::default();
     let mut pending = Pending::default();
     let mut tally = Tally::default();
     refresh(&client, &config, None, None, &mut pending, &mut tally).await;
@@ -469,7 +469,7 @@ async fn a_busy_agent_retries_by_identity_and_a_pending_non_sonny_list_is_left_a
             _ => unreachable!(),
         }
     }).await;
-    let config = agent_client::config::Config::default();
+    let config = crate::config_file::Config::default();
     let mut pending = Pending::default();
     let mut tally = Tally::default();
     refresh(&client, &config, None, None, &mut pending, &mut tally).await;
@@ -517,7 +517,7 @@ async fn a_pass_brings_the_agents_in_use_first_and_each_once() {
         _ => unreachable!(),
     })
     .await;
-    let config = agent_client::config::Config::default();
+    let config = crate::config_file::Config::default();
     let mut pending = Pending::default();
     let mut tally = Tally::default();
     refresh(&client, &config, None, None, &mut pending, &mut tally).await;

@@ -466,7 +466,7 @@ async fn watch(
             if changed {
                 pending = Pending::default();
             }
-            let config = agent_client::config::load();
+            let config = crate::config_file::load();
             // Its next change is read again.
             if let Err(error) = &config {
                 say(json!({"event": "config_unread", "error": error}));
@@ -593,7 +593,7 @@ fn say(line: Value) {
 
 /// What Sonny gives an agent it makes, that the agent follows after.
 struct Given<'a> {
-    config: &'a agent_client::config::Config,
+    config: &'a crate::config_file::Config,
     /// The price sheet, as read with `config`; none when it could not be,
     /// so each agent keeps the thresholds it has.
     prices: Option<&'a [(String, agent_client::config::Prices)]>,
@@ -909,7 +909,7 @@ mod tests {
     #[test]
     fn an_agent_follows_the_config_s_speeds_and_windows() {
         static NONE: LazyLock<HashSet<i64>> = LazyLock::new(HashSet::new);
-        let mut config = agent_client::config::Config::default();
+        let mut config = crate::config_file::Config::default();
         let agent = |settings: Value| {
             let mut settings = settings;
             settings["trailer"] = json!(["sender", "time"]);
@@ -917,7 +917,7 @@ mod tests {
             json!({"provider": "openai", "model": "gpt-6.2-astra", "settings": settings,
                 "declared": [{"name": "start_task", "answered_by": crate::served::TAG}]})
         };
-        fn given(config: &agent_client::config::Config) -> Given<'_> {
+        fn given(config: &crate::config_file::Config) -> Given<'_> {
             Given {
                 config,
                 prices: None,
@@ -949,7 +949,7 @@ mod tests {
             Some(json!({"settings": {"context_windows": {"openai/*": 272_000}}}))
         );
         // Dropped from the file, taken off.
-        let config = agent_client::config::Config::default();
+        let config = crate::config_file::Config::default();
         assert_eq!(
             configured(&agent(sent), &given(&config)).map(Value::Object),
             Some(json!({"settings": {"speeds": null, "context_windows": null}}))
@@ -962,7 +962,7 @@ mod tests {
     #[test]
     fn an_agent_follows_the_price_sheet_s_long_context_thresholds() {
         static NONE: LazyLock<HashSet<i64>> = LazyLock::new(HashSet::new);
-        let config = agent_client::config::Config::default();
+        let config = crate::config_file::Config::default();
         let agent = |settings: Value| {
             let mut settings = settings;
             settings["trailer"] = json!(["sender", "time"]);
@@ -992,7 +992,7 @@ mod tests {
             },
         )];
         fn given<'a>(
-            config: &'a agent_client::config::Config,
+            config: &'a crate::config_file::Config,
             prices: Option<&'a [(String, agent_client::config::Prices)]>,
         ) -> Given<'a> {
             Given {
@@ -1028,7 +1028,7 @@ mod tests {
 
     #[test]
     fn an_agent_follows_what_config_gives_its_model() {
-        let mut config = agent_client::config::Config::default();
+        let mut config = crate::config_file::Config::default();
         let (both, sender) = (json!(["sender", "time"]), json!(["sender"]));
         let agent = |fallback: Value, trailer: &Value| {
             json!({"provider": "anthropic", "model": "claude", "fallback": fallback,
@@ -1036,7 +1036,7 @@ mod tests {
                     "steps_only": crate::exec::steps_only(&Default::default())},
                 "declared": [{"name": "start_task", "answered_by": crate::served::TAG}]})
         };
-        fn given(config: &agent_client::config::Config) -> Given<'_> {
+        fn given(config: &crate::config_file::Config) -> Given<'_> {
             static NONE: LazyLock<HashSet<i64>> = LazyLock::new(HashSet::new);
             Given {
                 config,
@@ -1076,7 +1076,7 @@ mod tests {
             .map(Value::Object),
             Some(json!({"fallback": null}))
         );
-        let config = agent_client::config::Config::default();
+        let config = crate::config_file::Config::default();
         assert_eq!(
             configured(
                 &agent(json!("anthropic/other"), &json!([])),
@@ -1094,8 +1094,11 @@ mod tests {
             configured(&busy, &given(&config)).map(Value::Object),
             Some(json!({"settings": {"trailer": both}}))
         );
-        let mut config = agent_client::config::Config {
-            trailer: Some(vec!["time".into()]),
+        let mut config = crate::config_file::Config {
+            agent: agent_client::config::Config {
+                trailer: Some(vec!["time".into()]),
+                ..Default::default()
+            },
             ..Default::default()
         };
         assert_eq!(configured(&busy, &given(&config)), None);
@@ -1109,7 +1112,7 @@ mod tests {
             configured(&held, &given(&config)).map(Value::Object),
             Some(json!({"settings": {"hold_ms": 5}}))
         );
-        let mut config = agent_client::config::Config::default();
+        let mut config = crate::config_file::Config::default();
         // Code mode, on by default, keeps the agent's own tools for `exec`;
         // off, they are shown again.
         let mut direct = agent(Value::Null, &both);
@@ -1123,7 +1126,7 @@ mod tests {
             configured(&agent(Value::Null, &both), &given(&config)).map(Value::Object),
             Some(json!({"settings": {"steps_only": []}}))
         );
-        let config = agent_client::config::Config::default();
+        let config = crate::config_file::Config::default();
         // Another client's bot is its own.
         let mut other = agent(json!("x/y"), &sender);
         other["declared"] = json!([]);
@@ -1132,7 +1135,7 @@ mod tests {
 
     #[test]
     fn an_agent_follows_the_rules_and_one_made_by_another_its_creators() {
-        let config = agent_client::config::Config::default();
+        let config = crate::config_file::Config::default();
         let policy: agent_client::rules::Policy = serde_json::from_value(json!({
             "prefix_rules": [{"pattern": ["git", "push"], "decision": "prompt",
                 "source": "default.rules:1"}]

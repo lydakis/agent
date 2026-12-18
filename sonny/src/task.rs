@@ -144,7 +144,7 @@ pub fn start(here: &Path, project: &str, starter: &str, start: &Start) -> Result
     }
     let mut command = std::process::Command::new(&agent);
     command.envs(start.env.iter().map(|(key, value)| (key, value)));
-    let config = agent_client::config::load()?;
+    let config = crate::config_file::load()?;
 
     let info = crate::project::read(here)?;
     let mut flags = match &start.profile {
@@ -410,7 +410,10 @@ pub fn start(here: &Path, project: &str, starter: &str, start: &Start) -> Result
     let flags: Vec<&String> = flags.iter().collect();
     let mut flags = with_defaults(&info, &flags, lead_picks, task_picks);
     with_cache(&mut flags);
-    let search = (config.web_search, config.web_search_off.as_slice());
+    let search = (
+        config.agent.web_search,
+        config.agent.web_search_off.as_slice(),
+    );
     let taken = taken.unwrap_or_default();
     if let Err(error) = profile_flags(&mut flags, &taken, &start.providers, search) {
         return failed(&place, false, error);
@@ -777,7 +780,7 @@ pub fn give(
         ));
     }
     // Room for the folder it moved to, as a start makes it.
-    let keep = agent_client::config::load()?.sonny.task_worktrees;
+    let keep = crate::config_file::load()?.sonny.task_worktrees;
     let removed = match (&store, &place) {
         (Some(store), Some(_)) => {
             let socket = env_of(start, "AGENT_SOCKET").map(PathBuf::from);

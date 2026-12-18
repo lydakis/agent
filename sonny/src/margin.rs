@@ -70,8 +70,8 @@ fn kind(arguments: &Value) -> Option<Kind> {
 /// `margin_note_lines` does: a call past either is refused, and says why.
 #[cfg(not(test))]
 static MOST: [std::sync::atomic::AtomicUsize; 2] = [
-    std::sync::atomic::AtomicUsize::new(agent_client::config::MARGIN_NOTES as usize),
-    std::sync::atomic::AtomicUsize::new(agent_client::config::MARGIN_NOTE_LINES as usize),
+    std::sync::atomic::AtomicUsize::new(crate::config_file::MARGIN_NOTES as usize),
+    std::sync::atomic::AtomicUsize::new(crate::config_file::MARGIN_NOTE_LINES as usize),
 ];
 
 // Each test's own, so one that sets them changes no other running beside it.
@@ -79,8 +79,8 @@ static MOST: [std::sync::atomic::AtomicUsize; 2] = [
 thread_local! {
     static MOST: [std::cell::Cell<usize>; 2] = const {
         [
-            std::cell::Cell::new(agent_client::config::MARGIN_NOTES as usize),
-            std::cell::Cell::new(agent_client::config::MARGIN_NOTE_LINES as usize),
+            std::cell::Cell::new(crate::config_file::MARGIN_NOTES as usize),
+            std::cell::Cell::new(crate::config_file::MARGIN_NOTE_LINES as usize),
         ]
     };
 }
@@ -207,7 +207,7 @@ pub async fn answer(
 ) -> Result<String, (&'static str, String)> {
     let unread = |why: String| ("margin_unread", why);
     // As the person's config says now; one that does not read, the defaults.
-    let sonny = agent_client::config::load()
+    let sonny = crate::config_file::load()
         .map(|config| config.sonny)
         .unwrap_or_default();
     set_limits(sonny.margin_notes, sonny.margin_note_lines);
@@ -3519,7 +3519,7 @@ mod tests {
     #[test]
     fn every_note_stays_drawn_however_long_they_all_are() {
         // As long as the person lets them be, or kept from before a limit.
-        set_limits(agent_client::config::MARGIN_NOTES, 10_000);
+        set_limits(crate::config_file::MARGIN_NOTES, 10_000);
         let mut margin = margin();
         let long = "a line\n\n".repeat(700);
         for n in 0..most_notes() {

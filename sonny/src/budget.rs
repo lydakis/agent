@@ -146,7 +146,7 @@ impl Budget {
 pub fn processes() -> &'static Budget {
     static BUDGET: OnceLock<Budget> = OnceLock::new();
     BUDGET.get_or_init(|| {
-        let set = agent_client::config::load().map_or(0, |config| config.sonny.tool_processes);
+        let set = crate::config_file::load().map_or(0, |config| config.sonny.tool_processes);
         let cpus = std::thread::available_parallelism().map_or(4, |n| n.get());
         let total = match set {
             0 => 4 * cpus,

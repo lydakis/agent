@@ -110,7 +110,7 @@ impl Lab {
             &agent,
             "#!/bin/sh\ncase \"$1\" in\n\
              run) [ ! -e \"$AGENT_LOG.refuse\" ] || { cat \"$AGENT_LOG.refuse\" >&2; exit 1; }; \
-             for a in \"$@\"; do if [ \"$a\" = - ]; then cat; echo; else printf '%s\\n' \"$a\"; fi; done > \"$AGENT_LOG\"; [ -z \"$AGENT_FAIL\" ] || exit 1; echo '{\"handle\":\"h\"}';;\n\
+             for a in \"$@\"; do if [ \"$a\" = - ]; then cat; echo; else printf '%s\\n' \"$a\"; fi; done > \"$AGENT_LOG\"; printf %s \"$AGENT_CLIENT_TABLE\" > \"$AGENT_LOG.client\"; [ -z \"$AGENT_FAIL\" ] || exit 1; echo '{\"handle\":\"h\"}';;\n\
              ls) if [ \"$3\" = \"$AGENT_BOT\" ] && ! grep -qs \"\\\"name\\\":\\\"$3\\\"\" \"$AGENT_LOG.ls\"; then printf '[{\"name\":\"%s\",\"bot_id\":1}]' \"$3\"; else cat \"$AGENT_LOG.ls\" 2>/dev/null || echo '[]'; fi;;\n\
              inspect) cat \"$AGENT_LOG.inspect\" 2>/dev/null || exit 1;;\n\
              turns) cat \"$AGENT_LOG.turns\" 2>/dev/null || echo '[]';;\n\
@@ -172,6 +172,7 @@ impl Lab {
             // What an agent's shell would add of its own daemon and turn.
             .env_remove("AGENT_SOCKET")
             .env_remove("AGENT_TURN")
+            .env_remove("AGENT_CLIENT_TABLE")
             .env("AGENT_BIN", &self.agent)
             .env("AGENT_LOG", self.scratch.join("run.log"))
             .env("AGENT_STORE", self.store())
@@ -357,6 +358,19 @@ fn a_task_starts_in_a_worktree_of_its_own_by_default() {
     // Kept on it as running what the project tells every task, for
     // /status, /usage and the footer.
     assert_eq!(lab.profile("demo.fix").as_deref(), Some("task"));
+}
+
+#[test]
+fn a_task_s_agent_leaves_sonny_s_settings_to_sonny() {
+    let lab = Lab::new("client-table");
+    let config = lab.home.join(".agent/config.toml");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    std::fs::write(&config, "[sonny]\ntask_effort = \"high\"\n").unwrap();
+    let (ok, said) = lab.task(false, false);
+    assert!(ok, "{said}");
+    assert!(lab.ran().contains(&"high".to_owned()), "{:?}", lab.ran());
+    let client = std::fs::read_to_string(lab.scratch.join("run.log.client")).unwrap();
+    assert_eq!(client, "sonny");
 }
 
 #[test]

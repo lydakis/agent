@@ -4,7 +4,7 @@
 //! seconds. The lookout watches for whoever has a file and knows no leads:
 //! Sonny writes a lead's `tasks` subscription when it opens the lead's
 //! project (`lead`, `ensure`), and it lasts while the lead is closed.
-use agent_client::config::COMMONS_SOURCE;
+use crate::config_file::COMMONS_SOURCE;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
@@ -233,13 +233,13 @@ impl Sub {
 
     /// Its digest as a span; none unset or `0`.
     pub fn digest_span(&self) -> Option<std::time::Duration> {
-        let secs = agent_client::config::span("digest", self.digest.as_deref()?).ok()?;
+        let secs = crate::config_file::span("digest", self.digest.as_deref()?).ok()?;
         (secs > 0).then(|| std::time::Duration::from_secs(secs))
     }
 
     /// Its quiet as a span; none unset or `0`.
     pub fn quiet_span(&self) -> Option<std::time::Duration> {
-        let secs = agent_client::config::span("quiet", self.quiet.as_deref()?).ok()?;
+        let secs = crate::config_file::span("quiet", self.quiet.as_deref()?).ok()?;
         (secs > 0).then(|| std::time::Duration::from_secs(secs))
     }
 
@@ -268,7 +268,7 @@ impl Sub {
                 },
             },
             digest: (value["digest"].as_str())
-                .filter(|d| agent_client::config::span("digest", d).is_ok())
+                .filter(|d| crate::config_file::span("digest", d).is_ok())
                 .map(str::to_owned),
             // One that does not check never steers.
             steer: (value.get("steer"))
@@ -284,7 +284,7 @@ impl Sub {
             made: value["made"].as_u64(),
             outlives_close: value["outlives_close"] == true,
             quiet: (value["quiet"].as_str())
-                .filter(|q| agent_client::config::span("quiet", q).is_ok())
+                .filter(|q| crate::config_file::span("quiet", q).is_ok())
                 .map(str::to_owned),
             about: (value["about"].as_str())
                 .filter(|about| plain_words(about))
@@ -1861,7 +1861,7 @@ fn parse(value: &Value) -> Result<Sub, String> {
     let digest = match value.get("digest") {
         None | Some(Value::Null) => None,
         Some(Value::String(digest)) => {
-            agent_client::config::span("digest", digest)?;
+            crate::config_file::span("digest", digest)?;
             Some(digest.clone())
         }
         Some(_) => return Err("digest is a span, as 30s, 15m or 1h".into()),
@@ -1896,7 +1896,7 @@ fn parse(value: &Value) -> Result<Sub, String> {
     let quiet = match value.get("quiet") {
         None | Some(Value::Null) => None,
         Some(Value::String(quiet)) => {
-            agent_client::config::span("quiet", quiet)?;
+            crate::config_file::span("quiet", quiet)?;
             Some(quiet.clone())
         }
         Some(_) => return Err("quiet is a span, as 15m or 1h".into()),

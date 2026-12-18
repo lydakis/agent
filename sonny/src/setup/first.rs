@@ -98,7 +98,7 @@ impl Choice {
 fn check_opens(file: &Path) -> Result<(), String> {
     if !missing(file) {
         // Validate the file and its size before looking for an explicit default.
-        agent_client::config::read(file)?;
+        crate::config_file::read(file)?;
         let config = std::fs::read_to_string(file)
             .map_err(|e| e.to_string())?
             .parse::<toml::Table>()
@@ -115,7 +115,7 @@ fn check_opens(file: &Path) -> Result<(), String> {
 
 fn save_opens(file: &Path, name: &str) -> Result<(), String> {
     check_opens(file)?;
-    agent_client::config::set(file, &[("sonny.opens", name)])
+    crate::config_file::set(file, &[("sonny.opens", name)])
 }
 
 /// Only a literal `sonny` in a terminal, never a relaunch, an explicit
@@ -479,7 +479,7 @@ mod tests {
         assert!(!file.exists());
         choice.finish(&home, bot, &record).unwrap();
         assert_eq!(
-            crate::setting_agent(agent_client::config::read(&file).unwrap().sonny.opens).as_deref(),
+            crate::setting_agent(crate::config_file::read(&file).unwrap().sonny.opens).as_deref(),
             Some(bot)
         );
         std::fs::remove_dir_all(home).unwrap();
@@ -504,8 +504,7 @@ mod tests {
         let file = std::fs::read_to_string(&config).unwrap();
         assert!(file.starts_with("# keep\nmodel = 'a/b'"));
         assert_eq!(
-            crate::setting_agent(agent_client::config::read(&config).unwrap().sonny.opens)
-                .as_deref(),
+            crate::setting_agent(crate::config_file::read(&config).unwrap().sonny.opens).as_deref(),
             Some("Code.lead")
         );
         std::fs::remove_dir_all(home).unwrap();

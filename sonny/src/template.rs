@@ -546,7 +546,7 @@ fn value(json: &Json) -> Value {
 /// paths, as the daemon knows them; a config that does not read refuses
 /// every file.
 fn hidden() -> Result<Vec<PathBuf>, String> {
-    let config = agent_client::config::load()?;
+    let config = crate::config_file::load()?;
     Ok((agent_client::hidden::folders(&config).into_iter())
         .map(|folder| std::fs::canonicalize(&folder).unwrap_or(folder))
         .collect())

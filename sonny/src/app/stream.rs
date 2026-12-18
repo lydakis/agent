@@ -12,7 +12,7 @@ struct Frame {
 }
 
 pub(super) fn hosts() -> Result<(), String> {
-    let config = agent_client::config::load()?;
+    let config = crate::config_file::load()?;
     let hosts: Vec<_> = config
         .sonny
         .links
