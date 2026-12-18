@@ -8685,8 +8685,8 @@ struct App {
     /// When what runs for this agent in the background was last read, for
     /// what of it failed.
     behind_read: Option<Instant>,
-    /// How the turns fires sent ended, asked beside the loop.
-    behind: Option<tokio::task::JoinHandle<HashMap<String, Value>>>,
+    /// What runs for this agent in the background, read beside the loop.
+    behind: Option<tokio::task::JoinHandle<Option<Behind>>>,
     /// Keep the last disk and temporary-folder alerts as the next sample
     /// runs, at most one per window even across closing and reopening.
     temp_read: Option<(Instant, Alerts)>,
@@ -19415,16 +19415,14 @@ impl App {
     }
 
     /// Count what runs for this agent in the background again, every ten
-    /// seconds, and what failed of what `/background` lists: files read
-    /// again only once they changed, and the daemon asked at once how the
-    /// turns fires sent ended.
+    /// seconds, and what failed of what `/background` lists: read beside
+    /// the loop (files read again only once they changed, the daemon asked
+    /// how the turns fires sent ended), counted here once the read is in.
     async fn count_behind(&mut self) {
         if let Some(job) = self.behind.take_if(|job| job.is_finished())
-            && let Ok(ended) = job.await
+            && let Ok(Some((turns, items))) = job.await
         {
-            self.turns.extend(ended);
-            let items = self.read_behind();
-            self.behind_counted(items);
+            self.behind_counted(turns, items);
         }
         if self.behind.is_some()
             || self
@@ -19435,49 +19433,47 @@ impl App {
             return;
         }
         self.behind_read = Some(Instant::now());
-        let items = self.read_behind();
-        // How the turns fires sent ended is asked beside the loop, and
-        // counted again once it is told.
-        let unended = background::unended(&items, &self.turns);
-        if !unended.is_empty() {
-            let (client, woken) = (self.client.clone(), self.woken.clone());
-            self.behind = Some(tokio::spawn(async move {
+        let (client, woken) = (self.client.clone(), self.woken.clone());
+        let (store, scope, mut turns) =
+            (self.options.store.clone(), self.scope(), self.turns.clone());
+        self.behind = Some(tokio::spawn(async move {
+            let read = |turns: HashMap<String, Value>| {
+                let (store, scope, store_id) = (
+                    store.clone(),
+                    scope.clone(),
+                    client.store().map(str::to_owned),
+                );
+                tokio::task::spawn_blocking(move || {
+                    read_behind(&store, store_id.as_deref(), &turns, &scope)
+                })
+            };
+            let mut items = read(turns.clone()).await.ok()?;
+            // How the turns fires sent ended is asked, and what failed read
+            // again once it is told.
+            let unended = background::unended(&items, &turns);
+            if !unended.is_empty() {
                 let ended = trigger::ended(&client, unended).await;
                 if !ended.is_empty() {
+                    turns.extend(ended);
+                    items = read(turns.clone()).await.ok()?;
                     woken.notify_one();
                 }
-                ended
-            }));
-        }
-        self.behind_counted(items);
+            }
+            Some((turns, items))
+        }));
     }
 
-    /// What runs for this agent in the background, as its files say.
-    fn read_behind(&self) -> Vec<background::Item> {
-        let scope = self.scope();
-        background::read_around(
-            &self.options.store,
-            self.client.store(),
-            &self.turns,
-            &scope,
-        )
-    }
-
-    /// What [`App::read_behind`] read, counted: what failed of what
+    /// What [`read_behind`] read, counted: what failed of what
     /// `/background` lists, and the triggers' turns kept.
-    fn behind_counted(&mut self, mut items: Vec<background::Item>) {
-        // A trigger that ended goes once its last turn did well, also one
-        // that ended after its turn did, and a one-off its `--if` said no
-        // to. Found among the
-        // rows as read: only those that go are read again.
-        if let Some(store) = self.client.store()
-            && background::forget_done(store, &self.turns) > 0
-        {
-            items = self.read_behind();
-        }
+    fn behind_counted(
+        &mut self,
+        mut turns: HashMap<String, Value>,
+        mut items: Vec<background::Item>,
+    ) {
         let fired: std::collections::HashSet<&String> =
             items.iter().filter_map(|i| i.handle.as_ref()).collect();
-        self.turns.retain(|handle, _| fired.contains(handle));
+        turns.retain(|handle, _| fired.contains(handle));
+        self.turns = turns;
         let scope = self.scope();
         items.retain(|item| background::shown(&scope, item));
         self.count_failures(background::failures(&items));
@@ -32132,6 +32128,28 @@ fn clicked(link: &str, right: bool) -> Option<String> {
     }
 }
 
+/// What a count of what runs in the background read beside the loop: the
+/// triggers' turns as they ended, and the items.
+type Behind = (HashMap<String, Value>, Vec<background::Item>);
+
+/// What runs for the agents `scope` covers in the background, as its
+/// files say: a trigger that ended goes once its last turn did well, also
+/// one that ended after its turn did, and a one-off its `--if` said no to,
+/// and what is left is read again.
+fn read_behind(
+    store: &Path,
+    store_id: Option<&str>,
+    turns: &HashMap<String, Value>,
+    scope: &background::Scope,
+) -> Vec<background::Item> {
+    let read = || background::read_around(store, store_id, turns, scope);
+    let items = read();
+    match store_id {
+        Some(id) if background::forget_done(id, turns) > 0 => read(),
+        _ => items,
+    }
+}
+
 /// A bot's name in its project: `lead`, or what follows the project's dot.
 /// The lead a window of `bot` lists the agents of: `bot` itself when it
 /// is a lead or a lone agent, else the lead its line of makers leads to in
@@ -43493,6 +43511,30 @@ mod tests {
         // The next fire failing too is news.
         app.count_failures(vec!["Trigger/nightly/calc.lead/9/bot_busy".into()]);
         assert_eq!(app.failed, 1);
+    }
+
+    /// The ten-second count of what runs in the background reads beside
+    /// the loop, so a key never waits behind it: the loop only starts the
+    /// read, and counts it once it is in.
+    #[tokio::test]
+    async fn what_runs_in_the_background_is_read_beside_the_loop() {
+        let client = daemon_with(json!([])).await;
+        let mut app = app(client);
+        app.count_failures(vec!["Trigger/nightly/calc.lead/4/bot_busy".into()]);
+        app.count_behind().await;
+        assert!(app.behind.is_some(), "the read is beside the loop");
+        assert_eq!(app.failed, 1, "not counted before the read is in");
+        while !app.behind.as_ref().is_some_and(|job| job.is_finished()) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        app.count_behind().await;
+        assert!(app.behind.is_none(), "not read again before ten seconds");
+        assert!(
+            !app.failures
+                .0
+                .contains(&"Trigger/nightly/calc.lead/4/bot_busy".to_owned()),
+            "counted from the read"
+        );
     }
 
     #[tokio::test]
