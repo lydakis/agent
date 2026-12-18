@@ -926,8 +926,8 @@ impl Settings {
         {
             return refuse("domains names at most 256 patterns, 16 KiB in all");
         }
-        if let Some(why) =
-            (self.domains.keys()).find_map(|pattern| crate::sandbox::proxy::check(pattern).err())
+        if let Some(why) = (self.domains.iter())
+            .find_map(|(pattern, access)| crate::sandbox::proxy::check(pattern, *access).err())
         {
             return refuse(&format!("domains: {why}"));
         }
@@ -5351,7 +5351,7 @@ impl Database {
     /// before versioning, stores at versions 1 to 5 and stores from newer
     /// binaries are rejected; an older store from version 6 on is migrated
     /// forward, one version at a time, at open.
-    pub const SCHEMA: i32 = 136;
+    pub const SCHEMA: i32 = 137;
     /// The person's messages a compaction keeps verbatim, newest first:
     /// per-message text, and the total text plus `(ordinal, String)` entry
     /// metadata. Empty entries cost space too, so the retained list cannot
@@ -5870,6 +5870,11 @@ impl Database {
                 step TEXT, tool TEXT NOT NULL, kind TEXT, place TEXT, approved TEXT NOT NULL,
                 access TEXT NOT NULL, ms INTEGER, outcome TEXT NOT NULL, preview TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS audit_person ON audit(id,bot) WHERE approved='person';
+            CREATE INDEX IF NOT EXISTS audit_steps ON audit(turn,call_id,step) WHERE step IS NOT NULL;
+            CREATE TABLE IF NOT EXISTS audit_hosts(audit INTEGER NOT NULL, host TEXT NOT NULL,
+                port INTEGER NOT NULL, protocol TEXT NOT NULL, reason TEXT NOT NULL,
+                first_ms INTEGER NOT NULL, last_ms INTEGER NOT NULL, count INTEGER NOT NULL,
+                PRIMARY KEY(audit,host,port,protocol,reason)) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS approvals(id INTEGER PRIMARY KEY AUTOINCREMENT, turn INTEGER NOT NULL REFERENCES turns(id),
                 call_id TEXT NOT NULL, name TEXT NOT NULL, node INTEGER NOT NULL, request INTEGER NOT NULL,
                 announced_ms INTEGER NOT NULL, gates TEXT NOT NULL, verdicts TEXT, arguments TEXT NOT NULL, asked TEXT,
@@ -16718,6 +16723,15 @@ impl Database {
         }
         Ok(json!({"call_id":id}))
     }
+    /// Keep each host a sandboxed call's proxy let through or refused,
+    /// `(turn, call, reached)`, with that call's or step's row of the audit
+    /// trail, in one commit.
+    pub fn audit_hosts(&mut self, heard: &[audit::Heard]) -> Result<()> {
+        let tx = self.conn.savepoint()?;
+        audit::hosts(&tx, heard)?;
+        tx.commit()?;
+        Ok(())
+    }
     /// A page of the audit trail, newest first.
     pub fn audit(&self, query: &audit::Query) -> Result<Value> {
         audit::read(&self.conn, query)
@@ -16728,8 +16742,8 @@ impl Database {
         audit::trim_bound(&self.conn, before, before_ms)
     }
     /// One piece of a trim of the audit trail below id `before`: how many
-    /// rows went.
-    pub fn audit_trim(&mut self, before: i64) -> Result<usize> {
+    /// rows went, and whether any is left.
+    pub fn audit_trim(&mut self, before: i64) -> Result<(usize, bool)> {
         let tx = self.conn.savepoint()?;
         let trimmed = audit::trim(&tx, before)?;
         tx.commit()?;
@@ -26535,7 +26549,7 @@ fn store_size(bytes: u64) -> String {
 /// copied before, as every step was.
 const ADDS_ONLY: &[i32] = &[
     110, 112, 115, 116, 117, 118, 119, 120, 121, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132,
-    133, 134, 135, 136,
+    133, 134, 135, 136, 137,
 ];
 
 /// Whether every step from `from` to [`Database::SCHEMA`] only adds.
@@ -28403,6 +28417,9 @@ fn migrate_since_73(conn: &Connection, from: i32) -> Result<()> {
     // 135 -> 136: digests the summarizer wrote of tool results too large
     // for a summary request with the rest of their round; the table is in
     // the common DDL.
+    // 136 -> 137: the hosts each sandboxed call's proxy let through or
+    // refused, kept with its row of the audit trail; the table is in the
+    // common DDL.
     Ok(())
 }
 
@@ -31090,11 +31107,15 @@ mod tests {
         // Named only with the network, and only as patterns go.
         for wrong in [
             json!({"sandbox": "workspace-write", "domains": {"a.com": "allow"}}),
-            json!({"sandbox": "workspace-write", "network": true, "domains": {"*": "allow"}}),
+            json!({"sandbox": "workspace-write", "network": true, "domains": {"*": "deny"}}),
             json!({"sandbox": "workspace-write", "network": true, "domains": {"a b": "allow"}}),
         ] {
             assert!(table(wrong.clone()).validate().is_err(), "{wrong}");
         }
+        // Every host, as an allow, as Codex's allowlist takes `*`.
+        let every = table(json!({"sandbox": "workspace-write", "network": true,
+            "domains": {"*": "allow", "evil.example": "deny"}}));
+        assert!(every.validate().is_ok());
         assert!(
             serde_json::from_value::<Settings>(json!({"domains": {"a.com": "maybe"}})).is_err()
         );

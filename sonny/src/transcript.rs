@@ -2019,19 +2019,41 @@ fn news_row(parts: &[String], width: usize) -> Line<'static> {
     Line::from(cut(&format!("↳ {}", parts.join(" · ")), width)).dim()
 }
 
+/// For text wider than the available columns, the part that fits with
+/// the ellipsis. Measuring the selection band need not allocate a row.
+fn cut_prefix(text: &str, width: usize) -> &str {
+    // One column per byte through the first character that won't fit.
+    // Else keep measuring prefixes as a whole for wide and joined characters.
+    if let Some(bytes) = text.as_bytes().get(..width)
+        && bytes.iter().all(|b| matches!(b, b' '..=b'~'))
+    {
+        return text[..width.saturating_sub(1)].trim_end();
+    }
+    for (at, c) in text.char_indices() {
+        if text[..at].width() + unicode_width::UnicodeWidthChar::width(c).unwrap_or(0) + 1 > width {
+            return text[..at].trim_end();
+        }
+    }
+    text.trim_end()
+}
+
+/// The width of [`cut`], including its ellipsis.
+pub fn cut_width(text: &str, width: usize) -> usize {
+    let full = text.width();
+    if full <= width {
+        full
+    } else {
+        cut_prefix(text, width).width() + 1
+    }
+}
+
 /// `text` cut to `width` columns, with an ellipsis when it was longer.
 pub fn cut(text: &str, width: usize) -> String {
     if text.width() <= width {
-        return text.to_owned();
+        text.to_owned()
+    } else {
+        format!("{}…", cut_prefix(text, width))
     }
-    let mut cut = String::new();
-    for c in text.chars() {
-        if cut.width() + unicode_width::UnicodeWidthChar::width(c).unwrap_or(0) + 1 > width {
-            break;
-        }
-        cut.push(c);
-    }
-    format!("{}…", cut.trim_end())
 }
 
 /// Words that are only an emoji or a few, trimmed: the person's message
@@ -3861,6 +3883,24 @@ pub fn elapsed(seconds: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn clipping_keeps_whole_characters_and_measures_the_ellipsis() {
+        for (text, width, want) in [
+            ("hello", 5, "hello"),
+            ("hello", 4, "hel…"),
+            ("abc def", 5, "abc…"),
+            ("a", 0, "…"),
+            ("", 0, ""),
+            ("日本語", 4, "日…"),
+            ("hi日本", 4, "hi…"),
+            ("e\u{301}cole", 2, "e\u{301}…"),
+            ("a\tbcd", 2, "a…"),
+        ] {
+            assert_eq!(cut(text, width), want);
+            assert_eq!(cut_width(text, width), want.width());
+        }
+    }
+
     #[test]
     fn a_capped_line_ends_in_its_ellipsis_within_its_width() {
         // A word ending exactly at the edge leaves its space hanging past
