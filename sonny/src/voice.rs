@@ -28,8 +28,8 @@ use tokio::sync::mpsc;
 /// The helper's program, found beside Sonny's own, else on `PATH`.
 pub const HELPER: &str = "sonny-voice";
 
-/// The interface's version, which the helper checks: 5 since it reads
-/// replies aloud (`read`, `stop_reading`, `reading`).
+/// The interface's version, which the helper checks: 5 since the helper
+/// can read replies aloud.
 pub const PROTOCOL: u64 = 5;
 
 /// The largest frame either side sends.

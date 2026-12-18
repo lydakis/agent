@@ -20008,3 +20008,154 @@ The busy runs' history readers served 1,410 to 1,550 a second on 0.12.17 against
 | 10,000 | 27.95 | 25.65 |
 
 - Even at every size.
+
+## Chunk bot deletion of events, turns, and messages (no schema change), 2026-12-17
+
+`delete_bot_piece_for()` previously ran `DELETE FROM events WHERE bot=?`,
+`DELETE FROM turns WHERE bot=?`, and `DELETE FROM messages WHERE bot=?`
+unbounded in a single writer transaction, holding the SQLite writer for
+hundreds of milliseconds when deleting a bot with a long pruned history.
+
+It now chunks all three stages with no schema or index change:
+- Remaining bot-level `events` run first in chunks of `piece * 256`
+  (`1,024` at `RETENTION_PIECE = 4`) via `DELETE ... RETURNING`, releasing
+  only texts held by deleted rows and never touching `turns` or
+  `step_calls` during event chunks.
+- `turns`, their unstepped `step_calls`, and their opening `messages` run
+  together in `upto`-bounded chunks of `piece * 128` (`512`) turns using
+  `SELECT id FROM turns WHERE bot=?1 ORDER BY id LIMIT 1 OFFSET ?2` on the
+  covering `turns_bot_id` index. Scoping `step_calls` (`piece * 64`),
+  `turns`, and co-deleted `messages` (`LIMIT piece * 128`) to `id <= upto`
+  eliminates repeated scans of remaining turns across chunks (linear O(N) on
+  pruned turn histories and uniform orphan `step_calls`: 2.00× VM steps on
+  doubling at 151.2 VM steps/turn vs 140.0 unchunked) while preserving
+  `turns.id -> messages.id`, `messages.node -> nodes.id`, and surviving-fork
+  `stepped_calls` invariants across restarts. Known inherited limitation
+  (shared with `main`): within a single `upto` window, if an earlier turn
+  holds many fork-protected `stepped_calls` rows while a later turn in the
+  same window holds many orphan `step_calls`, each 256-step `LIMIT` batch
+  re-scans the protected prefix because `LIMIT` counts only deleted rows.
+
+Matched ABBA daemon screen (`76aeb79` base vs head, Linux 6.18.65 x86_64,
+2 CPUs, matched release `--bin agent` builds, 4 alternating rounds/side).
+Identical schema-136 seed stores copied fresh before each run; `delete`
+runs on `Victim` while a second socket client sends `configure` metadata
+writes to an idle `Probe` bot every 2 ms. Medians and min..max ranges:
+
+| Scenario | Measure | Base (`76aeb79`) | Head | Change |
+| --- | --- | ---: | ---: | ---: |
+| 2 turns, 4 events (small-bot fast path) | pieces | 1 | 1 | unchanged |
+| 2 turns, 4 events (small-bot fast path) | total writer time (`ran_ms`) | 1.0 (1..1) | 1.0 (1..1) | 0.0% |
+| 2 turns, 4 events (small-bot fast path) | max single-piece hold (`slowest_ms`) | 1.0 (1..1) | 1.0 (1..1) | 0.0% |
+| 16,384 pruned turns + 16,384 msgs | pieces | 2 | 33 | bounded |
+| 16,384 pruned turns + 16,384 msgs | total writer time (`ran_ms`) | 166.5 (152..233) | 176.0 (165..247) | +5.7% (overlapping) |
+| 16,384 pruned turns + 16,384 msgs | max single-piece hold (`slowest_ms`) | 166.0 (151..232) | 15.0 (13..20) | -91.0% (11.1× lower) |
+| 16,384 pruned turns + 16,384 msgs | end-to-end `delete` wall, ms | 196.3 (174.9..266.1) | 461.1 (438.0..563.3) | +134.9% |
+| 16,384 pruned turns + 16,384 msgs | concurrent `Probe` write max, ms | 189.4 (168.0..249.3) | 27.7 (22.4..45.9) | -85.3% (6.8× lower) |
+| 32,768 pruned turns + 32,768 msgs | pieces | 2 | 65 | bounded |
+| 32,768 pruned turns + 32,768 msgs | total writer time (`ran_ms`) | 351.0 (328..407) | 374.5 (362..386) | +6.7% (overlapping; 2.13× vs 16k) |
+| 32,768 pruned turns + 32,768 msgs | max single-piece hold (`slowest_ms`) | 351.0 (327..407) | 23.0 (19..34) | -93.4% (15.3× lower) |
+| 32,768 pruned turns + 32,768 msgs | end-to-end `delete` wall, ms | 404.2 (373.1..466.1) | 1,000.4 (919.1..1,197.8) | +147.5% |
+| 32,768 pruned turns + 32,768 msgs | concurrent `Probe` write max, ms | 376.2 (351.3..438.2) | 66.1 (29.2..94.4) | -82.4% (5.7× lower) |
+| 24,576 turns + 24,576 msgs + 168,000 events | pieces | 2 | 213 | bounded |
+| 24,576 turns + 24,576 msgs + 168,000 events | total writer time (`ran_ms`) | 866.5 (813..937) | 884.0 (847..901) | +2.0% (overlapping) |
+| 24,576 turns + 24,576 msgs + 168,000 events | max single-piece hold (`slowest_ms`) | 865.5 (813..936) | 15.0 (13..18) | -98.3% (57.7× lower) |
+| 24,576 turns + 24,576 msgs + 168,000 events | end-to-end `delete` wall, ms | 989.6 (929.2..1,064.3) | 2,512.2 (2,407.9..2,626.0) | +153.9% |
+| 24,576 turns + 24,576 msgs + 168,000 events | concurrent `Probe` write max, ms | 968.0 (917.6..1,047.0) | 49.7 (37.2..62.5) | -94.9% (19.5× lower) |
+| 4,096 turns + 4,096 msgs + 20,480 `step_calls` | pieces | 82 | 89 | bounded |
+| 4,096 turns + 4,096 msgs + 20,480 `step_calls` | total writer time (`ran_ms`) | 101.5 (99..104) | 84.0 (80..105) | -17.2% |
+| 4,096 turns + 4,096 msgs + 20,480 `step_calls` | max single-piece hold (`slowest_ms`) | 33.0 (33..35) | 6.5 (5..10) | -80.3% (5.1× lower) |
+| 4,096 turns + 4,096 msgs + 20,480 `step_calls` | concurrent `Probe` write max, ms | 52.7 (49.8..64.2) | 37.4 (20.4..50.4) | -29.1% |
+
+Tradeoff: chunking adds ~2.4–2.5× end-to-end wall time on large deletions
+(waiting for group-commit WAL fsyncs across bounded pieces) while keeping
+total SQLite writer time (`ran_ms`) level with `main` (+2.0–6.7%,
+overlapping ranges; -17.2% on the `step_calls` seed because drained turns
+leave `turns` immediately instead of being re-scanned by later
+`step_calls` chunks), cutting peak writer hold by 80–98% and concurrent
+write stalls by 29–95%.
+
+## History and omitted-turn walks on narrow lineage, 2026-12-17
+
+`omitted_turns`, `history_turns`, `history_number`, `history_read`, `lineage_from`,
+and `node_depth` in `src/store/db.rs` now walk the narrow `lineage` table
+(31 B/row vs `nodes`'s 3,195 B/row in `bench/load_profile.json`) instead of
+recursively scanning `nodes` node-by-node (`previous_turn_seq` stays on `nodes`
+because its only caller is the schema 6->7 migration before schema 73 creates
+`lineage`).
+
+Matched release builds (`cargo build --release --locked --bin agent` in one
+shared target dir, base `origin/main` `e7dad63`, binary SHA-256 `3d1b2189...`,
+vs this change, `ba37b15c...`), Linux x86_64, both binaries copied afresh into
+the run directory.
+
+### Targeted workload (200 turns × 50 nodes = 10,000 nodes, 61.15 MiB store) and tiny counter-workload (1 turn × 2 nodes)
+
+Four alternating ABBA rounds per side (`base, head, head, base, ...`), 16 calls
+per operation through the daemon socket protocol and a synthetic provider
+(`TCP_NODELAY`), with no `rustc` running (shared host had background load during
+the final rounds, reflected in the tiny-store ranges below). Medians and
+min–max ranges:
+
+| Measure | Base median (min–max) | Head median (min–max) | Change |
+| --- | ---: | ---: | ---: |
+| `deep` `omitted_turns` store sum (ms, 16 calls) | 379.5 (287–683) | 4.0 (4–23) | -98.9% (94.9×) |
+| `deep` `omitted_turns` wall (ms, 16 rounds) | 1,086.9 (943.0–1,759.4) | 737.6 (657.3–904.3) | -32.1% (1.47×) |
+| `deep` `history_turns` store sum (ms, 16 calls) | 168.5 (80–258) | 5.5 (5–10) | -96.7% (30.6×) |
+| `deep` `history_turns` wall (ms, 16 calls) | 610.6 (437.9–805.9) | 509.1 (495.1–542.8) | -16.6% |
+| `deep` `history_read(1)` store sum (ms, 16 calls) | 1,765.0 (785–2,427) | 218.5 (171–260) | -87.6% (8.1×) |
+| `deep` `history_read(1)` wall (ms, 16 calls) | 2,226.0 (1,079.3–2,924.0) | 689.8 (590.1–727.6) | -69.0% (3.23×) |
+| `deep` `history_number(1)` store sum (ms, 16 calls) | 916.0 (523–1,839) | 3.0 (2–3) | -99.7% (305×) |
+| `deep` `history_number(1)+read` wall (ms, 16 calls) | 2,202.3 (1,433.0–4,182.0) | 640.0 (582.3–772.5) | -70.9% (3.44×) |
+| `tiny` `history_turns` store sum (ms, 16 calls) | 1.0 (1–1) | 1.5 (1–4) | overlapping |
+| `tiny` `history_read(1)` store sum (ms, 16 calls) | 21.5 (13–37) | 27.0 (14–36) | overlapping |
+| `tiny` `history_number(1)` store sum (ms, 16 calls) | 1.0 (1–3) | 1.0 (1–1) | 0.0% |
+
+Deterministic SQLite VM steps (`set_progress_handler(1)`):
+- Turn-width scaling (`limit = 20`, 25 turns, width 16 / 32 / 64 nodes/turn):
+  `omitted_turns` base `8,513 / 16,577 / 32,705` vs head `986 / 986 / 986` (O(1) in turn width);
+  `history_turns` base `11,182 / 21,742 / 42,862` vs head `1,206 / 1,206 / 1,206` (O(1) in turn width).
+- Depth scaling (`D = 1,000 / 2,000 / 4,000` nodes, reading turn 1):
+  `history_number` base `27,013 / 54,013 / 108,013` vs head `94 / 94 / 104` (O(log D));
+  `history_read(1)` boundary base `31,508 / 63,008 / 126,008` vs head `2,790 / 3,622 / 4,544` (O(log² D), O(1) for latest two turns).
+- Switched-fork scaling (1-turn, 2-node source forked `N = 32 / 128 / 512` times
+  and switched to Anthropic, `history_number` with `LIMIT 1` `nodes_turn` probe +
+  branch-local ordinal verification): source hit `55 / 55 / 55`, newest switched
+  fork hit `86 / 86 / 86` (vs `89` on base `e7dad63` and `1,390 / 5,326 / 21,070`
+  before the `LIMIT 1` fix), unrelated-bot miss for the copied turn `86 / 86 / 86`,
+  switched-fork miss for an unrelated turn at the same ordinal `86 / 86 / 86`,
+  switched-fork miss for an absent turn `38 / 38 / 38` (strictly O(1) in `N`).
+- Tiny counter-workload (1 turn, 2 nodes): `omitted_turns(1)` `29 -> 9`,
+  `history_turns` `120 -> 87`, `history_number(1)` `67 -> 55`,
+  `history_read(1)` boundary `71 -> 33` VM steps.
+
+### Daemon `perf_gate` screen and `bench.long_history`
+
+Three alternating rounds per side (`base/head`, `head/base`, `base/head`;
+`bench.perf_gate`, daemon benches only; quiet host with no `rustc` running;
+matched release builds in one shared target dir, base `origin/main` `cc05524`,
+binary SHA-256 `1d6b39b9...`, vs head `2135c0fc...`; zero warnings, zero
+failures, and identical store job counts per turn):
+
+| Bench | Measure | Base median (min–max) | Head median (min–max) | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 94.543 (72.882–148.587) | 84.082 (77.122–127.239) | -11.1% |
+| admission | burst submit p99, ms | 25.333 (16.130–36.440) | 26.379 (16.643–35.932) | +4.1% |
+| completion | release to terminal p99, ms | 41.722 (33.632–46.928) | 41.955 (34.298–49.622) | +0.6% |
+| footprint | idle RSS, MiB | 20.812 (20.504–21.391) | 20.842 (20.594–21.273) | +0.1% |
+| footprint | per idle bot, KiB | 2.036 (1.968–2.232) | 2.108 (1.856–2.176) | +3.5% |
+| footprint | RSS after a turn each, MiB | 32.055 (31.637–35.258) | 32.180 (31.031–34.027) | +0.4% |
+| footprint | CPU per turn, ms | 1.399 (1.359–1.586) | 1.386 (1.351–1.457) | -0.9% |
+| footprint | written to disk per turn, KiB | 31.168 (30.448–32.852) | 31.222 (29.896–32.348) | +0.2% |
+| lifecycle (32 bots, socket echo) | CPU, s | 1.300 (1.280–1.380) | 1.380 (1.310–1.400) | +6.2% |
+| lifecycle (32 bots, socket echo) | p95 turn, ms | 661.779 (651.415–686.380) | 662.860 (662.828–663.536) | +0.2% |
+| lifecycle (32 bots, socket echo) | peak RSS, MiB | 30.652 (30.402–30.660) | 30.809 (30.328–30.961) | +0.5% |
+
+Every measure overlaps cleanly (0 failures, 0 warnings); the `+11.4%` completion
+p99 and `+10.7%` CPU/turn seen during the earlier build-contended screen drop to
+`+0.6%` and `-0.9%` on an idle host.
+
+`bench.long_history --items 4000` (2 ABBA rounds per side, 6.8–8.5 MiB store):
+`history_read_turn_ms` median moved from `146.42 ms (144.25–148.59)` to
+`131.06 ms (114.87–147.24)` (-10.5%, overlapping under turn commit/fsync
+dominance on the small 200-byte-item fixture).

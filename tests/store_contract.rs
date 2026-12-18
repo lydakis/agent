@@ -31308,3 +31308,688 @@ fn a_store_from_133_takes_metadata_and_what_a_way_back_kept() {
         [(json!({"app.title":"Fix the login page"}), None)]
     );
 }
+
+#[test]
+fn deletion_chunks_events_turns_and_messages_and_resumes_cleanly() {
+    let (_root, path) = store_path();
+    let shared_text = "shared rule ".repeat(50);
+    let own_text = "bob only rule ".repeat(50);
+    let shared_cfg = json!({"instructions": shared_text});
+    let own_cfg = json!({"instructions": own_text});
+
+    {
+        let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+        let bob = db
+            .create("Bob", Some("/synthetic"), binding())
+            .unwrap()
+            .0
+            .bot_id;
+        let carol = db
+            .create("Carol", Some("/synthetic"), binding())
+            .unwrap()
+            .0
+            .bot_id;
+        // Give Carol a turn and a held configure text shared with Bob.
+        converse(&mut db, "Carol", 1);
+        db.keep_configure("Carol", carol, 1, &shared_cfg).unwrap();
+
+        // Give Bob 200 turns (exceeding a piece=1 turn+message chunk of 128),
+        // prune retained_turns so stage 1 clears in one piece, and add 300
+        // bot-level configure_pending events (exceeding a piece=1 events chunk
+        // of 256) holding both shared and Bob-only texts.
+        for n in 1..=200 {
+            converse(&mut db, "Bob", n);
+        }
+        db.prune("Bob", 1).unwrap();
+        for n in 1..=150 {
+            db.keep_configure("Bob", bob, n, &shared_cfg).unwrap();
+            db.keep_configure("Bob", bob, n, &own_cfg).unwrap();
+        }
+        assert_eq!(
+            count(&path, "SELECT COUNT(*) FROM retained_turns WHERE bot='Bob'"),
+            1
+        );
+        assert!(count(&path, "SELECT COUNT(*) FROM events WHERE bot='Bob'") > 256);
+        assert_eq!(
+            count(&path, "SELECT COUNT(*) FROM turns WHERE bot='Bob'"),
+            200
+        );
+        assert_eq!(
+            count(&path, "SELECT COUNT(*) FROM messages WHERE bot='Bob'"),
+            200
+        );
+
+        // Piece 1 with piece=1 clears the single remaining retained_turn.
+        let (id, first) = db.start_delete_bot("Bob", 1).unwrap();
+        assert_eq!(id, bob);
+        assert_eq!(first["done"], false, "{first}");
+        assert_eq!(
+            count(&path, "SELECT COUNT(*) FROM retained_turns WHERE bot='Bob'"),
+            0
+        );
+
+        // Next piece hits the chunked events stage (limit piece*256 = 256).
+        let mut piece = db.delete_bot_piece("Bob", id, None, 1).unwrap();
+        assert_eq!(piece["done"], false, "{piece}");
+        assert_eq!(piece["events"], 256, "{piece}");
+        assert_eq!(piece["turns"], 0, "{piece}");
+        // Remaining Bob configure_pending events still hold their texts.
+        let own_events = count(
+            &path,
+            &format!(
+                "SELECT events FROM texts WHERE text='{}'",
+                own_text.replace('\'', "''")
+            ),
+        );
+        assert!(
+            own_events > 0,
+            "bob-only text must stay counted while events remain"
+        );
+        assert_eq!(
+            count(&path, "SELECT COUNT(*) FROM turns WHERE bot='Bob'"),
+            200
+        );
+        assert_eq!(
+            count(&path, "SELECT COUNT(*) FROM messages WHERE bot='Bob'"),
+            200
+        );
+
+        // Drain the rest of Bob's events until turns+messages start chunking
+        // (limit piece*128 = 128 turns and their 128 opening messages together).
+        let mut turns_deleted = 0;
+        while turns_deleted == 0 {
+            piece = db.delete_bot_piece("Bob", id, None, 1).unwrap();
+            assert_eq!(piece["done"], false, "{piece}");
+            turns_deleted = piece["turns"].as_i64().unwrap();
+        }
+        assert_eq!(turns_deleted, 128, "{piece}");
+        assert_eq!(
+            count(&path, "SELECT COUNT(*) FROM events WHERE bot='Bob'"),
+            0
+        );
+        assert_eq!(
+            count(&path, "SELECT COUNT(*) FROM turns WHERE bot='Bob'"),
+            72
+        );
+        assert_eq!(
+            count(&path, "SELECT COUNT(*) FROM messages WHERE bot='Bob'"),
+            72
+        );
+    }
+
+    // Reopen mid-turns/messages deletion: startup finishes the interrupted
+    // deletion cleanly.
+    {
+        let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+        assert_eq!(db.inspect("Bob").unwrap_err().code, "bot_not_found");
+        // Carol's data and shared text survive intact.
+        assert_eq!(stored(&mut db, "Carol").len(), 2);
+        let carol_events = db.events("Carol", 0, 256).unwrap()["events"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert!(
+            carol_events
+                .iter()
+                .any(|e| e["event"] == "configure_pending"
+                    && e["data"]["configure_pending"] == shared_cfg)
+        );
+    }
+
+    // Everything belonging to Bob is gone, Bob-only text is dropped, and Carol's
+    // shared text still has exactly one event reference.
+    for table in ["events", "turns", "messages", "retained_turns"] {
+        assert_eq!(
+            count(
+                &path,
+                &format!("SELECT COUNT(*) FROM {table} WHERE bot='Bob'")
+            ),
+            0,
+            "{table}"
+        );
+    }
+    assert_eq!(
+        count(
+            &path,
+            &format!(
+                "SELECT COUNT(*) FROM texts WHERE text='{}'",
+                own_text.replace('\'', "''")
+            ),
+        ),
+        0
+    );
+    assert_eq!(
+        count(
+            &path,
+            &format!(
+                "SELECT events FROM texts WHERE text='{}'",
+                shared_text.replace('\'', "''")
+            ),
+        ),
+        1
+    );
+}
+
+#[test]
+fn deletion_chunks_step_calls_per_turn_and_preserves_forked_steps() {
+    let (_root, path) = store_path();
+    let answer_node: i64;
+    let t1: i64;
+    let t2: i64;
+    let t3: i64;
+
+    {
+        let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+        db.create("Bob", Some("/synthetic"), binding()).unwrap();
+
+        // Turn 1: answered script call (5 stepped rows kept for a surviving
+        // fork) plus 150 unstepped rows (> piece*64 = 64 for piece=1).
+        t1 = db
+            .begin(
+                "Bob",
+                "r1",
+                "turn 1",
+                true,
+                &TurnOptions::default(),
+                allow_provider,
+            )
+            .unwrap()
+            .turn;
+        let conn = Connection::open(&path).unwrap();
+        let mut step_id = 1_000i64;
+        for s in 0..5 {
+            step_id += 1;
+            conn.execute(
+                "INSERT INTO step_calls(id,turn,call_id,name,arguments,output,failed)
+                 VALUES (?,?,?,'shell','{}','kept',0)",
+                rusqlite::params![step_id, t1, format!("script-kept/{s}")],
+            )
+            .unwrap();
+        }
+        let (_, answered) = exchange(&mut db, t1, "script-kept", "ok");
+        answer_node = answered;
+        db.append(t1, vec![assistant("done 1")], &[], None).unwrap();
+        db.finish(t1, None).unwrap();
+        for s in 0..150 {
+            step_id += 1;
+            conn.execute(
+                "INSERT INTO step_calls(id,turn,call_id,name,arguments,output,failed)
+                 VALUES (?,?,?,'shell','{}','orphan',0)",
+                rusqlite::params![step_id, t1, format!("script-orphan/{s}")],
+            )
+            .unwrap();
+        }
+
+        // Fork Bob right after Turn 1 so Branch keeps answer_node alive.
+        db.fork("Bob", "Branch", Fork::default()).unwrap();
+
+        // Turns 2 and 3: 40 unstepped step_calls each (across multiple turns).
+        let make_turn = |db: &mut Database, req: &str, prefix: &str, id_counter: &mut i64| -> i64 {
+            let t = db
+                .begin(
+                    "Bob",
+                    req,
+                    req,
+                    true,
+                    &TurnOptions::default(),
+                    allow_provider,
+                )
+                .unwrap()
+                .turn;
+            db.append(t, vec![assistant("done")], &[], None).unwrap();
+            db.finish(t, None).unwrap();
+            for s in 0..40 {
+                *id_counter += 1;
+                conn.execute(
+                    "INSERT INTO step_calls(id,turn,call_id,name,arguments,output,failed)
+                     VALUES (?,?,?,'shell','{}','orphan',0)",
+                    rusqlite::params![*id_counter, t, format!("{prefix}/{s}")],
+                )
+                .unwrap();
+            }
+            t
+        };
+        t2 = make_turn(&mut db, "r2", "script-t2", &mut step_id);
+        t3 = make_turn(&mut db, "r3", "script-t3", &mut step_id);
+        drop(conn);
+
+        // Prune Bob to 1 retained_turn; start_delete_bot(..., 1) clears it so
+        // the following pieces exercise step_calls/turns chunking directly.
+        db.prune("Bob", 1).unwrap();
+        assert_eq!(
+            count(&path, "SELECT COUNT(*) FROM retained_turns WHERE bot='Bob'"),
+            1
+        );
+        assert_eq!(
+            count(&path, "SELECT COUNT(*) FROM step_calls"),
+            5 + 150 + 40 + 40
+        );
+
+        let (id, retained) = db.start_delete_bot("Bob", 1).unwrap();
+        assert_eq!(retained["done"], false, "{retained}");
+        assert_eq!(
+            count(&path, "SELECT COUNT(*) FROM retained_turns WHERE bot='Bob'"),
+            0
+        );
+
+        // Pieces 1..3 with piece=1 (step_budget=64): drain 64 unstepped rows
+        // each (192 of 230 total) before deleting the turns in this window.
+        for chunk in 1..=3 {
+            let piece = db.delete_bot_piece("Bob", id, None, 1).unwrap();
+            assert_eq!(piece["done"], false, "chunk {chunk}: {piece}");
+            assert_eq!(piece["step_calls"], 64, "chunk {chunk}: {piece}");
+            assert_eq!(piece["turns"], 0, "chunk {chunk}: {piece}");
+            assert_eq!(
+                count(&path, "SELECT COUNT(*) FROM turns WHERE bot='Bob'"),
+                3
+            );
+        }
+        assert_eq!(count(&path, "SELECT COUNT(*) FROM step_calls"), 5 + 38);
+    }
+
+    // Reopen mid-step_calls deletion: startup finishes draining the remaining
+    // 38 unstepped step_calls, all 3 turns, messages, and unreached nodes.
+    let db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+    assert_eq!(db.inspect("Bob").unwrap_err().code, "bot_not_found");
+    assert_eq!(
+        count(&path, "SELECT COUNT(*) FROM turns WHERE bot='Bob'"),
+        0
+    );
+    assert_eq!(
+        count(
+            &path,
+            &format!("SELECT COUNT(*) FROM step_calls WHERE turn IN ({t2},{t3})")
+        ),
+        0
+    );
+    assert_eq!(
+        count(
+            &path,
+            &format!("SELECT COUNT(*) FROM step_calls WHERE turn={t1}")
+        ),
+        5
+    );
+    let kept = db
+        .step_calls(
+            "Branch",
+            agent_runtime::store::StepsOf::Node(answer_node),
+            "script-kept",
+            None,
+            None,
+            100,
+        )
+        .unwrap();
+    assert_eq!(kept["steps"].as_array().unwrap().len(), 5, "{kept}");
+}
+
+#[test]
+fn history_lineage_walks_preserve_empty_tiny_forked_and_switched_invariants() {
+    let mut db = db();
+
+    // 1. Empty bot (head = None): exact empty listing and exact error messages.
+    db.create("empty", Some("/synthetic"), binding()).unwrap();
+    assert_eq!(
+        db.history_turns("empty", 10).unwrap(),
+        json!({"bot": "empty", "turns": []})
+    );
+    let err = db.history_number("empty", 42).unwrap_err();
+    assert_eq!(err.code, "turn_not_in_history");
+    assert_eq!(
+        err.detail.as_deref(),
+        Some("empty/42 is not a message in empty's history")
+    );
+    let err = db.history_read("empty", 1, 0, 1024).unwrap_err();
+    assert_eq!(err.code, "turn_not_in_history");
+    assert_eq!(
+        err.detail.as_deref(),
+        Some(
+            "turn 1 counts empty's turns from 1, as its listing numbers them; \
+             a handle names a turn by the store's number"
+        )
+    );
+
+    // 2. Tiny 1-turn, 1-node bot (counter-workload: head IS turn 1's prompt).
+    db.create("tiny", Some("/synthetic"), binding()).unwrap();
+    let tiny_turn = db
+        .begin(
+            "tiny",
+            "t1",
+            "only prompt",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    let tiny_head = db.inspect("tiny").unwrap().head.unwrap();
+    assert!(db.omitted_turns(tiny_head, 48).unwrap().is_empty());
+    assert!(db.omitted_turns(tiny_head, 0).unwrap().is_empty());
+    assert_eq!(
+        db.history_turns("tiny", 0).unwrap(),
+        json!({"bot": "tiny", "turns": []})
+    );
+    let tiny_listed = db.history_turns("tiny", 10).unwrap();
+    assert_eq!(tiny_listed["turns"].as_array().unwrap().len(), 1);
+    assert_eq!(tiny_listed["turns"][0]["turn"], 1);
+    assert_eq!(tiny_listed["turns"][0]["prompt"], "only prompt");
+    assert_eq!(db.history_number("tiny", tiny_turn).unwrap(), 1);
+    let tiny_read = db.history_read("tiny", 1, 0, 1024).unwrap();
+    assert_eq!(tiny_read["items"], 1);
+    assert!(tiny_read["text"].as_str().unwrap().contains("only prompt"));
+    for bad in [0, -1, 2, i64::MAX] {
+        let err = db.history_read("tiny", bad, 0, 1024).unwrap_err();
+        assert_eq!(err.code, "turn_not_in_history");
+        assert_eq!(
+            err.detail.as_deref(),
+            Some(
+                format!(
+                    "turn {bad} counts tiny's turns from 1, as its listing numbers them; \
+                     a handle names a turn by the store's number"
+                )
+                .as_str()
+            )
+        );
+    }
+
+    // 3. Mid-turn fork + omitted_turns edge cases + deleted fork source.
+    db.create("src", Some("/synthetic"), binding()).unwrap();
+    let src_t1 = db
+        .begin(
+            "src",
+            "s1",
+            "src prompt 1",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    db.append(src_t1, vec![assistant("src reply 1")], &[], None)
+        .unwrap();
+    db.finish(src_t1, None).unwrap();
+
+    let src_t2 = db
+        .begin(
+            "src",
+            "s2",
+            "src prompt 2",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    db.append(src_t2, vec![assistant("src reply 2a")], &[], None)
+        .unwrap();
+    let mid_checkpoint = db.inspect("src").unwrap().head.unwrap();
+    // Non-prompt node passed to omitted_turns returns empty (turn_seq IS NULL).
+    assert!(db.omitted_turns(mid_checkpoint, 10).unwrap().is_empty());
+    db.append(
+        src_t2,
+        vec![assistant("src reply 2b"), assistant("src reply 2c")],
+        &[],
+        None,
+    )
+    .unwrap();
+    db.finish(src_t2, None).unwrap();
+
+    let src_t3 = db
+        .begin(
+            "src",
+            "s3",
+            "src prompt 3",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    let src_t3_start = db.inspect("src").unwrap().head.unwrap();
+    db.append(src_t3, vec![assistant("src reply 3")], &[], None)
+        .unwrap();
+    db.finish(src_t3, None).unwrap();
+
+    assert!(db.omitted_turns(src_t3_start, 0).unwrap().is_empty());
+    assert_eq!(
+        db.omitted_turns(src_t3_start, 1).unwrap(),
+        vec![(2, "src prompt 2".into())]
+    );
+    assert_eq!(
+        db.omitted_turns(src_t3_start, 10).unwrap(),
+        vec![(2, "src prompt 2".into()), (1, "src prompt 1".into())]
+    );
+
+    // Fork midway through turn 2.
+    db.fork(
+        "src",
+        "mid_fork",
+        Fork {
+            checkpoint: Some(mid_checkpoint),
+            workspace: Some("/synthetic"),
+            ..Fork::default()
+        },
+    )
+    .unwrap();
+    let mid_turns = db.history_turns("mid_fork", 10).unwrap();
+    let mid_arr = mid_turns["turns"].as_array().unwrap();
+    assert_eq!(mid_arr.len(), 2);
+    assert_eq!(mid_arr[0]["turn"], 2);
+    assert_eq!(mid_arr[1]["turn"], 1);
+    let mid_t2 = db.history_read("mid_fork", 2, 0, 65536).unwrap();
+    assert_eq!(mid_t2["items"], 2);
+    let mid_t2_text = mid_t2["text"].as_str().unwrap();
+    assert!(mid_t2_text.contains("src prompt 2") && mid_t2_text.contains("src reply 2a"));
+    assert!(!mid_t2_text.contains("src reply 2b"));
+    assert_eq!(db.history_number("mid_fork", src_t2).unwrap(), 2);
+    assert_eq!(
+        db.history_number("mid_fork", src_t3).unwrap_err().code,
+        "turn_not_in_history"
+    );
+
+    // Delete source bot; fork continues and retains source turns via LEFT JOIN.
+    db.delete_bot("src").unwrap();
+    let fork_t3 = db
+        .begin(
+            "mid_fork",
+            "f3",
+            "fork prompt 3",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    let fork_t3_start = db.inspect("mid_fork").unwrap().head.unwrap();
+    db.append(fork_t3, vec![assistant("fork reply 3")], &[], None)
+        .unwrap();
+    db.finish(fork_t3, None).unwrap();
+
+    let after_del = db.history_turns("mid_fork", 10).unwrap();
+    let after_arr = after_del["turns"].as_array().unwrap();
+    assert_eq!(after_arr.len(), 3);
+    assert_eq!(after_arr[0]["handle"], format!("mid_fork/{fork_t3}"));
+    assert!(after_arr[1]["handle"].is_null());
+    assert!(after_arr[1]["status"].is_null());
+    assert_eq!(after_arr[1]["prompt"], "src prompt 2");
+    assert!(after_arr[2]["handle"].is_null());
+    assert_eq!(db.history_number("mid_fork", src_t1).unwrap(), 1);
+    assert_eq!(db.history_number("mid_fork", fork_t3).unwrap(), 3);
+    assert!(
+        db.history_read("mid_fork", 1, 0, 65536).unwrap()["text"]
+            .as_str()
+            .unwrap()
+            .contains("src prompt 1")
+    );
+    assert_eq!(
+        db.omitted_turns(fork_t3_start, 10).unwrap(),
+        vec![(2, "src prompt 2".into()), (1, "src prompt 1".into())]
+    );
+
+    // 4. Switched-family bot: duplicate `turn` IDs across branches must resolve
+    //    to the node on each bot's own lineage.
+    db.create("sw", Some("/synthetic"), binding()).unwrap();
+    let sw_t1 = db
+        .begin(
+            "sw",
+            "w1",
+            "sw prompt 1",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    db.append(sw_t1, vec![assistant("sw reply 1")], &[], None)
+        .unwrap();
+    db.finish(sw_t1, None).unwrap();
+    let sw_t2 = db
+        .begin(
+            "sw",
+            "w2",
+            "sw prompt 2",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    db.append(sw_t2, vec![assistant("sw reply 2")], &[], None)
+        .unwrap();
+    db.finish(sw_t2, None).unwrap();
+
+    db.fork(
+        "sw",
+        "pre_sw",
+        Fork {
+            workspace: Some("/synthetic"),
+            ..Fork::default()
+        },
+    )
+    .unwrap();
+    db.switch_family(
+        "sw",
+        None,
+        &Switch {
+            provider: "anthropic",
+            model: "synthetic-claude",
+            effort: None,
+            family: Family::Anthropic,
+            custom: Default::default(),
+        },
+        None,
+    )
+    .unwrap()
+    .unwrap();
+    let sw_t3 = db
+        .begin(
+            "sw",
+            "w3",
+            "sw prompt 3",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    let sw_t3_start = db.inspect("sw").unwrap().head.unwrap();
+    db.append(
+        sw_t3,
+        vec![
+            serde_json::to_vec(&json!({
+                "role": "assistant",
+                "content": [{"type": "text", "text": "sw reply 3"}]
+            }))
+            .unwrap()
+            .into(),
+        ],
+        &[],
+        None,
+    )
+    .unwrap();
+    db.finish(sw_t3, None).unwrap();
+
+    let pre_t3 = db
+        .begin(
+            "pre_sw",
+            "p3",
+            "pre prompt 3",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    db.append(pre_t3, vec![assistant("pre reply 3")], &[], None)
+        .unwrap();
+    db.finish(pre_t3, None).unwrap();
+
+    // Another unrelated 2-turn bot: its turn 2 has ordinal 2 (< sw's 3),
+    // exercising the `seq < last_seq` turn_start mismatch path on `sw`.
+    db.create("sib", Some("/synthetic"), binding()).unwrap();
+    let sib_t1 = db
+        .begin(
+            "sib",
+            "b1",
+            "sib prompt 1",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    db.append(sib_t1, vec![assistant("sib reply 1")], &[], None)
+        .unwrap();
+    db.finish(sib_t1, None).unwrap();
+    let sib_t2 = db
+        .begin(
+            "sib",
+            "b2",
+            "sib prompt 2",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    db.append(sib_t2, vec![assistant("sib reply 2")], &[], None)
+        .unwrap();
+    db.finish(sib_t2, None).unwrap();
+
+    assert_eq!(db.history_number("sw", sw_t1).unwrap(), 1);
+    assert_eq!(db.history_number("sw", sw_t2).unwrap(), 2);
+    assert_eq!(db.history_number("sw", sw_t3).unwrap(), 3);
+    assert_eq!(
+        db.history_number("sw", pre_t3).unwrap_err().code,
+        "turn_not_in_history"
+    );
+    assert_eq!(
+        db.history_number("sw", sib_t2).unwrap_err().code,
+        "turn_not_in_history"
+    );
+    assert_eq!(
+        db.history_number("sib", sw_t3).unwrap_err().code,
+        "turn_not_in_history"
+    );
+    assert_eq!(db.history_number("pre_sw", sw_t1).unwrap(), 1);
+    assert_eq!(db.history_number("pre_sw", pre_t3).unwrap(), 3);
+    assert_eq!(
+        db.history_number("pre_sw", sw_t3).unwrap_err().code,
+        "turn_not_in_history"
+    );
+    assert_eq!(
+        db.omitted_turns(sw_t3_start, 10).unwrap(),
+        vec![(2, "sw prompt 2".into()), (1, "sw prompt 1".into())]
+    );
+    assert!(
+        db.history_read("sw", 1, 0, 65536).unwrap()["text"]
+            .as_str()
+            .unwrap()
+            .contains("sw prompt 1")
+    );
+    assert!(
+        db.history_read("sw", 3, 0, 65536).unwrap()["text"]
+            .as_str()
+            .unwrap()
+            .contains("sw reply 3")
+    );
+}

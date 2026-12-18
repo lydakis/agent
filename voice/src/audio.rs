@@ -18,15 +18,19 @@ pub const NAME_VAR: &str = "SONNY_VOICE_NAME";
 /// How it is told the mic and speaker to open, by name.
 pub const MICROPHONE_VAR: &str = "SONNY_VOICE_MICROPHONE";
 pub const SPEAKER_VAR: &str = "SONNY_VOICE_SPEAKER";
+/// How it is told to open the speaker alone, set to `1`.
+pub const SPEAKER_ONLY_VAR: &str = "SONNY_VOICE_SPEAKER_ONLY";
 
 /// What an audio half opens with: the agent the window shows, for the mic
 /// lock, and the mic and speaker by the names the system gives them, the
-/// system's own when unnamed.
+/// system's own when unnamed. Speaker only (reading aloud with no voice
+/// model): no mic is opened or asked for, and the mic lock is not taken.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Opening {
     pub name: Option<String>,
     pub microphone: Option<String>,
     pub speaker: Option<String>,
+    pub speaker_only: bool,
 }
 
 impl Opening {
@@ -37,16 +41,18 @@ impl Opening {
             name: var(NAME_VAR),
             microphone: var(MICROPHONE_VAR),
             speaker: var(SPEAKER_VAR),
+            speaker_only: var(SPEAKER_ONLY_VAR).is_some(),
         }
     }
 
     /// The environment a spawned audio half is told it in, each variable
     /// set or taken away.
-    pub fn vars(&self) -> [(&'static str, Option<&str>); 3] {
+    pub fn vars(&self) -> [(&'static str, Option<&str>); 4] {
         [
             (NAME_VAR, self.name.as_deref()),
             (MICROPHONE_VAR, self.microphone.as_deref()),
             (SPEAKER_VAR, self.speaker.as_deref()),
+            (SPEAKER_ONLY_VAR, self.speaker_only.then_some("1")),
         ]
     }
 }
