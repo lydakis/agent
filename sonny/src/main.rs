@@ -52993,26 +52993,16 @@ mod tests {
     async fn streaming_key_latency() {
         let delta =
             |text: &str| json!({"event":"text_delta","bot":"b","turn":1,"item":1,"text":text});
-        for (kind, start, repeat, step) in [
-            ("short", "", "The release is ready. ".repeat(5), " next"),
-            ("prose", "", "The release is ready. ".repeat(750), " next"),
-            (
-                "rich",
-                "",
-                "The **release** is `ready`. ".repeat(600),
-                " next",
-            ),
-            (
-                "fence",
-                "```rust\n",
-                "let answer = 42;\n".repeat(200),
-                "let next = 1;\n",
-            ),
+        for (kind, start, repeat) in [
+            ("short", "", "The release is ready. ".repeat(5)),
+            ("prose", "", "The release is ready. ".repeat(750)),
+            ("rich", "", "The **release** is `ready`. ".repeat(600)),
+            ("mixed", "", "The **release** is `ready`. ".repeat(600)),
+            ("fence", "```rust\n", "let answer = 42;\n".repeat(200)),
             (
                 "table",
                 "| number | state |\n| --- | --- |\n",
                 "| 1 | ready |\n".repeat(200),
-                "| 2 | next |\n",
             ),
         ] {
             let mut app = app(daemon_answering(|_| json!({})).await);
@@ -53024,7 +53014,14 @@ mod tests {
             app.daemon(delta(&format!("{start}{repeat}"))).await;
             app.draw(&mut terminal).unwrap();
             for i in 1..=24 {
-                let piece = delta(step);
+                let word = format!("next{i:02}");
+                let step = match kind {
+                    "mixed" if i % 4 == 0 => format!(" **new** {word}"),
+                    "fence" => format!("let {word} = 1;\n"),
+                    "table" => format!("| 2 | {word} |\n"),
+                    _ => format!(" {word}"),
+                };
+                let piece = delta(&step);
                 let key = pressed(KeyCode::Char('x'));
                 let begin = Instant::now();
                 app.daemon(piece).await;
@@ -53035,11 +53032,11 @@ mod tests {
                 assert!(drawn_at(&terminal, &"x".repeat(i)).is_some(), "{kind} {i}");
                 // Tables hold their new rows until a blank line fixes column widths.
                 assert_eq!(
-                    drawn_at(&terminal, "next").is_some(),
+                    drawn_at(&terminal, &word).is_some(),
                     kind != "table",
                     "{kind} {i}"
                 );
-                assert!(app.said.ends_with(step));
+                assert!(app.said.ends_with(&step));
                 eprintln!(
                     "stream_us {kind} {i} {} {}",
                     (end - typed).as_micros(),
@@ -53049,7 +53046,7 @@ mod tests {
             if kind == "table" {
                 app.daemon(delta("\n")).await;
                 app.draw(&mut terminal).unwrap();
-                assert!(drawn_at(&terminal, "next").is_some());
+                assert!(drawn_at(&terminal, "next24").is_some());
             }
         }
     }
