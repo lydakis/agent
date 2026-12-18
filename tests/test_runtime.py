@@ -2618,17 +2618,21 @@ class RuntimeTests(ModelFixture):
             waited = client.request('wait', handles=[handle], timeout_ms=15_000)['result']['results'][handle]
             return {key: waited.get(key) for key in ('exit_code', 'success', 'detail')}
 
-        # Each runs past a restart: 3, a signal, 0, and one whose output
-        # goes where it sends it. One ends while no daemon runs: once the
-        # daemon is gone, whatever a slow machine took for the turns between.
+        # Each runs past a restart: 3, a signal, 0, one whose output goes
+        # where it sends it, and one whose record goes, each once the next
+        # daemon has started.
+        # One ends while no daemon runs: once the daemon is gone, whatever
+        # a slow machine took for the turns between.
         gone = self.path / 'daemon-gone'
+        back = self.path / 'daemon-back'
+        after = f'while [ ! -e {back} ]; do sleep .05; done'
         handles = {
-            'three': detach('sleep 1.5; exit 3', 'three'),
-            'killed': detach('sleep 1.5; kill -9 $$', 'killed'),
-            'zero': detach('sleep 1.5', 'zero'),
-            'written': detach('sleep 1.5; echo out > written.txt', 'written'),
+            'three': detach(f'{after}; exit 3', 'three'),
+            'killed': detach(f'{after}; kill -9 $$', 'killed'),
+            'zero': detach(after, 'zero'),
+            'written': detach(f'{after}; echo out > written.txt', 'written'),
+            'lost': detach(f'{after}; exit 3', 'lost'),
             'unwatched': detach(f'while [ ! -e {gone} ]; do sleep .05; done; exit 6', 'unwatched'),
-            'lost': detach('sleep 1.5; exit 3', 'lost'),
         }
         client.close(kill=True)
         gone.touch()
@@ -2636,15 +2640,19 @@ class RuntimeTests(ModelFixture):
         # One an earlier daemon started records nothing.
         (exits / handles['lost'].removeprefix('proc:')).unlink()
         client = self.client('shell')
+        # The next daemon watches again each one an earlier daemon started,
+        # oldest first, as it starts: once it has told of the newest's end,
+        # it has found the others, which end under it after that.
+        unwatched = ended(handles['unwatched'])
+        self.assertEqual((unwatched['exit_code'], unwatched['success']), (6, False))
+        self.assertIn('while no daemon watched it', unwatched['detail'])
+        back.touch()
         self.assertEqual(ended(handles['three']), {'exit_code': 3, 'success': False, 'detail': None})
         # Ended by a signal, as its shell reports one.
         self.assertEqual(ended(handles['killed']), {'exit_code': 128 + 9, 'success': False, 'detail': None})
         self.assertEqual(ended(handles['zero']), {'exit_code': 0, 'success': True, 'detail': None})
         self.assertEqual(ended(handles['written']), {'exit_code': 0, 'success': True, 'detail': None})
         self.assertEqual((self.path / 'written.txt').read_text(), 'out\n')
-        unwatched = ended(handles['unwatched'])
-        self.assertEqual((unwatched['exit_code'], unwatched['success']), (6, False))
-        self.assertIn('while no daemon watched it', unwatched['detail'])
         self.assertEqual(ended(handles['lost']),
                          {'exit_code': None, 'success': None, 'detail': 'its exit status was not recorded'})
         # This daemon's own child reports as it did, and each file goes
