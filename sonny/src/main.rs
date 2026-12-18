@@ -52998,6 +52998,8 @@ mod tests {
             ("prose", "", "The release is ready. ".repeat(750)),
             ("rich", "", "The **release** is `ready`. ".repeat(600)),
             ("mixed", "", "The **release** is `ready`. ".repeat(600)),
+            ("inline", "", "The **release** is `ready`. ".repeat(600)),
+            ("split", "", "The **release** is `ready`. ".repeat(600)),
             ("fence", "```rust\n", "let answer = 42;\n".repeat(200)),
             (
                 "table",
@@ -53017,6 +53019,15 @@ mod tests {
                 let word = format!("next{i:02}");
                 let step = match kind {
                     "mixed" if i % 4 == 0 => format!(" **new** {word}"),
+                    "inline" => format!(" **{word}** and `code` here."),
+                    // Alternate bold and code, each arriving in three pieces.
+                    "split" => match i % 8 {
+                        1 => format!(" **{word}"),
+                        3 => format!(" {word}**"),
+                        5 => format!(" `{word}"),
+                        7 => format!(" {word}`"),
+                        _ => format!(" {word}"),
+                    },
                     "fence" => format!("let {word} = 1;\n"),
                     "table" => format!("| 2 | {word} |\n"),
                     _ => format!(" {word}"),
