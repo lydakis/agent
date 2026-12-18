@@ -31688,6 +31688,7 @@ mod tests {
         );
     }
 
+    #[test]
     fn history_nodes_row_json_len_matches_serialized_bytes() {
         let samples = [
             0,
