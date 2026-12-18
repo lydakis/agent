@@ -20008,3 +20008,42 @@ The busy runs' history readers served 1,410 to 1,550 a second on 0.12.17 against
 | 10,000 | 27.95 | 25.65 |
 
 - Even at every size.
+
+## Faster `history_nodes` reads without schema changes, 2026-12-18
+
+`Database::history_nodes` (139.4 s across 14,058 calls in `bench/load_profile.json`) now reads `bots.head` directly (`SELECT head FROM bots WHERE name=?`) instead of calling `inspect()` (three-table join across `bot_instructions` and `texts`, 60+ column parses, and `ToolList` lookup), collects pages into a flat typed row vector with exact integer byte-budget accounting (`HistoryNodeRow::json_len`) rather than mutating `serde_json::Value` maps and calling `node.to_string()` on every row, collapses mid-turn fallback into one `lineage JOIN nodes` query, skips `json_each` for 0- and 1-turn workspace lookups, and replaces full-depth `oldest_first` binary search with a `floor <= 1` shortcut plus exponential search and narrowed-top binary search. Because `written_ms` lives only on `nodes` (column 13, after `item`), recursive CTEs over `lineage` + batched `nodes` queries (`15,617` SQLite VM steps for 400 rows) or over `nodes` (`12,011` VM steps) were measured slower than the cached 10-VM-step point lookup (`4,000` VM steps for 400 rows) and discarded.
+
+Matched release ABBA (`cc05524` vs head, four alternating rounds per side in ABBA order after settling the background history index, copied binaries, byte-for-byte identical JSON verified on every workload). Large store: 50.2 MiB (16 interleaved bots × 60 turns × 12 nodes with 10 KiB overflow tool items + 5,000-node deep bot + deleted fork source + 120-turn 3 KiB-folder byte-budget bot, realistic settings/metadata/12 declared tools); small store: 648 KiB (1-turn, 2-node bot). Medians:
+
+| Workload | Base mean ms | Head mean ms | Change | Base CPU ms/call | Head CPU ms/call | CPU change |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| large, `limit=400` (16 bots) | 3.743 | 3.133 | -16.3% | 2.708 | 2.292 | -15.4% |
+| large, `limit=200` (16 bots) | 1.961 | 1.596 | -18.6% | 1.458 | 1.198 | -17.9% |
+| large, `limit=50` (16 bots) | 0.776 | 0.597 | -23.0% | 0.547 | 0.391 | -28.6% |
+| large, `limit=1` (16 bots) | 0.390 | 0.209 | -46.4% | 0.273 | 0.117 | -57.1% |
+| 5k-node bot, `oldest_first`, `min_node=None` | 1.066 | 0.507 | -52.4% | 0.820 | 0.352 | -57.1% |
+| 5k-node bot, `oldest_first`, `min_node` 10 from tip | 0.586 | 0.277 | -52.6% | 0.430 | 0.156 | -63.6% |
+| 5k-node bot, `oldest_first`, `min_node` mid-history | 0.937 | 0.713 | -23.9% | 0.742 | 0.469 | -36.8% |
+| mid-turn boundary, `limit=7` (16 bots) | 0.445 | 0.247 | -44.5% | 0.312 | 0.156 | -50.0% |
+| deleted fork source retained turns, `limit=50` | 0.608 | 0.453 | -25.4% | 0.391 | 0.273 | -30.0% |
+| `HISTORY_PAGE_BYTES` truncation, `limit=400` | 4.093 | 3.616 | -11.7% | 2.708 | 2.292 | -15.4% |
+| tiny 1-turn bot (2 nodes), `limit=400` | 0.391 | 0.285 | -27.1% | 0.267 | 0.133 | -50.0% |
+
+Matched daemon hot-path screen (`bench.perf_gate`, two alternating rounds per side, `cc05524` vs head, medians; Sonny screen omitted):
+
+| Bench | Measure | Base | Head | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 81.97 | 84.468 | +3.0% |
+| admission | burst submit p99, ms | 26.1 | 25.2 | -3.4% |
+| completion | release to terminal p99, ms | 39.333 | 38.707 | -1.6% |
+| footprint | idle RSS, MiB | 19.955 | 22.941 | +15.0% |
+| footprint | per idle bot, KiB | 2.378 | 2.076 | -12.7% |
+| footprint | RSS after a turn each, MiB | 31.75 | 33.406 | +5.2% |
+| footprint | CPU per turn, ms | 1.417 | 1.403 | -1.0% |
+| footprint | written to disk per turn, KiB | 31.456 | 31.686 | +0.7% |
+| lifecycle | CPU, s | 1.345 | 1.52 | +13.0% |
+| lifecycle | p95 turn, ms | 653.84 | 675.038 | +3.2% |
+| lifecycle | peak RSS, MiB | 29.852 | 31.879 | +6.8% |
+
+`bench.perf_gate` reported zero failures and zero warnings (identical store work per turn; `note_pacing` 1 -> 0).
+

@@ -22150,112 +22150,184 @@ impl Database {
             return fail_with("invalid_history_limit", "limit must be 1 to 400");
         }
         let snapshot = self.conn.unchecked_transaction()?;
-        let head = self.inspect(name)?.head;
+        let head: Option<i64> = self
+            .conn
+            .prepare_cached("SELECT head FROM bots WHERE name=?")?
+            .query_row([name], |r| r.get(0))
+            .optional()?
+            .ok_or(Error::new("bot_not_found"))?;
         let mut next = from.or(head);
         let range_head = next;
         let floor = min_node.unwrap_or(0);
         if let Some(wanted) = from
-            && !self.in_lineage(head, wanted)?
+            && (head.is_none() || (head != Some(wanted) && !self.in_lineage(head, wanted)?))
         {
             return fail("item_not_in_bot_history");
         }
         if oldest_first && let Some(top) = next {
             // Node IDs increase along every lineage, including forks, so the
             // nodes at or past the floor are the lineage's newest stretch.
-            // Halve depths to find where it starts, then end the first page
-            // in it: each probe is one skip-pointer walk.
-            let depth = place(&self.conn, top)?
-                .ok_or_else(|| Error::new("storage_error"))?
-                .depth;
+            // Step back exponentially then halve depths from the narrowed top
+            // to find where it starts, then end the first page in it.
             next = None;
             if top >= floor {
-                let (mut low, mut high) = (1, depth);
-                while low < high {
-                    let middle = low + (high - low) / 2;
-                    if ancestor(&self.conn, top, depth, middle)?.is_some_and(|id| id >= floor) {
-                        high = middle;
-                    } else {
-                        low = middle + 1;
+                let depth = place(&self.conn, top)?
+                    .ok_or_else(|| Error::new("storage_error"))?
+                    .depth;
+                let (low, low_node) = if floor <= 1 {
+                    (1, None)
+                } else if top == floor {
+                    (depth, Some(top))
+                } else {
+                    let (mut low, mut high, mut high_node, mut step) = (1, depth, top, 1i64);
+                    while high > 1 {
+                        let probe = high.saturating_sub(step).max(1);
+                        if let Some(id) = ancestor(&self.conn, high_node, high, probe)?
+                            && id >= floor
+                        {
+                            (high, high_node) = (probe, id);
+                            step = step.saturating_mul(2);
+                        } else {
+                            low = probe + 1;
+                            break;
+                        }
                     }
-                }
-                next = ancestor(&self.conn, top, depth, (low + limit as i64 - 1).min(depth))?;
+                    while low < high {
+                        let middle = low + (high - low) / 2;
+                        if let Some(id) = ancestor(&self.conn, high_node, high, middle)?
+                            && id >= floor
+                        {
+                            (high, high_node) = (middle, id);
+                        } else {
+                            low = middle + 1;
+                        }
+                    }
+                    (low, Some(high_node))
+                };
+                let target = low.saturating_add(limit as i64 - 1).min(depth);
+                next = if target == depth {
+                    Some(top)
+                } else if target == low && low_node.is_some() {
+                    low_node
+                } else {
+                    ancestor(&self.conn, top, depth, target)?
+                };
             }
         }
-        let mut nodes = Vec::with_capacity(limit);
+        if next.is_none_or(|id| id < floor) {
+            snapshot.commit()?;
+            return Ok(json!({"nodes":[],"next_from":null,"next_newer":null,"workspaces":[]}));
+        }
+        let mut rows = Vec::with_capacity(limit);
         let mut statement = self
             .conn
             .prepare_cached("SELECT parent,turn,written_ms FROM nodes WHERE id=?")?;
         let mut unassigned = 0;
         while let Some(id) = next.filter(|id| *id >= floor) {
-            let (parent, turn, written): (Option<i64>, Option<i64>, Option<i64>) =
+            let (parent, turn, written_ms): (Option<i64>, Option<i64>, Option<i64>) =
                 statement.query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-            nodes.push(json!({"node":id,"turn":null}));
-            if let Some(written) = written {
-                nodes.last_mut().expect("just pushed")["written_ms"] = json!(written);
-            }
+            rows.push(HistoryNodeRow {
+                node: id,
+                turn: None,
+                written_ms,
+            });
             if let Some(turn) = turn {
-                for node in &mut nodes[unassigned..] {
-                    node["turn"] = json!(turn);
+                for row in &mut rows[unassigned..] {
+                    row.turn = Some(turn);
                 }
-                unassigned = nodes.len();
+                unassigned = rows.len();
             }
             next = parent;
-            if nodes.len() == limit {
+            if rows.len() == limit {
                 break;
             }
         }
         // Only turn-start nodes carry a turn. A page ending mid-turn takes the
         // turn of the nearest start above its oldest node, including retained
         // nodes of a deleted source.
-        if unassigned < nodes.len()
-            && let Some(oldest) = nodes.last().and_then(|n| n["node"].as_i64())
-            && let Some(start) = place(&self.conn, oldest)?.and_then(|p| p.start)
-        {
-            let turn: Option<i64> = self
+        if unassigned < rows.len()
+            && let Some(oldest) = rows.last().map(|row| row.node)
+            && let Some(turn) = self
                 .conn
-                .prepare_cached("SELECT turn FROM nodes WHERE id=?")?
-                .query_row([start], |r| r.get(0))?;
-            for node in &mut nodes[unassigned..] {
-                node["turn"] = json!(turn);
+                .prepare_cached(
+                    "SELECT s.turn FROM lineage l JOIN nodes s ON s.id=l.start WHERE l.node=?",
+                )?
+                .query_row([oldest], |r| r.get::<_, Option<i64>>(0))
+                .optional()?
+                .flatten()
+        {
+            for row in &mut rows[unassigned..] {
+                row.turn = Some(turn);
             }
         }
         // The folder each turn on the page ran in, so a path its messages name
         // resolves where it was written. Each folder is listed once with its
         // turns. A turn whose rows went with a deleted fork source is left out.
-        let mut turns: Vec<i64> = nodes.iter().filter_map(|n| n["turn"].as_i64()).collect();
+        let mut turns = Vec::new();
+        let mut prev_turn = None;
+        for row in &rows {
+            if let Some(turn) = row.turn
+                && prev_turn != Some(turn)
+            {
+                turns.push(turn);
+                prev_turn = Some(turn);
+            }
+        }
         turns.sort_unstable();
         turns.dedup();
-        let folders: HashMap<i64, String> = self
-            .conn
-            .prepare_cached(
-                "SELECT id,workspace FROM turns
-                 WHERE id IN (SELECT value FROM json_each(?1)) AND workspace IS NOT NULL",
-            )?
-            .query_map([json!(turns).to_string()], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<rusqlite::Result<_>>()?;
+        let folders: HashMap<i64, String> = match turns.as_slice() {
+            [] => HashMap::new(),
+            [turn] => self
+                .conn
+                .prepare_cached("SELECT workspace FROM turns WHERE id=? AND workspace IS NOT NULL")?
+                .query_row([*turn], |r| r.get::<_, String>(0))
+                .optional()?
+                .map(|folder| HashMap::from([(*turn, folder)]))
+                .unwrap_or_default(),
+            _ => {
+                use std::fmt::Write;
+                let mut ids = String::with_capacity(turns.len() * 8 + 2);
+                ids.push('[');
+                for (i, turn) in turns.iter().enumerate() {
+                    if i > 0 {
+                        ids.push(',');
+                    }
+                    let _ = write!(ids, "{turn}");
+                }
+                ids.push(']');
+                self.conn
+                    .prepare_cached(
+                        "SELECT id,workspace FROM turns
+                         WHERE id IN (SELECT value FROM json_each(?1)) AND workspace IS NOT NULL",
+                    )?
+                    .query_map([ids], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<rusqlite::Result<_>>()?
+            }
+        };
         // A page stays within `HISTORY_PAGE_BYTES` as sent: one whose turns
         // ran in many long folders ends early, from the end the next page
         // continues at (`next_from`, or `next_newer` oldest first). Its
         // first node always fits.
+        let total_rows = rows.len();
         let mut bytes = 0;
         let mut counted_turns = HashSet::new();
         let mut counted_folders = HashSet::new();
         let mut fits = 0;
-        let order: Vec<usize> = if oldest_first {
-            (0..nodes.len()).rev().collect()
-        } else {
-            (0..nodes.len()).collect()
-        };
-        for index in order {
-            let node = &nodes[index];
-            let mut size = node.to_string().len() + 1;
-            if let Some(turn) = node["turn"].as_i64()
+        for step in 0..total_rows {
+            let row = &rows[if oldest_first {
+                total_rows - 1 - step
+            } else {
+                step
+            }];
+            let mut size = row.json_len() + 1;
+            if let Some(turn) = row.turn
                 && counted_turns.insert(turn)
                 && let Some(folder) = folders.get(&turn)
             {
-                size += turn.to_string().len() + 1;
+                size += decimal_len(turn) + 1;
                 if counted_folders.insert(folder.as_str()) {
-                    size += json!(folder).to_string().len() + r#"{"folder":,"turns":[]},"#.len();
+                    size += serde_json::to_string(folder).expect("string").len()
+                        + r#"{"folder":,"turns":[]},"#.len();
                 }
             }
             if fits > 0 && bytes + size > HISTORY_PAGE_BYTES {
@@ -22264,37 +22336,45 @@ impl Database {
             bytes += size;
             fits += 1;
         }
-        if fits < nodes.len() {
+        if fits < total_rows {
             if oldest_first {
-                nodes.drain(..nodes.len() - fits);
+                rows.drain(..total_rows - fits);
             } else {
-                next = nodes[fits]["node"].as_i64();
-                nodes.truncate(fits);
+                next = Some(rows[fits].node);
+                rows.truncate(fits);
             }
         }
-        let next_newer = nodes
+        let next_newer = rows
             .first()
-            .and_then(|n| n["node"].as_i64())
+            .map(|row| row.node)
             .filter(|id| Some(*id) != range_head)
             .map(|id| id + 1);
-        let mut kept: Vec<i64> = nodes.iter().filter_map(|n| n["turn"].as_i64()).collect();
-        kept.sort_unstable();
-        kept.dedup();
+        let kept = if fits < total_rows {
+            let mut kept: Vec<i64> = rows.iter().filter_map(|row| row.turn).collect();
+            kept.sort_unstable();
+            kept.dedup();
+            kept
+        } else {
+            turns
+        };
         let mut workspaces: Vec<Value> = Vec::new();
-        let mut listed: HashMap<&str, usize> = HashMap::new();
-        for turn in kept {
-            let Some(folder) = folders.get(&turn) else {
-                continue;
-            };
-            let at = *listed.entry(folder.as_str()).or_insert_with(|| {
-                workspaces.push(json!({"folder": folder, "turns": []}));
-                workspaces.len() - 1
-            });
-            workspaces[at]["turns"]
-                .as_array_mut()
-                .expect("listed with turns")
-                .push(json!(turn));
+        if !folders.is_empty() {
+            let mut listed: HashMap<&str, usize> = HashMap::new();
+            for turn in kept {
+                let Some(folder) = folders.get(&turn) else {
+                    continue;
+                };
+                let at = *listed.entry(folder.as_str()).or_insert_with(|| {
+                    workspaces.push(json!({"folder": folder, "turns": []}));
+                    workspaces.len() - 1
+                });
+                workspaces[at]["turns"]
+                    .as_array_mut()
+                    .expect("listed with turns")
+                    .push(json!(turn));
+            }
         }
+        let nodes: Vec<Value> = rows.iter().map(HistoryNodeRow::to_json).collect();
         snapshot.commit()?;
         Ok(
             json!({"nodes":nodes,"next_from":next.filter(|id| *id >= floor),
@@ -29896,6 +29976,43 @@ fn deepest_at_most(conn: &Connection, (node, depth): (i64, i64), id: i64) -> Res
     Ok((fitting.ok_or_else(|| Error::new("storage_error"))?, fits))
 }
 
+/// One node entry collected by [`Database::history_nodes`] before JSON
+/// materialization, so page walking and `HISTORY_PAGE_BYTES` accounting avoid
+/// per-row `serde_json::Value` allocations and throwaway serializations.
+#[derive(Debug, Clone, Copy)]
+struct HistoryNodeRow {
+    node: i64,
+    turn: Option<i64>,
+    written_ms: Option<i64>,
+}
+
+impl HistoryNodeRow {
+    /// Exact byte length of `self.to_json().to_string()`.
+    fn json_len(&self) -> usize {
+        // `{"node":,"turn":}` is 17 bytes; `,"written_ms":` adds 14 bytes.
+        17 + decimal_len(self.node)
+            + self.turn.map_or(4, decimal_len)
+            + self.written_ms.map_or(0, |w| 14 + decimal_len(w))
+    }
+
+    fn to_json(&self) -> Value {
+        let mut map = serde_json::Map::new();
+        map.insert("node".into(), Value::from(self.node));
+        map.insert("turn".into(), self.turn.map_or(Value::Null, Value::from));
+        if let Some(written) = self.written_ms {
+            map.insert("written_ms".into(), Value::from(written));
+        }
+        Value::Object(map)
+    }
+}
+
+fn decimal_len(n: i64) -> usize {
+    if n == 0 {
+        return 1;
+    }
+    usize::from(n < 0) + (n.unsigned_abs().ilog10() as usize + 1)
+}
+
 // Last in the file: bench.query_plans audits the statements above the first
 // test marker.
 #[cfg(test)]
@@ -31451,5 +31568,383 @@ mod tests {
                 "due {due}: {few} steps with 200 held, {many} with 10,000"
             );
         }
+    }
+
+    #[test]
+    fn history_nodes_row_json_len_matches_serialized_bytes() {
+        let samples = [
+            0,
+            1,
+            9,
+            10,
+            99,
+            100,
+            -1,
+            -9,
+            -10,
+            1_700_000_000_000,
+            i64::MAX,
+            i64::MIN,
+        ];
+        for &node in &samples {
+            for turn in [None, Some(0), Some(7), Some(-42), Some(i64::MAX)] {
+                for written_ms in [None, Some(0), Some(1_700_000_000_000), Some(i64::MIN)] {
+                    let row = HistoryNodeRow {
+                        node,
+                        turn,
+                        written_ms,
+                    };
+                    assert_eq!(
+                        row.json_len(),
+                        row.to_json().to_string().len(),
+                        "mismatch for {row:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn history_nodes_skips_inspect_and_bounds_vm_steps_across_depths() {
+        let build = |depth_total: i64| -> (Database, i64, i64) {
+            let mut db = Database::initialize(Connection::open_in_memory().unwrap()).unwrap();
+            let tools = vec!["read".to_owned()];
+            let binding = Binding {
+                provider: "openai",
+                family: Family::Responses,
+                model: "synthetic",
+                instructions: "test",
+                effort: None,
+                budget_tokens: None,
+                budget_counts: Default::default(),
+                tools: &tools,
+                created_by: None,
+                created_by_id: None,
+                compaction_instructions: None,
+                compaction_model: None,
+                fallback: None,
+                gate: None,
+                settings: Default::default(),
+                declared: None,
+                sets: None,
+                select: None,
+                request_id: None,
+                starts_line: false,
+                profile: None,
+                metadata: None,
+            };
+            db.create("Bob", Some("/ws/bob"), binding).unwrap();
+            let tx = db.conn.unchecked_transaction().unwrap();
+            let mut parent = None;
+            let mut turn_id = 0i64;
+            let mut start = None;
+            let mut near_tip_id = 0i64;
+            for d in 1..=depth_total {
+                let id = d * 2;
+                let starts_turn = (d - 1) % 10 == 0;
+                if starts_turn {
+                    turn_id += 1;
+                    tx.execute(
+                        "INSERT INTO messages(id,bot,request_id,delivery,status,text)
+                         VALUES (?1,'Bob',printf('r%d',?1),'queue','done','go')",
+                        [turn_id],
+                    )
+                    .unwrap();
+                    tx.execute(
+                        "INSERT INTO turns(id,bot,status,workspace,started_ms)
+                         VALUES (?1,'Bob','completed','/ws/bob',1700000000000)",
+                        [turn_id],
+                    )
+                    .unwrap();
+                    start = Some(id);
+                }
+                let skip = if d > 1 {
+                    let target = skip_depth(d);
+                    Some(target * 2)
+                } else {
+                    None
+                };
+                tx.execute(
+                    "INSERT INTO nodes(id,parent,item,total_bytes,depth,turn,turn_seq,written_ms)
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+                    params![
+                        id,
+                        parent,
+                        b"{}".as_slice(),
+                        d * 2,
+                        d,
+                        starts_turn.then_some(turn_id),
+                        starts_turn.then_some(turn_id),
+                        1_700_000_000_000i64 + d,
+                    ],
+                )
+                .unwrap();
+                tx.execute(
+                    "INSERT INTO lineage(node,parent,depth,skip,start) VALUES (?1,?2,?3,?4,?5)",
+                    params![id, parent, d, skip, start],
+                )
+                .unwrap();
+                if d == depth_total - 9 {
+                    near_tip_id = id;
+                }
+                parent = Some(id);
+            }
+            let head = parent.unwrap();
+            tx.execute("UPDATE bots SET head=?1 WHERE name='Bob'", [head])
+                .unwrap();
+            tx.commit().unwrap();
+            (db, head, near_tip_id)
+        };
+
+        let inspect_sql = format!(
+            "SELECT {} FROM bots JOIN bot_instructions i USING(id)
+                     JOIN texts it ON it.id=i.instructions
+                     LEFT JOIN texts ct ON ct.id=i.compaction_instructions
+                     WHERE name=?",
+            Database::COLUMNS
+        );
+        let node_sql = "SELECT parent,turn,written_ms FROM nodes WHERE id=?";
+        let place_sql = "SELECT parent,depth,skip,start FROM lineage WHERE node=?";
+
+        let mut newest_steps_400 = Vec::new();
+        let mut near_tip_place_steps = Vec::new();
+        for depth_total in [500i64, 1000, 2000] {
+            let (db, head, near_tip) = build(depth_total);
+            let vm = |sql: &str| {
+                db.conn
+                    .prepare_cached(sql)
+                    .unwrap()
+                    .get_status(rusqlite::StatementStatus::VmStep)
+            };
+            // Warm statement cache on inspect once, then verify history_nodes never runs it.
+            let _ = db.inspect("Bob").unwrap();
+            let inspect_before = vm(&inspect_sql);
+            for limit in [1usize, 50, 200, 400] {
+                let before = vm(node_sql);
+                let page = db.history_nodes("Bob", None, limit, None, false).unwrap();
+                let delta = vm(node_sql) - before;
+                assert_eq!(page["nodes"].as_array().unwrap().len(), limit);
+                assert_eq!(
+                    delta,
+                    (limit as i32) * 10,
+                    "depth={depth_total} limit={limit}"
+                );
+                if limit == 400 {
+                    newest_steps_400.push(delta);
+                }
+            }
+            assert_eq!(
+                vm(&inspect_sql) - inspect_before,
+                0,
+                "history_nodes must not run full inspect()"
+            );
+
+            // oldest_first with min_node=None skips binary search: exactly 1 place + 1 ancestor walk.
+            let expected_before = vm(place_sql);
+            let _ = place(&db.conn, head).unwrap();
+            let _ = ancestor(&db.conn, head, depth_total, 50).unwrap();
+            let expected_delta = vm(place_sql) - expected_before;
+
+            let p_before = vm(place_sql);
+            let oldest = db.history_nodes("Bob", None, 50, None, true).unwrap();
+            let p_delta = vm(place_sql) - p_before;
+            assert_eq!(oldest["nodes"].as_array().unwrap().len(), 50);
+            assert_eq!(
+                oldest["nodes"].as_array().unwrap().last().unwrap()["node"],
+                2
+            );
+            assert_eq!(
+                p_delta, expected_delta,
+                "oldest_first(min_node=None) ran extra place queries at depth={depth_total}"
+            );
+
+            // oldest_first with min_node near tip stays bounded regardless of total depth.
+            let p_before = vm(place_sql);
+            let near = db
+                .history_nodes("Bob", None, 50, Some(near_tip), true)
+                .unwrap();
+            let near_delta = vm(place_sql) - p_before;
+            assert_eq!(near["nodes"].as_array().unwrap().len(), 10);
+            assert_eq!(
+                near["nodes"].as_array().unwrap().last().unwrap()["node"],
+                near_tip
+            );
+            near_tip_place_steps.push(near_delta);
+        }
+        assert_eq!(newest_steps_400, vec![4000, 4000, 4000]);
+        assert!(
+            near_tip_place_steps[2] <= near_tip_place_steps[0] + 40,
+            "near-tip oldest_first grew with depth: {near_tip_place_steps:?}"
+        );
+    }
+
+    #[test]
+    fn history_nodes_edge_cases_and_counter_workloads() {
+        let mut db = Database::initialize(Connection::open_in_memory().unwrap()).unwrap();
+        let tools = vec!["read".to_owned()];
+        let make_binding = || Binding {
+            provider: "openai",
+            family: Family::Responses,
+            model: "synthetic",
+            instructions: "test",
+            effort: None,
+            budget_tokens: None,
+            budget_counts: Default::default(),
+            tools: &tools,
+            created_by: None,
+            created_by_id: None,
+            compaction_instructions: None,
+            compaction_model: None,
+            fallback: None,
+            gate: None,
+            settings: Default::default(),
+            declared: None,
+            sets: None,
+            select: None,
+            request_id: None,
+            starts_line: false,
+            profile: None,
+            metadata: None,
+        };
+        assert_eq!(
+            db.history_nodes("missing", None, 10, None, false)
+                .unwrap_err()
+                .code,
+            "bot_not_found"
+        );
+        assert_eq!(
+            db.history_nodes("missing", None, 0, None, false)
+                .unwrap_err()
+                .code,
+            "invalid_history_limit"
+        );
+        assert_eq!(
+            db.history_nodes("missing", None, 401, None, false)
+                .unwrap_err()
+                .code,
+            "invalid_history_limit"
+        );
+
+        db.create("empty", Some("/ws/empty"), make_binding())
+            .unwrap();
+        assert_eq!(
+            db.history_nodes("empty", Some(1), 10, None, false)
+                .unwrap_err()
+                .code,
+            "item_not_in_bot_history"
+        );
+        let empty_page = db.history_nodes("empty", None, 10, None, false).unwrap();
+        assert_eq!(
+            empty_page,
+            json!({"nodes":[],"next_from":null,"next_newer":null,"workspaces":[]})
+        );
+
+        // 1-turn tiny bot: verify single-turn workspace query avoids json_each,
+        // written_ms NULL omission, and from==head shortcut.
+        db.create("tiny", Some("/ws/tiny"), make_binding()).unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO messages(id,bot,request_id,delivery,status,text)
+                 VALUES (10,'tiny','r1','queue','done','hi')",
+                [],
+            )
+            .unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO turns(id,bot,status,workspace,started_ms)
+                 VALUES (10,'tiny','completed','/ws/tiny',1700000000000)",
+                [],
+            )
+            .unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO nodes(id,parent,item,total_bytes,depth,turn,turn_seq,written_ms)
+                 VALUES (2,NULL,X'7B7D',2,1,10,1,NULL),
+                        (5,2,X'7B7D',4,2,NULL,NULL,1700000000005)",
+                [],
+            )
+            .unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO lineage(node,parent,depth,skip,start)
+                 VALUES (2,NULL,1,NULL,2),(5,2,2,NULL,2)",
+                [],
+            )
+            .unwrap();
+        db.conn
+            .execute("UPDATE bots SET head=5 WHERE name='tiny'", [])
+            .unwrap();
+
+        let json_each_turns = "SELECT id,workspace FROM turns
+                         WHERE id IN (SELECT value FROM json_each(?1)) AND workspace IS NOT NULL";
+        let before = db
+            .conn
+            .prepare_cached(json_each_turns)
+            .unwrap()
+            .get_status(rusqlite::StatementStatus::VmStep);
+        let full = db.history_nodes("tiny", None, 400, None, false).unwrap();
+        let after = db
+            .conn
+            .prepare_cached(json_each_turns)
+            .unwrap()
+            .get_status(rusqlite::StatementStatus::VmStep);
+        assert_eq!(after - before, 0, "1-turn page should not run json_each");
+        assert_eq!(
+            full,
+            json!({
+                "nodes": [
+                    {"node": 5, "turn": 10, "written_ms": 1700000000005i64},
+                    {"node": 2, "turn": 10},
+                ],
+                "next_from": null,
+                "next_newer": null,
+                "workspaces": [{"folder": "/ws/tiny", "turns": [10]}],
+            })
+        );
+        // `from == head` shortcut produces the exact same page.
+        assert_eq!(
+            db.history_nodes("tiny", Some(5), 400, None, false).unwrap(),
+            full
+        );
+        // `limit = 1` mid-turn page resolves turn via lineage.start and sets next_from.
+        let one = db.history_nodes("tiny", None, 1, None, false).unwrap();
+        assert_eq!(
+            one,
+            json!({
+                "nodes": [{"node": 5, "turn": 10, "written_ms": 1700000000005i64}],
+                "next_from": 2,
+                "next_newer": null,
+                "workspaces": [{"folder": "/ws/tiny", "turns": [10]}],
+            })
+        );
+        // `oldest_first` across boundary min_node values: None, 0, 1, 2, 3 (gap), 5 (head), 6 (past head).
+        assert_eq!(
+            db.history_nodes("tiny", None, 1, None, true).unwrap()["nodes"],
+            json!([{"node": 2, "turn": 10}])
+        );
+        assert_eq!(
+            db.history_nodes("tiny", None, 1, Some(0), true).unwrap()["nodes"],
+            json!([{"node": 2, "turn": 10}])
+        );
+        assert_eq!(
+            db.history_nodes("tiny", None, 1, Some(1), true).unwrap()["nodes"],
+            json!([{"node": 2, "turn": 10}])
+        );
+        assert_eq!(
+            db.history_nodes("tiny", None, 1, Some(2), true).unwrap()["nodes"],
+            json!([{"node": 2, "turn": 10}])
+        );
+        assert_eq!(
+            db.history_nodes("tiny", None, 1, Some(3), true).unwrap()["nodes"],
+            json!([{"node": 5, "turn": 10, "written_ms": 1700000000005i64}])
+        );
+        assert_eq!(
+            db.history_nodes("tiny", None, 1, Some(5), true).unwrap()["nodes"],
+            json!([{"node": 5, "turn": 10, "written_ms": 1700000000005i64}])
+        );
+        assert_eq!(
+            db.history_nodes("tiny", None, 1, Some(6), true).unwrap(),
+            json!({"nodes":[],"next_from":null,"next_newer":null,"workspaces":[]})
+        );
     }
 }
