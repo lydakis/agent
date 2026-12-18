@@ -55234,6 +55234,48 @@ mod tests {
         assert!(!app.composer_mouse(&over));
     }
 
+    /// Drive the terminal's Ctrl+R search with an in-memory history. Keep
+    /// file reads and the cost of constructing the fixture out of the clock.
+    #[tokio::test]
+    #[ignore = "see terminal picker benchmarks in docs/BENCHMARKS.md"]
+    async fn prompt_search_latency() {
+        let mut app = app(daemon_answering(|_| json!({})).await);
+        let mut terminal =
+            Terminal::new(Shot(ratatui::backend::TestBackend::new(100, 24))).unwrap();
+        app.draw(&mut terminal).unwrap();
+        for size in [50, 5_000] {
+            let prompts = (1..=size).map(|i| {
+                let action = if i % 5 == 0 { "review" } else { "check" };
+                (i, format!("{action} the changes in package {i} and explain the implications for the next deployment, including the tests and release notes"))
+            }).collect();
+            app.searching = Some(Search::new(prompts));
+            app.draw(&mut terminal).unwrap();
+            let key = |code| Event::Key(event::KeyEvent::new(code, KeyModifiers::NONE));
+            for (step, code) in [
+                ("down", KeyCode::Down),
+                ("first", KeyCode::Char('r')),
+                ("more", KeyCode::Char('e')),
+                ("back", KeyCode::Backspace),
+            ] {
+                let start = Instant::now();
+                app.key(key(code)).await;
+                let ranked = start.elapsed();
+                app.draw(&mut terminal).unwrap();
+                let elapsed = start.elapsed();
+                let search = app.searching.as_ref().unwrap();
+                let wanted = if step == "down" { 2 } else { 5 };
+                assert_eq!(search.prompts[search.found[search.pick].0].0, wanted);
+                assert!(drawn_at(&terminal, &format!("package {wanted} ")).is_some());
+                eprintln!(
+                    "prompt_us {size} {step} {} {} {}",
+                    search.found.len(),
+                    ranked.as_micros(),
+                    elapsed.as_micros()
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn ctrl_r_finds_a_prompt_sent_before_and_leaves_it_to_edit() {
         let mut app = app(daemon_answering(|_| json!({})).await);
