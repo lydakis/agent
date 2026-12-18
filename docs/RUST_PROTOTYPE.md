@@ -3783,11 +3783,11 @@ profile names its tools and `settings` others, and sends it `message` as its fir
 takes them, so a `schema` makes its first reply JSON that follows it, as
 nanocode's subagent output contracts and Sonny's workflow `agent()` do. A `name` with no
 dot is put in the caller's project (`review` from `shop.lead` is
-`shop.review`). Its instructions are those `run --new` gives: the preamble
-alone; with `agents`, those a client composes for the folder (its
-`AGENTS.md` files, skills and memory); with `profile`, those in that role,
-with its model and tools; or `instructions`, exactly as given, which takes
-neither of the others. `model` and `effort` default to the caller's, or the
+`shop.review`). Its instructions are those a client composes for the
+folder (the preamble, its `AGENTS.md` files, skills and memory), as Codex's
+sub-agents are told their folder's `AGENTS.md`; with `profile`, those in
+that role, with its model and tools; or `instructions`, exactly as given,
+which takes no profile. `model` and `effort` default to the caller's, or the
 profile's model. `budget_tokens`, `budget_counts`,
 `compaction_instructions` (empty: it never compacts), `compaction_model`,
 `fallback` and a gate (`approve`, `approver`, `approve_expire_ms`) are
