@@ -28298,9 +28298,20 @@ impl App {
         if self.projects.is_some() {
             open_rows.clear();
         }
+        // A pause's rows are pinned over the status row, in every view,
+        // a blank row parting them from what is above: what else is open
+        // gives way to them.
+        let pause_rows: Vec<Line<'static>> = (self.paused.as_ref())
+            .map(|pause| {
+                let rows = self.pause_rows(pause, width.min(measure()));
+                std::iter::once(Line::default()).chain(rows).collect()
+            })
+            .unwrap_or_default();
         let spare = room.saturating_sub(composer_rows.len()) + 1;
-        let hidden = open_rows.len().saturating_sub(spare.max(1));
-        open_rows.drain(..hidden);
+        let hidden = (open_rows.len() + pause_rows.len()).saturating_sub(spare.max(1));
+        open_rows.drain(..hidden.min(open_rows.len()));
+        let pause_at = open_rows.len() as u16 + 1;
+        open_rows.extend(pause_rows);
         let live_rows = open_rows.len().max(1) as u16;
         self.flush();
         // Set never to open by itself, it is beside only once opened.
@@ -28945,6 +28956,21 @@ impl App {
             }
             let [live, status, gap, composer, pad, footer] = areas(view, live_rows);
             frame.render_widget(Paragraph::new(open_rows.clone()), live);
+            // Who paused opens it, as its name does anywhere.
+            let pauser: Vec<(String, String)> = (self.paused.as_ref())
+                .and_then(|pause| pause["by"].as_str())
+                .map(|bot| (self.hint_name(bot), bot.to_owned()))
+                .into_iter()
+                .collect();
+            let pinned = open_rows.get(pause_at as usize..).unwrap_or_default();
+            for (y, from, to, bot) in links::agents_on(pinned, &pauser) {
+                let columns = (live.x + from)..(live.x + to).min(live.right());
+                opens_at.push((
+                    live.y + pause_at + y as u16,
+                    columns,
+                    format!("{}{bot}", links::AGENT),
+                ));
+            }
             // The conversation's column and no wider, as the composer and
             // the footer are.
             let status = Rect {
@@ -29753,6 +29779,128 @@ impl App {
         self.status_row(usize::MAX)
     }
 
+    /// While every agent is paused, the rows over the status row, pinned
+    /// above the composer in every view: who paused, then why, whole,
+    /// wrapped at a word and hung under the words, six rows at most.
+    fn pause_rows(&self, pause: &Value, width: usize) -> Vec<Line<'static>> {
+        // An agent by its name, short in this project and a link; the
+        // person is `you`.
+        let by = match pause["by"].as_str() {
+            Some(bot) if bot != self.bot => Span::raw(self.hint_name(bot)).fg(Color::Blue),
+            Some(bot) => Span::raw(self.hint_name(bot)),
+            None => Span::raw("you"),
+        };
+        let mut head = vec![
+            Span::raw("■ ").fg(Color::Yellow),
+            Span::raw("Every agent is paused").bold(),
+            Span::raw(" by ").dim(),
+            by,
+        ];
+        // Who paused keeps its room before the words do.
+        if Line::from(head.clone()).width() > width {
+            head[1] = Span::raw("Paused").bold();
+        }
+        let mut rows = vec![fit_row(Line::from(head), width)];
+        let hung = || Span::raw(PAUSE_HANG);
+        let mut reason: Vec<Line<'static>> = (pause["reason"].as_str().unwrap_or_default())
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .flat_map(|line| {
+                let line = Line::from(line.trim_end().to_owned());
+                transcript::wrap(line, width, hung(), hung())
+            })
+            .map(|mut row| {
+                // No space left where a row broke at a word.
+                if let Some(last) = row.spans.last_mut() {
+                    let kept = last.content.trim_end().len();
+                    last.content.to_mut().truncate(kept);
+                }
+                row
+            })
+            .collect();
+        // A longer one is cut at a word on its last row, with `…`; the
+        // pauser's name is the door to the rest.
+        if reason.len() > PAUSE_REASON_ROWS {
+            reason.truncate(PAUSE_REASON_ROWS);
+            let last = reason.pop().unwrap_or_default().to_string();
+            let words = last[PAUSE_HANG.len()..].to_owned();
+            let room = width.saturating_sub(PAUSE_HANG.len());
+            let cut = match words.width() < room {
+                true => format!("{words}…"),
+                false => cut_at_word(&words, room),
+            };
+            reason.push(Line::from(vec![hung(), Span::raw(cut)]));
+        }
+        rows.extend(reason);
+        rows
+    }
+
+    /// The pause's own row, under its reason: whose turns it parked, Esc
+    /// in the window of one, `/resume`, and an approval waiting. Each
+    /// gives way in its turn: the parked names one at a time into `+N`,
+    /// then the approval, then the last name into a count. `/resume` and
+    /// `esc ends this one` never do.
+    fn pause_row(&self, pause: &Value, width: usize) -> Line<'static> {
+        let parked: Vec<&str> = (pause["parked"]["bots"].as_array())
+            .map(|bots| bots.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        let total = (pause["parked"]["total"].as_u64()).unwrap_or(parked.len() as u64);
+        // Whose turns it parked, so the one doing harm can be stopped
+        // before the line goes on: Esc in its window ends its turn.
+        let ends = self.running.is_some() && parked.contains(&self.bot.as_str());
+        let approval = self.calls_waiting().0 > 0;
+        let row = |names: usize, approval: bool| {
+            let mut line = vec![Span::raw(PAUSE_HANG)];
+            let part = |line: &mut Vec<Span<'static>>, spans: Vec<Span<'static>>| {
+                if line.len() > 1 {
+                    line.push(Span::raw(" · ").dim());
+                }
+                line.extend(spans);
+            };
+            if total > 0 {
+                let mut said = vec![Span::raw("parked ").dim()];
+                // Each by its name, short in this project and a link;
+                // this window's own is plain words.
+                for (at, bot) in parked.iter().take(names).enumerate() {
+                    if at > 0 {
+                        said.push(Span::raw(", ").dim());
+                    }
+                    let name = Span::raw(self.hint_name(bot));
+                    said.push(match *bot == self.bot {
+                        true => name,
+                        false => name.fg(Color::Blue),
+                    });
+                }
+                let named = names.min(parked.len());
+                let more = total.saturating_sub(named as u64);
+                match named {
+                    0 => said.push(Span::raw(background::thousands(total)).dim()),
+                    _ if more > 0 => {
+                        said.push(Span::raw(format!(" +{}", background::thousands(more))).dim());
+                    }
+                    _ => {}
+                }
+                part(&mut line, said);
+            }
+            if ends {
+                part(
+                    &mut line,
+                    vec![Span::raw("esc"), Span::raw(" ends this one").dim()],
+                );
+            }
+            part(&mut line, vec![Span::raw("/resume")]);
+            if approval {
+                part(&mut line, vec![Span::raw("an approval waits").dim()]);
+            }
+            Line::from(line)
+        };
+        [(3, true), (2, true), (1, true), (1, false), (0, false)]
+            .into_iter()
+            .map(|(names, shown)| row(names, approval && shown))
+            .find(|line| line.width() <= width)
+            .unwrap_or_else(|| row(0, false))
+    }
+
     /// The status row, `width` wide: what happens now, the first that
     /// applies of a pause, an approval, the agent's turn or its phase
     /// without one, and a notice. Never wider than `width`: each kind
@@ -29781,56 +29929,10 @@ impl App {
             return self.running_row(phase, Vec::new(), width);
         }
         // A pause holds every approved call too, so it is shown first, and
-        // the approval keys wait for the resume.
+        // the approval keys wait for the resume. Who paused and why stand
+        // in the rows above it ([`App::pause_rows`]).
         if let Some(pause) = &self.paused {
-            let by = pause["by"].as_str().unwrap_or("you");
-            // `■` and its words, as an interrupted turn: `⏸` is an approval.
-            let mut line = vec![
-                Span::raw("■ ").dim(),
-                Span::raw("Every agent is paused").bold(),
-                Span::raw(format!(" by {by}: ")).dim(),
-            ];
-            let reason = first_line(pause["reason"].as_str().unwrap_or_default());
-            // Whose turns it parked, so the one doing harm can be stopped
-            // before the line goes on: Esc in its window ends its turn.
-            let parked: Vec<&str> = (pause["parked"]["bots"].as_array())
-                .map(|bots| bots.iter().filter_map(Value::as_str).collect())
-                .unwrap_or_default();
-            if !parked.is_empty() {
-                let total = pause["parked"]["total"]
-                    .as_u64()
-                    .unwrap_or(parked.len() as u64);
-                let more = total.saturating_sub(parked.len().min(3) as u64);
-                line.push(Span::raw(" · parked ").dim());
-                // Each by its name, short in this project and a link;
-                // this window's own is plain words.
-                for (at, bot) in parked.iter().take(3).enumerate() {
-                    if at > 0 {
-                        line.push(Span::raw(", "));
-                    }
-                    let name = Span::raw(self.hint_name(bot));
-                    line.push(match *bot == self.bot {
-                        true => name,
-                        false => name.fg(Color::Blue),
-                    });
-                }
-                if more > 0 {
-                    line.push(Span::raw(format!(" +{more}")).dim());
-                }
-                if self.running.is_some() && parked.contains(&self.bot.as_str()) {
-                    line.push(Span::raw(" · Esc ends this one").dim());
-                }
-            }
-            line.push(Span::raw(" · /resume").dim());
-            if self.calls_waiting().0 > 0 {
-                line.push(Span::raw(" · an approval waits").dim());
-            }
-            // The reason gives way first, at a word: who paused, whose
-            // turns it parked and the keys stay.
-            let rest: usize = line.iter().map(Span::width).sum();
-            let reason = cut_at_word(&reason, width.saturating_sub(rest));
-            line.insert(3, Span::raw(reason));
-            return Line::from(line);
+            return self.pause_row(pause, width);
         }
         if let Some(call) = self.waiting() {
             // Only the keys: the call is written out whole right above,
@@ -31150,6 +31252,12 @@ fn fit_row(line: Line<'static>, width: usize) -> Line<'static> {
     spans.push(Span::styled("…", style));
     Line::from(spans).style(line.style)
 }
+
+/// How far a pause's reason and its row hang: under the words, past `■ `.
+const PAUSE_HANG: &str = "  ";
+
+/// The most rows a pause's reason takes over the status row.
+const PAUSE_REASON_ROWS: usize = 6;
 
 fn cut_at_word(text: &str, room: usize) -> String {
     if text.width() <= room {
@@ -34210,6 +34318,296 @@ mod tests {
         std::fs::remove_dir_all(home).unwrap();
     }
 
+    /// A pause as a window draws it, `width` wide: its rows over the
+    /// status row, then the status row.
+    fn pause_shown(app: &App, width: usize) -> Vec<String> {
+        let pause = app.paused.as_ref().expect("a pause");
+        let mut rows: Vec<String> = (app.pause_rows(pause, width).iter())
+            .map(Line::to_string)
+            .collect();
+        rows.push(app.status_row(width).to_string());
+        rows
+    }
+
+    /// The brief's own reason, and one of three paragraphs.
+    const PAUSED_WHY: &str = "tests on main fail since #2031 and three tasks are pushing fixes on top; stopping before they stack more";
+    const PAUSED_PARAGRAPHS: &str = "The mailer sends the beta welcome to every customer.\n\nIt reads segments.audience(\"beta\"), which returns everyone when the tag is missing.\n\nRestore the tag on the 40 beta accounts before you resume.";
+
+    #[tokio::test]
+    async fn a_pause_says_who_paused_then_why_whole_then_whom_it_parked() {
+        let mut app = app(daemon_answering(|_| json!({})).await);
+        let parked =
+            json!({"bots": ["tally.fix", "tally.halves", "tally.readme", "tally.x"], "total": 9});
+        app.paused =
+            Some(json!({"reason": PAUSED_WHY, "by": "tally.lead", "at_ms": 1, "parked": parked}));
+        // An agent paused: its name, then why, every word of it, hung
+        // under the words and wrapped at a word to the width; then whom it
+        // parked, the names giving way one at a time into +N.
+        assert_eq!(
+            pause_shown(&app, 100),
+            [
+                "■ Every agent is paused by tally.lead",
+                "  tests on main fail since #2031 and three tasks are pushing fixes on top; stopping before they",
+                "  stack more",
+                "  parked tally.fix, tally.halves, tally.readme +6 · /resume",
+            ]
+        );
+        assert_eq!(
+            pause_shown(&app, 60),
+            [
+                "■ Every agent is paused by tally.lead",
+                "  tests on main fail since #2031 and three tasks are pushing",
+                "  fixes on top; stopping before they stack more",
+                "  parked tally.fix, tally.halves, tally.readme +6 · /resume",
+            ]
+        );
+        assert_eq!(
+            pause_shown(&app, 44),
+            [
+                "■ Every agent is paused by tally.lead",
+                "  tests on main fail since #2031 and three",
+                "  tasks are pushing fixes on top; stopping",
+                "  before they stack more",
+                "  parked tally.fix +8 · /resume",
+            ]
+        );
+        // Who paused is `■` in the needs-you hue, the words bold, `by`
+        // muted, and the agent a link; the reason in the text's own weight;
+        // the last row muted but for its command.
+        let rows = app.pause_rows(app.paused.as_ref().unwrap(), 100);
+        let head = &rows[0].spans;
+        assert_eq!(head[0].style.fg, Some(Color::Yellow));
+        assert!(head[1].style.add_modifier.contains(Modifier::BOLD));
+        assert!(head[2].style.add_modifier.contains(Modifier::DIM));
+        assert_eq!(head[3].style.fg, Some(Color::Blue));
+        let links = links::agents_on(&rows, &[("tally.lead".into(), "tally.lead".into())]);
+        assert_eq!(links, [(0, 27, 37, "tally.lead".to_owned())]);
+        assert!(
+            (rows[1..].iter().flat_map(|row| &row.spans))
+                .filter(|span| !span.content.is_empty())
+                .all(|span| span.style.fg.is_none() && span.style.add_modifier.is_empty()),
+            "{rows:?}"
+        );
+        let last = app.status_row(100);
+        let resume = last
+            .spans
+            .iter()
+            .find(|span| span.content == "/resume")
+            .unwrap();
+        assert!(!resume.style.add_modifier.contains(Modifier::DIM));
+        assert!(last.spans.iter().any(
+            |span| span.content == "parked " && span.style.add_modifier.contains(Modifier::DIM)
+        ));
+        // An agent of this project by its short name: a project's lead
+        // reads `lead`.
+        app.project = Some("tally".into());
+        assert_eq!(pause_shown(&app, 44)[0], "■ Every agent is paused by lead");
+        assert_eq!(
+            pause_shown(&app, 44).last().unwrap(),
+            "  parked fix, halves, readme +6 · /resume"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_pause_by_the_person_in_a_parked_window_keeps_esc_and_resume() {
+        let mut app = app(daemon_answering(|_| json!({})).await);
+        let bot = app.bot.clone();
+        let parked = json!({"bots": [bot, "shop.b", "shop.c"], "total": 2140});
+        app.paused =
+            Some(json!({"reason": PAUSED_PARAGRAPHS, "by": null, "at_ms": 1, "parked": parked}));
+        app.approvals = vec![json!({"name": "shell", "arguments": {"command": "rm -rf rows"}})];
+        app.running = Some(Running {
+            turn: 1,
+            started: Instant::now(),
+            phase: "Paused".into(),
+            note: false,
+            effort: None,
+            acted: false,
+            paced: None,
+        });
+        // The person is `you`, plain; every paragraph is said, each on rows
+        // of its own; 2,140 parked take a comma. Names give way one at a
+        // time, then the approval, then the last name into a count, and
+        // `esc ends this one` and `/resume` stay at every width.
+        assert_eq!(
+            pause_shown(&app, 100),
+            [
+                "■ Every agent is paused by you",
+                "  The mailer sends the beta welcome to every customer.",
+                "  It reads segments.audience(\"beta\"), which returns everyone when the tag is missing.",
+                "  Restore the tag on the 40 beta accounts before you resume.",
+                "  parked b, shop.b, shop.c +2,137 · esc ends this one · /resume · an approval waits",
+            ]
+        );
+        assert_eq!(
+            pause_shown(&app, 60),
+            [
+                "■ Every agent is paused by you",
+                "  The mailer sends the beta welcome to every customer.",
+                "  It reads segments.audience(\"beta\"), which returns everyone",
+                "  when the tag is missing.",
+                "  Restore the tag on the 40 beta accounts before you resume.",
+                "  parked b +2,139 · esc ends this one · /resume",
+            ]
+        );
+        assert_eq!(
+            pause_shown(&app, 44),
+            [
+                "■ Every agent is paused by you",
+                "  The mailer sends the beta welcome to every",
+                "  customer.",
+                "  It reads segments.audience(\"beta\"), which",
+                "  returns everyone when the tag is missing.",
+                "  Restore the tag on the 40 beta accounts",
+                "  before you resume.",
+                "  parked 2,140 · esc ends this one · /resume",
+            ]
+        );
+        let head = app.pause_rows(app.paused.as_ref().unwrap(), 44);
+        assert_eq!(head[0].spans[3].style, Style::default());
+        // In a window it did not park, no Esc: the room goes to the names
+        // and the approval.
+        app.running = None;
+        assert_eq!(
+            pause_shown(&app, 60).last().unwrap(),
+            "  parked b, shop.b +2,138 · /resume · an approval waits"
+        );
+        assert_eq!(
+            pause_shown(&app, 44).last().unwrap(),
+            "  parked b +2,139 · /resume"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reason_past_six_rows_is_cut_at_a_word_and_a_long_pauser_shortens_the_words() {
+        let mut app = app(daemon_answering(|_| json!({})).await);
+        // The longest reason the daemon takes, 4,096 bytes.
+        let long = "words ".repeat(682) + "last";
+        assert_eq!(long.len(), 4096);
+        app.paused = Some(json!({"reason": long, "by": "tally.lead", "at_ms": 1}));
+        for width in [100, 60, 44] {
+            let rows = pause_shown(&app, width);
+            // Who paused, six rows of why, the last cut at a word, and the
+            // row of keys.
+            assert_eq!(rows.len(), 8, "{width}: {rows:?}");
+            assert!(
+                rows.iter().all(|row| row.width() <= width),
+                "{width}: {rows:?}"
+            );
+            assert!(rows[6].ends_with("words…"), "{width}: {:?}", rows[6]);
+            assert!(
+                rows[1..6]
+                    .iter()
+                    .all(|row| row.starts_with("  words") && row.ends_with("words"))
+            );
+            assert_eq!(rows[7], "  /resume");
+        }
+        // Only where who paused needs the room do the words shorten.
+        let name = "shop-catalog.price-checker-two";
+        app.paused = Some(json!({"reason": "why", "by": name, "at_ms": 1}));
+        assert_eq!(
+            pause_shown(&app, 100)[0],
+            format!("■ Every agent is paused by {name}")
+        );
+        assert_eq!(
+            pause_shown(&app, 60)[0],
+            format!("■ Every agent is paused by {name}")
+        );
+        assert_eq!(pause_shown(&app, 44)[0], format!("■ Paused by {name}"));
+    }
+
+    #[tokio::test]
+    async fn a_pauses_rows_stand_above_the_composer_and_leave_on_resume() {
+        let mut app = app(daemon_answering(|_| json!({})).await);
+        app.commit(vec![Line::from("Both totals match.")]);
+        let said = drawn(&mut app);
+        let pause = json!({"reason": PAUSED_WHY, "by": "tally.lead", "at_ms": 1,
+            "parked": {"bots": ["tally.fix"], "total": 1}});
+        app.daemon(json!({"event": "paused", "pause": pause, "durable": false}))
+            .await;
+        // Nothing is written into the conversation, at the pause or the
+        // resume.
+        assert_eq!(drawn(&mut app), said);
+        for width in [100u16, 60, 44] {
+            let mut terminal =
+                Terminal::new(Shot(ratatui::backend::TestBackend::new(width, 20))).unwrap();
+            app.draw(&mut terminal).unwrap();
+            let area = terminal.backend().0.buffer().area;
+            let rows: Vec<String> = (0..area.height)
+                .map(|y| drawn_row(&mut terminal, area, y).0.trim_end().to_owned())
+                .collect();
+            let head = rows.iter().position(|row| {
+                row.trim_start()
+                    .starts_with("■ Every agent is paused by tally.lead")
+            });
+            let head = head.unwrap_or_else(|| panic!("{width}: {rows:#?}"));
+            // At the conversation's column and width, as the status row.
+            let margin = rows[head].find('■').unwrap();
+            let shown: Vec<String> = (pause_shown(&app, app.width.min(measure())).iter())
+                .map(|row| format!("{}{row}", " ".repeat(margin)))
+                .collect();
+            assert_eq!(rows[head..head + shown.len()], shown[..], "{width}");
+            // Pinned over the composer: the status row, a blank, its band.
+            assert_eq!(rows[head + shown.len()], "", "{width}");
+            // The pauser opens it.
+            assert!(
+                app.opens_at.iter().any(|(y, _, link)| *y == head as u16
+                    && *link == format!("{}tally.lead", links::AGENT)),
+                "{width}: {:?}",
+                app.opens_at
+            );
+        }
+        // With Projects open too.
+        app.projects = Some(Box::new(ProjectsOpen {
+            view: projects::View::new("tally.lead"),
+            job: None,
+            read_at: Some(Instant::now()),
+            state: ProjectsState::default(),
+            whole: true,
+            waiting: Default::default(),
+            version: None,
+            base: Vec::new(),
+            told: None,
+            pins: Vec::new(),
+            page: Rect::default(),
+            side: Rect::default(),
+        }));
+        let mut terminal =
+            Terminal::new(Shot(ratatui::backend::TestBackend::new(100, 24))).unwrap();
+        app.draw(&mut terminal).unwrap();
+        let area = terminal.backend().0.buffer().area;
+        let rows: Vec<String> = (0..area.height)
+            .map(|y| drawn_row(&mut terminal, area, y).0)
+            .collect();
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("■ Every agent is paused by tally.lead")),
+            "{rows:#?}"
+        );
+        assert!(
+            rows.iter().any(|row| row.contains("stack more")),
+            "{rows:#?}"
+        );
+        app.projects = None;
+        // Gone on resume, and the conversation as it was.
+        app.daemon(json!({"event": "resumed", "pause": pause, "durable": false}))
+            .await;
+        let mut terminal =
+            Terminal::new(Shot(ratatui::backend::TestBackend::new(100, 20))).unwrap();
+        app.draw(&mut terminal).unwrap();
+        let area = terminal.backend().0.buffer().area;
+        let rows: Vec<String> = (0..area.height)
+            .map(|y| drawn_row(&mut terminal, area, y).0)
+            .collect();
+        assert!(
+            !rows
+                .iter()
+                .any(|row| row.contains("paused") || row.contains("stack more")),
+            "{rows:#?}"
+        );
+        assert_eq!(drawn(&mut app), said);
+    }
+
     #[tokio::test]
     async fn a_pause_shows_who_pulled_it_until_resume() {
         let client = daemon_answering(|asked| match asked["op"].as_str() {
@@ -34220,11 +34618,7 @@ mod tests {
         })
         .await;
         let mut app = app(client);
-        let shown = |app: &App| -> String {
-            (app.status_line().spans.iter())
-                .map(|s| s.content.as_ref())
-                .collect()
-        };
+        let shown = |app: &App| pause_shown(app, 100).join("\n");
         app.input.set("/pause");
         app.submit().await;
         app.beside_done().await;
@@ -34245,7 +34639,7 @@ mod tests {
             .await;
         assert_eq!(
             shown(&app),
-            "■ Every agent is paused by calc.a: the migration deletes rows · /resume"
+            "■ Every agent is paused by calc.a\n  the migration deletes rows\n  /resume"
         );
         // It names whose turns it parked, so one can be stopped first.
         let parked = json!({"reason": "the migration deletes rows", "by": "calc.a", "at_ms": 1,
@@ -34254,7 +34648,7 @@ mod tests {
             .await;
         assert_eq!(
             shown(&app),
-            "■ Every agent is paused by calc.a: the migration deletes rows · parked calc.a, shop.b, web.c +3 · /resume"
+            "■ Every agent is paused by calc.a\n  the migration deletes rows\n  parked calc.a, shop.b, web.c +3 · /resume"
         );
         // In the window of one it parked, Esc ends that one's turn.
         let bot = app.bot.clone();
@@ -34274,7 +34668,7 @@ mod tests {
         assert_eq!(
             shown(&app),
             format!(
-                "■ Every agent is paused by calc.a: rows · parked {bot} · Esc ends this one · /resume"
+                "■ Every agent is paused by calc.a\n  rows\n  parked {bot} · esc ends this one · /resume"
             )
         );
         app.running = None;
@@ -34289,12 +34683,15 @@ mod tests {
             .push(json!({"name": "shell", "arguments": {"command": "rm -rf rows"}}));
         assert_eq!(
             shown(&app),
-            "■ Every agent is paused by calc.a: the migration deletes rows · /resume · an approval waits"
+            "■ Every agent is paused by calc.a\n  the migration deletes rows\n  /resume · an approval waits"
         );
         app.daemon(json!({"event": "resumed", "pause": pause, "durable": false}))
             .await;
         assert!(app.paused.is_none());
-        assert_eq!(shown(&app), "⏸ y allow once · n deny · esc set aside");
+        assert_eq!(
+            app.status_line().to_string(),
+            "⏸ y allow once · n deny · esc set aside"
+        );
     }
 
     #[tokio::test]
@@ -42726,14 +43123,11 @@ mod tests {
             assert_eq!(fits(&app, width), "⏸ y allow once · n deny · esc set aside");
         }
         app.approvals.clear();
-        // A pause: its reason gives way at a word.
+        // A pause: its reason is in the rows above; its own row names
+        // whom it parked.
         app.paused = Some(json!({"by": "tally.lead", "reason": long,
             "parked": {"bots": ["fix", "halves", "readme"], "total": 9}}));
-        let row = fits(&app, 100);
-        assert!(
-            row.ends_with("· parked fix, halves, readme +6 · /resume"),
-            "{row}"
-        );
+        assert_eq!(fits(&app, 100), "  parked fix, halves, readme +6 · /resume");
         for width in [60, 44] {
             fits(&app, width);
         }
