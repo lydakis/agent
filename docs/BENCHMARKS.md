@@ -613,6 +613,43 @@ turns and could include later finishes. See [LIVE_FLEET.md](LIVE_FLEET.md#sustai
   --model openai/gpt-6-luna --out .local/bench/sustained-luna-64
 ```
 
+## Terminal prompt search
+
+```sh
+CARGO_PROFILE_TEST_DEBUG=0 cargo test --locked -p sonny --bin sonny -- \
+  --ignored --exact tests::prompt_search_latency --nocapture
+```
+
+The Ctrl+R fixture starts with an in-memory list of prompts longer than
+the 100-column window. Every prompt still matches both filters, so
+narrowing cannot make the drawing work disappear. From an open search
+it presses Down, types `r` then `e`, and presses Backspace. Each key is
+handled and drawn in a 100 × 24 Ratatui test terminal. The test checks
+the pick and its presence on screen. Each `prompt_us` line gives prompt
+count, key, matches, microseconds in the handler, and total microseconds
+from the key through drawing.
+
+Linux, 2026-12-18, unoptimized test profile. Compare `851cd7f` (the
+benchmark alone on `9e5cf4c`) with the change. Run the binaries before,
+after, after, before ten times for 20 samples per build. Times in ms
+through the frame, p95 at the 19th sorted observation. Excludes file
+reads, opening the search, terminal transport and physical display.
+
+| Prompts | Key | Median before → after | p95 before → after |
+|---:|---|---:|---:|
+| 50 | Down | 4.96 → 1.11 | 7.41 → 1.56 |
+| 50 | r | 5.48 → 1.84 | 8.36 → 2.45 |
+| 50 | e | 5.27 → 1.59 | 7.57 → 1.85 |
+| 50 | Backspace | 5.22 → 1.55 | 7.89 → 1.63 |
+| 5,000 | Down | 368.25 → 0.83 | 547.17 → 0.91 |
+| 5,000 | r | 442.91 → 73.51 | 585.55 → 79.77 |
+| 5,000 | e | 445.51 → 73.67 | 595.74 → 132.43 |
+| 5,000 | Backspace | 443.03 → 72.44 | 574.72 → 200.85 |
+
+The arrow reuses the measured selection width. A changed query still
+ranks every prompt. The improvement here comes from limiting row
+construction and clipping work. These are local test-build times.
+
 ## Query plan audit
 
 `bench.query_plans STORE` runs `EXPLAIN QUERY PLAN` for runtime SQL extracted
