@@ -53194,6 +53194,51 @@ mod tests {
         (app, terminal, reads, tell)
     }
 
+    /// Time the reference walk before a reconnect reads its first bodies.
+    /// See the Sonny reconnect screen in docs/BENCHMARKS.md.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "reconnect benchmark"]
+    async fn reconnect_history_latency() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        for (gap, delay) in [(50, 0), (10_000, 0), (10_000, 2)] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let count = calls.clone();
+            let client = daemon_answering_as_asked(move |asked| {
+                assert_eq!(asked["min_node"], 2);
+                count.fetch_add(1, Ordering::Relaxed);
+                if delay > 0 {
+                    std::thread::sleep(Duration::from_millis(delay));
+                }
+                let from = asked["from"].as_i64().unwrap_or(gap + 1);
+                let limit = asked["limit"].as_i64().unwrap();
+                let first = (from - limit + 1).max(2);
+                let nodes: Vec<Value> = (first..=from)
+                    .rev()
+                    .map(|node| json!({"node":node, "turn":node / 5 + 1, "written_ms":node * 1000}))
+                    .collect();
+                json!({"nodes":nodes, "next_from":(first > 2).then_some(first - 1)})
+            })
+            .await;
+            let start = Instant::now();
+            let history = read_since(&client, "b", 1, true).await.unwrap();
+            let elapsed = start.elapsed();
+            assert!(history.nodes.iter().copied().eq(2..=gap + 1));
+            assert_eq!(history.turns.len(), gap as usize);
+            assert!(
+                history
+                    .nodes
+                    .iter()
+                    .all(|node| history.turns[node] == node / 5 + 1)
+            );
+            eprintln!(
+                "reconnect_us {gap} {delay} {} {}",
+                calls.load(Ordering::Relaxed),
+                elapsed.as_micros()
+            );
+        }
+    }
+
     /// Opening reads one page of [`HISTORY_ITEMS`] nodes; a reconnect
     /// walks every page back to the last node drawn in pages of
     /// [`EVERY_PAGE_NODES`], newest first, each from where the one before
