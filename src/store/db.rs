@@ -11961,8 +11961,7 @@ impl Database {
                     // `HISTORY_SEARCH_BYTES`, so we never replace FTS skipping
                     // with an unbounded payload scan or long WAL pin.
                     let start_place = place(&self.conn, newest_start)?;
-                    let remaining_nodes =
-                        start_place.map_or(i64::MAX, |p| chain.1 - p.depth + 1);
+                    let remaining_nodes = start_place.map_or(i64::MAX, |p| chain.1 - p.depth + 1);
                     let remaining_bytes = if remaining_nodes <= SEARCH_PIECE {
                         let mut bytes_stmt = self
                             .conn
@@ -11983,8 +11982,7 @@ impl Database {
                             && node >= newest_start
                             && matches.len() < HISTORY_MATCHES
                         {
-                            if contains
-                                .query_row(params![node, needle], |r| r.get::<_, bool>(0))?
+                            if contains.query_row(params![node, needle], |r| r.get::<_, bool>(0))?
                                 && let Some((kind, text)) = read_match(reading, node, &needle)?
                             {
                                 matches.push(json!({"type":kind,"text":text,"turn":newest}));
@@ -12139,8 +12137,8 @@ impl Database {
                 "done":true,"next_before":Value::Null}));
         }
         let all_small = small.len() <= SEARCH_PIECE as usize;
-        let target_nodes = all_small
-            .then(|| small.iter().map(|&(.., depth)| depth).sum::<i64>().max(0) as usize);
+        let target_nodes =
+            all_small.then(|| small.iter().map(|&(.., depth)| depth).sum::<i64>().max(0) as usize);
         if target_nodes.is_some_and(|n| n <= SEARCH_PIECE as usize) {
             small.sort_unstable_by_key(|(id, ..)| *id);
             let bots: Vec<(String, i64)> = small
