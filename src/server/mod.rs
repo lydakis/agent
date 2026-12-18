@@ -3394,18 +3394,43 @@ fn spawn_models() -> String {
     said.trim_end().to_owned()
 }
 
+/// The most hosts heard that one write takes: the runtime thread folds a
+/// bounded run of them, then yields while the store writes it.
+const HEARD_BATCH: usize = 4096;
+
 /// Keep each host a sandboxed call's proxy let through or refused with
 /// that call's row of the audit trail: what is heard while one write runs
-/// goes in the next, one job for all of it. Ends with the daemon.
+/// goes in the next, folded so a host reached again only counts. Ends
+/// with the daemon.
 async fn keep_reached(
     store: Store,
     mut heard: mpsc::UnboundedReceiver<(i64, String, agent_runtime::sandbox::proxy::Reached)>,
 ) {
+    use agent_runtime::store::audit::Heard;
     while let Some(first) = heard.recv().await {
-        let mut batch = vec![first];
-        while let Ok(next) = heard.try_recv() {
-            batch.push(next);
+        let mut folded: HashMap<_, Heard> = HashMap::new();
+        let mut next = Some(first);
+        for _ in 0..HEARD_BATCH {
+            let Some((turn, call, reached)) = next.take().or_else(|| heard.try_recv().ok()) else {
+                break;
+            };
+            let key = (
+                turn,
+                call.clone(),
+                reached.host.clone(),
+                reached.port,
+                reached.protocol,
+                reached.reason,
+            );
+            folded
+                .entry(key)
+                .and_modify(|kept| {
+                    kept.last_ms = kept.last_ms.max(reached.at_ms);
+                    kept.count += 1;
+                })
+                .or_insert_with(|| Heard::once(turn, call, reached));
         }
+        let batch: Vec<Heard> = folded.into_values().collect();
         let _ = store
             .op("audit_hosts", move |db| db.audit_hosts(&batch))
             .await;
@@ -3592,6 +3617,7 @@ pub async fn run(config: Configuration) -> Result<()> {
         // them.
         helper: agent_bin().ok(),
         capabilities: None,
+        recording: None,
         protected: config.protected.clone(),
         protected_existing: config.protected_existing.clone(),
         // Each by its real path once it exists, as a root is matched; a
@@ -3644,14 +3670,13 @@ pub async fn run(config: Configuration) -> Result<()> {
     // that call in the audit trail.
     let (reached_sender, reached) = mpsc::unbounded_channel();
     tokio::spawn(keep_reached(store.clone(), reached));
+    daemon.recording = Some(agent_runtime::sandbox::Recording(Arc::new(
+        move |turn, call: &str, heard| {
+            let _ = reached_sender.send((turn, call.to_owned(), heard));
+        },
+    )));
     daemon.capabilities = daemon.socket.as_deref().map(|socket| {
-        socket::capabilities(
-            socket,
-            sender.clone(),
-            sessions_next.clone(),
-            left_sender,
-            reached_sender,
-        )
+        socket::capabilities(socket, sender.clone(), sessions_next.clone(), left_sender)
     });
     // Where the daemon is, not a bot's shell's marks: a companion is no
     // bot's command.

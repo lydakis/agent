@@ -210,15 +210,37 @@ fn end(conn: &Connection, id: i64, now_ms: i64, outcome: &str) -> Result<()> {
     Ok(())
 }
 
-/// Keep each host a sandboxed call's proxy let through or refused,
-/// `(turn, call, reached)`, with the call's row, or its step's (`CALL/STEP`):
-/// one row for each host, port, protocol and reason, counting how often
-/// and when first and last. A call with no row, as none of a trimmed
-/// trail has, keeps none.
-pub fn hosts(
-    conn: &Connection,
-    heard: &[(i64, String, crate::sandbox::proxy::Reached)],
-) -> Result<()> {
+/// Hosts one call's proxy let through or refused alike, folded: the
+/// first heard, when the last of them was, and how many.
+#[derive(Debug, Clone)]
+pub struct Heard {
+    pub turn: i64,
+    /// The call's id, or its step's (`CALL/STEP`).
+    pub call: String,
+    pub reached: crate::sandbox::proxy::Reached,
+    pub last_ms: i64,
+    pub count: i64,
+}
+
+impl Heard {
+    /// One host heard once.
+    pub fn once(turn: i64, call: String, reached: crate::sandbox::proxy::Reached) -> Heard {
+        let last_ms = reached.at_ms;
+        Heard {
+            turn,
+            call,
+            reached,
+            last_ms,
+            count: 1,
+        }
+    }
+}
+
+/// Keep each host a sandboxed call's proxy let through or refused with
+/// the call's row, or its step's: one row for each host, port, protocol
+/// and reason, counting how often and when first and last. A call with
+/// no row, as none of a trimmed trail has, keeps none.
+pub fn hosts(conn: &Connection, heard: &[Heard]) -> Result<()> {
     // A step's row of `steps` goes once its call answers, which can come
     // before its hosts are kept: its row of the trail is then found past
     // its call's, by its call and step.
@@ -231,11 +253,18 @@ pub fn hosts(
     )?;
     let mut keep = conn.prepare_cached(
         "INSERT INTO audit_hosts(audit,host,port,protocol,reason,first_ms,last_ms,count)
-         SELECT ?1,?2,?3,?4,?5,?6,?6,1 WHERE EXISTS(SELECT 1 FROM audit WHERE id=?1)
+         SELECT ?1,?2,?3,?4,?5,?6,?7,?8 WHERE EXISTS(SELECT 1 FROM audit WHERE id=?1)
          ON CONFLICT DO UPDATE SET first_ms=MIN(first_ms,excluded.first_ms),
-            last_ms=MAX(last_ms,excluded.last_ms),count=count+1",
+            last_ms=MAX(last_ms,excluded.last_ms),count=count+excluded.count",
     )?;
-    for (turn, call, reached) in heard {
+    for Heard {
+        turn,
+        call,
+        reached,
+        last_ms,
+        count,
+    } in heard
+    {
         let (launcher, step) = call.split_once('/').unzip();
         let audit: Option<i64> =
             row.query_row(params![turn, call, launcher, step], |r| r.get(0))?;
@@ -247,6 +276,8 @@ pub fn hosts(
                 reached.protocol,
                 reached.reason,
                 reached.at_ms,
+                last_ms,
+                count,
             ])?;
         }
     }

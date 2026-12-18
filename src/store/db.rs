@@ -16195,10 +16195,7 @@ impl Database {
     /// Keep each host a sandboxed call's proxy let through or refused,
     /// `(turn, call, reached)`, with that call's or step's row of the audit
     /// trail, in one commit.
-    pub fn audit_hosts(
-        &mut self,
-        heard: &[(i64, String, crate::sandbox::proxy::Reached)],
-    ) -> Result<()> {
+    pub fn audit_hosts(&mut self, heard: &[audit::Heard]) -> Result<()> {
         let tx = self.conn.savepoint()?;
         audit::hosts(&tx, heard)?;
         tx.commit()?;

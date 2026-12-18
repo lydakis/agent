@@ -1104,6 +1104,9 @@ pub struct Daemon {
     /// Where each sandboxed bot's own socket is opened, when the daemon
     /// listens on one.
     pub capabilities: Option<Capabilities>,
+    /// What keeps each host the proxy lets through or refuses with the
+    /// call whose command asked for it, socket or none.
+    pub recording: Option<Recording>,
     /// Names at the top of every writable root that stay read-only and,
     /// when missing, may not be made (`--protect`), as Codex keeps its own
     /// metadata. The client starting the daemon names them.
@@ -1196,10 +1199,6 @@ pub struct Capabilities {
     #[allow(clippy::type_complexity)]
     pub launch:
         Option<std::sync::Arc<dyn Fn(i64, i64, String) -> (Opener, Foreground) + Send + Sync>>,
-    /// What keeps each host the proxy lets through or refuses with the
-    /// call, of its turn, whose command asked for it. It returns at once.
-    #[allow(clippy::type_complexity)]
-    pub reached: Option<std::sync::Arc<dyn Fn(i64, &str, proxy::Reached) + Send + Sync>>,
 }
 
 /// The call a sandboxed command runs for: a turn's call (its id), or a
@@ -1348,7 +1347,7 @@ impl Policy {
         turn: i64,
         call: &str,
     ) -> Result<Option<std::sync::Arc<Policy>>> {
-        let reached = (daemon.capabilities.as_ref()).and_then(|c| c.reached.clone());
+        let reached = daemon.recording.as_ref().map(|r| r.0.clone());
         match (policy, reached) {
             (Some(policy), Some(reached)) if !policy.domains.is_empty() => {
                 let call = call.to_owned();
@@ -1363,6 +1362,18 @@ impl Policy {
             }
             (policy, _) => Ok(policy),
         }
+    }
+}
+
+/// What keeps each host the proxy lets through or refuses with the call,
+/// of its turn, whose command asked for it. It returns at once.
+#[derive(Clone)]
+#[allow(clippy::type_complexity)]
+pub struct Recording(pub std::sync::Arc<dyn Fn(i64, &str, proxy::Reached) + Send + Sync>);
+
+impl std::fmt::Debug for Recording {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Recording")
     }
 }
 

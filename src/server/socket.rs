@@ -21,24 +21,16 @@ const LISTEN_GRACE: Duration = Duration::from_secs(30);
 /// a call is handed connections bound to that call instead, opened inside
 /// the daemon ([`launch`]); `left` is told of each such command that leaves
 /// the foreground once a call it made was taken up.
-/// Each host the proxy lets through or refuses for a call goes to
-/// `reached`, by its turn and call.
 pub fn capabilities(
     socket: &Path,
     sender: super::session::Sender,
     next: std::sync::Arc<std::sync::atomic::AtomicU64>,
     left: tokio::sync::mpsc::UnboundedSender<(i64, String)>,
-    reached: tokio::sync::mpsc::UnboundedSender<(i64, String, Reached)>,
 ) -> agent_runtime::sandbox::Capabilities {
     let mut capabilities = capabilities_with(socket, sender.clone(), next.clone(), LISTEN_GRACE);
     capabilities.launch = Some(launch(sender, next, left));
-    capabilities.reached = Some(std::sync::Arc::new(move |turn, call: &str, heard| {
-        let _ = reached.send((turn, call.to_owned(), heard));
-    }));
     capabilities
 }
-
-type Reached = agent_runtime::sandbox::proxy::Reached;
 
 /// What binds a command's connections to the call it runs for: for each
 /// command, a [`Launch`](agent_runtime::sandbox::Launch) and what opens
@@ -262,7 +254,6 @@ fn capabilities_with(
             Ok((path, agent_runtime::sandbox::Listening(held)))
         }),
         launch: None,
-        reached: None,
     }
 }
 

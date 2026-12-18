@@ -24971,6 +24971,7 @@ fn each_call_is_kept_in_the_audit_trail_with_its_facts_and_outcome() {
 #[test]
 fn the_hosts_a_call_reached_are_kept_with_its_row_of_the_trail() {
     use agent_runtime::sandbox::proxy::Reached;
+    use agent_runtime::store::audit::Heard;
     let mut db = db();
     let turn = tooled_turn(&mut db);
     let (item, shell) = shell_call("fc_1", "s1", "curl https://example.com");
@@ -24985,7 +24986,7 @@ fn the_hosts_a_call_reached_are_kept_with_its_row_of_the_trail() {
             port,
             reason,
         };
-        (turn, "s1".to_owned(), reached)
+        Heard::once(turn, "s1".to_owned(), reached)
     };
     db.audit_hosts(&[
         heard(10, "https_connect", "example.com", 443, "allow"),
@@ -24993,10 +24994,10 @@ fn the_hosts_a_call_reached_are_kept_with_its_row_of_the_trail() {
         heard(15, "https_connect", "example.com", 443, "allow"),
         heard(16, "socks5_tcp", "git.example", 22, "allow"),
         // A call that has no row of the trail keeps nothing.
-        (
+        Heard::once(
             turn,
             "elsewhere".to_owned(),
-            heard(17, "http", "x.example", 80, "allow").2,
+            heard(17, "http", "x.example", 80, "allow").reached,
         ),
     ])
     .unwrap();
@@ -25036,6 +25037,7 @@ fn the_hosts_a_call_reached_are_kept_with_its_row_of_the_trail() {
 #[test]
 fn a_page_of_the_trail_holds_a_bounded_number_of_hosts() {
     use agent_runtime::sandbox::proxy::Reached;
+    use agent_runtime::store::audit::Heard;
     use agent_runtime::store::audit::PAGE;
     let mut db = db();
     let turn = tooled_turn(&mut db);
@@ -25052,7 +25054,7 @@ fn a_page_of_the_trail_holds_a_bounded_number_of_hosts() {
                 port: 443,
                 reason: "allow",
             };
-            (turn, "s1".to_owned(), reached)
+            Heard::once(turn, "s1".to_owned(), reached)
         })
         .collect();
     db.audit_hosts(&heard).unwrap();
@@ -25069,6 +25071,7 @@ fn a_page_of_the_trail_holds_a_bounded_number_of_hosts() {
 fn the_hosts_a_step_reached_are_kept_with_it_after_its_call_answered() {
     use agent_runtime::sandbox::proxy::Reached;
     use agent_runtime::store::audit::Facts;
+    use agent_runtime::store::audit::Heard;
     let mut db = db();
     let (turn, _) = stepping_turn(&mut db, false);
     let shell = Facts::given(Some("shell"), Some("sandbox"), Some("write")).unwrap();
@@ -25097,14 +25100,29 @@ fn the_hosts_a_step_reached_are_kept_with_it_after_its_call_answered() {
         port: 22,
         reason: "allow",
     };
-    db.audit_hosts(&[(turn, "c1/2".to_owned(), reached)])
+    db.audit_hosts(&[Heard::once(turn, "c1/2".to_owned(), reached.clone())])
         .unwrap();
+    // Folded before it came: two more, the last later.
+    let folded = Heard {
+        last_ms: 9,
+        count: 2,
+        ..Heard::once(turn, "c1/2".to_owned(), reached)
+    };
+    db.audit_hosts(&[folded]).unwrap();
     let rows = trail(&db);
     let hosts = |step: &str| {
         let row = rows.iter().find(|r| r["step"] == step).unwrap();
         row.get("hosts").map(|h| h[0]["host"].clone())
     };
     assert_eq!(hosts("2"), Some(json!("git.example")));
+    let two = rows.iter().find(|r| r["step"] == "2").unwrap();
+    assert_eq!(
+        (
+            two["hosts"][0]["count"].clone(),
+            two["hosts"][0]["last_ms"].clone()
+        ),
+        (json!(3), json!(9))
+    );
     assert_eq!(hosts("1"), None);
 }
 
