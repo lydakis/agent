@@ -1163,6 +1163,40 @@ measured runs are the default. Alternate builds, and compare them under the
 same durability settings; a burst on one connection is not the same arrival
 pattern as many clients, and this is not a capacity measurement.
 
+## ACP streaming
+
+```sh
+CARGO_PROFILE_TEST_DEBUG=0 cargo test --locked -p sonny --bin sonny -- \
+  --ignored --exact acp::tests::acp_stream_latency --nocapture
+```
+
+The test passes a 64 KiB reply containing UTF-8 and newlines through
+`Session::on`, the real ACP writer, a Unix socket and a JSON reader. It
+checks the decoded session, message, update kind and complete text. Each
+`acp_stream` line gives input bytes per event, requested sleep in microseconds
+after each decoded frame, frames, wire bytes, microseconds to first decoded
+text and microseconds through the reader seeing EOF. Timing starts at the
+first session event and includes draining the writer. The delay models a
+consumer paying a cost per frame and includes OS scheduling overhead.
+
+On 2026-12-18 on Linux, compare `1b2fd94` (the benchmark alone on `d3f7780`)
+with queued chunk joining, both unoptimized. Run the test executables in
+the order before, after, after, before ten times for 20 samples per build.
+Medians below, except for first text at p95 (19th sorted sample). The
+number of adjacent events available at a drain varies with scheduling.
+
+| Input and reader | Frames | Wire bytes | First text p95, ms | Through EOF, ms |
+|---|---:|---:|---:|---:|
+| 8 B, fast | 8,192 → 714.5 | 1,540,096 → 201,624 | 6.69 → 1.50 | 78.99 → 18.71 |
+| 8 B, 50 µs per frame | 8,192 → 904 | 1,540,096 → 235,544 | 7.33 → 0.24 | 1,002.60 → 111.34 |
+| 256 B, fast | 256 → 9 | 119,552 → 75,339 | 6.04 → 0.71 | 6.22 → 2.99 |
+
+Median process CPU time for all three cases together, including the
+reader and test startup, was 617.2 → 143.3 ms (child user plus system
+time). This is a burst test. A model that sends one chunk at a time to
+an idle writer still produces one frame per chunk. No model, T3 UI or
+network latency is included.
+
 ## Mixed Sonny session
 
 From the repository root with Python 3.11+ and `bench/requirements.txt` installed:

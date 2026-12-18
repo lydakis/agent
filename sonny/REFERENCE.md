@@ -1092,6 +1092,11 @@ by an id that names the lead, its identity and its store's lineage
 made again under its name, or a lead of another store, is not the one
 listed, and is refused.
 
+Sonny sends the first piece of a reply on an idle connection immediately.
+When pieces are already waiting, it can join adjacent text for the same
+session and message. Append each chunk in order. Thoughts stay separate
+from the reply and a tool call or question ends the group.
+
 A session's prompt is answered with the `messageId` of the message it made
 as soon as the lead has it, as version 2 answers: whether it started a turn,
 joined the one running as a steer, or waits in line, the lead takes it as

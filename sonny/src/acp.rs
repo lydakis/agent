@@ -94,10 +94,88 @@ pub fn run(args: &[String]) -> Result<(), String> {
 /// excerpts holds 1 MiB of excerpt text. Other messages vary in size.
 const PENDING_OUTPUT: usize = (1 << 20) / OUTPUT_BYTES;
 
+/// Keep only live text in pieces until the writer drains the queue. Replayed
+/// messages, requests, replies and every other update are hard boundaries.
+#[derive(Debug)]
+enum Frame {
+    Json(Value),
+    Delta {
+        session: String,
+        message: String,
+        kind: &'static str,
+        text: String,
+    },
+}
+
+impl From<Value> for Frame {
+    fn from(value: Value) -> Self {
+        Self::Json(value)
+    }
+}
+
+impl Frame {
+    fn session(&self) -> Option<&str> {
+        match self {
+            Self::Json(value) => value["params"]["sessionId"].as_str(),
+            Self::Delta { session, .. } => Some(session),
+        }
+    }
+
+    /// Message ids include the turn and part. Joining up to 8 KiB limits
+    /// even fully escaped text to 48 KiB of JSON. Never split a single delta.
+    fn append(&mut self, next: &Self) -> bool {
+        const JOIN_BYTES: usize = 8 * 1024;
+        if let Self::Delta {
+            session,
+            message,
+            kind,
+            text,
+        } = self
+            && let Self::Delta {
+                session: s,
+                message: m,
+                kind: k,
+                text: more,
+            } = next
+            && session == s
+            && message == m
+            && kind == k
+            && text.len() + more.len() <= JOIN_BYTES
+        {
+            text.push_str(more);
+            return true;
+        }
+        false
+    }
+
+    fn into_json(self) -> Value {
+        match self {
+            Self::Json(value) => value,
+            Self::Delta {
+                session,
+                message,
+                kind,
+                text,
+            } => json!({
+                "jsonrpc": "2.0", "method": "session/update",
+                "params": {"sessionId": session, "update": {
+                    "sessionUpdate": kind, "messageId": message,
+                    "content": {"type": "text", "text": text}
+                }}
+            }),
+        }
+    }
+
+    fn write(self, out: &mut impl Write) -> std::io::Result<()> {
+        serde_json::to_writer(&mut *out, &self.into_json()).map_err(std::io::Error::other)?;
+        out.write_all(b"\n")
+    }
+}
+
 /// The only thread that writes JSON-RPC output. Flush whenever the queue
 /// drains so a single interactive delta doesn't wait for another message.
 struct Writer {
-    tx: Mutex<Option<mpsc::Sender<Value>>>,
+    tx: Mutex<Option<mpsc::Sender<Frame>>>,
     thread: Mutex<Option<std::thread::JoinHandle<std::io::Result<()>>>>,
 }
 
@@ -111,12 +189,12 @@ impl Writer {
         }
     }
 
-    fn send(&self, message: Value) {
+    fn send(&self, message: impl Into<Frame>) {
         use mpsc::error::TrySendError;
         let Some(tx) = self.tx.lock().unwrap().clone() else {
             return;
         };
-        if let Err(TrySendError::Full(message)) = tx.try_send(message) {
+        if let Err(TrySendError::Full(message)) = tx.try_send(message.into()) {
             // Only the producer waits. Hand its runtime work to another
             // worker first, without holding the sender lock or spawning
             // an unbounded queue of tasks. A disconnect means the writer
@@ -136,14 +214,25 @@ impl Writer {
     }
 }
 
-fn write_loop<W: Write>(mut rx: mpsc::Receiver<Value>, out: W) -> std::io::Result<()> {
+fn write_loop<W: Write>(mut rx: mpsc::Receiver<Frame>, out: W) -> std::io::Result<()> {
     let mut out = std::io::BufWriter::with_capacity(64 * 1024, out);
-    while let Some(message) = rx.blocking_recv() {
-        for message in std::iter::once(message).chain(std::iter::from_fn(|| rx.try_recv().ok())) {
-            serde_json::to_writer(&mut out, &message).map_err(std::io::Error::other)?;
-            out.write_all(b"\n")?;
-        }
+    while let Some(first) = rx.blocking_recv() {
+        // A quiet pipe gets its first frame immediately. Only join work
+        // already queued behind it, never wait for a second piece of text.
+        first.write(&mut out)?;
         out.flush()?;
+        while let Ok(mut frame) = rx.try_recv() {
+            // Flush regularly even when producers keep the queue full.
+            for _ in 1..PENDING_OUTPUT {
+                let Ok(next) = rx.try_recv() else { break };
+                if !frame.append(&next) {
+                    frame.write(&mut out)?;
+                    frame = next;
+                }
+            }
+            frame.write(&mut out)?;
+            out.flush()?;
+        }
     }
     Ok(())
 }
@@ -160,7 +249,7 @@ struct Out {
     /// Sessions whose history is being replayed, with what else was sent
     /// for them meanwhile: it waits until the replay is over, as the
     /// protocol has it, requests too.
-    held: Mutex<HashMap<String, VecDeque<Value>>>,
+    held: Mutex<HashMap<String, VecDeque<Frame>>>,
     /// What a test's agent wrote, in order, in place of stdout.
     #[cfg(test)]
     written: Mutex<Vec<Value>>,
@@ -186,8 +275,9 @@ impl Out {
     /// Send `message`, or keep it while its session's history replays.
     /// A task's session is kept with its lead's, in the order sent, so a
     /// subagent is announced before anything comes under its id.
-    fn send(&self, message: Value) {
-        if let Some(session) = message["params"]["sessionId"].as_str()
+    fn send(&self, message: impl Into<Frame>) {
+        let message = message.into();
+        if let Some(session) = message.session()
             && let Ok(mut held) = self.held.lock()
             && let Some(kept) = (held.iter_mut())
                 .find(|(lead, _)| {
@@ -196,19 +286,21 @@ impl Out {
                 })
                 .map(|(_, kept)| kept)
         {
-            kept.push_back(message);
+            if !kept.back_mut().is_some_and(|last| last.append(&message)) {
+                kept.push_back(message);
+            }
             return;
         }
         self.write(message);
     }
 
-    fn write(&self, message: Value) {
+    fn write(&self, message: impl Into<Frame>) {
         #[cfg(test)]
         {
             if let Some(writer) = &self.writer {
                 writer.send(message);
             } else if let Ok(mut written) = self.written.lock() {
-                written.push(message);
+                written.push(message.into().into_json());
             }
         }
         #[cfg(not(test))]
@@ -310,7 +402,7 @@ impl Out {
         // One still held was never sent: it is dropped, not taken back.
         if let Ok(mut held) = self.held.lock() {
             for kept in held.values_mut() {
-                let unsent = |m: &Value| m["id"] == id && m.get("method").is_some();
+                let unsent = |frame: &Frame| matches!(frame, Frame::Json(m) if m["id"] == id && m.get("method").is_some());
                 if let Some(at) = kept.iter().position(unsent) {
                     kept.remove(at);
                     return;
@@ -2689,20 +2781,22 @@ impl Session {
                     self.state.lock().await.take_back(out, &answered);
                 }
             }
-            "text_delta" => {
+            "text_delta" | "thinking_delta" => {
                 let text = event["text"].as_str().unwrap_or("");
-                state.streamed.push_str(text);
-                out.update(id, json!({"sessionUpdate": "agent_message_chunk",
-                    "messageId": message_id(&bot, turn, state.part), "content": {"type": "text", "text": text}}));
-            }
-            "thinking_delta" => {
-                let text = event["text"].as_str().unwrap_or("");
-                out.update(
-                    id,
-                    json!({"sessionUpdate": "agent_thought_chunk",
-                    "messageId": format!("{}-thought", message_id(&bot, turn, state.part)),
-                    "content": {"type": "text", "text": text}}),
-                );
+                let mut message = message_id(&bot, turn, state.part);
+                let kind = if event["event"] == "text_delta" {
+                    state.streamed.push_str(text);
+                    "agent_message_chunk"
+                } else {
+                    message.push_str("-thought");
+                    "agent_thought_chunk"
+                };
+                out.send(Frame::Delta {
+                    session: id.to_owned(),
+                    message,
+                    kind,
+                    text: text.to_owned(),
+                });
             }
             // Words that did not stream, as from a thread that came late or
             // whose stream dropped partway: what was not sent yet.
@@ -7776,6 +7870,109 @@ mod tests {
                 (end - start).as_micros()
             );
         }
+    }
+
+    #[test]
+    fn the_writer_only_joins_adjacent_text_of_one_session_message_and_kind() {
+        let delta = |session: &str, message: &str, kind, text: &str| Frame::Delta {
+            session: session.into(),
+            message: message.into(),
+            kind,
+            text: text.into(),
+        };
+        let say = |s: &str| delta("a", "bot-1-0", "agent_message_chunk", s);
+        let (tx, rx) = mpsc::channel(PENDING_OUTPUT);
+        let large = "x".repeat(8192);
+        let boundaries = [
+            json!({"method":"session/update","params":{"update":{"sessionUpdate":"tool_call_update"}}}),
+            json!({"id":3,"method":"session/request_permission"}),
+            json!({"method":"$/cancel_request","params":{"requestId":3}}),
+            json!({"method":"session/update","params":{"update":{"sessionUpdate":"state_update","state":"idle"}}}),
+        ];
+        for frame in [
+            say("first"),
+            say("α"),
+            say("🌱\n"),
+            delta("b", "bot-1-0", "agent_message_chunk", "other session"),
+            say("back"),
+            delta("a", "bot-1-1", "agent_message_chunk", "next part"),
+            delta("a", "bot-1-1", "agent_thought_chunk", "one"),
+            delta("a", "bot-1-1", "agent_thought_chunk", "two"),
+            say(&large),
+            say("end"),
+        ] {
+            tx.try_send(frame).unwrap();
+        }
+        for boundary in &boundaries {
+            tx.try_send(Frame::Json(boundary.clone())).unwrap();
+            tx.try_send(say("more")).unwrap();
+        }
+        drop(tx);
+        let mut buf = Vec::new();
+        write_loop(rx, &mut buf).unwrap();
+        let frames: Vec<Value> = String::from_utf8(buf)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let chunks: Vec<_> = frames[..8]
+            .iter()
+            .map(|frame| {
+                frame["params"]["update"]["content"]["text"]
+                    .as_str()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(
+            chunks,
+            [
+                "first",
+                "α🌱\n",
+                "other session",
+                "back",
+                "next part",
+                "onetwo",
+                &large,
+                "end"
+            ]
+        );
+        assert_eq!(frames[2]["params"]["sessionId"], "b");
+        assert_eq!(frames[4]["params"]["update"]["messageId"], "bot-1-1");
+        assert_eq!(
+            frames[5]["params"]["update"]["sessionUpdate"],
+            "agent_thought_chunk"
+        );
+        assert_eq!(frames.len(), 8 + 2 * boundaries.len());
+        for (pair, boundary) in frames[8..].as_chunks::<2>().0.iter().zip(boundaries) {
+            assert_eq!(pair[0], boundary);
+            assert_eq!(pair[1], say("more").into_json());
+        }
+    }
+
+    #[tokio::test]
+    async fn live_chunks_held_for_replay_stay_on_their_side_of_a_question() {
+        let agent = test_agent();
+        let client = crate::tests::daemon_answering(|_| json!({})).await;
+        let session = bound_session(&agent, "a", client, "shop", None);
+        let out = &agent.out;
+        out.hold("a");
+        let delta = json!({"event":"text_delta","bot":"shop","turn":2,"text":"hi"});
+        session.on(&agent, &delta).await;
+        session.on(&agent, &delta).await;
+        out.request(5, "elicitation/create", json!({"sessionId":"a"}));
+        session.on(&agent, &delta).await;
+        assert!(written(&agent).is_empty());
+        out.replayed("a", json!({"sessionUpdate":"replay_complete"}));
+        out.release("a").await;
+        let frames = written(&agent);
+        assert_eq!(frames.len(), 4);
+        assert_eq!(
+            frames[0]["params"]["update"]["sessionUpdate"],
+            "replay_complete"
+        );
+        assert_eq!(frames[1]["params"]["update"]["content"]["text"], "hihi");
+        assert_eq!(frames[2]["id"], 5);
+        assert_eq!(frames[3]["params"]["update"]["content"]["text"], "hi");
     }
 
     #[test]
