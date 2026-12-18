@@ -23731,6 +23731,11 @@ impl App {
         if matches!(then, Then::Spoken { .. }) {
             submitted["spoken"] = json!(true);
         }
+        // A side chat's copy may answer the person while the cord is
+        // pulled; the daemon refuses one that may call tools.
+        if self.paused.is_some() && self.options.side.is_some() && origin.is_none() {
+            submitted["during_pause"] = json!(true);
+        }
         // Shown where it will land while it goes, under a number of its own.
         self.unsent_rows += 1;
         let sending = -self.unsent_rows;
@@ -26786,16 +26791,21 @@ impl App {
     /// `/side`: a side chat with a copy of this bot, taken where it is now,
     /// mid-turn included, and opened in a Sonny of its own on the alternate
     /// screen. The copy may do anything the bot may, unless the config's
-    /// `[sonny] side_chat` is `"answer"`: then it calls no tool and answers
-    /// from what the bot knows. The daemon deletes it once it has been
-    /// idle a quarter hour. This bot carries on, and its lines wait for the
-    /// main screen.
+    /// `[sonny] side_chat` is `"answer"` or the cord is pulled: then it
+    /// calls no tool and answers from what the bot knows, during the pause
+    /// too. The daemon deletes it once it has been idle a quarter hour.
+    /// This bot carries on, and its lines wait for the main screen.
     fn side(&mut self, question: String, pictures: &[attach::Picture]) {
         if self.options.side.is_some() {
             self.notice = Some("this is a side chat already".into());
             return;
         }
+        // While the cord is pulled only a copy that may call nothing runs,
+        // which can only answer: the person asks it about the pause while
+        // every agent stays stopped.
+        let paused = self.paused.is_some();
         let tools = match agent_client::config::load() {
+            Ok(_) if paused => agent_client::config::SideChat::Answer,
             Ok(config) => config.sonny.side_chat,
             Err(error) => {
                 self.notice = Some(format!("no side chat: {error}"));
@@ -26850,7 +26860,7 @@ impl App {
                             "submit",
                             json!({"bot": name, "bot_id": forked["bot_id"], "request_id": format!("{name}.1"),
                                 "prompt": question, "delivery": "steer", "model": model,
-                                "images": images}),
+                                "images": images, "during_pause": paused}),
                         )
                         .await
                 {
@@ -33594,6 +33604,35 @@ mod tests {
         app.boost = Some("xhigh".into());
         app.boost_step();
         assert!(app.boost.is_none() && app.notice.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_side_chat_asks_its_copy_during_a_pause_and_no_other_window_does() {
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let client = daemon_answering(move |request| {
+            if request["op"] != "submit" {
+                return json!({});
+            }
+            let mut requests = seen.lock().unwrap();
+            requests.push(request.clone());
+            json!({"message": requests.len() + 1, "status": "running"})
+        })
+        .await;
+        let mut app = app(client);
+        app.paused = Some(json!({"by": "shop.lead", "reason": "emails going out"}));
+        // The agent's own window: its message waits for the resume.
+        app.send_now("Main".into(), (false, false)).await.unwrap();
+        // Its side chat's copy may call nothing, so it answers now.
+        app.options.side = Some(1);
+        app.send_now("Why?".into(), (false, false)).await.unwrap();
+        // Once the line goes on, it goes as any other.
+        app.paused = None;
+        app.send_now("After".into(), (false, false)).await.unwrap();
+        let sent: Vec<Value> = (asked.lock().unwrap().iter())
+            .map(|request| request["during_pause"].clone())
+            .collect();
+        assert_eq!(sent, [Value::Null, json!(true), Value::Null]);
     }
 
     #[tokio::test]

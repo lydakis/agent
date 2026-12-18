@@ -1747,6 +1747,21 @@ pause, durable: false}`, a `resumed` one with `by` too. `ready` and `stats`
 carry `paused`, the pause or null. `agent pause --reason TEXT` and `agent
 resume` send `by` as `AGENT_BOT` when run in a bot's shell.
 
+Protocol 144 lets the person ask an agent about a pause while it holds: a
+`submit` with `"during_pause":true` starts or joins the bot's turn though the
+daemon is paused, only for a bot that may call no tool (a fork made with
+`"allow":[]`, whose turn can only answer), refused `not_permitted` for any
+other and on a sandboxed bot's own socket, and `invalid_during_pause` with
+`from`, `origin`, `person` or `as_person`: no agent's, client's or other
+person's words start one. A shutdown still holds it. Every other turn stays
+stopped, so Sonny's `/side` copy of the agent that pulled the cord answers why
+while the line stands still, as Codex's `/side` answers from a fork while its
+main thread waits. Such a message sent while a pause holds is kept so (schema
+137, `during_pause` on the message) and its line reads `[Message BOT/N, sent
+while the daemon is paused.]`, whatever the bot's trailer names: the copy's
+history ends with the pulled call's result, written to be read once work goes
+on, which says work has resumed.
+
 On shutdown, committed turn events get up to five seconds to drain through
 the publisher. Background commands can keep the storage stream open; when
 that deadline expires, the service cancels and awaits the publisher before

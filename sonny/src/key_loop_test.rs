@@ -1233,6 +1233,47 @@ async fn a_side_chat_asked_for_is_sent_before_the_window_quits() {
     assert!(submitted, "{:?}", asked.lock().unwrap());
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_side_chat_asked_for_while_the_cord_is_pulled_is_a_copy_that_may_call_nothing() {
+    let (client, mut events, _tell, asked, socket) =
+        held_daemon(Duration::from_secs(1), kept("A reply"), json!([])).await;
+    let mut app = window(client, socket);
+    app.paused = Some(json!({"by": "shop.lead", "reason": "emails going out"}));
+    let mut terminal = Terminal::new(Probe {
+        screen: ratatui::backend::TestBackend::new(100, 30),
+        frames: Arc::new(Mutex::new(Vec::new())),
+    })
+    .unwrap();
+    let (keys, taken) = tokio::sync::mpsc::unbounded_channel();
+    for line in ["/side why did you pull it?", "/quit"] {
+        for c in line.chars() {
+            keys.send(key(KeyCode::Char(c))).unwrap();
+        }
+        keys.send(key(KeyCode::Enter)).unwrap();
+    }
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        app.run(&mut terminal, &mut events, taken),
+    )
+    .await
+    .expect("the window quit")
+    .unwrap();
+    let asked = asked.lock().unwrap();
+    let fork = (asked.iter()).find(|(_, asked)| asked["op"] == "fork");
+    assert_eq!(
+        fork.map(|(_, fork)| &fork["allow"]),
+        Some(&json!([])),
+        "{asked:?}"
+    );
+    let question = (asked.iter())
+        .find(|(_, asked)| asked["op"] == "submit" && asked["prompt"] == "why did you pull it?");
+    assert_eq!(
+        question.map(|(_, asked)| &asked["during_pause"]),
+        Some(&json!(true)),
+        "{asked:?}"
+    );
+}
+
 /// The places the Rulebook's Reading has not reached yet (28 Nov): each
 /// is taken off as its change lands, and the walk below then holds it.
 /// A side chat's pane, open at once while the chat is made, waits for a

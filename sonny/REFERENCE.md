@@ -1490,6 +1490,7 @@ Type `/` to open the fuzzy command menu (ranked by frequency and recency in `~/.
 `/side [QUESTION]` opens a live fork of the current agent (mid-turn included) in the side pane while the main agent keeps working.
 
 - Full tools and approvals by default (`[sonny] side_chat = "answer"` restricts side chats to read-only Q&A).
+- While the cord is pulled (`/pause`), `/side` makes the read-only kind whatever the setting, and it answers though every agent stays paused: ask the agent that pulled it why, then `/resume` or not.
 - `Ctrl+\` switches focus between main composer and side chat; `Esc` closes. Side forks auto-delete after 15 idle minutes and never appear in `/status` or lookout.
 
 ![A side chat forked with every tool writes a file beside the lead](../docs/sonny/side-fork.png)
@@ -1653,8 +1654,12 @@ Renders every open agent on the daemon as a live constellation (you at the cente
   The copy is a full fork that can do anything the agent can, with its
   tools, in its folder, under its approvals, unless `~/.agent/config.toml`
   sets `[sonny] side_chat = "answer"`: then it answers from the agent's
-  history and may call no tool. Follow-ups stay with it, and Esc goes
-  back. In the pane, every key goes to the side chat but Ctrl+\, which
+  history and may call no tool. While the cord is pulled, `/side` makes
+  the copy that may call no tool whatever the setting, and the daemon
+  lets that copy answer you though every agent stays paused (its turns
+  alone run, and each message it reads says the daemon is paused), so you
+  can ask the agent that pulled the cord why before you resume. Follow-ups
+  stay with it, and Esc goes back. In the pane, every key goes to the side chat but Ctrl+\, which
   goes back to the main composer while the side chat stays open. The agent
   carries on meanwhile, in view. The daemon deletes the copy once it has been idle 15
   minutes (`fork --expires`), and no copy shows among the project's

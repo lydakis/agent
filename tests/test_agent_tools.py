@@ -188,6 +188,51 @@ class AgentToolsTests(ModelFixture):
             time.sleep(0.05)
         self.assertEqual(client.request('stats')['result']['sessions'], 1)
 
+    def test_the_person_asks_a_copy_that_may_call_nothing_why_the_cord_was_pulled(self):
+        client = self.client(TOOLS)
+        for bot in ('shop.lead', 'shop.fix'):
+            client.request('create', bot=bot, workspace=str(self.path), settings=grouped(bot))
+        pulled = client.request('submit', bot='shop.lead', request_id='go',
+                                prompt=calls(('pause_agents', {'reason': 'emails going out'})))['result']['message']
+        client.receive(lambda m: m.get('event') == 'turn_paced' and m.get('turn') == pulled)
+        while not self.model.requests.empty():
+            self.model.requests.get()
+        # A copy of the agent that pulled it, which may call nothing, answers
+        # the person: its turn runs while every other stays stopped.
+        side = client.request('fork', source='shop.lead', bot='shop.lead.side-1', allow=[])['result']
+        self.assertEqual(client.request('submit', bot='shop.lead.side-1', request_id='plain', prompt='why?',
+                                        delivery='reject')['error'], 'daemon_paused')
+        asked = client.request('submit', bot='shop.lead.side-1', bot_id=side['bot_id'], request_id='why',
+                               prompt='why?', delivery='steer', during_pause=True)['result']
+        self.assertEqual(client.finished(asked['message'])['data']['status'], 'completed')
+        # It read the pull, the call and the reason the pause carries, and
+        # that the pause holds, which the pulled call's result, written to
+        # be read once work goes on, says it does not.
+        sent = json.dumps(self.model.requests.get(timeout=3))
+        self.assertIn('pause_agents', sent)
+        self.assertIn('emails going out', sent)
+        self.assertIn('[Message shop.lead.side-1/2, sent while the daemon is paused.]', sent)
+        # An agent that may call tools stays stopped, and only the person's
+        # own words go: not an agent's, a client's or another person's.
+        self.assertEqual(client.request('submit', bot='shop.fix', request_id='fix', prompt='hi',
+                                        delivery='steer', during_pause=True)['error'], 'not_permitted')
+        for sender in ({'origin': 'cron'}, {'person': 'dana'}, {'as_person': True, 'origin': 'cron'},
+                       {'from': {'bot': 'shop.fix', 'turn': 1}}):
+            refused = client.request('submit', bot='shop.lead.side-1', request_id='other', prompt='why?',
+                                     delivery='steer', during_pause=True, **sender)
+            self.assertEqual(refused['error'], 'invalid_during_pause', sender)
+        self.assertEqual(client.request('inspect', bot='shop.lead')['result']['running_turn'], pulled)
+        self.assertIsNotNone(client.request('stats')['result']['paused'])
+        client.request('resume')
+        client.finished(pulled)
+        # Once the line goes on, nothing says the daemon is paused.
+        while not self.model.requests.empty():
+            self.model.requests.get()
+        after = client.request('submit', bot='shop.lead.side-1', request_id='after', prompt='and now?',
+                               delivery='steer', during_pause=True)['result']
+        self.assertEqual(client.finished(after['message'])['data']['status'], 'completed')
+        self.assertNotIn('[Message shop.lead.side-1/3, sent while', json.dumps(self.model.requests.get(timeout=3)))
+
     def test_an_agent_made_with_spawn_agent_takes_the_speed_of_the_turn_that_made_it(self):
         # As it takes that turn's effort: the lead runs this turn at
         # standard, so the agent it makes does too.

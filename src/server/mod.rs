@@ -860,6 +860,14 @@ enum Command {
         /// Changes to the bot's metadata, as `configure` takes them, made
         /// in the same write as the message, or not at all, and kept with it.
         metadata: Option<serde_json::Map<String, Value>>,
+        /// Start or join the bot's turn though a pause holds, so the person
+        /// can ask an agent about the pause while every other stays stopped.
+        /// Only the person's own message on the daemon's socket, and only
+        /// to a bot that may call no tool, whose turn can only answer. The
+        /// model reads that the daemon is paused on a message sent while it
+        /// is.
+        #[serde(default)]
+        during_pause: bool,
     },
     Interrupt {
         bot: String,
@@ -5028,8 +5036,27 @@ impl Service {
             // Its own is the one it has; another bot's would answer as it.
             Command::Lend { .. } => return refuse("borrow a bot's socket"),
             // Any agent may pull the cord; letting the line go on is the
-            // person's, from outside any sandbox.
+            // person's, from outside any sandbox, and so is asking an agent
+            // about it meanwhile.
             Command::Resume { .. } => return refuse("resume a pause"),
+            Command::Submit {
+                during_pause: true, ..
+            } => {
+                return refuse("start a turn during a pause");
+            }
+            Command::Fork {
+                submit: Some(submit),
+                ..
+            } if matches!(
+                **submit,
+                Command::Submit {
+                    during_pause: true,
+                    ..
+                }
+            ) =>
+            {
+                return refuse("start a turn during a pause");
+            }
             // What held a turn is the person's to fix, outside any sandbox.
             Command::RetryHeld { .. } => return refuse("retry held turns"),
             // A companion runs as the daemon does, outside any sandbox.
@@ -5366,9 +5393,12 @@ impl Service {
         self.draining.load(std::sync::atomic::Ordering::Relaxed)
     }
     fn has_capacity(&self) -> bool {
-        self.held().is_none()
-            && (self.limit_active == 0
-                || self.active.holding() + self.reserved + self.claims.len() < self.limit_active)
+        self.held().is_none() && self.has_room()
+    }
+    /// Whether the active-turn limit leaves room for one more.
+    fn has_room(&self) -> bool {
+        self.limit_active == 0
+            || self.active.holding() + self.reserved + self.claims.len() < self.limit_active
     }
 
     /// Why no turn may start, if none may: the daemon is shutting down or
@@ -5380,6 +5410,13 @@ impl Service {
             Some(turn::PAUSED)
         } else {
             None
+        }
+    }
+    /// What holds a turn the person starts `during_pause`: only a shutdown.
+    fn held_for(&self, during_pause: bool) -> Option<&'static str> {
+        match self.held() {
+            Some(turn::PAUSED) if during_pause => None,
+            held => held,
         }
     }
 
@@ -5438,9 +5475,9 @@ impl Service {
         };
         match command {
             Some(Command::Create { .. }) => full(),
-            Some(Command::Submit { .. }) => {
+            Some(Command::Submit { during_pause, .. }) => {
                 full()
-                    || (self.held().is_none()
+                    || (self.held_for(*during_pause).is_none()
                         && self.limit_active != 0
                         && self.reserved > 0
                         && self.active.holding() + self.reserved + self.claims.len()
@@ -9946,6 +9983,7 @@ impl Service {
             replaces,
             relates_to,
             metadata,
+            during_pause,
         } = command
         else {
             unreachable!("only a submit is submitted")
@@ -10012,6 +10050,14 @@ impl Service {
             return fail_with(
                 "invalid_as_person",
                 "a bot's turn sends it, so from and as_person are mutually exclusive",
+            );
+        }
+        // Not an agent's, a client's or another person's: the pause stops
+        // everyone but the person who looks into it.
+        if during_pause && (from.is_some() || origin.is_some() || person.is_some() || as_person) {
+            return fail_with(
+                "invalid_during_pause",
+                "only the person's own message starts a turn during a pause, so during_pause takes no from, origin, person or as_person",
             );
         }
         let quotes = quotes.unwrap_or_default();
@@ -10146,6 +10192,8 @@ impl Service {
             spoken,
             transcript,
             as_person,
+            // Stamped only while a pause holds, so what the model reads is so.
+            during_pause: during_pause && self.paused.is_some(),
             quotes,
             kept: None,
             budget_tokens,
@@ -10169,7 +10217,7 @@ impl Service {
         // yet reaped, is taken before this turn can start; one still
         // running keeps it.
         self.take_configure(&bot).await?;
-        let capacity = self.has_capacity();
+        let capacity = self.held_for(during_pause).is_none() && self.has_room();
         let reserved = capacity && self.limit_active != 0;
         self.reserved += usize::from(reserved);
         // A steer arms the running turn inside its committing job,
@@ -10191,6 +10239,14 @@ impl Service {
             .queue("begin", move |db| {
                 let submitted = |db: &mut agent_runtime::store::Database, fork| {
                     let identity = db.identity(&b, bot_id)?;
+                    // A turn that may call nothing can only answer, so it
+                    // may run while every other is stopped.
+                    if during_pause && db.inspect(&b)?.allowed.as_ref().is_none_or(|allowed| !allowed.is_empty()) {
+                        return fail_with(
+                            "not_permitted",
+                            format!("{b} may call tools, so it starts no turn during a pause; ask a fork of it that may call none"),
+                        );
+                    }
                     let begin = |db: &mut agent_runtime::store::Database| {
                         db.begin(&b, &r, &prompt, capacity, &options, |bot, model| {
                             validate_provider(&providers, bot, model)
@@ -10264,7 +10320,7 @@ impl Service {
                 request_id,
                 delivery,
                 reserved,
-                held: self.held(),
+                held: self.held_for(during_pause),
                 answer,
                 answered: None,
             },
@@ -11973,6 +12029,7 @@ mod tests {
             output_schema: None,
             replaces: None,
             metadata: None,
+            during_pause: false,
         }
     }
     /// Take requests the way the run loop does: an admission with room joins

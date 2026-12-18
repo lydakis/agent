@@ -1797,6 +1797,10 @@ pub struct TurnOptions {
     /// person's own does ([`Database::person_steer`]), as Codex's scheduled
     /// input does. Not with `from`.
     pub as_person: bool,
+    /// The person sent it while every other agent was paused, to ask this
+    /// one, which may call nothing, about the pause: the model reads so on
+    /// the message.
+    pub during_pause: bool,
     /// Turns whose words the store copies after this prompt's, each with
     /// who wrote them.
     pub quotes: Vec<QuoteRef>,
@@ -5238,7 +5242,7 @@ impl Database {
     /// before versioning, stores at versions 1 to 5 and stores from newer
     /// binaries are rejected; an older store from version 6 on is migrated
     /// forward, one version at a time, at open.
-    pub const SCHEMA: i32 = 136;
+    pub const SCHEMA: i32 = 137;
     /// The person's messages a compaction keeps verbatim, newest first:
     /// per-message text, and the total text plus `(ordinal, String)` entry
     /// metadata. Empty entries cost space too, so the retained list cannot
@@ -5692,6 +5696,7 @@ impl Database {
                 workspace TEXT, model TEXT, reasoning TEXT, budget_tokens INTEGER, budget_counts TEXT,
                 output_schema TEXT, wait_ms INTEGER, due_ms INTEGER, held TEXT,
                 sent_ms INTEGER, taken_ms INTEGER, speed TEXT, spoken INTEGER, transcript TEXT, as_person INTEGER,
+                during_pause INTEGER,
                 UNIQUE(bot,request_id));
             CREATE INDEX IF NOT EXISTS messages_bot_id ON messages(bot,id);
             CREATE INDEX IF NOT EXISTS messages_turn ON messages(turn) WHERE turn IS NOT NULL;
@@ -12086,7 +12091,7 @@ impl Database {
                 "SELECT m.id,m.text,COALESCE(t.status,m.status),m.workspace,m.model,m.delivery,m.expected_turn,
                     m.node,m.from_bot,m.from_turn,m.origin,m.reasoning,m.budget_tokens,m.images,
                     m.person,m.quotes,m.wait_ms,m.budget_counts,m.output_schema,t.id IS NOT NULL,m.speed,
-                    m.spoken IS NOT NULL,m.transcript,m.as_person IS NOT NULL
+                    m.spoken IS NOT NULL,m.transcript,m.as_person IS NOT NULL,m.during_pause IS NOT NULL
                  FROM messages m LEFT JOIN turns t ON t.id=m.id WHERE m.bot=? AND m.request_id=?",
             )?
             .query_row(
@@ -12117,6 +12122,7 @@ impl Database {
                             spoken: r.get(21)?,
                             transcript: r.get(22)?,
                             as_person: r.get(23)?,
+                            during_pause: r.get(24)?,
                             quotes: match r.get::<_, Option<String>>(15)? {
                                 // Kept with who wrote each and its words,
                                 // and those they brought; a retry names the
@@ -12194,6 +12200,7 @@ impl Database {
                 spoken,
                 transcript,
                 as_person,
+                during_pause,
                 quotes,
                 // As `from` and `quotes` were admitted.
                 kept: _,
@@ -12224,6 +12231,7 @@ impl Database {
                 ("spoken", *spoken != same.spoken),
                 ("transcript", *transcript != same.transcript),
                 ("as_person", *as_person != same.as_person),
+                ("during_pause", *during_pause != same.during_pause),
                 ("quotes", *quotes != same.quotes),
                 ("budget_tokens", *budget_tokens != same.budget_tokens),
                 ("budget_counts", *budget_counts != same.budget_counts),
@@ -12427,9 +12435,9 @@ impl Database {
         // range of numbers (`first_sent`), as the audit trail's are.
         tx.prepare_cached(
             "INSERT INTO messages(id,bot,request_id,text,status,workspace,model,delivery,expected_turn,from_bot,from_turn,from_id,origin,reasoning,budget_tokens,images,person,quotes,
-                wait_ms,due_ms,budget_counts,output_schema,sent_ms,turn,taken_ms,speed,spoken,transcript,as_person)
+                wait_ms,due_ms,budget_counts,output_schema,sent_ms,turn,taken_ms,speed,spoken,transcript,as_person,during_pause)
              VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,
-                MAX(?23,COALESCE((SELECT sent_ms FROM messages WHERE id=(SELECT MAX(id) FROM messages)),?23)),?,?,?,?,?,?)",
+                MAX(?23,COALESCE((SELECT sent_ms FROM messages WHERE id=(SELECT MAX(id) FROM messages)),?23)),?,?,?,?,?,?,?)",
         )?.execute(
             // Queued work keeps the folder it was sent to even if the bot
             // moves before it starts; a steer without one joins any turn.
@@ -12447,7 +12455,7 @@ impl Database {
                 (status == "running").then_some(turn), (status == "running").then_some(now),
                 options.speed.map(crate::provider::Speed::name), options.spoken.then_some(1),
                 options.transcript,
-                options.as_person.then_some(1)],
+                options.as_person.then_some(1), options.during_pause.then_some(1)],
         )?;
         if let Some(to) = &options.relates_to {
             relations::keep(&tx, bot.bot_id, turn, to)?;
@@ -13249,7 +13257,7 @@ impl Database {
                 let (images, (after, quotes)) = self
                     .conn
                     .prepare_cached(
-                        "SELECT images,from_bot,from_turn,origin,person,quotes,sent_ms,spoken,transcript FROM messages WHERE id=?",
+                        "SELECT images,from_bot,from_turn,origin,person,quotes,sent_ms,spoken,transcript,during_pause FROM messages WHERE id=?",
                     )?
                     .query_row([id], |r| {
                         Ok((
@@ -25300,10 +25308,11 @@ fn quote_author(quote: &Value) -> String {
 }
 /// What a prompt's item carries after its words, read from a message's
 /// `from_bot`, `from_turn`, `origin`, `person`, `quotes`, `sent_ms`,
-/// `spoken` and `transcript` at `at`: a line naming the message by its
-/// number, `message` of `to`, and who sent it when another bot's turn, a
-/// named client or a named person did, so the model can quote it and does
-/// not take another's words for its own person's, and whether the words
+/// `spoken`, `transcript` and `during_pause` at `at`: a line naming the
+/// message by its number, `message` of `to`, and who sent it when another
+/// bot's turn, a named client or a named person did, so the model can
+/// quote it and does not take another's words for its own person's,
+/// whether it was sent while the daemon is paused, and whether the words
 /// were spoken, so it reads them as a transcript; then the voice
 /// conversation they came out of, as Codex gives its agent each spoken
 /// request's `transcript_delta`; then each quote's words, after a line
@@ -25326,12 +25335,14 @@ fn after_words(
     let sent_ms: Option<i64> = r.get(at + 5)?;
     let spoken = r.get::<_, Option<bool>>(at + 6)?.unwrap_or(false);
     let transcript: Option<String> = r.get(at + 7)?;
+    let during_pause = r.get::<_, Option<bool>>(at + 8)?.unwrap_or(false);
     let sender = trailer.contains(&Trailer::Sender);
     let time = sent_ms.filter(|_| trailer.contains(&Trailer::Time));
     let mut parts = Vec::new();
     // Spoken words are read as such whatever the trailer names: the
-    // client chose to say so of this message.
-    if sender || time.is_some() || spoken {
+    // client chose to say so of this message. So is a pause: the history
+    // the agent reads says work resumed once it goes on, and it has not.
+    if sender || time.is_some() || spoken || during_pause {
         use std::fmt::Write as _;
         // One allocation, as the sender's line alone was.
         let mut line = String::with_capacity(256);
@@ -25347,6 +25358,9 @@ fn after_words(
                 (_, _, None, Some(person)) if !spoken => write!(line, ", written by {person}"),
                 _ => Ok(()),
             };
+        }
+        if during_pause {
+            line.push_str(", sent while the daemon is paused");
         }
         // As Codex tells its agent of words from a voice conversation.
         if spoken {
@@ -25481,14 +25495,14 @@ fn start_locked(
 ) -> Result<Option<i64>> {
     let (images, (after, quotes), effort) = tx
         .prepare_cached(
-            "SELECT images,from_bot,from_turn,origin,person,quotes,sent_ms,spoken,transcript,reasoning
+            "SELECT images,from_bot,from_turn,origin,person,quotes,sent_ms,spoken,transcript,during_pause,reasoning
              FROM messages WHERE id=?",
         )?
         .query_row([turn], |r| {
             Ok((
                 r.get::<_, Option<String>>(0)?,
                 after_words(r, 1, bot.settings.trailer(), &bot.name, turn)?,
-                r.get::<_, Option<String>>(9)?,
+                r.get::<_, Option<String>>(10)?,
             ))
         })?;
     let pictures = images_from(images.as_deref())?;
@@ -25865,7 +25879,7 @@ fn store_size(bytes: u64) -> String {
 /// copied before, as every step was.
 const ADDS_ONLY: &[i32] = &[
     110, 112, 115, 116, 117, 118, 119, 120, 121, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132,
-    133, 134, 135, 136,
+    133, 134, 135, 136, 137,
 ];
 
 /// Whether every step from `from` to [`Database::SCHEMA`] only adds.
@@ -27733,6 +27747,18 @@ fn migrate_since_73(conn: &Connection, from: i32) -> Result<()> {
     // 135 -> 136: digests the summarizer wrote of tool results too large
     // for a summary request with the rest of their round; the table is in
     // the common DDL.
+    // 136 -> 137: the person may send a message while the daemon is paused
+    // (`during_pause`). None was before. release/store_down.py takes it back.
+    if from < 137 {
+        let has: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name='during_pause')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has {
+            conn.execute_batch("ALTER TABLE messages ADD COLUMN during_pause INTEGER;")?;
+        }
+    }
     Ok(())
 }
 
