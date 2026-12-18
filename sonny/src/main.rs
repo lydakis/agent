@@ -58338,6 +58338,11 @@ mod tests {
         use std::os::unix::net::UnixStream;
         let (window_reads, helper_says) = UnixStream::pair().unwrap();
         let (helper_hears, window_writes) = UnixStream::pair().unwrap();
+        // Set while the window's end is open: macOS refuses it once that
+        // end is gone, as it is after a test lets the helper go.
+        helper_hears
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
         (
             voice::Voice::over(window_reads, window_writes),
             helper_hears,
@@ -58364,9 +58369,6 @@ mod tests {
 
     /// What the window told the helper next.
     async fn told(hears: &mut std::os::unix::net::UnixStream) -> Value {
-        hears
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
         voice::read_frame(hears).expect("the window told the helper something")
     }
 
