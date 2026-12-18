@@ -474,6 +474,15 @@ pub const SETTINGS: &[Setting] = &[
         default: "true",
     },
     Setting {
+        key: "sonny.prevent_idle_sleep",
+        group: "This machine",
+        name: "prevent idle sleep",
+        label: "keep this Mac awake while it runs a linked host's call",
+        about: "this Mac kept from idle sleep while it runs a call a linked host's agents made of it (browser, desktop, voice, shell), as Codex's Prevent sleep while running keeps it while a turn runs; let go as the last call ends. Closing the lid still sleeps it",
+        values: SWITCH,
+        default: "true",
+    },
+    Setting {
         key: "sonny.start_at_boot",
         group: "This machine",
         name: "start at boot",
@@ -1145,7 +1154,7 @@ mod tests {
                 assert!(!setting.name.contains(['_', '.']), "{}", setting.name);
             }
         }
-        assert_eq!(listed().len(), 49);
+        assert_eq!(listed().len(), 50);
         // What only tunes stays in the file, and in the reference.
         for key in [
             "sonny.sky_haiku_daily",

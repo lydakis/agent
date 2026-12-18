@@ -2016,7 +2016,9 @@ writable = ["~/code/shop"]     # folders the host's agents' shell and file tools
 network = false                # whether their commands here reach the network, with writable folders (default: false)
 ```
 
-Error codes: `not_connected` (asleep/offline, with why its link is down when the host knows), `tool_outcome_unknown` (link dropped mid-call), `link_busy` (at `calls` cap), `voice_refused` (no voice helper there). Both ends must speak the same link protocol (2); a machine on another is never connected, and its refusal says so, for example `mac is not connected: it runs an older Sonny (link protocol 1, here 2): run the same Sonny on both`.
+While it runs a call of the host's agents, a linked Mac is kept from idle sleep: its tool host holds IOKit's `PreventUserIdleSystemSleep` assertion, as Codex's "Prevent sleep while running" does for a turn, from the first lent call's start to the last one's end ([awake.rs](../sonny/src/awake.rs)). Closing the lid still sleeps it. `[sonny] prevent_idle_sleep = false` (or `/config`, This machine) turns it off; a Linux machine holds nothing.
+
+Error codes: `not_connected` (asleep/offline, with why its link is down when the host knows), `tool_outcome_unknown` (link dropped mid-call, saying when the link was last heard, for example `(last heard from at 03:12, 47 s before it closed)`), `link_busy` (at `calls` cap), `voice_refused` (no voice helper there). Both ends must speak the same link protocol (2); a machine on another is never connected, and its refusal says so, for example `mac is not connected: it runs an older Sonny (link protocol 1, here 2): run the same Sonny on both`.
 
 ### Upgrading linked machines
 

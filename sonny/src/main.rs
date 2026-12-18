@@ -17,6 +17,7 @@ mod asks;
 mod attach;
 mod audit;
 mod auto_update;
+mod awake;
 mod away;
 mod background;
 mod banner;
