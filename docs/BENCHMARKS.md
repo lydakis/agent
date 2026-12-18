@@ -1401,3 +1401,75 @@ without, at about 2.5 times the input tokens.
 python3 -m bench.memory_eval --self-check
 AGENT_TEST_RUNTIME=1 python3 -m unittest tests.test_memory_eval
 ```
+
+## Sonny folder preview
+
+Run the ignored `tests::folder_preview_latency` on the benchmark-only commit
+and the change. It follows a folder link, gives the conversation the keys
+with Ctrl+\\, types `q`, and draws Sonny in a 180 × 24 Ratatui test terminal.
+Each `folder_us` line gives microseconds from following the link to three
+observations, in order. The first draw echoes the key, then the test checks
+for the file name and the modified badge, drawing on wake until both appear.
+The observations can share a frame. Times include processing the open and
+checking the buffer. Terminal transport, physical display and human input
+delays are outside this screen.
+
+From the checkout root on Linux with Rust installed, use an absolute path
+without spaces. Keep the same PATH and sandbox availability for both builds.
+
+```sh
+mkdir -p .local
+fixture=$(mktemp -d "$PWD/.local/folder.XXXXXX")
+mkdir "$fixture/bin"
+export SONNY_BENCH_FOLDER="$fixture/repo"
+git init -q "$SONNY_BENCH_FOLDER"
+(
+  cd "$SONNY_BENCH_FOLDER" || exit 1
+  echo original > probe.txt
+  git add probe.txt
+  git -c user.name=Test -c user.email=test@example.invalid commit -qm fixture
+  echo changed > probe.txt
+)
+export REAL_GIT=$(command -v git)
+cat > "$fixture/bin/git" <<'WRAPPER'
+#!/bin/sh
+case " $* " in *" status "*) sleep 0.5 ;; esac
+exec "$REAL_GIT" "$@"
+WRAPPER
+chmod +x "$fixture/bin/git"
+export CARGO_PROFILE_TEST_DEBUG=0
+preview() {
+  cargo test --locked -p sonny --bin sonny -- \
+    --exact tests::folder_preview_latency --ignored --nocapture
+}
+preview
+PATH="$fixture/bin:$PATH" preview
+```
+
+For the large folder run, start with the same fixture, commit a
+`.gitignore` containing `z*.tmp` while leaving `probe.txt` modified, then
+create 5,000 empty files named `z0.tmp` through `z4999.tmp` at its root.
+Run `preview` without the wrapper. The file with the badge sorts before the
+ignored files and stays in view.
+
+### Folder preview measurements, 2026-12-18
+
+Linux, unoptimized Rust test profile, synthetic local repositories, real Git,
+no installed Agent sandbox helper. The baseline was `d3f77808` with just the
+benchmark from `297b415`. For each case, run ten opens per process in the
+order before, after, after, before. Repeat that sequence three times for
+60 opens per build. Each cell shows **median / p95** milliseconds before
+and after the change, with p95 at the 57th sorted observation.
+
+| Folder | Next key drawn | File visible | Modified badge visible |
+|---|---:|---:|---:|
+| Small folder | 3.69 / 12.18 → 0.88 / 3.97 | 4.21 / 13.91 → 3.04 / 7.06 | 4.22 / 13.94 → 5.74 / 11.02 |
+| Git status delayed 500 ms | 510.18 / 553.83 → 1.08 / 5.18 | 510.82 / 555.50 → 3.42 / 8.30 | 510.84 / 555.54 → 513.46 / 568.94 |
+| 5,000 ignored files | 37.17 / 42.38 → 1.45 / 4.56 | 37.83 / 43.06 → 26.37 / 38.55 | 37.83 / 43.06 → 26.86 / 38.56 |
+
+With the injected delay, the key and file were visible within 500 ms in
+all 60 opens after the change and none before it. Drawing again when Git
+answers can cost time. Median badge visibility took 1.52 ms longer in the
+small folder and 2.62 ms longer with delayed Git. These measurements cover
+the test terminal on this host. A slow initial metadata lookup or a large
+layout can still hold up input.
