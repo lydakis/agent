@@ -429,12 +429,12 @@ impl Live {
                         FromWindow::Inject { text, .. } => {
                             let delegation = self.delegation.clone();
                             let appends = self.appends("commentary", delegation, &text);
-                            match listen::reading(&self.reader) {
-                                true => {
-                                    self.held.extend(appends);
-                                    vec![]
-                                }
-                                false => appends,
+                            // Behind what is held, in the window's order.
+                            if listen::reading(&self.reader) || !self.held.is_empty() {
+                                self.held.extend(appends);
+                                vec![]
+                            } else {
+                                appends
                             }
                         }
                         FromWindow::ToolResult { id, content } => {

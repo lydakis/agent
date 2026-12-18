@@ -1428,6 +1428,29 @@ async fn a_reading_holds_what_the_voice_is_to_say_and_the_person_speaking_stops_
     session
         .say(json!({"type": "session.input_transcript.delta", "delta": "Wait.", "start_ms": 100}));
     while run.seen().await != reading("2", Reading::Stopped) {}
+    // Words held when a reading stops go before any that come after.
+    let held = FromWindow::Inject {
+        text: "[agent] First.".into(),
+        reply: true,
+    };
+    run.window.send(read("4")).unwrap();
+    let mut stream = polly.take().await;
+    stream.texts().await;
+    stream.say(Say::Audio(vec![3000; 160_000]));
+    while run.seen().await != reading("4", Reading::Started) {}
+    run.window.send(held).unwrap();
+    run.window.send(FromWindow::StopReading).unwrap();
+    run.window
+        .send(FromWindow::Inject {
+            text: "[agent] Second.".into(),
+            reply: true,
+        })
+        .unwrap();
+    while run.seen().await != reading("4", Reading::Stopped) {}
+    for text in ["[agent] First.", "[agent] Second."] {
+        let said = session.next_not_audio().await;
+        assert_eq!(said["content"], text, "{said}");
+    }
     // What waited for the agent the window left is not said after a
     // switch.
     run.window.send(read("3")).unwrap();
