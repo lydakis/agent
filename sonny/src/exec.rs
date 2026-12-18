@@ -157,29 +157,29 @@ Use `await tools.tool_search({query: "...", limit: 8})` for BM25-ranked discover
 /// the `exec` call, decided and recorded as the same call from the model
 /// would be.
 const DAEMON_TOOLS: &str = r#"# This agent's own tools
-Your shell and file tools are on `tools` too, and only there: `tools.shell`, `tools.write_stdin`, `tools.read`, `tools.write`, `tools.edit`, `tools.apply_patch` and `tools.web_fetch`, as far as you have them. Each runs as its own call would, in your folder, under the same rules, sandbox and approvals, and resolves to a `CallToolResult` whose text is what the tool returns (`tools.shell`'s is JSON with `stdout`, `stderr` and `exit_code`, each stream whole: one too large for the reply is `null`, and `stdout_file` or `stderr_file` names the file that holds it, or `stdout_artifact` or `stderr_artifact` its copy for `tools.read`'s `artifact`, with `stdout_dropped` or `stderr_dropped` counting the bytes none holds); one that fails resolves with `isError: true`. A command runs until it exits, unless its `timeout_ms` ends it, and the script's time stops meanwhile; one runs at a time. With `background: true` it starts apart and resolves at once to its `proc:N` handle, which you `wait` on as a direct call's: hand the handle back with `text()`. With `detach: true` it resolves at once to its handle and `pid`, and outlives your turn. With `tty: true` it runs in a terminal and resolves to what it wrote within `yield_time_ms`, with its handle while it runs, which `tools.write_stdin` types into, reads or kills. `ALL_TOOLS` has their full declarations and descriptions.
-Your agent tools are on `tools` too{AGENTS_ONLY}: `tools.send_message`, `tools.list_agents`, `tools.pause_agents`, `tools.spawn_agent`, `tools.close_agent` and `tools.interrupt_agent`, as far as you have them. {AGENTS_SAME}
+Your shell and file tools are on `tools` too, and only there: `tools.shell`, `tools.write_stdin`, `tools.read`, `tools.write`, `tools.edit`, `tools.apply_patch` and `tools.web_fetch`, as far as you have them. Each runs as its own call would, in your folder, under the same rules, sandbox and approvals, and resolves to what the tool returns, as its declaration says: `tools.shell` to how its command ended, each stream whole: one too large for the reply is `null`, and `stdout_file` or `stderr_file` names the file that holds it, or `stdout_artifact` or `stderr_artifact` its copy for `tools.read`'s `artifact`, with `stdout_dropped` or `stderr_dropped` counting the bytes none holds; `tools.read`, `tools.write`, `tools.edit` and `tools.apply_patch` to their text, and a picture `tools.read` reads to a `CallToolResult` whose image block `image()` takes. A call that fails, not approved or with an error of the tool's, rejects with an `Error` saying why; a command that exits non-zero still resolves, with its `exit_code`. A command runs until it exits, unless its `timeout_ms` ends it, and the script's time stops meanwhile; one runs at a time. With `background: true` it starts apart and resolves at once with its `proc:N` `handle`, which you `wait` on as a direct call's: hand the handle back with `text()`. With `detach: true` it resolves at once with its `handle` and `pid`, and outlives your turn. With `tty: true` it runs in a terminal and resolves with what it wrote within `yield_time_ms`, its `output`, and its `handle` while it runs, which `tools.write_stdin` types into, reads or kills. `ALL_TOOLS` has their full declarations and descriptions.
+Your agent tools are on `tools` too{AGENTS_ONLY}: `tools.send_message`, `tools.list_agents`, `tools.pause_agents`, `tools.spawn_agent`, `tools.close_agent` and `tools.interrupt_agent`, as far as you have them, each resolving to the object it returns. {AGENTS_SAME}
 ```ts
 declare const tools: {
   {SHELL}
-  write_stdin(args: { handle: string; chars?: string; yield_time_ms?: number; kill?: boolean }): Promise<CallToolResult>;
-  read(args: { path: string; offset?: number; limit?: number }): Promise<CallToolResult>;
-  write(args: { path: string; content: string }): Promise<CallToolResult>;
-  edit(args: { path: string; old: string; new: string; replace_all?: boolean }): Promise<CallToolResult>;
-  apply_patch(args: { input: string }): Promise<CallToolResult>;
-  web_fetch(args: { url: string }): Promise<CallToolResult>;
-  send_message(args: { to: string; message: string; schema?: { [key: string]: unknown }; quote?: string[]; replaces?: string; request_id?: string }): Promise<CallToolResult>;
-  list_agents(args: { name?: string; running?: boolean; closed?: boolean; approvals?: boolean; record?: boolean; usage?: boolean; since_ms?: number; until_ms?: number; after?: string | number; limit?: number }): Promise<CallToolResult>;
-  pause_agents(args: { reason: string }): Promise<CallToolResult>;
-  spawn_agent(args: { name: string; message: string; instructions?: string; profile?: string; model?: string; effort?: string; fork?: boolean; checkpoint?: number; expire_ms?: number; workspace?: string; settings?: { [key: string]: unknown }; budget_tokens?: number; budget_counts?: "tokens" | "work"; turn_budget_tokens?: number; compaction_instructions?: string; compaction_model?: string; fallback?: string; approve?: string[]; approver?: string; approve_expire_ms?: number; quote?: string[]; schema?: { [key: string]: unknown }; request_id?: string }): Promise<CallToolResult>;
-  close_agent(args: { name?: string; names?: string[]; no_turn_since_ms?: number; after?: string; limit?: number }): Promise<CallToolResult>;
-  interrupt_agent(args: { name: string }): Promise<CallToolResult>;
+  write_stdin(args: { handle: string; chars?: string; yield_time_ms?: number; kill?: boolean }): Promise<{TERMINAL}>;
+  read(args: { path: string; offset?: number; limit?: number }): Promise<string | CallToolResult>;
+  write(args: { path: string; content: string }): Promise<string>;
+  edit(args: { path: string; old: string; new: string; replace_all?: boolean }): Promise<string>;
+  apply_patch(args: { input: string }): Promise<string>;
+  web_fetch(args: { url: string }): Promise<{FETCHED}>;
+  send_message(args: { to: string; message: string; schema?: { [key: string]: unknown }; quote?: string[]; replaces?: string; request_id?: string }): Promise<{AGENT}>;
+  list_agents(args: { name?: string; running?: boolean; closed?: boolean; approvals?: boolean; record?: boolean; usage?: boolean; since_ms?: number; until_ms?: number; after?: string | number; limit?: number }): Promise<{AGENT}>;
+  pause_agents(args: { reason: string }): Promise<{AGENT}>;
+  spawn_agent(args: { name: string; message: string; instructions?: string; profile?: string; model?: string; effort?: string; fork?: boolean; checkpoint?: number; expire_ms?: number; workspace?: string; settings?: { [key: string]: unknown }; budget_tokens?: number; budget_counts?: "tokens" | "work"; turn_budget_tokens?: number; compaction_instructions?: string; compaction_model?: string; fallback?: string; approve?: string[]; approver?: string; approve_expire_ms?: number; quote?: string[]; schema?: { [key: string]: unknown }; request_id?: string }): Promise<{AGENT}>;
+  close_agent(args: { name?: string; names?: string[]; no_turn_since_ms?: number; after?: string; limit?: number }): Promise<{AGENT}>;
+  interrupt_agent(args: { name: string }): Promise<{AGENT}>;
 };
 ```"#;
 
 /// `tools.shell` in [`DAEMON_TOOLS`], for an agent that works in a sandbox
 /// and one that doesn't.
-const SHELL: &str = "shell(args: { command: string; workdir?: string; timeout_ms?: number; background?: boolean; detach?: boolean; tty?: boolean; yield_time_ms?: number }): Promise<CallToolResult>;";
+const SHELL: &str = "shell(args: { command: string; workdir?: string; timeout_ms?: number; background?: boolean; detach?: boolean; tty?: boolean; yield_time_ms?: number }): Promise<{SHELL_RESULT}>;";
 
 /// `tools.shell` for an agent in a sandbox, with the fields that ask to
 /// leave it, in Codex's words, as its daemon declares them on the same
@@ -198,7 +198,36 @@ const SHELL_ESCALATING: &str = r#"shell(args: {
     justification?: string;
     // Reusable approval prefix for `command`, only with `sandbox_permissions: "require_escalated"`; for example ["git", "pull"].
     prefix_rule?: string[];
-  }): Promise<CallToolResult>;"#;
+  }): Promise<{SHELL_RESULT}>;"#;
+
+/// What a script's call of the agent's own tool `name` resolves to, as
+/// its declaration says: the object it answers, as Codex declares a
+/// tool's output schema, or its text; `unknown` for one whose answer has
+/// no one shape, as Codex declares a tool with no output schema.
+fn resolves_to(name: &str) -> &'static str {
+    match name {
+        "shell" => SHELL_RESULT,
+        "write_stdin" => TERMINAL,
+        "read" => "string | CallToolResult",
+        "write" | "edit" | "apply_patch" => "string",
+        "web_fetch" => FETCHED,
+        "send_message" | "list_agents" | "pause_agents" | "spawn_agent" | "close_agent"
+        | "interrupt_agent" => AGENT,
+        _ => "unknown",
+    }
+}
+
+/// How a command `tools.shell` ran ended, or, started apart, its handle.
+const SHELL_RESULT: &str = "{ stdout?: string | null; stderr?: string | null; exit_code?: number | null; success?: boolean; timed_out?: boolean; wall_time_ms?: number; stdout_file?: string; stderr_file?: string; stdout_artifact?: string; stderr_artifact?: string; stdout_dropped?: number; stderr_dropped?: number; handle?: string; pid?: number; output?: string; running?: boolean }";
+
+/// What a terminal wrote, and its handle while it runs or how it ended.
+const TERMINAL: &str = "{ output?: string; handle?: string; running?: boolean; exit_code?: number | null; [key: string]: unknown }";
+
+/// A fetched page.
+const FETCHED: &str = "{ url: string; status: number; content_type: string; text: string; title?: string; cut?: string }";
+
+/// What an agent tool answers, as its description says.
+const AGENT: &str = "{ [key: string]: unknown }";
 
 /// Sonny's tools that code mode keeps for scripts, as Codex nests a
 /// client's tools in `exec`: what an agent keeps, finds and does beside
@@ -369,6 +398,10 @@ fn description(
         };
         sections.push(
             (DAEMON_TOOLS.replace("{SHELL}", shell))
+                .replace("{SHELL_RESULT}", SHELL_RESULT)
+                .replace("{TERMINAL}", TERMINAL)
+                .replace("{FETCHED}", FETCHED)
+                .replace("{AGENT}", AGENT)
                 .replace("{AGENTS_ONLY}", only)
                 .replace("{AGENTS_SAME}", same),
         );
@@ -441,7 +474,7 @@ const SONNYS: usize = 6_500;
 /// tool into `exec`'s, while [`SONNYS`] holds them, and a line with the
 /// first sentence of what it does for each of the rest.
 fn sonnys(tools: &[&Value]) -> String {
-    let mut section = "# Your other tools\nThese tools of yours are on `tools` too, and only there, as far as you have them. Each is the same call as its direct one would be, and resolves to a `CallToolResult` whose text is what the tool returns; one that fails resolves with `isError: true`. What one shows the person shows as it would from a direct call. `ALL_TOOLS` has the full declarations of those listed here by a line.".to_owned();
+    let mut section = "# Your other tools\nThese tools of yours are on `tools` too, and only there, as far as you have them. Each is the same call as its direct one would be, and resolves to what the tool returns: the object it answers, or else its text, or, with pictures, a `CallToolResult` whose image blocks `image()` takes; one that fails rejects with an `Error` saying why. What one shows the person shows as it would from a direct call. `ALL_TOOLS` has the full declarations of those listed here by a line.".to_owned();
     let (mut left, mut declared) = (SONNYS, String::new());
     for tool in tools {
         let Some((name, _, entry)) = own_tool(tool, Runs::Sonny) else {
@@ -1030,57 +1063,95 @@ fn mcp_access(annotations: &Value) -> Option<&'static str> {
     }
 }
 
-/// How a step of `name` the daemon answered with `reply` ended, as the
-/// MCP `CallToolResult` a script reads: refused, by its gates or by what
-/// ended it first, says how and after how long, as a step put to the gate
+/// How a step of `name` the daemon answered with `reply` ended: its
+/// reply, `{"output", "failed", "parts"?}`, or, refused by its gates or by
+/// what ended it first, how and after how long, as a step put to the gate
 /// first says.
-fn step_ended(name: &str, reply: &Value, began: Instant) -> crate::mcp::Called {
-    if reply["decision"] != "deny" {
-        return stepped(reply);
-    }
-    let text = not_approved(&format!("tools.{name}"), reply, began);
-    let json = json!({"content": [{"type": "text", "text": text}], "isError": true});
-    crate::mcp::Called {
-        json: json.to_string(),
-        is_error: true,
+fn step_ended(name: &str, reply: Value, began: Instant) -> Result<Value, String> {
+    match reply["decision"] == "deny" {
+        true => Err(not_approved(&format!("tools.{name}"), &reply, began)),
+        false => Ok(reply),
     }
 }
 
-/// A step's reply, `{"output", "failed", "parts"?}`, as the MCP
-/// `CallToolResult` a script reads.
-fn stepped(reply: &Value) -> crate::mcp::Called {
-    let mut content = vec![json!({"type": "text", "text": reply["output"]})];
-    content.extend((reply["parts"].as_array().into_iter().flatten()).map(mcp_part));
-    let is_error = reply["failed"] == true;
-    let json = json!({"content": content, "isError": is_error}).to_string();
-    crate::mcp::Called { json, is_error }
+/// What a script's call of the agent's own tool `name` settles with, from
+/// its step's `reply`, as Codex's code mode hands a tool's result: the
+/// value it resolves to, as JSON, the object the tool answers or else its
+/// text, or, with pictures, a `CallToolResult` holding them as `image()`
+/// takes them; or why it rejects, an error the tool answered. How a command
+/// ended, `exit_code` and all, is no error, whatever ended it: one that
+/// exits non-zero, or that a daemon's stop cut off, with what it wrote; nor
+/// is a page that answers 404.
+fn settled(name: &str, reply: &Value) -> Result<String, String> {
+    let output = reply["output"].as_str().unwrap_or_default();
+    // Checked whole without building it: a command's streams run to
+    // megabytes, handed on as they came.
+    let json =
+        output.starts_with('{') && serde_json::from_str::<serde::de::IgnoredAny>(output).is_ok();
+    if reply["failed"] == true
+        && let Some(error) = error_of(output, json)
+    {
+        return Err(format!("tools.{name}: {error}"));
+    }
+    if let Some(parts) = reply["parts"].as_array().filter(|parts| !parts.is_empty()) {
+        let text = (!output.is_empty()).then(|| json!({"type": "text", "text": output}));
+        let content: Vec<Value> = text.into_iter().chain(parts.iter().map(mcp_part)).collect();
+        return Ok(json!({"content": content, "isError": false}).to_string());
+    }
+    Ok(match json {
+        true => output.to_owned(),
+        false => Value::from(output).to_string(),
+    })
 }
 
-/// The words a script read from `called`: its text blocks, a line each,
-/// as its step is kept in the agent's history. Pictures are left out.
-fn words_read(called: &Result<crate::mcp::Called, String>) -> String {
+/// The error a failed answer of the agent's own tool says: `ERROR:
+/// DETAIL` of a JSON one, the text of one that is no JSON. How a command
+/// ended, which has its `exit_code`, says none.
+fn error_of(output: &str, json: bool) -> Option<String> {
+    if !json {
+        return Some(output.to_owned());
+    }
+    let answer: Value = serde_json::from_str(output).ok()?;
+    let error = answer["error"]
+        .as_str()
+        .filter(|_| answer.get("exit_code").is_none())?;
+    Some(match answer["detail"].as_str() {
+        Some(detail) => format!("{error}: {detail}"),
+        None => error.to_owned(),
+    })
+}
+
+/// Whether a step that answered `ran` failed, and the words a script
+/// read of it: its text, a line each, as its step is kept in the agent's
+/// history. Pictures are left out.
+fn ended(ran: &Result<Value, String>) -> (bool, String) {
+    let reply = match ran {
+        Ok(reply) => reply,
+        Err(error) => return (true, error.clone()),
+    };
+    let output = reply["output"].as_str().filter(|output| !output.is_empty());
+    let texts = (reply["parts"].as_array().into_iter().flatten())
+        .filter(|part| part["type"] == "text")
+        .filter_map(|part| part["text"].as_str());
+    let words: Vec<&str> = output.into_iter().chain(texts).collect();
+    (reply["failed"] == true, words.join("\n"))
+}
+
+/// Whether a server's call that answered `called` failed, and the words
+/// a script read of it: its text blocks, a line each, as its step is kept
+/// in the agent's history. Pictures are left out.
+fn server_ended(called: &Result<crate::mcp::Called, String>) -> (bool, String) {
     let called = match called {
         Ok(called) => called,
-        Err(error) => return error.clone(),
+        Err(error) => return (true, error.clone()),
     };
     let Ok(result) = serde_json::from_str::<Value>(&called.json) else {
-        return called.json.clone();
+        return (called.is_error, called.json.clone());
     };
     let texts = (result["content"].as_array().into_iter().flatten())
         .filter(|block| block["type"] == "text")
         .filter_map(|block| block["text"].as_str());
-    texts.collect::<Vec<_>>().join("\n")
-}
-
-/// An answer of parts, `[{type: "text", text} | {type: "image",
-/// media_type, data}]`, as the MCP `CallToolResult` a script reads.
-fn parted(parts: &[Value]) -> crate::mcp::Called {
-    let content: Vec<Value> = parts.iter().map(mcp_part).collect();
-    let json = json!({"content": content, "isError": false}).to_string();
-    crate::mcp::Called {
-        json,
-        is_error: false,
-    }
+    (called.is_error, texts.collect::<Vec<_>>().join("\n"))
 }
 
 /// A part of an answer, text or a picture as the daemon gives it, as an
@@ -1324,17 +1395,12 @@ impl Steps {
 
     /// Run the agent's own tool `name` as a step of this call: its daemon
     /// decides it as the same call from the model, runs it and records it,
-    /// and the result comes back as an MCP `CallToolResult`. Commands and
+    /// and its reply comes back, as [`step_ended`] gives it. Commands and
     /// reads run beside the call's others; any other step runs alone, in
     /// the order the script asked ([`overlaps`]). The journal keeps
     /// the step's id as the script's call `n` before it is sent, so a host
     /// that runs the script again can rejoin it ([`Steps::rejoin`]).
-    pub async fn run(
-        &self,
-        n: u64,
-        name: &str,
-        arguments: Value,
-    ) -> Result<crate::mcp::Called, String> {
+    pub async fn run(&self, n: u64, name: &str, arguments: Value) -> Result<Value, String> {
         let Via::Daemon {
             client,
             bot,
@@ -1362,7 +1428,7 @@ impl Steps {
         let began = Instant::now();
         let reply = (self.answer("run_step", client, asked).await)
             .map_err(|error| format!("tools.{name} did not run {}: {error}", after(began)))?;
-        Ok(step_ended(name, &reply, began))
+        step_ended(name, reply, began)
     }
 
     /// The daemon's answer to step request `op`: none at all, for a script
@@ -1393,11 +1459,7 @@ impl Steps {
     /// running while its call waits, or keeps its end, and tells it here
     /// as [`Steps::run`] would have. None when the daemon never started
     /// it, which may run now; an error when it started and its end is lost.
-    pub async fn rejoin(
-        &self,
-        step: &str,
-        name: &str,
-    ) -> Result<Option<crate::mcp::Called>, String> {
+    pub async fn rejoin(&self, step: &str, name: &str) -> Result<Option<Value>, String> {
         let Via::Daemon {
             client,
             bot,
@@ -1418,7 +1480,7 @@ impl Steps {
             Err(error) if error.code == "step_not_started" => return Ok(None),
             reply => reply.map_err(|e| e.to_string())?,
         };
-        Ok(Some(step_ended(name, &reply, began)))
+        step_ended(name, reply, began).map(Some)
     }
 
     /// Why the agent's daemon refuses `name` as a step of this call, in
@@ -1458,7 +1520,7 @@ impl Steps {
         name: &str,
         arguments: Value,
         parameters: Option<&Value>,
-    ) -> Result<crate::mcp::Called, String> {
+    ) -> Result<Value, String> {
         if !matches!(self.via, Via::Daemon { .. }) {
             return Err(format!(
                 "tools.{name} runs on another machine only from this one"
@@ -1495,30 +1557,23 @@ impl Steps {
         let payload = json!({"name": name, "arguments": arguments,
             "timeout_ms": left.as_millis() as u64});
         let ran = crate::link::call(machine, crate::link::TOOL, payload, None).await;
-        let called = ran
-            .map(|reply| stepped(&reply))
-            .map_err(|(code, detail)| format!("tools.{name} on {machine}: {code}: {detail}"));
-        let failed = !matches!(&called, Ok(called) if !called.is_error);
-        self.ran_saying(step, failed, Some(words_read(&called)), None)
-            .await;
-        called
+        let ran =
+            ran.map_err(|(code, detail)| format!("tools.{name} on {machine}: {code}: {detail}"));
+        let (failed, read) = ended(&ran);
+        self.ran_saying(step, failed, Some(read), None).await;
+        ran
     }
 
     /// Run Sonny's own tool `name`, a step of this call its daemon has
     /// allowed, as Sonny runs the model's own call of it, within the time
     /// the tool declares for its answer: its output, or its error as the
-    /// daemon gives a call's to the model, as an MCP `CallToolResult`.
+    /// daemon gives a call's to the model, as a step's reply.
     ///
     /// Its call is the step, `CALL/STEP`, as the agent's history keeps it,
     /// so what the person's window draws of it (a question, a note) is
     /// the step's own; one that takes steps of its own runs as its script's
     /// call, whose steps they are.
-    async fn run_own(
-        &self,
-        name: &str,
-        step: &str,
-        arguments: Value,
-    ) -> Result<crate::mcp::Called, String> {
+    async fn run_own(&self, name: &str, step: &str, arguments: Value) -> Result<Value, String> {
         let (
             Some(own),
             Via::Daemon {
@@ -1534,7 +1589,7 @@ impl Steps {
             .filter(|tool| tool["answered_by"].is_null())
             .and_then(|tool| tool["result"].as_str())
         {
-            return Ok(stepped(&json!({"output": result, "failed": false})));
+            return Ok(json!({"output": result, "failed": false}));
         }
         let expire = (declared.and_then(|tool| tool["expire_ms"].as_u64()))
             .unwrap_or(ANSWER_EXPIRE.as_millis() as u64);
@@ -1544,18 +1599,17 @@ impl Steps {
         };
         let call = json!({"bot": bot, "turn": turn, "call_id": id, "name": name,
             "arguments": arguments, "expires_ms": now_ms() + expire});
-        let reply = match (own.run)(call).await {
+        Ok(match (own.run)(call).await {
             Ok(Value::String(text)) => json!({"output": text, "failed": false}),
             // Text and pictures, as a browser's or the desktop's
             // screenshot answers: each a part of its own.
-            Ok(Value::Array(parts)) => return Ok(parted(&parts)),
+            Ok(Value::Array(parts)) => json!({"output": "", "failed": false, "parts": parts}),
             Ok(output) => json!({"output": output.to_string(), "failed": false}),
             Err((code, detail)) => {
                 json!({"output": json!({"error": code, "detail": detail}).to_string(),
                 "failed": true})
             }
-        };
-        Ok(stepped(&reply))
+        })
     }
 
     /// Hand the call back to the agent's model with `output`, what the
@@ -2611,8 +2665,12 @@ fn own_tool(tool: &Value, runs: Runs) -> Option<(String, Nested, Value)> {
         text.push_str(about);
     }
     let input = typescript(&tool["parameters"]);
+    let output = match runs {
+        Runs::Daemon => resolves_to(&name),
+        _ => "unknown",
+    };
     text.push_str(&format!(
-        "\n```ts\ndeclare const tools: {{ {name}(args: {input}): Promise<CallToolResult>; }};\n```"
+        "\n```ts\ndeclare const tools: {{ {name}(args: {input}): Promise<{output}>; }};\n```"
     ));
     let nested = Nested {
         server: String::new(),
@@ -4330,9 +4388,9 @@ struct Caller {
 }
 
 impl Caller {
-    /// Call the tool `id` names: `{"ok": CallToolResult}` or `{"error"}`,
-    /// as JSON for the script, and what the call counts under among its
-    /// calls, if it reached a tool.
+    /// Call the tool `id` names: `{"ok": VALUE}` or `{"error"}`, as JSON
+    /// for the script, and what the call counts under among its calls, if
+    /// it reached a tool.
     async fn call(
         &self,
         n: u64,
@@ -4344,7 +4402,7 @@ impl Caller {
             .called(n, id, arguments, &mut counted, &mut place)
             .await
         {
-            Ok(called) => format!("{{\"ok\":{}}}", called.json),
+            Ok(value) => format!("{{\"ok\":{value}}}"),
             Err(error) => json!({"error": error}).to_string(),
         };
         (raw, counted, place)
@@ -4378,9 +4436,13 @@ impl Caller {
             .map_err(|e| e.to_string())
             .and_then(|rejoined| rejoined)
         {
-            Ok(Some(called)) => {
+            Ok(Some(reply)) => {
                 *self.calls.lock().unwrap().entry(tool.clone()).or_default() += 1;
-                (format!("{{\"ok\":{}}}", called.json), Some(tool), place)
+                let raw = match settled(&tool, &reply) {
+                    Ok(value) => format!("{{\"ok\":{value}}}"),
+                    Err(error) => json!({"error": error}).to_string(),
+                };
+                (raw, Some(tool), place)
             }
             Ok(None) => {
                 drop(place);
@@ -4395,6 +4457,9 @@ impl Caller {
         (Arc::clone(&self.at_once).acquire_owned().await).map_err(|e| e.to_string())
     }
 
+    /// The value the call resolves to, as JSON: a server's
+    /// `CallToolResult`, or what [`settled`] makes of the agent's own
+    /// tool's answer; or why it rejects.
     async fn called(
         &self,
         n: u64,
@@ -4402,7 +4467,7 @@ impl Caller {
         arguments: String,
         counted: &mut Option<String>,
         place: &mut Option<Place>,
-    ) -> Result<crate::mcp::Called, String> {
+    ) -> Result<String, String> {
         let named = format!("tools.{id}");
         self.halt.refuse(&named)?;
         let Some(nested) = self.nested.get(&id).cloned() else {
@@ -4410,7 +4475,8 @@ impl Caller {
         };
         let arguments: Value = serde_json::from_str(&arguments).map_err(|e| e.to_string())?;
         if nested.runs == Runs::Sonny {
-            return self.sonny(id, arguments, counted, place).await;
+            let answered = self.sonny(id.clone(), arguments, counted, place).await?;
+            return settled(&id, &answered);
         }
         // The agent's own tool: its daemon decides, runs and records it as
         // a step of this call.
@@ -4434,6 +4500,7 @@ impl Caller {
             let stopped = self.clock.stop();
             let machine = arguments["machine"].as_str().map(str::to_owned);
             let schema = nested.schema.clone();
+            let tool = id.clone();
             let ran = Abort(self.host.spawn(async move {
                 match machine {
                     Some(machine) => {
@@ -4444,7 +4511,7 @@ impl Caller {
             }))
             .await;
             drop(stopped);
-            return ran.map_err(|e| e.to_string())?;
+            return settled(&tool, &ran.map_err(|e| e.to_string())??);
         }
         // Told to the agent's daemon first, with the script's time stopped,
         // on the host's runtime, where its connection lives: put to its
@@ -4495,10 +4562,10 @@ impl Caller {
             .map_err(|e| e.to_string())
             .and_then(|called| called);
         if let Some((steps, step)) = allowed {
-            self.told(steps, step, &result, None).await;
+            self.told(steps, step, server_ended(&result), None).await;
         }
         drop(waiting);
-        result
+        result.map(|called| called.json)
     }
 }
 
@@ -4540,7 +4607,7 @@ impl Caller {
         arguments: Value,
         counted: &mut Option<String>,
         place: &mut Option<Place>,
-    ) -> Result<crate::mcp::Called, String> {
+    ) -> Result<Value, String> {
         let named = format!("tools.{id}");
         let steps =
             (self.steps.clone()).ok_or("the agent's own tools run only for its own calls")?;
@@ -4588,24 +4655,23 @@ impl Caller {
             .await
             .map_err(|e| e.to_string())
             .and_then(|called| called);
-        self.told(steps, step, &result, called).await;
+        self.told(steps, step, ended(&result), called).await;
         drop((serial, waiting));
         result
     }
 
-    /// Tell the daemon how a step ended, and wait until it has it, so the
-    /// script hears its answer, and its call can end, only once the step's
-    /// result is kept. Told on the host's runtime, where its connection
-    /// lives, so a script stopped meanwhile still tells it.
+    /// Tell the daemon how a step ended, whether it failed and what the
+    /// script read of it, and wait until it has it, so the script hears
+    /// its answer, and its call can end, only once the step's result is
+    /// kept. Told on the host's runtime, where its connection lives, so a
+    /// script stopped meanwhile still tells it.
     async fn told(
         &self,
         steps: Arc<Steps>,
         step: String,
-        result: &Result<crate::mcp::Called, String>,
+        (failed, read): (bool, String),
         called: Option<(String, Value)>,
     ) {
-        let failed = !matches!(result, Ok(called) if !called.is_error);
-        let read = words_read(result);
         let telling = self
             .host
             .spawn(async move { steps.ran_saying(step, failed, Some(read), called).await });
@@ -5006,7 +5072,7 @@ mod tests {
         let none = BTreeMap::new();
         let text = description(&Servers::new(), &none, &[], &[], Some(&code), false);
         assert!(text.contains("# Your other tools\n"), "{text}");
-        assert!(text.contains("### `memory`\nKeep notes.\n```ts\ndeclare const tools: { memory(args: { read?: string; }): Promise<CallToolResult>; };"));
+        assert!(text.contains("### `memory`\nKeep notes.\n```ts\ndeclare const tools: { memory(args: { read?: string; }): Promise<unknown>; };"));
         // Past what the description holds of them, a line each.
         let long = json!({"name": "follows", "description": format!("Follow sources. {}", "x".repeat(SONNYS)),
             "parameters": {"type": "object"}});
@@ -5118,8 +5184,16 @@ mod tests {
         assert!(confined.contains("prefix_rule?: string[];"));
         assert!(confined.contains("// Reusable approval prefix for `command`, only with `sandbox_permissions: \"require_escalated\"`; for example [\"git\", \"pull\"]."));
         let free = description(&none.0, &none.1, &[], &[], Some(&CODE), false);
-        assert!(free.contains("shell(args: { command: string; workdir?: string; timeout_ms?: number; background?: boolean; detach?: boolean; tty?: boolean; yield_time_ms?: number }): Promise<CallToolResult>;"));
-        assert!(free.contains("write_stdin(args: { handle: string; chars?: string; yield_time_ms?: number; kill?: boolean }): Promise<CallToolResult>;"));
+        assert!(free.contains("shell(args: { command: string; workdir?: string; timeout_ms?: number; background?: boolean; detach?: boolean; tty?: boolean; yield_time_ms?: number }): Promise<{ stdout?: string | null; stderr?: string | null; exit_code?: number | null;"));
+        assert!(free.contains("write_stdin(args: { handle: string; chars?: string; yield_time_ms?: number; kill?: boolean }): Promise<{ output?: string;"));
+        assert!(free.contains("read(args: { path: string; offset?: number; limit?: number }): Promise<string | CallToolResult>;"));
+        assert!(free.contains(
+            "interrupt_agent(args: { name: string }): Promise<{ [key: string]: unknown }>;"
+        ));
+        assert!(!free.contains("{SHELL_RESULT}") && !free.contains("{AGENT}"));
+        assert!(
+            confined.contains("prefix_rule?: string[];\n  }): Promise<{ stdout?: string | null;")
+        );
         for field in ["sandbox_permissions", "justification", "prefix_rule"] {
             assert!(!free.contains(field), "{field}");
         }
@@ -5373,8 +5447,7 @@ mod tests {
                                     "required": ["command"]}},
                             {"name": "wait", "description": "Wait on handles.", "step": false,
                                 "parameters": {"type": "object"}}]}),
-                        _ if request["op"] == "run_step" => json!({"failed": false,
-                            "output": format!("ran {}", request["arguments"]["command"].as_str().unwrap_or_default())}),
+                        _ if request["op"] == "run_step" => ran_step(&request["arguments"]),
                         // Recorded only, as the daemon allows it: at once.
                         _ if request["record"] == true => {
                             json!({"decision": "allow", "approvals": []})
@@ -5401,6 +5474,29 @@ mod tests {
         });
         let (client, _events) = Client::connect(&socket).await.unwrap();
         (client, steps)
+    }
+
+    /// The daemon's reply to a step of `tools.shell` run with `arguments`:
+    /// how its command ended, as the daemon answers; a picture read, an
+    /// error of the tool's, or a gate's refusal, as the command asks.
+    fn ran_step(arguments: &Value) -> Value {
+        let command = arguments["command"].as_str().unwrap_or_default();
+        let ended = |code: i32| {
+            json!({"stdout": format!("ran {command}\n"), "stderr": "", "exit_code": code,
+                "success": code == 0, "wall_time_ms": 3})
+            .to_string()
+        };
+        match command {
+            "false" => json!({"failed": true, "output": ended(1)}),
+            "broken" => json!({"failed": true,
+                "output": json!({"error": "io_error", "detail": "disk full"}).to_string()}),
+            "denied" => json!({"decision": "deny", "reason": "not here", "failed": true,
+                "output": json!({"error": "approval_denied", "detail": "not here"}).to_string()}),
+            "picture" => json!({"failed": false, "output": "shot.png: 1x1 PNG",
+                "parts": [{"type": "image", "media_type": "image/png", "data": "AAAA"}]}),
+            "words" => json!({"failed": false, "output": "{not json"}),
+            _ => json!({"failed": false, "output": ended(0)}),
+        }
     }
 
     /// A daemon that answers each `run_step` once the test lets one through
@@ -5882,12 +5978,9 @@ text("done");"#;
         let (client, mut steps) = gate(&dir, Duration::ZERO, None).await;
         let (ran, mut runs) = tokio::sync::mpsc::unbounded_channel();
         let asker = Steps::new(client, "shop.lead".into(), 7, "c1".into()).with_own(sonny_own(ran));
-        let script = r#"const saved = await tools.memory({save: "the build is make"});
-text(`${saved.content[0].text} ${saved.isError}`);
-const followed = await tools.follows({add: "ci"});
-text(`${followed.content[0].text} ${followed.isError}`);
-const refused = await tools.follows({add: "nothing"});
-text(`${refused.content[0].text} ${refused.isError}`);
+        let script = r#"text(await tools.memory({save: "the build is make"}));
+text(await tools.follows({add: "ci"}));
+text(await tools.follows({add: "nothing"}).catch((e) => `threw ${e.message}`));
 text(["memory", "follows", "ask", "exec"].map(n => ALL_TOOLS.some(t => t.name === n)).join(","));"#;
         let said = run(
             &hub,
@@ -5904,8 +5997,8 @@ text(["memory", "follows", "ask", "exec"].map(n => ALL_TOOLS.some(t => t.name ==
         .to_owned();
         assert!(
             said.ends_with(
-                "Output:\ndid memory false\ndid follows false\n\
-                 {\"detail\":\"nothing to follow\",\"error\":\"follow_refused\"} true\n\
+                "Output:\ndid memory\ndid follows\n\
+                 threw tools.follows: follow_refused: nothing to follow\n\
                  true,true,true,false"
             ),
             "{said}"
@@ -6108,7 +6201,7 @@ text(r.content.map(c => c.type === "image" ? `${c.type} ${c.mimeType} ${c.data}`
         });
         let asker = Steps::new(client, "shop.lead".into(), 7, "c1".into()).with_own(own);
         let script = r#"const notes = ["a", "b", "c"].map(id => tools.margin({kind: "pinned", id, markdown: id}));
-text((await Promise.all(notes)).map(said => said.content[0].text).join(","));"#;
+text((await Promise.all(notes)).join(","));"#;
         let said = run(
             &hub,
             Some(&dir),
@@ -6138,8 +6231,7 @@ text((await Promise.all(notes)).map(said => said.content[0].text).join(","));"#;
         let (ran, mut runs) = tokio::sync::mpsc::unbounded_channel();
         let asker = Steps::new(client, "shop.lead".into(), 7, "c1".into()).with_own(sonny_own(ran));
         let script = r#"try { await tools.remove_task({name: "fix"}); } catch (e) { text(e.message); }
-const started = await tools.start_task({name: "fix"});
-text(`${started.content[0].text} ${started.isError}`);"#;
+text(await tools.start_task({name: "fix"}));"#;
         let (hub2, dir2) = (hub.clone(), dir.clone());
         let running = tokio::spawn(async move {
             run(
@@ -6167,7 +6259,7 @@ text(`${started.content[0].text} ${started.isError}`);"#;
         let said = said.as_str().unwrap();
         assert!(
             said.ends_with(
-                "Output:\ntools.remove_task was not approved after 0 s: no adding\ndid start_task false"
+                "Output:\ntools.remove_task was not approved after 0 s: no adding\ndid start_task"
             ),
             "{said}"
         );
@@ -6190,9 +6282,25 @@ text(`${started.content[0].text} ${started.isError}`);"#;
         let hub = hub(&dir).await;
         let (client, mut steps) = gate(&dir, Duration::ZERO, None).await;
         let asker = Steps::new(client, "shop.lead".into(), 7, "c1".into());
+        // Each resolves to what the tool answers, as Codex's code mode
+        // hands a tool's result: how a command ended, read directly, one
+        // that exits non-zero too; text that is no JSON as text; pictures
+        // as a `CallToolResult`. An error the tool answered, or its gate's
+        // refusal, rejects, caught or ending the script.
         let script = r#"const r = await tools.shell({command: "ls"});
-text(`${r.content[0].text} ${r.isError}`);
-text(ALL_TOOLS.some(t => t.name === "wait"));"#;
+text(`${r.stdout.trim()} ${r.exit_code} ${r.success}`);
+const failed = await tools.shell({command: "false"});
+text(`${failed.stdout.trim()} ${failed.exit_code}`);
+text(await tools.shell({command: "words"}));
+const shot = await tools.shell({command: "picture"});
+text(shot.content.map((c) => c.type === "image" ? c.mimeType : c.text).join(", "));
+for (const command of ["denied", "broken"]) {
+  try { await tools.shell({command}); } catch (e) { text(`threw ${e.message}`); }
+}
+text(ALL_TOOLS.some(t => t.name === "wait"));
+text(ALL_TOOLS.find(t => t.name === "shell").description.includes("Promise<{ stdout?: string | null;"));
+await tools.shell({command: "broken"});
+text("never");"#;
         let said = run(
             &hub,
             Some(&dir),
@@ -6206,19 +6314,25 @@ text(ALL_TOOLS.some(t => t.name === "wait"));"#;
         .as_str()
         .unwrap()
         .to_owned();
-        assert!(said.ends_with("Output:\nran ls false\nfalse"), "{said}");
+        assert!(said.starts_with("Script failed"), "{said}");
+        assert!(
+            said.contains(
+                "Output:\nran ls 0 true\nran false 1\n{not json\nshot.png: 1x1 PNG, image/png\n\
+                 threw tools.shell was not approved after 0 s: not here\n\
+                 threw tools.shell: io_error: disk full\nfalse\ntrue\n\
+                 Script error:\nError: tools.shell: io_error: disk full"
+            ),
+            "{said}"
+        );
+        assert!(!said.contains("never"), "{said}");
         // Run by the daemon as a step of the call, asking no gate itself.
         let mut told = Vec::new();
         while let Ok(step) = steps.try_recv() {
             told.push(step);
         }
-        let [ran] = &told
-            .iter()
-            .filter(|s| s["op"] == "run_step")
-            .collect::<Vec<_>>()[..]
-        else {
-            panic!("{told:?}");
-        };
+        let ran: Vec<&Value> = told.iter().filter(|s| s["op"] == "run_step").collect();
+        assert_eq!(ran.len(), 7, "{told:?}");
+        let ran = ran[0];
         assert_eq!(
             (
                 &ran["bot"],
@@ -7619,7 +7733,7 @@ text(pages.join(","));"#;
         let waiting = {
             let (hub, dir) = (hub.clone(), dir.clone());
             tokio::spawn(async move {
-                let script = "const r = await tools.park({});\ntext(r.content[0].text);";
+                let script = "text(await tools.park({}));";
                 run(
                     &hub,
                     Some(&dir),
@@ -7847,9 +7961,7 @@ text(pages.join(","));"#;
             let dir = dir.clone();
             let steps = Steps::new(client.clone(), "shop.lead".into(), 1, format!("p{i}"))
                 .with_own(own.clone());
-            let script = format!(
-                "yield_control();\nconst r = await tools.park({{id: {i}}});\ntext(r.content[0].text);"
-            );
+            let script = format!("yield_control();\ntext(await tools.park({{id: {i}}}));");
             running.push(tokio::spawn(async move {
                 run(
                     &hub,
