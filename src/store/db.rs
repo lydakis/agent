@@ -22374,7 +22374,7 @@ impl Database {
                     .push(json!(turn));
             }
         }
-        let nodes: Vec<Value> = rows.iter().map(HistoryNodeRow::to_json).collect();
+        let nodes: Vec<Value> = rows.iter().map(HistoryNodeRow::as_json).collect();
         snapshot.commit()?;
         Ok(
             json!({"nodes":nodes,"next_from":next.filter(|id| *id >= floor),
@@ -29987,7 +29987,7 @@ struct HistoryNodeRow {
 }
 
 impl HistoryNodeRow {
-    /// Exact byte length of `self.to_json().to_string()`.
+    /// Exact byte length of `self.as_json().to_string()`.
     fn json_len(&self) -> usize {
         // `{"node":,"turn":}` is 17 bytes; `,"written_ms":` adds 14 bytes.
         17 + decimal_len(self.node)
@@ -29995,7 +29995,7 @@ impl HistoryNodeRow {
             + self.written_ms.map_or(0, |w| 14 + decimal_len(w))
     }
 
-    fn to_json(&self) -> Value {
+    fn as_json(&self) -> Value {
         let mut map = serde_json::Map::new();
         map.insert("node".into(), Value::from(self.node));
         map.insert("turn".into(), self.turn.map_or(Value::Null, Value::from));
@@ -31596,7 +31596,7 @@ mod tests {
                     };
                     assert_eq!(
                         row.json_len(),
-                        row.to_json().to_string().len(),
+                        row.as_json().to_string().len(),
                         "mismatch for {row:?}"
                     );
                 }
