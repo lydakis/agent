@@ -29825,7 +29825,7 @@ fn an_idle_bots_steps_are_packed_and_read_back_as_written() {
     let woke = reads(&db, &turns);
     assert_eq!(woke[..3], before[..]);
     age();
-    assert!(pack_all(&mut db, now) > 0);
+    assert!(pack_all(&mut db, epoch_now() as i64) > 0);
     assert_eq!(packed(), 3 * 38 + 2);
     assert_eq!(reads(&db, &turns), woke);
     drop(conn);
