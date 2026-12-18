@@ -31577,7 +31577,7 @@ mod tests {
         }
     }
 
-    fn test_binding(tools: &[String]) -> Binding<'_> {
+    fn search_test_binding(tools: &[String]) -> Binding<'_> {
         Binding {
             provider: "openai",
             family: Family::Responses,
@@ -31635,7 +31635,7 @@ mod tests {
         let mut steps_at = Vec::new();
         for n in [256_i64, 512, 1024] {
             let mut db = Database::initialize(Connection::open_in_memory().unwrap()).unwrap();
-            db.create("Bob", Some("/synthetic"), test_binding(&tools))
+            db.create("Bob", Some("/synthetic"), search_test_binding(&tools))
                 .unwrap();
             let turn = db
                 .begin(
@@ -31707,10 +31707,10 @@ mod tests {
         let mut writer = Database::initialize(Connection::open(&path).unwrap()).unwrap();
         writer.conn.execute_batch("PRAGMA synchronous=OFF").unwrap();
         writer
-            .create("lead", Some("/synthetic"), test_binding(&tools))
+            .create("lead", Some("/synthetic"), search_test_binding(&tools))
             .unwrap();
         writer
-            .create("busy", Some("/synthetic"), test_binding(&tools))
+            .create("busy", Some("/synthetic"), search_test_binding(&tools))
             .unwrap();
         let t1 = writer
             .begin(
@@ -31823,10 +31823,10 @@ mod tests {
             let mut writer = Database::initialize(Connection::open(&path).unwrap()).unwrap();
             writer.conn.execute_batch("PRAGMA synchronous=OFF").unwrap();
             writer
-                .create("target.a", Some("/synthetic"), test_binding(&tools))
+                .create("target.a", Some("/synthetic"), search_test_binding(&tools))
                 .unwrap();
             writer
-                .create("noise.b", Some("/synthetic"), test_binding(&tools))
+                .create("noise.b", Some("/synthetic"), search_test_binding(&tools))
                 .unwrap();
             let t1 = writer
                 .begin(
@@ -31839,8 +31839,10 @@ mod tests {
                 )
                 .unwrap()
                 .turn;
-            // Exceed SEARCH_PIECE (256) so `target.*` takes the indexed path.
-            for j in 0..260 {
+            // Exceed both SEARCH_PIECE (256) and max noise hits (400) so all
+            // three runs stay on the indexed path and verify zero `nodes` reads
+            // for unrelated turns.
+            for j in 0..500 {
                 writer
                     .append(t1, vec![assistant_bytes(&format!("pad {j}"))], &[], None)
                     .unwrap();
@@ -31913,10 +31915,10 @@ mod tests {
         let mut writer = Database::initialize(Connection::open(&path).unwrap()).unwrap();
         writer.conn.execute_batch("PRAGMA synchronous=OFF").unwrap();
         writer
-            .create("lead", Some("/synthetic"), test_binding(&tools))
+            .create("lead", Some("/synthetic"), search_test_binding(&tools))
             .unwrap();
         writer
-            .create("busy", Some("/synthetic"), test_binding(&tools))
+            .create("busy", Some("/synthetic"), search_test_binding(&tools))
             .unwrap();
         let t1 = writer
             .begin(
@@ -31996,10 +31998,10 @@ mod tests {
                 let mut writer = Database::initialize(Connection::open(&path).unwrap()).unwrap();
                 writer.conn.execute_batch("PRAGMA synchronous=OFF").unwrap();
                 writer
-                    .create("target.a", Some("/synthetic"), test_binding(&tools))
+                    .create("target.a", Some("/synthetic"), search_test_binding(&tools))
                     .unwrap();
                 writer
-                    .create("noise.b", Some("/synthetic"), test_binding(&tools))
+                    .create("noise.b", Some("/synthetic"), search_test_binding(&tools))
                     .unwrap();
                 let t1 = writer
                     .begin(
@@ -32061,7 +32063,7 @@ mod tests {
                 while indexer.step().unwrap() {}
                 drop(indexer);
 
-                let conn = Connection::open(&path).unwrap();
+                let mut conn = Connection::open(&path).unwrap();
                 let ticks = Arc::new(AtomicU64::new(0));
                 let counter = Arc::clone(&ticks);
                 conn.progress_handler(
@@ -32144,7 +32146,7 @@ mod tests {
         for skipped_turns in [50_i64, 100, 200] {
             let mut db = Database::initialize(Connection::open_in_memory().unwrap()).unwrap();
             db.conn.execute_batch("PRAGMA synchronous=OFF").unwrap();
-            db.create("Bob", Some("/synthetic"), test_binding(&tools))
+            db.create("Bob", Some("/synthetic"), search_test_binding(&tools))
                 .unwrap();
             let t1 = db
                 .begin(
@@ -32201,7 +32203,7 @@ mod tests {
         let path = root.path().join("state.sqlite");
         let mut writer = Database::initialize(Connection::open(&path).unwrap()).unwrap();
         writer
-            .create("solo", Some("/synthetic"), test_binding(&tools))
+            .create("solo", Some("/synthetic"), search_test_binding(&tools))
             .unwrap();
         let t1 = writer
             .begin(
@@ -32270,7 +32272,7 @@ mod tests {
         // Create > BOTS_HEAP_LIMIT (128) bots so `*` exercises owner-lookup mode
         // while `f.*` and `p.*` exercise heap mode.
         writer
-            .create("src", Some("/synthetic"), test_binding(&tools))
+            .create("src", Some("/synthetic"), search_test_binding(&tools))
             .unwrap();
         let src_turn = writer
             .begin(
@@ -32340,7 +32342,7 @@ mod tests {
         }
         writer.finish(f3_t, None).unwrap();
         writer
-            .create("gone.src", Some("/synthetic"), test_binding(&tools))
+            .create("gone.src", Some("/synthetic"), search_test_binding(&tools))
             .unwrap();
         let gone_t = writer
             .begin(
@@ -32370,7 +32372,7 @@ mod tests {
         for i in 0..135 {
             let name = format!("b.{i:03}");
             writer
-                .create(&name, Some("/synthetic"), test_binding(&tools))
+                .create(&name, Some("/synthetic"), search_test_binding(&tools))
                 .unwrap();
             let prompt = if i % 15 == 0 {
                 format!("bot {i} needle")
@@ -32480,7 +32482,7 @@ mod tests {
             for i in 0..n_bots {
                 let name = format!("w.{i:04}");
                 writer
-                    .create(&name, Some("/synthetic"), test_binding(&tools))
+                    .create(&name, Some("/synthetic"), search_test_binding(&tools))
                     .unwrap();
                 let prompt = if i == 10 {
                     "rare_unique_token_999"
