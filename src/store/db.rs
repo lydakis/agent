@@ -545,6 +545,12 @@ pub struct Settings {
     /// time. None is `["sender"]`; an empty list adds no line.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trailer: Option<Vec<Trailer>>,
+    /// Whether its model is told its permissions, as Codex's
+    /// `include_permissions_instructions`: its sandbox, network, approvals
+    /// and the folders it writes, as each turn starts and again when they
+    /// change ([`crate::permissions`]). Unset, it is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub include_permissions_instructions: Option<bool>,
     /// How long a turn is held on a cause a person can fix (a refused
     /// sign-in or key, a usage limit, a provider that is down or not set
     /// up) before it fails with it, from when the hold began; 0 fails at
@@ -721,6 +727,10 @@ impl Settings {
     /// Replies in a row the model's cap may cut before the turn ends on it.
     pub fn max_drops(&self) -> usize {
         self.max_drops.unwrap_or(MAX_DROPS)
+    }
+    /// Whether its model is told its permissions; unset, it is.
+    pub fn include_permissions_instructions(&self) -> bool {
+        self.include_permissions_instructions.unwrap_or(true)
     }
     /// Whether a call that would wait on a gate is refused instead.
     pub fn never_asks(&self) -> bool {
@@ -1033,6 +1043,7 @@ impl Settings {
             "sandbox":self.sandbox,"writable":self.writable,"network":self.network,
             "outputs":self.outputs,
             "trailer":self.trailer(),"quiet_background":self.quiet_background,
+            "include_permissions_instructions":self.include_permissions_instructions(),
             "hold_ms":self.hold_ms(),
             "unix_sockets":self.unix_sockets,"domains":self.domains,
             "rules":self.rules,"env":self.env,"approval_policy":self.approval_policy,
@@ -1059,7 +1070,7 @@ pub fn web(name: &str) -> bool {
     matches!(name, "web_fetch" | "web_search")
 }
 /// Every setting's name, as `create` and `configure` take it.
-pub const SETTINGS: [&str; 33] = [
+pub const SETTINGS: [&str; 34] = [
     "context_bytes",
     "context_items",
     "note_turns",
@@ -1079,6 +1090,7 @@ pub const SETTINGS: [&str; 33] = [
     "outputs",
     "trailer",
     "quiet_background",
+    "include_permissions_instructions",
     "hold_ms",
     "max_rounds",
     "max_drops",
@@ -2788,6 +2800,9 @@ pub struct Window {
     /// its turn asked for when it asked for one of its own, and when its
     /// prompt was written.
     pub efforts: Vec<TurnStart>,
+    /// What goes ahead of a turn's prompt of its bot's permissions, by the
+    /// prompt's index in `ids`, in order ([`crate::permissions::said`]).
+    pub permissions: Vec<(usize, String)>,
     /// Sum of item weights, without separators.
     pub item_bytes: i64,
     /// Full unsummarized span, even when the bounded window omits a backlog.
@@ -3642,6 +3657,10 @@ pub struct Database {
     /// The most generations a bot may be below the one that starts its
     /// line; `None` for no bound. Daemon configuration, set once after open.
     max_depth: Option<u64>,
+    /// The folders no sandboxed bot reads, by their real paths, which each
+    /// turn's permissions name ([`crate::permissions`]). Daemon
+    /// configuration, set once after open.
+    unreadable: Vec<String>,
     /// Queued and ready turns and their prompt and quoted bytes. Counted from the rows
     /// at open and kept by the one writer at each transition, so admission
     /// and `stats` cost nothing on the store.
@@ -5351,7 +5370,7 @@ impl Database {
     /// before versioning, stores at versions 1 to 5 and stores from newer
     /// binaries are rejected; an older store from version 6 on is migrated
     /// forward, one version at a time, at open.
-    pub const SCHEMA: i32 = 137;
+    pub const SCHEMA: i32 = 138;
     /// The person's messages a compaction keeps verbatim, newest first:
     /// per-message text, and the total text plus `(ordinal, String)` entry
     /// metadata. Empty entries cost space too, so the retained list cannot
@@ -5390,6 +5409,7 @@ impl Database {
             lost: Vec::new(),
             pending_limits: (0, 0),
             max_depth: None,
+            unreadable: Vec::new(),
             pending: (0, 0),
             approvals: 0,
             outcomes: Vec::new(),
@@ -5642,8 +5662,12 @@ impl Database {
                 elided INTEGER NOT NULL DEFAULT 0, total_elided INTEGER NOT NULL DEFAULT 0,
                 total_thinking INTEGER NOT NULL DEFAULT 0, pictured INTEGER NOT NULL DEFAULT 0,
                 pictures INTEGER NOT NULL DEFAULT 0, written_ms INTEGER, message INTEGER,
-                effort TEXT, packed INTEGER);
+                effort TEXT, packed INTEGER, permissions INTEGER);
             CREATE INDEX IF NOT EXISTS nodes_turn_seq ON nodes(turn_seq) WHERE turn_seq IS NOT NULL;
+            CREATE TABLE IF NOT EXISTS permissions(id INTEGER PRIMARY KEY AUTOINCREMENT,
+                text TEXT NOT NULL UNIQUE, base INTEGER NOT NULL, prefixes TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS nodes_permissions ON nodes(permissions)
+                WHERE permissions IS NOT NULL;
             CREATE TABLE IF NOT EXISTS lineage(node INTEGER PRIMARY KEY REFERENCES nodes(id),
                 parent INTEGER, depth INTEGER NOT NULL, skip INTEGER, start INTEGER);
             CREATE INDEX IF NOT EXISTS nodes_turn ON nodes(turn) WHERE turn IS NOT NULL;
@@ -6011,6 +6035,7 @@ impl Database {
             conn,
             pending_limits: (0, 0),
             max_depth: None,
+            unreadable: Vec::new(),
             pending: (0, 0),
             approvals: 0,
             outcomes: Vec::new(),
@@ -9052,6 +9077,7 @@ impl Database {
                 at_start: bool,
                 pictured: Pictured,
                 effort: Option<String>,
+                permissions: Option<i64>,
             }
             struct State {
                 head: Option<i64>,
@@ -9087,7 +9113,8 @@ impl Database {
                         c.node,c.summary,c.prompts,c.covered_from,c.covered_to,
                         instr(','||b.tools||',',',history,')>0,COALESCE(e.through,f.id,0),COALESCE(e.saved,f.total_elided,0),
                         c.pinned,pn.total_bytes-COALESCE(pp.total_bytes,0),pn.turn_seq,pn.depth,
-                        c.cut IS b.context_start,pn.pictured,pn.pictures,pn.elided,pn.effort,b.reasoning
+                        c.cut IS b.context_start,pn.pictured,pn.pictures,pn.elided,pn.effort,b.reasoning,
+                        pn.permissions
                  FROM bots b LEFT JOIN nodes h ON h.id=b.head
                  LEFT JOIN nodes s ON s.id=b.context_start LEFT JOIN nodes p ON p.id=s.parent
                  LEFT JOIN compactions c ON c.node=b.compaction LEFT JOIN nodes cut ON cut.id=c.cut
@@ -9143,6 +9170,7 @@ impl Database {
                                     at_start: r.get(21)?,
                                     pictured,
                                     effort: r.get(25)?,
+                                    permissions: r.get(27)?,
                                 })
                             })
                             .transpose()?,
@@ -9171,6 +9199,7 @@ impl Database {
                 pictured: i64,
                 pictures: i64,
                 effort: Option<String>,
+                permissions: Option<i64>,
             }
             let row = |r: &rusqlite::Row<'_>| {
                 Ok(Row {
@@ -9183,24 +9212,25 @@ impl Database {
                     pictured: r.get(6)?,
                     pictures: r.get(7)?,
                     effort: r.get(8)?,
+                    permissions: r.get(9)?,
                 })
             };
             let rows: Vec<Row> = match state.start {
                 Some(_) => self
                     .conn
                     .prepare_cached(
-                        "WITH RECURSIVE chain(id,parent,depth,total_bytes,thinking,turn_seq,pictured,pictures,effort) AS (
+                        "WITH RECURSIVE chain(id,parent,depth,total_bytes,thinking,turn_seq,pictured,pictures,effort,permissions) AS (
                             SELECT id,parent,depth,total_bytes-MIN(total_elided,?3),thinking,turn_seq,
                                 CASE WHEN id<=?4 AND elided>0 THEN 0 ELSE pictured END,
                                 CASE WHEN id<=?4 AND elided>0 THEN 0 ELSE pictures END,
-                                effort
+                                effort,permissions
                             FROM nodes WHERE id=?1
                             UNION ALL SELECT n.id,n.parent,n.depth,n.total_bytes-MIN(n.total_elided,?3),
                                 n.thinking,n.turn_seq,CASE WHEN n.id<=?4 AND n.elided>0 THEN 0 ELSE n.pictured END,
                                 CASE WHEN n.id<=?4 AND n.elided>0 THEN 0 ELSE n.pictures END,
-                                n.effort
+                                n.effort,n.permissions
                             FROM nodes n JOIN chain c ON n.id=c.parent WHERE c.depth>?2)
-                         SELECT id,parent,depth,total_bytes,thinking,turn_seq,pictured,pictures,effort FROM chain ORDER BY depth DESC",
+                         SELECT id,parent,depth,total_bytes,thinking,turn_seq,pictured,pictures,effort,permissions FROM chain ORDER BY depth DESC",
                     )?
                     .query_map(
                         params![head, state.start_depth, state.saved, state.elided],
@@ -9210,19 +9240,19 @@ impl Database {
                 None => self
                     .conn
                     .prepare_cached(
-                        "WITH RECURSIVE chain(id,parent,depth,total_bytes,thinking,turn_seq,pictured,pictures,effort) AS (
+                        "WITH RECURSIVE chain(id,parent,depth,total_bytes,thinking,turn_seq,pictured,pictures,effort,permissions) AS (
                             SELECT id,parent,depth,total_bytes-MIN(total_elided,?6),thinking,turn_seq,
                                 CASE WHEN id<=?7 AND elided>0 THEN 0 ELSE pictured END,
                                 CASE WHEN id<=?7 AND elided>0 THEN 0 ELSE pictures END,
-                                effort
+                                effort,permissions
                             FROM nodes WHERE id=?1
                             UNION ALL SELECT n.id,n.parent,n.depth,n.total_bytes-MIN(n.total_elided,?6),
                                 n.thinking,n.turn_seq,CASE WHEN n.id<=?7 AND n.elided>0 THEN 0 ELSE n.pictured END,
                                 CASE WHEN n.id<=?7 AND n.elided>0 THEN 0 ELSE n.pictures END,
-                                n.effort
+                                n.effort,n.permissions
                             FROM nodes n JOIN chain c ON n.id=c.parent
                             WHERE ?2 - c.total_bytes <= ?3 AND ?4 - c.depth <= ?5)
-                         SELECT id,parent,depth,total_bytes,thinking,turn_seq,pictured,pictures,effort FROM chain ORDER BY depth DESC",
+                         SELECT id,parent,depth,total_bytes,thinking,turn_seq,pictured,pictures,effort,permissions FROM chain ORDER BY depth DESC",
                     )?
                     .query_map(
                         params![
@@ -9392,6 +9422,18 @@ impl Database {
                     .map(|(index, r)| (ahead + index, r.effort.as_deref().map(Box::from), None)),
             );
             ids.extend(window.iter().rev().map(|r| r.id));
+            // What each turn's prompt says of its permissions, from the block
+            // each named as it started.
+            let named: Vec<(usize, Option<i64>)> = pinned
+                .map(|p| (0, p.permissions))
+                .into_iter()
+                .chain(
+                    (window.iter().rev().enumerate())
+                        .filter(|(_, r)| r.turn_seq.is_some())
+                        .map(|(index, r)| (ahead + index, r.permissions)),
+                )
+                .collect();
+            let permissions = self.said_permissions(&named)?;
             // When each prompt was written, for persistent mode's deadlines:
             // read only where a turn in the window may run in it, so no other
             // window read pays for it.
@@ -9437,6 +9479,7 @@ impl Database {
                     thinking,
                     pictured,
                     efforts,
+                    permissions,
                     item_bytes: through[chosen]
                         + pinned.map_or(0, |p| p.size)
                         + pins.iter().map(|(_, size, _)| size).sum::<i64>(),
@@ -12622,6 +12665,33 @@ impl Database {
     pub fn set_pending_limits(&mut self, turns: usize, bytes: usize) {
         self.pending_limits = (turns, bytes);
     }
+    /// What goes ahead of each turn of a window of its bot's permissions,
+    /// from the block each turn's prompt named, by its index.
+    fn said_permissions(&self, named: &[(usize, Option<i64>)]) -> Result<Vec<(usize, String)>> {
+        let mut kept: HashMap<i64, crate::permissions::Kept> = HashMap::new();
+        let mut read = self
+            .conn
+            .prepare_cached("SELECT text,base,prefixes FROM permissions WHERE id=?")?;
+        for id in named.iter().filter_map(|(_, id)| *id) {
+            if let std::collections::hash_map::Entry::Vacant(entry) = kept.entry(id) {
+                let (text, base, prefixes): (String, i64, String) =
+                    read.query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+                entry.insert(crate::permissions::Kept {
+                    text,
+                    base,
+                    prefixes: serde_json::from_str(&prefixes)?,
+                });
+            }
+        }
+        Ok(crate::permissions::said((named.iter()).map(
+            |(index, id)| (*index, id.and_then(|id| kept.get(&id))),
+        )))
+    }
+    /// The folders no sandboxed bot reads, which its turns' permissions
+    /// name.
+    pub fn set_unreadable(&mut self, folders: Vec<String>) {
+        self.unreadable = folders;
+    }
     /// The most generations below the bot that starts its line a bot may
     /// be made at; `None` for no bound.
     pub fn set_max_depth(&mut self, depth: Option<u64>) {
@@ -13119,7 +13189,7 @@ impl Database {
         let (kind, mut data) = if status == "running" {
             let mut data = json!({"request_id":request_id,"workspace":workspace,"model":model,
                 "effort":effort,"speed":speed});
-            start_locked(&tx, &bot, turn, prompt, &mut data, true)?;
+            start_locked(&tx, &bot, turn, prompt, &mut data, true, &self.unreadable)?;
             ("accepted", data)
         } else {
             let mut data = json!({"request_id":request_id,"status":status,
@@ -13414,7 +13484,7 @@ impl Database {
         let tx = self.conn.savepoint()?;
         let mut data = json!({"request_id":request_id,"workspace":workspace,"model":model,
             "effort":effort,"speed":turn_speed(speed, &bot)});
-        let node = start_locked(&tx, &bot, turn, &prompt, &mut data, false)?;
+        let node = start_locked(&tx, &bot, turn, &prompt, &mut data, false, &self.unreadable)?;
         relations::echo(&tx, turn, &mut data)?;
         let cursor = message_event(&tx, &name, Some(turn), Some(turn), "accepted", data.clone())?;
         if let Some(node) = node {
@@ -13933,7 +14003,7 @@ impl Database {
         let now = epoch_ms();
         // Each message keeps what it asked for; it runs with the turn's.
         for (steer, prompted, size, waiting, images, quotes) in steers {
-            let id = prompt_node(&tx, head, &prompted, None, steer, None)?;
+            let id = prompt_node(&tx, head, &prompted, None, steer, None, None)?;
             head = Some(id);
             keep_once(&tx, steer, images.as_deref())?;
             keep_quotes(&tx, steer, quotes.as_deref(), id)?;
@@ -14689,6 +14759,7 @@ impl Database {
             &tx,
             bot.head,
             &item,
+            None,
             None,
             None,
             None,
@@ -26162,6 +26233,7 @@ fn start_locked(
     prompt: &str,
     data: &mut Value,
     written_taken: bool,
+    unreadable: &[String],
 ) -> Result<Option<i64>> {
     let (images, (after, quotes), effort) = tx
         .prepare_cached(
@@ -26177,7 +26249,24 @@ fn start_locked(
         })?;
     let pictures = images_from(images.as_deref())?;
     let prompted = prompt_item(bot.family()?, prompt, &after, &pictures)?;
-    let head = prompt_node(tx, bot.head, &prompted, Some(turn), turn, effort.as_deref())?;
+    let permissions = match bot.settings.include_permissions_instructions() {
+        true => Some(keep_permissions(
+            tx,
+            bot,
+            data["workspace"].as_str(),
+            unreadable,
+        )?),
+        false => None,
+    };
+    let head = prompt_node(
+        tx,
+        bot.head,
+        &prompted,
+        Some(turn),
+        turn,
+        effort.as_deref(),
+        permissions,
+    )?;
     keep_once(tx, turn, images.as_deref())?;
     keep_quotes(tx, turn, quotes.as_deref(), head)?;
     data["node"] = json!(head);
@@ -26213,6 +26302,65 @@ fn start_locked(
     .execute(params![head, turn, bot.name, now])?;
     Ok(Some(head))
 }
+/// The permissions block `bot` has as a turn starts in `workspace`
+/// ([`crate::permissions`]), kept once however many turns name it: its id.
+fn keep_permissions(
+    tx: &Connection,
+    bot: &Bot,
+    workspace: Option<&str>,
+    unreadable: &[String],
+) -> Result<i64> {
+    use crate::permissions::{Approval, Facts};
+    use crate::sandbox::Mode;
+    let settings = &bot.settings;
+    let approval = match (
+        settings.never_asks() || !bot.gates_hold("shell"),
+        bot.sandboxed(),
+    ) {
+        (true, _) => Approval::Never,
+        (false, true) => Approval::OnRequest,
+        (false, false) => Approval::UnlessTrusted,
+    };
+    let mut writable: Vec<String> = match settings.sandbox {
+        Some(mode @ Mode::WorkspaceWrite) => crate::sandbox::writable_paths(
+            mode,
+            workspace.map(std::path::Path::new),
+            &settings.writable,
+        )
+        .into_iter()
+        .map(|path| path.to_string_lossy().into_owned())
+        .collect(),
+        _ => Vec::new(),
+    };
+    writable.sort();
+    writable.dedup();
+    let prefixes = (settings.rules.as_ref())
+        .map(crate::permissions::allowed_prefixes)
+        .unwrap_or_default();
+    let (text, base) = crate::permissions::block(Facts {
+        sandbox: settings.sandbox,
+        network: settings.network && settings.sandbox == Some(Mode::WorkspaceWrite),
+        approval,
+        prefixes: &prefixes,
+        writable: &writable,
+        unreadable,
+    });
+    let kept: Option<i64> = tx
+        .prepare_cached("SELECT id FROM permissions WHERE text=?")?
+        .query_row([&text], |r| r.get(0))
+        .optional()?;
+    if let Some(id) = kept {
+        return Ok(id);
+    }
+    tx.prepare_cached("INSERT INTO permissions(text,base,prefixes) VALUES (?1,?2,?3)")?
+        .execute(params![
+            text,
+            crate::permissions::digest(&base),
+            serde_json::to_string(&prefixes)?
+        ])?;
+    Ok(tx.last_insert_rowid())
+}
+
 /// Whether `bot`'s running turn has calls of its last round still
 /// without their results.
 fn calls_open(conn: &Connection, bot: &str) -> Result<bool> {
@@ -26549,7 +26697,7 @@ fn store_size(bytes: u64) -> String {
 /// copied before, as every step was.
 const ADDS_ONLY: &[i32] = &[
     110, 112, 115, 116, 117, 118, 119, 120, 121, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132,
-    133, 134, 135, 136, 137,
+    133, 134, 135, 136, 137, 138,
 ];
 
 /// Whether every step from `from` to [`Database::SCHEMA`] only adds.
@@ -28420,6 +28568,20 @@ fn migrate_since_73(conn: &Connection, from: i32) -> Result<()> {
     // 136 -> 137: the hosts each sandboxed call's proxy let through or
     // refused, kept with its row of the audit trail; the table is in the
     // common DDL.
+    // 137 -> 138: each turn's prompt names the permissions block its bot
+    // had as the turn started (`permissions`), kept once in the table of
+    // that name in the common DDL; none did before, so a bot's next turn
+    // says its permissions in full.
+    if from < 138 {
+        let has: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('nodes') WHERE name='permissions')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has {
+            conn.execute_batch("ALTER TABLE nodes ADD COLUMN permissions INTEGER;")?;
+        }
+    }
     Ok(())
 }
 
@@ -29612,6 +29774,7 @@ fn node_with_turn(
         turn,
         None,
         None,
+        None,
         0,
         Pictured::default(),
         Some(epoch_ms()),
@@ -29725,6 +29888,7 @@ fn prompt_node(
     turn: Option<i64>,
     message: i64,
     effort: Option<&str>,
+    permissions: Option<i64>,
 ) -> Result<i64> {
     let weight = prompted.item.len() as i64 - prompted.pictured.extra;
     let elided = prompted
@@ -29738,6 +29902,7 @@ fn prompt_node(
         turn,
         Some(message),
         effort,
+        permissions,
         elided,
         prompted.pictured,
         Some(epoch_ms()),
@@ -30023,12 +30188,13 @@ impl Translation {
                 Option<Vec<u8>>,
                 Option<i64>,
                 Option<String>,
+                Option<i64>,
             );
-            let (item, turn, message, extra, count, stub, declined, written_ms, effort): Row = conn
+            let (item, turn, message, extra, count, stub, declined, written_ms, effort, permissions): Row = conn
                 .prepare_cached(concat!(
                     "SELECT ",
                     unpacked!(n),
-                    ",n.turn,n.message,n.pictured,n.pictures,s.item,d.item,n.written_ms,n.effort
+                    ",n.turn,n.message,n.pictured,n.pictures,s.item,d.item,n.written_ms,n.effort,n.permissions
                  FROM nodes n
                  LEFT JOIN stubs s ON s.node=n.id LEFT JOIN declined d ON d.node=n.id WHERE n.id=?"
                 ))?
@@ -30043,6 +30209,7 @@ impl Translation {
                         r.get(6)?,
                         r.get(7)?,
                         r.get(8)?,
+                        r.get(9)?,
                     ))
                 })?;
             // A result's stub and declined form are the same result: they
@@ -30107,6 +30274,7 @@ impl Translation {
                     turn.filter(|_| lead),
                     message.filter(|_| lead),
                     effort.as_deref().filter(|_| lead),
+                    permissions.filter(|_| lead),
                     elided,
                     pictured,
                     written_ms,
@@ -30244,9 +30412,11 @@ fn free_left(
 /// Free a node of a deleted bot and what is kept beside it; its parent.
 /// The bot's head follows it back.
 fn free_node(conn: &Connection, id: i64, name: &str) -> Result<Option<i64>> {
-    let parent: Option<i64> = conn
-        .prepare_cached("SELECT parent FROM nodes WHERE id=?")?
-        .query_row([id], |r| r.get(0))?;
+    // The permissions block its turn named goes with the last node that
+    // names it.
+    let (parent, permissions): (Option<i64>, Option<i64>) = conn
+        .prepare_cached("SELECT parent,permissions FROM nodes WHERE id=?")?
+        .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))?;
     conn.prepare_cached("UPDATE bots SET head=?1 WHERE name=?2 AND head=?3")?
         .execute(params![parent, name, id])?;
     // The steps kept for the calls it answers go with the last node that
@@ -30314,6 +30484,13 @@ fn free_node(conn: &Connection, id: i64, name: &str) -> Result<Option<i64>> {
     ] {
         conn.prepare_cached(table)?.execute([id])?;
     }
+    if let Some(permissions) = permissions {
+        conn.prepare_cached(
+            "DELETE FROM permissions WHERE id=?1
+                AND NOT EXISTS(SELECT 1 FROM nodes WHERE permissions=?1)",
+        )?
+        .execute([permissions])?;
+    }
     Ok(parent)
 }
 /// The id the next node insert takes, inside the caller's transaction.
@@ -30338,6 +30515,7 @@ fn insert_node(
     turn: Option<i64>,
     message: Option<i64>,
     effort: Option<&str>,
+    permissions: Option<i64>,
     elided: i64,
     pictured: Pictured,
     written_ms: Option<i64>,
@@ -30370,8 +30548,8 @@ fn insert_node(
     // counter write for every message. Callers already hold a transaction.
     conn.prepare_cached(
         "INSERT INTO nodes(id,parent,item,total_bytes,depth,turn,turn_seq,thinking,elided,total_elided,
-            total_thinking,pictured,pictures,written_ms,message,effort)
-         SELECT MAX(last_id,COALESCE((SELECT MAX(id) FROM nodes),0))+1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?
+            total_thinking,pictured,pictures,written_ms,message,effort,permissions)
+         SELECT MAX(last_id,COALESCE((SELECT MAX(id) FROM nodes),0))+1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?
          FROM node_sequence WHERE singleton=1",
     )?
     .execute(params![
@@ -30389,7 +30567,8 @@ fn insert_node(
         pictured.count,
         written_ms,
         message,
-        effort.filter(|_| turn.is_some())
+        effort.filter(|_| turn.is_some()),
+        permissions.filter(|_| turn.is_some())
     ])?;
 
     let id = conn.last_insert_rowid();
@@ -31176,6 +31355,7 @@ mod tests {
             network: true,
             outputs: Some("/".into()),
             trailer: Some(vec![Trailer::Time]),
+            include_permissions_instructions: Some(true),
             hold_ms: Some(1),
             quiet_background: true,
             max_rounds: Some(1),
