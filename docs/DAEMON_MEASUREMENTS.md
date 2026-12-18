@@ -20009,6 +20009,72 @@ The busy runs' history readers served 1,410 to 1,550 a second on 0.12.17 against
 
 - Even at every size.
 
+## Chunk bot deletion of events, turns, and messages (no schema change), 2026-12-17
+
+`delete_bot_piece_for()` previously ran `DELETE FROM events WHERE bot=?`,
+`DELETE FROM turns WHERE bot=?`, and `DELETE FROM messages WHERE bot=?`
+unbounded in a single writer transaction, holding the SQLite writer for
+hundreds of milliseconds when deleting a bot with a long pruned history.
+
+It now chunks all three stages with no schema or index change:
+- Remaining bot-level `events` run first in chunks of `piece * 256`
+  (`1,024` at `RETENTION_PIECE = 4`) via `DELETE ... RETURNING`, releasing
+  only texts held by deleted rows and never touching `turns` or
+  `step_calls` during event chunks.
+- `turns`, their unstepped `step_calls`, and their opening `messages` run
+  together in `upto`-bounded chunks of `piece * 128` (`512`) turns using
+  `SELECT id FROM turns WHERE bot=?1 ORDER BY id LIMIT 1 OFFSET ?2` on the
+  covering `turns_bot_id` index. Scoping `step_calls` (`piece * 64`),
+  `turns`, and co-deleted `messages` (`LIMIT piece * 128`) to `id <= upto`
+  eliminates repeated scans of remaining turns across chunks (linear O(N) on
+  pruned turn histories and uniform orphan `step_calls`: 2.00× VM steps on
+  doubling at 151.2 VM steps/turn vs 140.0 unchunked) while preserving
+  `turns.id -> messages.id`, `messages.node -> nodes.id`, and surviving-fork
+  `stepped_calls` invariants across restarts. Known inherited limitation
+  (shared with `main`): within a single `upto` window, if an earlier turn
+  holds many fork-protected `stepped_calls` rows while a later turn in the
+  same window holds many orphan `step_calls`, each 256-step `LIMIT` batch
+  re-scans the protected prefix because `LIMIT` counts only deleted rows.
+
+Matched ABBA daemon screen (`76aeb79` base vs head, Linux 6.18.65 x86_64,
+2 CPUs, matched release `--bin agent` builds, 4 alternating rounds/side).
+Identical schema-136 seed stores copied fresh before each run; `delete`
+runs on `Victim` while a second socket client sends `configure` metadata
+writes to an idle `Probe` bot every 2 ms. Medians and min..max ranges:
+
+| Scenario | Measure | Base (`76aeb79`) | Head | Change |
+| --- | --- | ---: | ---: | ---: |
+| 2 turns, 4 events (small-bot fast path) | pieces | 1 | 1 | unchanged |
+| 2 turns, 4 events (small-bot fast path) | total writer time (`ran_ms`) | 1.0 (1..1) | 1.0 (1..1) | 0.0% |
+| 2 turns, 4 events (small-bot fast path) | max single-piece hold (`slowest_ms`) | 1.0 (1..1) | 1.0 (1..1) | 0.0% |
+| 16,384 pruned turns + 16,384 msgs | pieces | 2 | 33 | bounded |
+| 16,384 pruned turns + 16,384 msgs | total writer time (`ran_ms`) | 166.5 (152..233) | 176.0 (165..247) | +5.7% (overlapping) |
+| 16,384 pruned turns + 16,384 msgs | max single-piece hold (`slowest_ms`) | 166.0 (151..232) | 15.0 (13..20) | -91.0% (11.1× lower) |
+| 16,384 pruned turns + 16,384 msgs | end-to-end `delete` wall, ms | 196.3 (174.9..266.1) | 461.1 (438.0..563.3) | +134.9% |
+| 16,384 pruned turns + 16,384 msgs | concurrent `Probe` write max, ms | 189.4 (168.0..249.3) | 27.7 (22.4..45.9) | -85.3% (6.8× lower) |
+| 32,768 pruned turns + 32,768 msgs | pieces | 2 | 65 | bounded |
+| 32,768 pruned turns + 32,768 msgs | total writer time (`ran_ms`) | 351.0 (328..407) | 374.5 (362..386) | +6.7% (overlapping; 2.13× vs 16k) |
+| 32,768 pruned turns + 32,768 msgs | max single-piece hold (`slowest_ms`) | 351.0 (327..407) | 23.0 (19..34) | -93.4% (15.3× lower) |
+| 32,768 pruned turns + 32,768 msgs | end-to-end `delete` wall, ms | 404.2 (373.1..466.1) | 1,000.4 (919.1..1,197.8) | +147.5% |
+| 32,768 pruned turns + 32,768 msgs | concurrent `Probe` write max, ms | 376.2 (351.3..438.2) | 66.1 (29.2..94.4) | -82.4% (5.7× lower) |
+| 24,576 turns + 24,576 msgs + 168,000 events | pieces | 2 | 213 | bounded |
+| 24,576 turns + 24,576 msgs + 168,000 events | total writer time (`ran_ms`) | 866.5 (813..937) | 884.0 (847..901) | +2.0% (overlapping) |
+| 24,576 turns + 24,576 msgs + 168,000 events | max single-piece hold (`slowest_ms`) | 865.5 (813..936) | 15.0 (13..18) | -98.3% (57.7× lower) |
+| 24,576 turns + 24,576 msgs + 168,000 events | end-to-end `delete` wall, ms | 989.6 (929.2..1,064.3) | 2,512.2 (2,407.9..2,626.0) | +153.9% |
+| 24,576 turns + 24,576 msgs + 168,000 events | concurrent `Probe` write max, ms | 968.0 (917.6..1,047.0) | 49.7 (37.2..62.5) | -94.9% (19.5× lower) |
+| 4,096 turns + 4,096 msgs + 20,480 `step_calls` | pieces | 82 | 89 | bounded |
+| 4,096 turns + 4,096 msgs + 20,480 `step_calls` | total writer time (`ran_ms`) | 101.5 (99..104) | 84.0 (80..105) | -17.2% |
+| 4,096 turns + 4,096 msgs + 20,480 `step_calls` | max single-piece hold (`slowest_ms`) | 33.0 (33..35) | 6.5 (5..10) | -80.3% (5.1× lower) |
+| 4,096 turns + 4,096 msgs + 20,480 `step_calls` | concurrent `Probe` write max, ms | 52.7 (49.8..64.2) | 37.4 (20.4..50.4) | -29.1% |
+
+Tradeoff: chunking adds ~2.4–2.5× end-to-end wall time on large deletions
+(waiting for group-commit WAL fsyncs across bounded pieces) while keeping
+total SQLite writer time (`ran_ms`) level with `main` (+2.0–6.7%,
+overlapping ranges; -17.2% on the `step_calls` seed because drained turns
+leave `turns` immediately instead of being re-scanned by later
+`step_calls` chunks), cutting peak writer hold by 80–98% and concurrent
+write stalls by 29–95%.
+
 ## History and omitted-turn walks on narrow lineage, 2026-12-17
 
 `omitted_turns`, `history_turns`, `history_number`, `history_read`, `lineage_from`,
@@ -20093,5 +20159,3 @@ p99 and `+10.7%` CPU/turn seen during the earlier build-contended screen drop to
 `history_read_turn_ms` median moved from `146.42 ms (144.25–148.59)` to
 `131.06 ms (114.87–147.24)` (-10.5%, overlapping under turn commit/fsync
 dominance on the small 200-byte-item fixture).
-
-
