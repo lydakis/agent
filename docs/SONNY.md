@@ -1249,7 +1249,7 @@ section, no `m`) and a task's agents are each their own row.
 `/pause REASON` pulls a fleet-wide **andon cord** across every project on the daemon:
 
 - Running turns stop immediately and park (`Paused`), running commands terminate without auto-retry, and incoming messages, automations, and lookout notes wait durably in the store (across restarts too).
-- Every Sonny window displays who paused, why, and which turns were parked—press `Esc` inside any parked agent's window to cancel that turn before resuming.
+- Every Sonny window displays who paused, why (every line of it, in rows pinned above the composer), and which turns were parked—press `esc` inside any parked agent's window to cancel that turn before resuming.
 - `/resume` resumes all paused turns from where they stopped.
 - Agents can pull the cord themselves via `pause_agents` when they spot runaway or harmful behavior; only a human client can resume. `/sky` animates pauses and resumes live.
 
