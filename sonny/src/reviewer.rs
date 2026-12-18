@@ -80,6 +80,9 @@ const DELEGATING: usize = 64;
 /// this the rest is left out, and the judge is told.
 const HISTORY_NODES: usize = 2_000;
 const HISTORY_PAGE: usize = 50;
+/// The most entries one `history_nodes`, `history_items` or `relations`
+/// read names: the daemon's own bound.
+const NODES_PAGE: usize = 400;
 /// A reviewer's fork is its base, `.reviewer.TAG`, and the fork's suffix,
 /// and every bot name fits 128 bytes.
 const JUDGE_NAME_ROOM: usize = 128 - ".reviewer.".len() - judge::FORK_SUFFIX;
@@ -1460,15 +1463,6 @@ async fn intent(
         .iter()
         .filter_map(|call| call["call_id"].as_str())
         .collect();
-    let (transcript, mut decisions) = transcript(client, bot, &judged).await?;
-    // Its own answered asks as deep as those of the agents above, past
-    // what the transcript shows.
-    let (own, _) = answered(client, bot).await?;
-    for decision in own {
-        if !decisions.iter().any(|shown| shown.id == decision.id) {
-            decisions.push(decision);
-        }
-    }
     let inspected = client.request("inspect", json!({"bot":bot})).await?;
     let line = made_by_line(client, &inspected).await?;
     // The asks of the agents above it count for it, as Codex's reviewer of
@@ -1477,7 +1471,19 @@ async fn intent(
     let above: Vec<String> = (line.iter().take(CHAIN))
         .filter_map(|agent| agent["name"].as_str().map(str::to_owned))
         .collect();
-    decisions.extend(answered_above(client, &above, &mut persons).await?);
+    // Read beside one another, as none waits on another: its history, its
+    // own answered asks as deep as those of the agents above, past what
+    // the transcript shows, and theirs.
+    let ((transcript, mut decisions), (own, _), from_above) = tokio::try_join!(
+        transcript(client, bot, &judged),
+        answered(client, bot),
+        answered_above(client, &above, &mut persons),
+    )?;
+    for decision in own.into_iter().chain(from_above) {
+        if !decisions.iter().any(|shown| shown.id == decision.id) {
+            decisions.push(decision);
+        }
+    }
     // Newest first across the bots: a turn's number is the store's own,
     // one count for every bot.
     decisions.sort_by_key(|decision| std::cmp::Reverse(crate::asks::turn_of(&decision.id)));
@@ -1649,7 +1655,7 @@ async fn transcript(
         let page = client
             .request(
                 "history_nodes",
-                json!({"bot":bot,"from":from,"limit":(HISTORY_NODES - read).min(400)}),
+                json!({"bot":bot,"from":from,"limit":(HISTORY_NODES - read).min(NODES_PAGE)}),
             )
             .await?;
         let nodes: Vec<i64> = page["nodes"]
@@ -2017,13 +2023,35 @@ async fn answered(
     // one kept: node IDs grow along a history, while relation IDs were
     // written in another order by the backfill.
     relations.sort_by_key(|relation| relation["at"].as_i64());
-    let mut nodes: Vec<i64> = (relations.iter())
-        .flat_map(|relation| [relation["node"].as_i64(), relation["at"].as_i64()])
-        .flatten()
+    // The asks first: only the answers to those whose yes covers an
+    // action are read.
+    let mut asks: Vec<i64> = (relations.iter())
+        .filter_map(|relation| relation["node"].as_i64())
         .collect();
-    nodes.sort_unstable();
-    nodes.dedup();
-    let entries = entries(client, bot, nodes).await?;
+    asks.sort_unstable();
+    asks.dedup();
+    let mut entries = entries(client, bot, asks).await?;
+    relations.retain(|relation| {
+        (relation["node"].as_i64())
+            .and_then(|node| entries.get(&node))
+            .is_some_and(|asking| {
+                crate::responses(&asking["item"]).iter().any(|item| {
+                    item["type"] == "function_call"
+                        && item["name"] == crate::asks::TOOL
+                        && item["call_id"] == relation["call_id"]
+                        && (item["arguments"].as_str())
+                            .and_then(|a| serde_json::from_str::<Value>(a).ok())
+                            .is_some_and(|arguments| arguments["covers"].is_object())
+                })
+            })
+    });
+    let mut answers_at: Vec<i64> = (relations.iter())
+        .filter_map(|relation| relation["at"].as_i64())
+        .filter(|at| !entries.contains_key(at))
+        .collect();
+    answers_at.sort_unstable();
+    answers_at.dedup();
+    entries.extend(self::entries(client, bot, answers_at).await?);
     // Asks an answer can't be read for: a later answer isn't their first.
     let mut unread = Vec::new();
     for relation in &relations {
@@ -2125,7 +2153,7 @@ async fn answers_within(
         let page = match client
             .request(
                 "history_nodes",
-                json!({"bot":bot,"from":from,"limit":(HISTORY_NODES - read).min(400)}),
+                json!({"bot":bot,"from":from,"limit":(HISTORY_NODES - read).min(NODES_PAGE)}),
             )
             .await
         {
@@ -2178,7 +2206,11 @@ async fn entries(
     let mut entries = HashMap::new();
     let mut one_by_one = false;
     while !nodes.is_empty() {
-        let asked = if one_by_one { 1 } else { nodes.len() };
+        let asked = if one_by_one {
+            1
+        } else {
+            nodes.len().min(NODES_PAGE)
+        };
         let items = match client
             .request("history_items", json!({"bot":bot,"nodes":nodes[..asked]}))
             .await
@@ -2994,7 +3026,8 @@ mod tests {
                     "options": options, "covers": covers}).to_string()})
         };
         // A lead of 3,000 entries, one turn each: its standing yes at 2,100,
-        // then 20 answered asks after it, and an older yes past the depth.
+        // then 250 answered asks after it, more entries than one read
+        // names, and an older yes past the depth.
         let mut asks: Vec<(i64, Value)> = vec![
             (
                 2_100,
@@ -3005,7 +3038,7 @@ mod tests {
                 asking("old", json!({"action": "drop", "target": "db"})),
             ),
         ];
-        asks.extend((0..20).map(|n| (2_200 + 10 * n, asking(&format!("q{n}"), Value::Null))));
+        asks.extend((0..250).map(|n| (2_200 + 3 * n, asking(&format!("q{n}"), Value::Null))));
         let relations: Vec<Value> = (asks.iter())
             .map(|(node, item)| {
                 json!({"kind": "answer", "node": node,
@@ -3051,7 +3084,11 @@ mod tests {
                 json!({"relations": page, "next_before": null})
             }
             Some("history_items") => {
-                let items: Vec<Value> = (asked["nodes"].as_array().unwrap().iter())
+                let nodes = asked["nodes"].as_array().unwrap();
+                if nodes.len() > NODES_PAGE {
+                    return json!({"error": "invalid_history_limit", "detail": "1 to 400"});
+                }
+                let items: Vec<Value> = (nodes.iter())
                     .filter_map(|node| entry(node.as_i64().unwrap()))
                     .collect();
                 json!({"items": items})
