@@ -4796,6 +4796,15 @@ fn search_piece(snapshot: rusqlite::Transaction<'_>) -> Result<()> {
     Ok(snapshot.commit()?)
 }
 
+enum IndexedBots {
+    /// Indexed search finished or stopped at `next_before` (either match cap or
+    /// full `looks` budget).
+    Done(Option<i64>),
+    /// Candidate budget relative to the matching lineages was exhausted by
+    /// unrelated hits: switch to the bounded direct walk strictly below this ID.
+    Fallback(i64),
+}
+
 fn around(text: &str, at: usize, len: usize) -> String {
     let mut start = at.saturating_sub(HISTORY_AROUND_BYTES);
     while !text.is_char_boundary(start) {
@@ -11845,27 +11854,49 @@ impl Database {
                     }
                 } else {
                     // Still inside `newest` after `looks` index rows (e.g. a
-                    // long-running turn spanning many other bots' nodes): walk
-                    // the remaining nodes of `newest` directly so the search
-                    // stays bounded and pagination still advances.
-                    drop(rows);
-                    let mut cur = Some(chain.0);
-                    while let Some(node) = cur
-                        && node >= newest_start
-                        && matches.len() < HISTORY_MATCHES
-                    {
-                        if contains.query_row(params![node, needle], |r| r.get::<_, bool>(0))?
-                            && let Some((kind, text)) = read_match(reading, node, &needle)?
+                    // long-running turn spanning many other bots' nodes): only
+                    // walk the remaining nodes of `newest` directly when that
+                    // tail fits within one piece (`SEARCH_PIECE` nodes) and
+                    // `HISTORY_SEARCH_BYTES`, so we never replace FTS skipping
+                    // with an unbounded payload scan or long WAL pin.
+                    let start_place = place(&self.conn, newest_start)?;
+                    let remaining_nodes =
+                        start_place.map_or(i64::MAX, |p| chain.1 - p.depth + 1);
+                    let remaining_bytes = if remaining_nodes <= SEARCH_PIECE {
+                        let mut bytes_stmt = self
+                            .conn
+                            .prepare_cached("SELECT total_bytes FROM nodes WHERE id=?")?;
+                        let tip_bytes: i64 = bytes_stmt.query_row([chain.0], |r| r.get(0))?;
+                        let before_bytes: i64 = match start_place.and_then(|p| p.parent) {
+                            Some(parent) => bytes_stmt.query_row([parent], |r| r.get(0))?,
+                            None => 0,
+                        };
+                        tip_bytes.saturating_sub(before_bytes).max(0) as u64
+                    } else {
+                        u64::MAX
+                    };
+                    if remaining_nodes <= SEARCH_PIECE && remaining_bytes <= HISTORY_SEARCH_BYTES {
+                        drop(rows);
+                        let mut cur = Some(chain.0);
+                        while let Some(node) = cur
+                            && node >= newest_start
+                            && matches.len() < HISTORY_MATCHES
                         {
-                            matches.push(json!({"type":kind,"text":text,"turn":newest}));
+                            if contains
+                                .query_row(params![node, needle], |r| r.get::<_, bool>(0))?
+                                && let Some((kind, text)) = read_match(reading, node, &needle)?
+                            {
+                                matches.push(json!({"type":kind,"text":text,"turn":newest}));
+                            }
+                            if node == newest_start {
+                                break;
+                            }
+                            cur = place(&self.conn, node)?.and_then(|p| p.parent);
                         }
-                        if node == newest_start {
-                            break;
-                        }
-                        cur = place(&self.conn, node)?.and_then(|p| p.parent);
+                        next_before = (newest > 1).then_some(newest);
+                        break;
                     }
-                    next_before = (newest > 1).then_some(newest);
-                    break;
+                    looked = 0;
                 }
             }
             if chain.0 != id {
@@ -12006,9 +12037,10 @@ impl Database {
             return Ok(json!({"bots":pattern,"query":query,"matches":[],
                 "done":true,"next_before":Value::Null}));
         }
-        if small.len() <= SEARCH_PIECE as usize
-            && small.iter().map(|&(.., depth)| depth).sum::<i64>() <= SEARCH_PIECE
-        {
+        let all_small = small.len() <= SEARCH_PIECE as usize;
+        let target_nodes = all_small
+            .then(|| small.iter().map(|&(.., depth)| depth).sum::<i64>().max(0) as usize);
+        if target_nodes.is_some_and(|n| n <= SEARCH_PIECE as usize) {
             small.sort_unstable_by_key(|(id, ..)| *id);
             let bots: Vec<(String, i64)> = small
                 .into_iter()
@@ -12079,7 +12111,7 @@ impl Database {
             let read = self.conn.unchecked_transaction()?;
             if super::history_index::indexed_to(&self.conn)?.is_some_and(|now| to <= now) {
                 race(Moment::Asking);
-                let next_before = self.search_bots_indexed(
+                let outcome = self.search_bots_indexed(
                     pattern,
                     prefix,
                     &fts,
@@ -12087,16 +12119,28 @@ impl Database {
                     limit,
                     skip,
                     looks,
+                    target_nodes,
                     &mut matches,
                 )?;
                 read.commit()?;
-                return Ok(json!({"bots":pattern,"query":query,"matches":matches,
-                    "done":next_before.is_none(),"next_before":next_before}));
+                match outcome {
+                    IndexedBots::Done(next_before) => {
+                        return Ok(json!({"bots":pattern,"query":query,"matches":matches,
+                            "done":next_before.is_none(),"next_before":next_before}));
+                    }
+                    IndexedBots::Fallback(fallback_before) => {
+                        // Candidate budget relative to the matching lineages
+                        // was exhausted by unrelated hits: continue with the
+                        // bounded direct walk strictly below `fallback_before`.
+                        walk_before = Some(fallback_before);
+                    }
+                }
+            } else {
+                read.commit()?;
+                // Index was rebuilt or emptied during handoff: continue unindexed
+                // from `limit` with the matches already collected from the tail.
+                walk_before = Some(limit);
             }
-            read.commit()?;
-            // Index was rebuilt or emptied during handoff: continue unindexed
-            // from `limit` with the matches already collected from the tail.
-            walk_before = Some(limit);
         }
         let bots: Vec<(String, i64)> = self
             .conn
@@ -12230,8 +12274,9 @@ impl Database {
         limit: i64,
         skip: Option<i64>,
         looks: usize,
+        target_nodes: Option<usize>,
         matches: &mut Vec<Value>,
-    ) -> Result<Option<i64>> {
+    ) -> Result<IndexedBots> {
         let max_head: Option<i64> = if prefix.is_empty() {
             self.conn
                 .prepare_cached(
@@ -12249,11 +12294,11 @@ impl Database {
                 .query_row([pattern, prefix], |r| r.get(0))?
         };
         let Some(max_head) = max_head else {
-            return Ok(None);
+            return Ok(IndexedBots::Done(None));
         };
         let upper = limit.min(max_head + 1);
         if upper <= 1 {
-            return Ok(None);
+            return Ok(IndexedBots::Done(None));
         }
         let fork_rows: Vec<(i64, i64, String, i64)> = if prefix.is_empty() {
             self.conn
@@ -12317,13 +12362,14 @@ impl Database {
         }
         let mut turn_cache: HashMap<i64, Option<CachedTurn>> = HashMap::new();
         let mut head_depth: HashMap<i64, i64> = HashMap::new();
+        let candidate_budget = target_nodes.map_or(looks, |n| n.min(looks));
         let mut rows = candidates.query(params![fts, upper, 1_i64])?;
         let mut looked = 0;
-        let mut next_before = None;
+        let mut outcome = IndexedBots::Done(None);
         while let Some(row) = rows.next()? {
             let id: i64 = row.get(0)?;
             if matches.len() >= HISTORY_MATCHES {
-                next_before = Some(id + 1);
+                outcome = IndexedBots::Done(Some(id + 1));
                 break;
             }
             looked += 1;
@@ -12439,12 +12485,16 @@ impl Database {
                     }
                 }
             }
-            if looked > looks {
-                next_before = (id > 1).then_some(id);
+            if looked > candidate_budget {
+                outcome = if candidate_budget < looks && id > 1 {
+                    IndexedBots::Fallback(id)
+                } else {
+                    IndexedBots::Done((id > 1).then_some(id))
+                };
                 break;
             }
         }
-        Ok(next_before)
+        Ok(outcome)
     }
 
     /// Bounds for submissions waiting to start; zero is unbounded.
@@ -31751,6 +31801,239 @@ mod tests {
         }
         assert_eq!(node_seq_steps[0], node_seq_steps[1], "{node_seq_steps:?}");
         assert_eq!(node_seq_steps[1], node_seq_steps[2], "{node_seq_steps:?}");
+    }
+
+    #[test]
+    fn an_indexed_search_keeps_fts_skipping_on_large_newest_turn() {
+        use super::super::history_index::Indexer;
+        let tools = vec!["read".to_owned()];
+        let root = agent_client::test_home::Scratch::new().unwrap();
+        let path = root.path().join("state.sqlite");
+        let mut writer = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+        writer.conn.execute_batch("PRAGMA synchronous=OFF").unwrap();
+        writer
+            .create("lead", Some("/synthetic"), test_binding(&tools))
+            .unwrap();
+        writer
+            .create("busy", Some("/synthetic"), test_binding(&tools))
+            .unwrap();
+        let t1 = writer
+            .begin(
+                "lead",
+                "l1",
+                "newest prompt needle",
+                true,
+                &TurnOptions::default(),
+                |_, _| Ok(()),
+            )
+            .unwrap()
+            .turn;
+        // > SEARCH_PIECE nonmatching nodes inside `newest`, followed by unrelated
+        // bots' matching nodes so `looks` expires while still inside `newest`.
+        let filler = "plain nonmatching content ".repeat(40);
+        for _ in 0..(SEARCH_PIECE as usize + 16) {
+            writer
+                .append(t1, vec![assistant_bytes(&filler)], &[], None)
+                .unwrap();
+        }
+        for i in 0..25 {
+            let bt = writer
+                .begin(
+                    "busy",
+                    &format!("b{i}"),
+                    &format!("busy needle {i}"),
+                    true,
+                    &TurnOptions::default(),
+                    |_, _| Ok(()),
+                )
+                .unwrap()
+                .turn;
+            writer.finish(bt, None).unwrap();
+        }
+        writer
+            .append(t1, vec![assistant_bytes(&filler)], &[], None)
+            .unwrap();
+        writer.finish(t1, None).unwrap();
+
+        let indexer = Indexer::open(&path).unwrap();
+        while indexer.step().unwrap() {}
+        drop(indexer);
+
+        let reader = Database::reader(Connection::open(&path).unwrap(), writer.shared()).unwrap();
+        let res = reader.search("lead", "needle", None, false, 10).unwrap();
+        assert_eq!(res["done"], true);
+        let matches = res["matches"].as_array().unwrap();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0]["turn"], 1);
+        // Only the single matching node at `newest_start` was checked via
+        // `SEARCH_CONTAINS`; none of the >SEARCH_PIECE nonmatching payloads
+        // were scanned or decompressed.
+        let contains_steps = reader
+            .conn
+            .prepare_cached(SEARCH_CONTAINS)
+            .unwrap()
+            .get_status(rusqlite::StatementStatus::VmStep);
+        assert!(
+            contains_steps < 500,
+            "large newest turn must keep FTS skipping instead of scanning payloads: {contains_steps} VM steps"
+        );
+    }
+
+    #[test]
+    fn indexed_history_search_bots_bounds_work_at_256_and_257_target_nodes() {
+        use super::super::history_index::Indexer;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicU64, Ordering},
+        };
+        let tools = vec!["read".to_owned()];
+        for target_nodes in [256usize, 257usize] {
+            let mut ticks_by_noise = Vec::new();
+            for unrelated_turns in [0usize, 128, 1024, 4096] {
+                let root = agent_client::test_home::Scratch::new().unwrap();
+                let path = root.path().join("state.sqlite");
+                let mut writer = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+                writer.conn.execute_batch("PRAGMA synchronous=OFF").unwrap();
+                writer
+                    .create("target.a", Some("/synthetic"), test_binding(&tools))
+                    .unwrap();
+                writer
+                    .create("noise.b", Some("/synthetic"), test_binding(&tools))
+                    .unwrap();
+                let t1 = writer
+                    .begin(
+                        "target.a",
+                        "t1",
+                        "first needle hit",
+                        true,
+                        &TurnOptions::default(),
+                        |_, _| Ok(()),
+                    )
+                    .unwrap()
+                    .turn;
+                // Two prompts + `target_nodes - 2` padding rows = exact `target_nodes`.
+                let pad_rows = target_nodes - 2;
+                let mut pads = Vec::with_capacity(pad_rows);
+                for i in 0..pad_rows {
+                    pads.push(assistant_bytes(&format!("padding row {i}")));
+                }
+                writer.append(t1, pads, &[], None).unwrap();
+                writer.finish(t1, None).unwrap();
+
+                for i in 0..unrelated_turns {
+                    let bt = writer
+                        .begin(
+                            "noise.b",
+                            &format!("n{i}"),
+                            &format!("noise prompt needle {i}"),
+                            true,
+                            &TurnOptions::default(),
+                            |_, _| Ok(()),
+                        )
+                        .unwrap()
+                        .turn;
+                    writer
+                        .append(
+                            bt,
+                            vec![assistant_bytes(&format!("noise reply needle {i}"))],
+                            &[],
+                            None,
+                        )
+                        .unwrap();
+                    writer.finish(bt, None).unwrap();
+                }
+
+                let t2 = writer
+                    .begin(
+                        "target.a",
+                        "t2",
+                        "second needle hit",
+                        true,
+                        &TurnOptions::default(),
+                        |_, _| Ok(()),
+                    )
+                    .unwrap()
+                    .turn;
+                writer.finish(t2, None).unwrap();
+
+                let indexer = Indexer::open(&path).unwrap();
+                while indexer.step().unwrap() {}
+                drop(indexer);
+
+                let conn = Connection::open(&path).unwrap();
+                let ticks = Arc::new(AtomicU64::new(0));
+                let counter = Arc::clone(&ticks);
+                conn.progress_handler(
+                    100,
+                    Some(move || {
+                        counter.fetch_add(1, Ordering::Relaxed);
+                        false
+                    }),
+                )
+                .unwrap();
+                let reader = Database::reader(conn, writer.shared()).unwrap();
+
+                // Collect every page of indexed search and compare against
+                // the direct unindexed walk (verified via `search_bots_walk`).
+                ticks.store(0, Ordering::Relaxed);
+                let mut indexed_matches = Vec::new();
+                let mut before = None;
+                loop {
+                    let page = reader
+                        .history_search_bots("target.*", "needle", before, None)
+                        .unwrap();
+                    indexed_matches.extend(page["matches"].as_array().unwrap().iter().cloned());
+                    if page["done"] == true {
+                        break;
+                    }
+                    before = page["next_before"].as_i64();
+                    assert!(before.is_some());
+                }
+                let total_ticks = ticks.load(Ordering::Relaxed);
+                ticks_by_noise.push(total_ticks);
+
+                let bots = vec![(
+                    "target.a".to_owned(),
+                    reader.inspect("target.a").unwrap().head.unwrap(),
+                )];
+                let mut walk_matches = Vec::new();
+                let mut walk_before = None;
+                loop {
+                    let mut searched = 0;
+                    let mut page_matches = Vec::new();
+                    let next = reader
+                        .search_bots_walk(
+                            &bots,
+                            "needle",
+                            walk_before,
+                            None,
+                            0,
+                            &mut page_matches,
+                            &mut searched,
+                        )
+                        .unwrap();
+                    walk_matches.extend(page_matches);
+                    if next.is_none() {
+                        break;
+                    }
+                    walk_before = next;
+                }
+                assert_eq!(
+                    indexed_matches, walk_matches,
+                    "parity mismatch at target_nodes={target_nodes}, unrelated={unrelated_turns}"
+                );
+                assert_eq!(indexed_matches.len(), 2);
+                drop((reader, writer));
+            }
+            // At 1,024 and 4,096 unrelated two-hit turns (2,048 and 8,192 hits),
+            // total work must stay bounded relative to target_nodes instead of
+            // scaling linearly with unrelated hits.
+            let ratio_4k_vs_1k = ticks_by_noise[3] as f64 / ticks_by_noise[2].max(1) as f64;
+            assert!(
+                ratio_4k_vs_1k < 1.5 && ticks_by_noise[3] < 900,
+                "target_nodes={target_nodes} must stay bounded under unrelated traffic: ticks={ticks_by_noise:?}"
+            );
+        }
     }
 
     #[test]
