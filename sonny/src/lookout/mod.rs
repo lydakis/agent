@@ -819,6 +819,8 @@ async fn serve(settings: Settings) -> Result<(), String> {
         source_watchers: HashMap::new(),
         #[cfg(test)]
         source_dispatches: 0,
+        #[cfg(test)]
+        source_probes: 0,
         rewriting: HashSet::new(),
         early: Vec::new(),
         agents_kept: Some(activity::Kept::read(&beside(&settings.store, ".sources"))),
@@ -1096,6 +1098,8 @@ struct Service {
     source_watchers: HashMap<String, SourceWatchers>,
     #[cfg(test)]
     source_dispatches: usize,
+    #[cfg(test)]
+    source_probes: usize,
     /// The `follows` and `commons` calls under way, by bot, turn and
     /// ID, whose end means the files the lookout reads changed.
     rewriting: HashSet<(String, i64, String)>,
@@ -2398,18 +2402,24 @@ impl Service {
                     .flatten();
                 // When most lookouts watch this source/topic, scanning
                 // `self.lookouts` sequentially avoids random hash-table jumps
-                // across the full `Lookout` table.
-                let dense = watchers.whole.len() * 2 >= self.lookouts.len()
-                    || topic_watchers.is_some_and(|w| w.len() * 2 >= self.lookouts.len());
+                // across the full `Lookout` table. Health notices (`event.lookout`)
+                // skip this shortcut and use the deduplicated linear traversal
+                // below so a 50/50 whole+distinct-topic split never probes every
+                // topic set for each topic-only lookout.
+                let dense = !event.lookout
+                    && (watchers.whole.len() * 2 >= self.lookouts.len()
+                        || topic_watchers.is_some_and(|w| w.len() * 2 >= self.lookouts.len()));
                 if dense {
                     let all_matched = watchers.whole.len() == self.lookouts.len()
                         || topic_watchers.is_some_and(|w| w.len() == self.lookouts.len());
                     for (name, lookout) in &mut self.lookouts {
+                        #[cfg(test)]
+                        {
+                            self.source_probes += 1;
+                        }
                         let watches = all_matched
                             || watchers.whole.contains(name)
-                            || topic_watchers.is_some_and(|w| w.contains(name))
-                            || (event.lookout
-                                && watchers.by_topic.values().any(|w| w.contains(name)));
+                            || topic_watchers.is_some_and(|w| w.contains(name));
                         if !watches {
                             continue;
                         }
@@ -2424,6 +2434,10 @@ impl Service {
                     return touched;
                 }
                 for name in &watchers.whole {
+                    #[cfg(test)]
+                    {
+                        self.source_probes += 1;
+                    }
                     if let Some(lookout) = self.lookouts.get_mut(name) {
                         #[cfg(test)]
                         {
@@ -2437,6 +2451,10 @@ impl Service {
                 if event.lookout {
                     let mut seen: HashSet<&str> = HashSet::new();
                     for name in watchers.by_topic.values().flatten() {
+                        #[cfg(test)]
+                        {
+                            self.source_probes += 1;
+                        }
                         if watchers.whole.contains(name) || !seen.insert(name.as_str()) {
                             continue;
                         }
@@ -2453,6 +2471,10 @@ impl Service {
                 } else if let Some(topic_watchers) = topic_watchers {
                     let check_whole = !watchers.whole.is_empty();
                     for name in topic_watchers {
+                        #[cfg(test)]
+                        {
+                            self.source_probes += 1;
+                        }
                         if check_whole && watchers.whole.contains(name) {
                             continue;
                         }
@@ -6735,6 +6757,7 @@ mod tests {
             watchers: HashMap::new(),
             source_watchers: HashMap::new(),
             source_dispatches: 0,
+            source_probes: 0,
             rewriting: HashSet::new(),
             early: Vec::new(),
             agents_kept: None,
@@ -9902,5 +9925,67 @@ mod tests {
         svc.resubscribe_some(&names);
         assert!(svc.lookouts.is_empty());
         assert!(svc.source_watchers.is_empty());
+    }
+
+    #[test]
+    fn health_down_and_recovery_stay_linear_on_fifty_fifty_whole_and_topic_split() {
+        let slack_src = agent_client::config::Source {
+            name: "slack".into(),
+            command: "true".into(),
+            every: None,
+            digest: None,
+            steer: None,
+            watch: Vec::new(),
+            icon: None,
+            wants: None,
+        };
+        for total in [256usize, 512, 1024] {
+            let half = total / 2;
+            let records: Vec<Value> = (0..total)
+                .map(|i| json!({"name": format!("bot{i}.lead"), "bot_id": i as i64 + 1}))
+                .collect();
+            let mut svc = service(PathBuf::new(), &records);
+            for (i, record) in records.iter().enumerate() {
+                let name = record["name"].as_str().unwrap().to_owned();
+                let entry = if i < half {
+                    "slack".to_owned()
+                } else {
+                    format!("slack:topic-{i}")
+                };
+                svc.subscribers
+                    .insert(name, vec![source_sub("watch", &[&entry])]);
+                svc.seat(record);
+            }
+            for (kind, text) in [("down", "slack is down"), ("back", "slack is back")] {
+                for lookout in svc.lookouts.values_mut() {
+                    lookout.heard.clear();
+                }
+                let ev = sources::Event::of_lookout(&slack_src, kind, text.into(), json!({}));
+                svc.source_probes = 0;
+                svc.source_dispatches = 0;
+                let touched = svc.said(sources::Said::Event(Box::new(ev)));
+                assert_eq!(
+                    svc.source_probes, total,
+                    "probes must stay O(L) on 50/50 split ({kind}, L={total})"
+                );
+                assert_eq!(
+                    svc.source_dispatches, total,
+                    "dispatches must equal L on 50/50 split ({kind}, L={total})"
+                );
+                assert_eq!(
+                    touched.len(),
+                    total,
+                    "all L subscribers must be touched ({kind}, L={total})"
+                );
+                for i in 0..total {
+                    let name = format!("bot{i}.lead");
+                    assert_eq!(
+                        svc.lookouts[&name].heard.len(),
+                        1,
+                        "{name} must receive {kind} notice exactly once (L={total})"
+                    );
+                }
+            }
+        }
     }
 }
