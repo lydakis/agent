@@ -34,10 +34,16 @@
 //! Sonic ends a connection that hears no audio for 55 seconds, so while
 //! the mic sends nothing, as when the link lending it drops, silence goes
 //! in its place.
+//!
+//! A reading aloud (listen.rs) and the voice never talk at once: a reading
+//! drops the voice's speech still to play, the voice's speech that comes
+//! while one plays is not played, and text from the window waits until it
+//! ends. The person speaking stops it, as it would cut the voice off.
 use crate::audio::{self, AudioLink, FromAudio, MIC_FRAME, ToAudio};
 use crate::events;
 use crate::frames::{Ended, FromWindow, Start, State, ToWindow};
 use crate::levels::Meter;
+use crate::listen::{self, Reader};
 use crate::log::{note, took};
 use crate::sonic::{Connection, Down, Endpoint, Failure};
 use base64::Engine;
@@ -179,6 +185,8 @@ pub struct Session {
     /// to which silence has gone in its place.
     mic_at: Instant,
     silent_to: Option<Instant>,
+    /// Reads replies aloud, when the window may ask.
+    reader: Option<Reader>,
 }
 
 /// How a session ended.
@@ -197,6 +205,7 @@ impl Session {
         timing: Timing,
         window: mpsc::UnboundedSender<ToWindow>,
         audio: AudioLink,
+        reader: Option<Reader>,
     ) -> Self {
         Session {
             start,
@@ -229,6 +238,7 @@ impl Session {
             meter: Meter::default(),
             mic_at: Instant::now(),
             silent_to: None,
+            reader,
         }
     }
 
@@ -459,6 +469,7 @@ impl Session {
     fn flush(&mut self, live: &Live) {
         if self.answering
             || self.hearing
+            || listen::reading(&self.reader)
             || self.queued.is_empty()
             || Instant::now() < self.playing_until
         {
@@ -654,6 +665,18 @@ impl Session {
                             note!("the window sent start again");
                             self.tell(ToWindow::error("skipped", "a second start from this window"));
                         }
+                        // A reading drops the voice's speech still to play,
+                        // unless one plays already: readings never cut
+                        // each other off.
+                        FromWindow::Read { id, text } => match &mut self.reader {
+                            Some(reader) if reader.reading() => reader.read(id, text),
+                            Some(_) => {
+                                self.silence();
+                                self.reader.as_mut().unwrap().read(id, text);
+                            }
+                            None => listen::unasked(&self.window),
+                        },
+                        FromWindow::StopReading => self.stop_reading(),
                         // Frames this helper doesn't know are ignored.
                         FromWindow::Unknown => {}
                     }
@@ -805,7 +828,13 @@ impl Session {
                 _ = &mut first_mic, if !heard_mic && !asking => {
                     return self.fail(Failure::new("device_lost", "no audio came from the mic"));
                 }
+                down = listen::down(&mut self.reader), if listen::coming(&self.reader) => {
+                    self.reader.as_mut().unwrap().take(down, &mut self.meter);
+                }
                 _ = tick.tick() => {
+                    if let Some(reader) = &mut self.reader {
+                        reader.tick();
+                    }
                     let Some(live) = &current else { continue };
                     self.fill_silence(live);
                     // Speech that ended playing lets what waited go.
@@ -934,6 +963,8 @@ impl Session {
                     .and_then(|fields| fields.get("generationStage")?.as_str().map(str::to_owned));
                 if role == "USER" && kind == "TEXT" {
                     self.hearing = true;
+                    // The person speaking stops a reading.
+                    self.stop_reading();
                 }
                 let started = role == "ASSISTANT" && kind == "AUDIO";
                 // An answer's blocks: its planned words and its speech, not
@@ -962,7 +993,7 @@ impl Session {
                     block.text.push_str(&content);
                 }
             }
-            "audioOutput" if self.hushed => {}
+            "audioOutput" if self.hushed || listen::reading(&self.reader) => {}
             "audioOutput" => {
                 let content = body
                     .get("content")
@@ -1065,12 +1096,19 @@ impl Session {
     /// The speech queued to play dropped, here or on the machine lending
     /// the speaker.
     fn silence(&mut self) {
+        self.stop_reading();
         self.playing_until = Instant::now();
         let _ = self.audio.to.send(ToAudio::Flush);
         self.meter.flush();
         if self.speaking {
             self.speaking = false;
             self.show();
+        }
+    }
+
+    fn stop_reading(&mut self) {
+        if let Some(reader) = &mut self.reader {
+            reader.stop(&mut self.meter);
         }
     }
 }
