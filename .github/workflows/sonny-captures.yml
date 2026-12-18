@@ -1,0 +1,78 @@
+name: Sonny synthetic screenshots (one review)
+
+# Evidence only. No push, fork, synchronization, rerun or manual trigger.
+on:
+  pull_request:
+    types: [opened]
+    branches: [main]
+    paths: [".github/workflows/sonny-captures.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  captures:
+    if: >-
+      github.repository == 'lydakis/agent' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'agent/sonny-captures-once' && github.run_attempt == '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      EVIDENCE_COMMIT: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: repo
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 33be18f514da2857d372f4fd3148b44c2d5ef739
+          path: adapter
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 828585a4774f5bc64c85cb8814313429d0d8e632
+          path: machine
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: b3b5bfa27f9d8c95ddee4fadd1f5af6dbb3c9476
+          path: switch
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 2fa96c5cba0222b96f68af75401e185833d59069
+          path: voice
+          persist-credentials: false
+      - name: Install the renderer and fonts
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-pil fonts-dejavu-core fonts-dejavu-extra
+      - name: Verify pins and render only captured terminal cells
+        shell: bash
+        run: |
+          test "$(git -C repo rev-parse HEAD)" = "$EVIDENCE_COMMIT"
+          root="$(mktemp -d /tmp/sonny.XXXXXXXX)"
+          mkdir "$root/home" "$root/tmp"
+          env -i HOME="$root/home" TMPDIR="$root/tmp" LANG=C.UTF-8 TZ=UTC \
+            PATH="$HOME/.cargo/bin:/usr/bin:/bin" RUSTUP_HOME="$HOME/.rustup" \
+            CARGO_HOME="$root/cargo" CARGO_TARGET_DIR="$RUNNER_TEMP/target" \
+            CARGO_INCREMENTAL=0 CARGO_PROFILE_TEST_DEBUG=0 \
+            EVIDENCE_COMMIT="$EVIDENCE_COMMIT" GITHUB_RUN_ID="$GITHUB_RUN_ID" \
+            GITHUB_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT" \
+            /usr/bin/python3 -B -u repo/.github/scripts/sonny-captures/run.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() && hashFiles('evidence/*.png') != '' }}
+        with:
+          name: synthetic-sonny-screenshots
+          retention-days: 7
+          if-no-files-found: error
+          path: |
+            evidence/voice.png
+            evidence/voice-short.png
+            evidence/switch.png
+            evidence/switch-back.png
+            evidence/machine-folded.png
+            evidence/machine.png
