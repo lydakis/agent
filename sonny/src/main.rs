@@ -53500,6 +53500,55 @@ mod tests {
         })
     }
 
+    /// Time a folder click, the next key and the finished status separately.
+    /// See the folder preview screen in docs/BENCHMARKS.md for the fixture.
+    #[tokio::test]
+    #[ignore = "needs the folder preview fixture"]
+    async fn folder_preview_latency() {
+        let dir = std::env::var("SONNY_BENCH_FOLDER").unwrap();
+        let mut app = app(daemon_answering(|_| json!({})).await);
+        drawing::wake(&app.woken);
+        let mut terminal =
+            Terminal::new(Shot(ratatui::backend::TestBackend::new(180, 24))).unwrap();
+        app.draw(&mut terminal).unwrap();
+        for _ in 0..10 {
+            app.input.set("");
+            let start = Instant::now();
+            app.follow(&format!("file://{dir}"));
+            app.key(Event::Key(event::KeyEvent::new(
+                KeyCode::Char('\\'),
+                KeyModifiers::CONTROL,
+            )))
+            .await;
+            app.key(pressed(KeyCode::Char('q'))).await;
+            app.draw(&mut terminal).unwrap();
+            let echo = start.elapsed();
+            assert_eq!(&*app.input, "q");
+            assert!(drawn_at(&terminal, "q").is_some());
+            let mut listed = None;
+            loop {
+                if let Some((_, y)) = drawn_at(&terminal, "probe.txt") {
+                    listed.get_or_insert_with(|| start.elapsed());
+                    let buffer = terminal.backend().0.buffer();
+                    if (90..180).any(|x| buffer[(x, y)].symbol().starts_with('M')) {
+                        break;
+                    }
+                }
+                tokio::time::timeout(Duration::from_secs(10), app.woken.notified())
+                    .await
+                    .expect("waiting for the modified file badge");
+                app.draw(&mut terminal).unwrap();
+            }
+            eprintln!(
+                "folder_us {} {} {}",
+                echo.as_micros(),
+                listed.unwrap().as_micros(),
+                start.elapsed().as_micros()
+            );
+            app.close_pane(false);
+        }
+    }
+
     fn alt_n() -> Event {
         Event::Key(event::KeyEvent::new(KeyCode::Char('n'), KeyModifiers::ALT))
     }

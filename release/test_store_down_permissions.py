@@ -1,4 +1,4 @@
-"""Reverting schema 137: turns no longer keep their bot's permissions block,
+"""Reverting schema 138: turns no longer keep their bot's permissions block,
 and the setting that turns it off goes."""
 from contextlib import closing
 import json
@@ -24,14 +24,14 @@ class BackFromPermissions(unittest.TestCase):
                     "CREATE TABLE bots(name TEXT PRIMARY KEY, settings TEXT, configure_pending TEXT, creation TEXT);"
                     "INSERT INTO permissions VALUES (1, '<permissions instructions>', 7, '[]');"
                     "INSERT INTO nodes VALUES (1, 1), (2, NULL);"
-                    "PRAGMA user_version=137;")
+                    "PRAGMA user_version=138;")
                 conn.execute("INSERT INTO bots VALUES ('Bob', ?, ?, ?)",
                              (off, json.dumps({"settings": json.loads(off)}),
                               json.dumps({"request": {"settings": json.loads(off)}})))
                 conn.commit()
-            self.assertEqual(store_down.down(str(path), 136), 137)
+            self.assertEqual(store_down.down(str(path), 137), 138)
             with closing(sqlite3.connect(path)) as conn:
-                self.assertEqual(conn.execute("PRAGMA user_version").fetchone(), (136,))
+                self.assertEqual(conn.execute("PRAGMA user_version").fetchone(), (137,))
                 self.assertEqual(conn.execute(
                     "SELECT name FROM sqlite_master WHERE name LIKE '%permissions%'").fetchall(), [])
                 self.assertEqual(conn.execute("SELECT * FROM nodes").fetchall(), [(1,), (2,)])

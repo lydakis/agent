@@ -1484,19 +1484,24 @@ async fn run(
     let ready = async {
         Ok::<_, Error>(match confined {
             true => {
-                let (settings, daemon, id, root) = (
+                let (settings, daemon, bot_id, root) = (
                     bot.settings.clone(),
                     registry.daemon().clone(),
                     bot.bot_id,
                     root.clone(),
                 );
-                tokio::task::spawn_blocking(move || {
-                    turn::bot_sandbox(&settings, &root, id, &daemon)
+                let policy = tokio::task::spawn_blocking(move || {
+                    turn::bot_sandbox(&settings, &root, bot_id, &daemon)
                 })
                 .await
                 .map_err(|_| Error::new("sandbox_unavailable"))
-                .flatten()?
-                .map(Arc::new)
+                .flatten()?;
+                agent_runtime::sandbox::Policy::for_call(
+                    policy.map(Arc::new),
+                    registry.daemon(),
+                    turn,
+                    &id,
+                )?
             }
             // A sandboxed bot's read, which the daemon does outside any
             // sandbox, keeps out of the folders no sandboxed bot reads.

@@ -8,9 +8,11 @@ The daemon brings a store forward by itself when it starts, one schema at a
 time. Each of those steps has its way back here, newest first, so a release
 that knows only SCHEMA opens the store with nothing lost that it can hold:
 
-    137 -> 136  turns no longer keep the permissions block their bot had as
+    138 -> 137  turns no longer keep the permissions block their bot had as
                 they started, and the `include_permissions_instructions`
                 setting goes: an older release tells the model none
+    137 -> 136  the hosts each sandboxed call's proxy let through or
+                refused go from the audit trail; its calls stay
     136 -> 135  the digests the summarizer wrote of tool results too
                 large for a summary request go: the daemon writes them
                 again when a summary needs them
@@ -128,7 +130,7 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 
 import store_lift_yields  # noqa: E402
 
-NEWEST = 137
+NEWEST = 138
 OLDEST = 106
 
 
@@ -184,7 +186,7 @@ def unpacked_file():
     return lambda path: zstandard.open(path, "rb")
 
 
-def back_137(conn):
+def back_138(conn):
     """Turns no longer keep their bot's permissions block, and the setting
     that turns it off goes."""
     run(
@@ -200,6 +202,13 @@ def back_137(conn):
         "UPDATE bots SET creation=json_remove(creation,'$.request.settings.include_permissions_instructions')"
         " WHERE json_type(creation,'$.request.settings.include_permissions_instructions') IS NOT NULL"
     )
+
+
+def back_137(conn):
+    """The hosts each sandboxed call's proxy let through or refused go, with
+    the index that finds a step's row of the trail; the rows stay."""
+    run(conn, "DROP TABLE audit_hosts")
+    run(conn, "DROP INDEX audit_steps")
 
 
 def back_136(conn):
@@ -742,7 +751,7 @@ def back_107(conn):
 
 
 # Each schema's way back to the one before it.
-BACK = {137: back_137, 136: back_136, 135: back_135, 134: back_134, 133: back_133, 132: back_132, 131: back_131, 130: back_130, 129: back_129, 128: back_128, 127: back_127, 126: back_126, 125: back_125, 124: back_124, 123: back_123, 122: back_122, 121: back_121, 120: back_120, 119: back_119, 118: back_118, 117: back_117, 116: back_116, 115: back_115, 114: back_114, 113: back_113, 112: back_112, 111: back_111, 110: back_110, 109: back_109, 108: back_108, 107: back_107}
+BACK = {138: back_138, 137: back_137, 136: back_136, 135: back_135, 134: back_134, 133: back_133, 132: back_132, 131: back_131, 130: back_130, 129: back_129, 128: back_128, 127: back_127, 126: back_126, 125: back_125, 124: back_124, 123: back_123, 122: back_122, 121: back_121, 120: back_120, 119: back_119, 118: back_118, 117: back_117, 116: back_116, 115: back_115, 114: back_114, 113: back_113, 112: back_112, 111: back_111, 110: back_110, 109: back_109, 108: back_108, 107: back_107}
 
 
 def back_up(conn, store, copy):

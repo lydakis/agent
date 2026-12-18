@@ -3394,6 +3394,49 @@ fn spawn_models() -> String {
     said.trim_end().to_owned()
 }
 
+/// The most hosts heard that one write takes: the runtime thread folds a
+/// bounded run of them, then yields while the store writes it.
+const HEARD_BATCH: usize = 4096;
+
+/// Keep each host a sandboxed call's proxy let through or refused with
+/// that call's row of the audit trail: what is heard while one write runs
+/// goes in the next, folded so a host reached again only counts. Ends
+/// with the daemon.
+async fn keep_reached(
+    store: Store,
+    mut heard: mpsc::UnboundedReceiver<(i64, String, agent_runtime::sandbox::proxy::Reached)>,
+) {
+    use agent_runtime::store::audit::Heard;
+    while let Some(first) = heard.recv().await {
+        let mut folded: HashMap<_, Heard> = HashMap::new();
+        let mut next = Some(first);
+        for _ in 0..HEARD_BATCH {
+            let Some((turn, call, reached)) = next.take().or_else(|| heard.try_recv().ok()) else {
+                break;
+            };
+            let key = (
+                turn,
+                call.clone(),
+                reached.host.clone(),
+                reached.port,
+                reached.protocol,
+                reached.reason,
+            );
+            folded
+                .entry(key)
+                .and_modify(|kept| {
+                    kept.last_ms = kept.last_ms.max(reached.at_ms);
+                    kept.count += 1;
+                })
+                .or_insert_with(|| Heard::once(turn, call, reached));
+        }
+        let batch: Vec<Heard> = folded.into_values().collect();
+        let _ = store
+            .op("audit_hosts", move |db| db.audit_hosts(&batch))
+            .await;
+    }
+}
+
 pub async fn run(config: Configuration) -> Result<()> {
     // From the start: the replaced daemon's drain began before this one.
     let owner_until = (config.await_owner)
@@ -3583,6 +3626,7 @@ pub async fn run(config: Configuration) -> Result<()> {
         // them.
         helper: agent_bin().ok(),
         capabilities: None,
+        recording: None,
         protected: config.protected.clone(),
         protected_existing: config.protected_existing.clone(),
         // Each by its real path once it exists, as a root is matched; a
@@ -3631,6 +3675,21 @@ pub async fn run(config: Configuration) -> Result<()> {
     let (left_sender, mut left_foreground) = mpsc::unbounded_channel::<(i64, String)>();
     // Kept, so the channel never closes while the loop reads it.
     let _left_kept = left_sender.clone();
+    // Each host a sandboxed call's proxy let through or refused, kept with
+    // that call in the audit trail.
+    // Its sender is let go at shutdown, whatever still holds the daemon,
+    // so the task keeps what it heard and ends.
+    let (reached_sender, reached) = mpsc::unbounded_channel();
+    let reached_keeper = tokio::spawn(keep_reached(store.clone(), reached));
+    let reached_open = Arc::new(std::sync::Mutex::new(Some(reached_sender)));
+    let open = reached_open.clone();
+    daemon.recording = Some(agent_runtime::sandbox::Recording(Arc::new(
+        move |turn, call: &str, heard| {
+            if let Some(sender) = open.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                let _ = sender.send((turn, call.to_owned(), heard));
+            }
+        },
+    )));
     daemon.capabilities = daemon.socket.as_deref().map(|socket| {
         socket::capabilities(socket, sender.clone(), sessions_next.clone(), left_sender)
     });
@@ -4645,6 +4704,12 @@ pub async fn run(config: Configuration) -> Result<()> {
     let handles = service.handles.clone();
     let firehose_hub = service.hub.clone();
     drop(service);
+    // Every host heard is kept, and the task holding the store ends.
+    reached_open
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    let _ = reached_keeper.await;
     if tokio::time::timeout(Duration::from_secs(5), &mut publisher)
         .await
         .is_err()
@@ -9751,11 +9816,11 @@ impl Service {
                     let result = async {
                         let mut trimmed = 0;
                         loop {
-                            let piece = store
+                            let (piece, more) = store
                                 .op("audit_trim", move |db| db.audit_trim(bound))
                                 .await?;
                             trimmed += piece;
-                            if piece < agent_runtime::store::audit::TRIM_PIECE {
+                            if !more {
                                 return Ok(json!({"trimmed":trimmed,"before":bound}));
                             }
                         }

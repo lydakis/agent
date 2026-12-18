@@ -117,7 +117,7 @@ async def serve(config, stats_path, mode, engine='rust'):
                         assert line['type'] == 'input_text' and re.fullmatch(r'\[Message \S+/\d+\.\]', line['text'])
                         words.append(line)
                     # Agent tells a turn its permissions ahead of its prompt
-                    # where they changed, from protocol 144.
+                    # where they changed, from protocol 145.
                     told = items[-2:-1] if engine == 'rust' and len(items) - len(expected) == 2 else []
                     assert all(x['role'] == 'developer' and x['content'][0]['text'].startswith(
                         '<permissions instructions>') for x in told)

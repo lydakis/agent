@@ -18,10 +18,12 @@ here, check it against these, and discuss any daemon change with George first:
   them; Codex's core composes AGENTS.md for its agents too; and the
   `persistent` effort's words (George, 2026-12-12: "it's a daemon
   feature"), Codex's for the model verbatim, so every client that picks
-  the level gets the whole mode, as Codex's core sends them; and Codex's
-  `<permissions instructions>` block, its words verbatim (George,
-  2026-12-18: "Yes, as Codex"), since only the daemon knows each turn's
-  sandbox, writable folders and rules as it starts.
+  the level gets the whole mode, as Codex's core sends them; on macOS,
+  `GIT_SSH_COMMAND` through the domains proxy's SOCKS5 port, kept when
+  the person set their own, as Codex's network proxy sets it (George,
+  2026-12-18); and Codex's `<permissions instructions>` block, its words
+  verbatim (George, 2026-12-18: "Yes, as Codex"), since only the daemon
+  knows each turn's sandbox, writable folders and rules as it starts.
 
 ## Words
 
