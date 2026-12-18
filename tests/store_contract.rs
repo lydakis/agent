@@ -6329,7 +6329,7 @@ fn a_bot_keeps_its_settings_and_a_fork_copies_them() {
         json!({"context_bytes":4096,"context_items":4096,"note_turns":48,"compact_at":75,
             "compact_keep":25,"compact_tokens":null,"post_turn_compact_percent":70,"usable_window_percent":95,"keep_turns":1,"max_rounds":null,"max_drops":3,"max_restarts":null,"approval_hold_ms":2000,"max_output_tokens":null,
             "cache_ttl":"1h","speed":"fast","sandbox":null,"writable":[],"network":false,"outputs":null,"trailer":["sender"],
-            "quiet_background":false,"hold_ms":432000000,"unix_sockets":[],"domains":{},"rules":null,"env":{},
+            "quiet_background":false,"include_permissions_instructions":true,"hold_ms":432000000,"unix_sockets":[],"domains":{},"rules":null,"env":{},
             "approval_policy":null,"steps_only":null,"speeds":{},"context_windows":{},"long_context":{},
             "namespace":null})
     );
@@ -25056,6 +25056,186 @@ fn each_call_is_kept_in_the_audit_trail_with_its_facts_and_outcome() {
     );
 }
 
+/// The hosts a sandboxed call's proxy let through or refused are kept with
+/// its row, one entry for each host, port, protocol and reason, counted;
+/// a call with no row keeps none, and a trim takes them with their row.
+#[test]
+fn the_hosts_a_call_reached_are_kept_with_its_row_of_the_trail() {
+    use agent_runtime::sandbox::proxy::Reached;
+    use agent_runtime::store::audit::Heard;
+    let mut db = db();
+    let turn = tooled_turn(&mut db);
+    let (item, shell) = shell_call("fc_1", "s1", "curl https://example.com");
+    db.append(turn, vec![item], std::slice::from_ref(&shell), None)
+        .unwrap();
+    db.tool_start(turn, &shell, true, false).unwrap();
+    let heard = |at_ms, protocol: &'static str, host: &str, port, reason: &'static str| {
+        let reached = Reached {
+            at_ms,
+            protocol,
+            host: host.to_owned(),
+            port,
+            reason,
+        };
+        Heard::once(turn, "s1".to_owned(), reached)
+    };
+    db.audit_hosts(&[
+        heard(10, "https_connect", "example.com", 443, "allow"),
+        heard(12, "https_connect", "blocked.example", 443, "not_allowed"),
+        heard(15, "https_connect", "example.com", 443, "allow"),
+        heard(16, "socks5_tcp", "git.example", 22, "allow"),
+        // A call that has no row of the trail keeps nothing.
+        Heard::once(
+            turn,
+            "elsewhere".to_owned(),
+            heard(17, "http", "x.example", 80, "allow").reached,
+        ),
+    ])
+    .unwrap();
+    let rows = trail(&db);
+    assert_eq!(
+        rows[0]["hosts"],
+        json!([
+            {"host": "example.com", "port": 443, "protocol": "https_connect", "decision": "allow",
+             "reason": "allow", "first_ms": 10, "last_ms": 15, "count": 2},
+            {"host": "blocked.example", "port": 443, "protocol": "https_connect", "decision": "deny",
+             "reason": "not_allowed", "first_ms": 12, "last_ms": 12, "count": 1},
+            {"host": "git.example", "port": 22, "protocol": "socks5_tcp", "decision": "allow",
+             "reason": "allow", "first_ms": 16, "last_ms": 16, "count": 1},
+        ])
+    );
+    // A row whose commands reached nothing says nothing of hosts.
+    let read = read_call("r1");
+    db.append(turn, vec![], std::slice::from_ref(&read), None)
+        .unwrap();
+    db.tool_start(turn, &read, false, true).unwrap();
+    let rows = trail(&db);
+    assert!(rows[0].get("hosts").is_none(), "{}", rows[0]);
+    assert_eq!(rows[1]["hosts"].as_array().map(Vec::len), Some(3));
+    let newest = rows[0]["id"].as_i64().unwrap();
+    db.audit_trim(newest).unwrap();
+    let rows = trail(&db);
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].get("hosts").is_none());
+    db.audit_trim(newest + 1).unwrap();
+    db.audit_hosts(&[heard(20, "http", "late.example", 80, "allow")])
+        .unwrap();
+    assert!(trail(&db).is_empty());
+}
+
+/// A page holds at most `PAGE` hosts in all: a call that reached more says
+/// how many it left out.
+#[test]
+fn a_page_of_the_trail_holds_a_bounded_number_of_hosts() {
+    use agent_runtime::sandbox::proxy::Reached;
+    use agent_runtime::store::audit::Heard;
+    use agent_runtime::store::audit::PAGE;
+    let mut db = db();
+    let turn = tooled_turn(&mut db);
+    let (item, shell) = shell_call("fc_1", "s1", "crawl");
+    db.append(turn, vec![item], std::slice::from_ref(&shell), None)
+        .unwrap();
+    db.tool_start(turn, &shell, true, false).unwrap();
+    let heard: Vec<_> = (0..PAGE + 7)
+        .map(|n| {
+            let reached = Reached {
+                at_ms: n as i64,
+                protocol: "https_connect",
+                host: format!("h{n}.example"),
+                port: 443,
+                reason: "allow",
+            };
+            Heard::once(turn, "s1".to_owned(), reached)
+        })
+        .collect();
+    db.audit_hosts(&heard).unwrap();
+    let rows = trail(&db);
+    assert_eq!(rows[0]["hosts"].as_array().map(Vec::len), Some(PAGE));
+    assert_eq!(rows[0]["hosts"][0]["host"], "h0.example");
+    assert_eq!(rows[0]["hosts_more"], 7);
+    // A trim deletes hosts a piece at a time, before their rows.
+    use agent_runtime::store::audit::TRIM_PIECE;
+    let more: Vec<_> = (0..TRIM_PIECE)
+        .map(|n| {
+            let reached = Reached {
+                at_ms: n as i64,
+                protocol: "http",
+                host: format!("t{n}.example"),
+                port: 80,
+                reason: "allow",
+            };
+            Heard::once(turn, "s1".to_owned(), reached)
+        })
+        .collect();
+    db.audit_hosts(&more).unwrap();
+    let bound = rows[0]["id"].as_i64().unwrap() + 1;
+    assert_eq!(db.audit_trim(bound).unwrap(), (0, true));
+    assert_eq!(db.audit_trim(bound).unwrap(), (1, false));
+    assert!(trail(&db).is_empty());
+}
+
+/// A step's hosts can come to be kept after its call answered, which
+/// drops the step's row of `steps`: they still go with the step's row of
+/// the trail.
+#[test]
+fn the_hosts_a_step_reached_are_kept_with_it_after_its_call_answered() {
+    use agent_runtime::sandbox::proxy::Reached;
+    use agent_runtime::store::audit::Facts;
+    use agent_runtime::store::audit::Heard;
+    let mut db = db();
+    let (turn, _) = stepping_turn(&mut db, false);
+    let shell = Facts::given(Some("shell"), Some("sandbox"), Some("write")).unwrap();
+    for step in ["1", "2"] {
+        db.step_announce(
+            "Lead",
+            turn,
+            "c1",
+            step,
+            "run",
+            json!({}),
+            true,
+            None,
+            shell,
+            0,
+        )
+        .unwrap();
+        db.step_result("Lead", turn, "c1", step, false, None)
+            .unwrap();
+    }
+    db.tool_finish(turn, "c1", &result("done")).unwrap();
+    let reached = Reached {
+        at_ms: 5,
+        protocol: "socks5_tcp",
+        host: "git.example".to_owned(),
+        port: 22,
+        reason: "allow",
+    };
+    db.audit_hosts(&[Heard::once(turn, "c1/2".to_owned(), reached.clone())])
+        .unwrap();
+    // Folded before it came: two more, the last later.
+    let folded = Heard {
+        last_ms: 9,
+        count: 2,
+        ..Heard::once(turn, "c1/2".to_owned(), reached)
+    };
+    db.audit_hosts(&[folded]).unwrap();
+    let rows = trail(&db);
+    let hosts = |step: &str| {
+        let row = rows.iter().find(|r| r["step"] == step).unwrap();
+        row.get("hosts").map(|h| h[0]["host"].clone())
+    };
+    assert_eq!(hosts("2"), Some(json!("git.example")));
+    let two = rows.iter().find(|r| r["step"] == "2").unwrap();
+    assert_eq!(
+        (
+            two["hosts"][0]["count"].clone(),
+            two["hosts"][0]["last_ms"].clone()
+        ),
+        (json!(3), json!(9))
+    );
+    assert_eq!(hosts("1"), None);
+}
+
 #[test]
 fn a_call_an_interrupt_a_halt_or_a_crash_cut_off_is_interrupted_in_the_trail() {
     for how in ["interrupt", "pause", "shutdown", "crash"] {
@@ -25715,8 +25895,8 @@ fn the_trail_outlives_its_bot_and_goes_only_by_a_trim() {
         db.audit_bound(None, Some(0)).unwrap(),
         rows[0]["id"].as_i64().unwrap()
     );
-    assert_eq!(db.audit_trim(bound).unwrap(), 1);
-    assert_eq!(db.audit_trim(bound).unwrap(), 0);
+    assert_eq!(db.audit_trim(bound).unwrap().0, 1);
+    assert_eq!(db.audit_trim(bound).unwrap().0, 0);
     assert!(trail(&db).is_empty());
 }
 
@@ -25755,7 +25935,7 @@ fn a_trim_under_a_running_call_never_hands_its_row_to_another() {
     // The whole trail goes while the first call runs; the next call's row
     // takes a new id, so the first one's end changes nothing of it.
     let bound = db.audit_bound(None, Some(i64::MAX)).unwrap();
-    assert_eq!(db.audit_trim(bound).unwrap(), 1);
+    assert_eq!(db.audit_trim(bound).unwrap().0, 1);
     db.tool_start(turn, &second, false, false).unwrap();
     db.tool_finish(turn, "r1", &result("ok")).unwrap();
     let rows = trail(&db);
@@ -25803,7 +25983,7 @@ fn a_gated_step_is_told_done_once_even_when_its_row_was_trimmed() {
     db.step_check("Lead", turn, "c1/1", 0, false).unwrap();
     // The person trims the whole trail while the step runs.
     let bound = db.audit_bound(None, Some(i64::MAX)).unwrap();
-    assert_eq!(db.audit_trim(bound).unwrap(), 2);
+    assert_eq!(db.audit_trim(bound).unwrap().0, 2);
     let before = db.last_event_id().unwrap();
     db.step_result("Lead", turn, "c1", "1", true, None).unwrap();
     // Its end is still told, once: a judge sees it done.

@@ -50,6 +50,7 @@ impl Window {
         self.thinking.truncate(len);
         self.pictured.truncate(len);
         self.efforts.retain(|(index, ..)| *index < len);
+        self.permissions.retain(|(index, _)| *index < len);
     }
 
     /// What goes ahead of the window, its pinned blocks cached for an hour

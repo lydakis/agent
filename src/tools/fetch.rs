@@ -58,7 +58,7 @@ fn client() -> Result<&'static reqwest::Client> {
 fn proxied(
     domains: &std::collections::BTreeMap<String, crate::sandbox::proxy::Access>,
 ) -> Result<(reqwest::Client, std::sync::Arc<crate::sandbox::Loopback>)> {
-    let loopback = crate::sandbox::loopback_proxy(domains)?;
+    let loopback = crate::sandbox::loopback_proxy(domains, None)?;
     if let Some(client) = loopback.client.get() {
         return Ok((client.clone(), loopback));
     }
