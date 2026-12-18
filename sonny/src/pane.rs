@@ -387,6 +387,8 @@ impl Pane {
             let before = self.screen.height(width);
             let after = screen.height(width);
             screen.hold((self.screen.back() + after).saturating_sub(before));
+            // Badges arriving, or a folder opened, keep the entry picked.
+            screen.keep_pick(&mut self.screen);
         }
         self.screen = screen;
     }
@@ -2033,6 +2035,26 @@ mod tests {
         assert!(rows(&mut card, 40, 2)[0].contains("← back"));
         assert_eq!(card.on_arrow(1, 0), Some(true));
         assert_eq!(card.on_arrow(3, 0), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_entry_picked_from_the_keys_stays_picked_as_the_tree_redraws() {
+        let dir = std::env::temp_dir().join(format!("sonny-pick-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/b.rs"), "x\n").unwrap();
+        std::fs::write(dir.join("a.md"), "# A\n").unwrap();
+        let mut pane = Pane::preview(&format!("file://{}", dir.display()), &dir, 60).unwrap();
+        pane.tree.as_ref().unwrap().settled().await;
+        rows(&mut pane, 60, 6);
+        assert!(pane.screen.pick_link(true, false));
+        let src = pane.screen.picked_link().unwrap().to_owned();
+        assert!(src.ends_with("/src"), "{src}");
+        assert!(pane.toggle(&src));
+        pane.tree.as_ref().unwrap().settled().await;
+        let shown = rows(&mut pane, 60, 6);
+        assert!(shown.iter().any(|row| row.contains("b.rs")), "{shown:?}");
+        assert_eq!(pane.screen.picked_link(), Some(src.as_str()));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
