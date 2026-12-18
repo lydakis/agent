@@ -20351,3 +20351,61 @@ matches on Page 1 in 1.45 ms (~1,100x end-to-end). On `glob_star_common`
 | lifecycle | peak RSS, MiB | 29.758 | 30.707 | +3.2% |
 
 Zero store-work-per-turn increases, zero failures, and zero warnings.
+
+## Chained batch lineage checks in `history_items` and `calls_steps`, 2026-12-17
+
+`history_items` and `calls_steps` previously ran `in_lineage(head, node)` from
+`head` independently for every requested node (`O(K log D)` `lineage` lookups
+per batch). Along any lineage from root to `head`, node IDs strictly grow with
+depth, so `all_in_lineage` sorts unique targets descending and verifies each
+node from the already-verified node above it (checking `cur_place.parent` in
+O(1) for contiguous pages and reusing `cur_place` via `ancestor_from` for gaps).
+Single-node batches dispatch directly to `in_lineage` with zero allocation.
+
+Targeted matched release ABBA over Unix socket on a 10,000-node synthetic store
+(with a 50-node sibling fork off depth 5,000), 4 alternating rounds per side
+(`ABBAABBA`), quiet CPU (no competing `rustc`), Linux x86_64, base `cc05524`
+(SHA-256 `1d6b39b977f22e5ccc4a97ebb443877a43b2edcd10b0585f268827bb39cf2202`)
+against this change
+(SHA-256 `ad07d61a1cc2456ee1e805e23b71093bdca7042f536fd93e0d5cfd6ff1e3467a`),
+both binaries copied afresh before the run. Medians and min–max ranges:
+
+| Workload (depth 10,000) | Base wall ms (range) | Head wall ms (range) | Wall delta | Base CPU ms | Head CPU ms | CPU delta |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `history_items` (400 contiguous, depth 5500..5900) | 21.416 (20.716–21.875) | 10.148 (9.523–11.108) | -52.6% | 18.625 | 7.875 | -57.7% |
+| `history_items` (400 maximally scattered) | 22.099 (21.691–24.739) | 12.470 (11.961–14.072) | -43.6% | 18.750 | 10.125 | -46.0% |
+| `history_items` (1 node, counter-workload) | 0.546 (0.426–0.600) | 0.526 (0.300–0.611) | -3.8% | 0.317 | 0.300 | -5.3% |
+| `history_items` (400, older sibling fork node at index 0, counter-workload) | 0.606 (0.502–0.747) | 1.127 (0.765–1.303) | +85.8% | 0.375 | 0.687 | +83.3% |
+| `calls_steps` (400 contiguous calls) | 14.476 (13.266–15.127) | 4.360 (3.884–4.765) | -69.9% | 12.375 | 2.750 | -77.8% |
+| `calls_steps` (100 contiguous calls) | 3.791 (3.511–3.949) | 1.645 (1.366–2.051) | -56.6% | 3.125 | 1.000 | -68.0% |
+| `calls_steps` (400 calls on 1 node, dedup) | 12.668 (11.531–12.969) | 3.669 (3.461–3.921) | -71.0% | 10.583 | 2.167 | -79.5% |
+| `calls_steps` (1 call, counter-workload) | 0.460 (0.401–0.503) | 0.380 (0.287–0.445) | -17.4% | 0.233 | 0.233 | +0.0% |
+
+All valid batch workloads show large, non-overlapping reductions in both wall
+latency and daemon CPU. The `K = 1` counter-workloads overlap and stay neutral
+(zero allocation on the 1-node fast path). On the error-path counter-workload
+where an older sibling-fork node (`id < valid nodes`) is placed at index 0 of
+a 400-node batch, sorting descending validates the higher valid nodes before
+reaching the bad node (`0.606 -> 1.127 ms`, `+0.52 ms`); out-of-range nodes
+with `id > head` reject before any SQLite lookup.
+
+Matched daemon `bench.perf_gate` screen, 2 alternating rounds per side
+(`base/head`, `head/base`), same binaries, quiet CPU (Sonny screen omitted as
+no Sonny code changed):
+
+| Bench | Measure | Base (`cc05524`) | Head | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 94.681 | 92.016 | -2.8% |
+| admission | burst submit p99, ms | 26.637 | 22.199 | -16.7% |
+| completion | release to terminal p99, ms | 39.344 | 42.215 | +7.3% |
+| footprint | idle RSS, MiB | 20.773 | 20.904 | +0.6% |
+| footprint | per idle bot, KiB | 2.178 | 2.402 | +10.3% |
+| footprint | RSS after a turn each, MiB | 32.418 | 32.229 | -0.6% |
+| footprint | CPU per turn, ms | 1.331 | 1.367 | +2.7% |
+| footprint | written to disk per turn, KiB | 31.222 | 31.546 | +1.0% |
+| lifecycle | CPU, s | 1.280 | 1.305 | +2.0% |
+| lifecycle | p95 turn, ms | 656.601 | 650.032 | -1.0% |
+| lifecycle | peak RSS, MiB | 30.846 | 30.840 | -0.0% |
+
+Zero store-work-count regressions and zero timing warnings (`bench.perf_gate`
+daemon checks: 0 failed, 0 warned).
