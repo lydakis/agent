@@ -432,7 +432,7 @@ fn reading_aloud_with_no_voice_model_opens_the_speaker_alone() {
     child.stdout.take().unwrap().read_to_end(&mut out).unwrap();
     assert_eq!(child.wait().unwrap().code(), Some(0));
     let said = frames(&out);
-    assert_eq!(said[0]["code"], "no_credentials", "{said:?}");
+    assert_eq!(said[0]["code"], "polly_no_credentials", "{said:?}");
     assert_eq!(
         said[1],
         json!({"type": "reading", "id": "7", "state": "failed"})

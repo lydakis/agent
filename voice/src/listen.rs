@@ -361,3 +361,40 @@ async fn serve(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a minute of reading costs here: Polly's speech, 100 ms at a
+    /// time, resampled to 24 kHz, metered and sent to the speaker. `cargo
+    /// test --release -p sonny-voice -- --ignored --nocapture read_cost`
+    #[tokio::test]
+    #[ignore]
+    async fn read_cost() {
+        let aws = agent_client::aws::Aws::fixed(
+            "us-east-1",
+            "polly",
+            agent_client::aws::Keys::new("a".into(), "b".into(), None),
+        );
+        let endpoint = polly::Endpoint::new("us-east-1", Arc::new(aws)).unwrap();
+        let (window, _seen) = mpsc::unbounded_channel();
+        let (speaker, mut played) = mpsc::unbounded_channel();
+        let mut reader = Reader::new(Arc::new(endpoint), "Matthew".into(), window, speaker);
+        let mut meter = Meter::default();
+        let speech: Vec<i16> = (0..1_600).map(|n| (n % 200 * 100) as i16).collect();
+        let started = std::time::Instant::now();
+        for _ in 0..600 {
+            reader.play(&speech, &mut meter);
+        }
+        let spent = started.elapsed().as_secs_f64();
+        let mut samples = 0;
+        while let Ok(ToAudio::Speak(chunk)) = played.try_recv() {
+            samples += chunk.len();
+        }
+        println!(
+            "read: {spent:.4} s of one core for 60 s of speech ({:.2}%), {samples} samples at 24 kHz",
+            spent / 60.0 * 100.0
+        );
+    }
+}

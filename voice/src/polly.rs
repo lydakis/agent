@@ -71,7 +71,7 @@ impl Endpoint {
         tx: &mpsc::UnboundedSender<Down>,
     ) -> Result<(), Failure> {
         let keys = (self.aws.current().await)
-            .map_err(|e| Failure::new("no_credentials", e.detail.unwrap_or(e.code)))?;
+            .map_err(|e| Failure::new("polly_no_credentials", e.detail.unwrap_or(e.code)))?;
         let mut url = self.base.clone();
         url.set_path("/v1/synthesisStream");
         let empty = agent_client::aws::digest(b"");
