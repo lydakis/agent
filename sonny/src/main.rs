@@ -52986,6 +52986,74 @@ mod tests {
         })
     }
 
+    /// Measure one arriving piece and one composer key through the same
+    /// frame, with the previous piece already on screen.
+    #[tokio::test]
+    #[ignore = "see terminal streaming benchmarks in docs/BENCHMARKS.md"]
+    async fn streaming_key_latency() {
+        let delta =
+            |text: &str| json!({"event":"text_delta","bot":"b","turn":1,"item":1,"text":text});
+        for (kind, start, repeat, step) in [
+            ("short", "", "The release is ready. ".repeat(5), " next"),
+            ("prose", "", "The release is ready. ".repeat(750), " next"),
+            (
+                "rich",
+                "",
+                "The **release** is `ready`. ".repeat(600),
+                " next",
+            ),
+            (
+                "fence",
+                "```rust\n",
+                "let answer = 42;\n".repeat(200),
+                "let next = 1;\n",
+            ),
+            (
+                "table",
+                "| number | state |\n| --- | --- |\n",
+                "| 1 | ready |\n".repeat(200),
+                "| 2 | next |\n",
+            ),
+        ] {
+            let mut app = app(daemon_answering(|_| json!({})).await);
+            let mut terminal =
+                Terminal::new(Shot(ratatui::backend::TestBackend::new(100, 24))).unwrap();
+            app.draw(&mut terminal).unwrap();
+            app.daemon(json!({"event":"accepted","bot":"b","turn":1,"data":{}}))
+                .await;
+            app.daemon(delta(&format!("{start}{repeat}"))).await;
+            app.draw(&mut terminal).unwrap();
+            for i in 1..=24 {
+                let piece = delta(step);
+                let key = pressed(KeyCode::Char('x'));
+                let begin = Instant::now();
+                app.daemon(piece).await;
+                let typed = Instant::now();
+                app.key(key).await;
+                app.draw(&mut terminal).unwrap();
+                let end = Instant::now();
+                assert!(drawn_at(&terminal, &"x".repeat(i)).is_some(), "{kind} {i}");
+                // Tables hold their new rows until a blank line fixes column widths.
+                assert_eq!(
+                    drawn_at(&terminal, "next").is_some(),
+                    kind != "table",
+                    "{kind} {i}"
+                );
+                assert!(app.said.ends_with(step));
+                eprintln!(
+                    "stream_us {kind} {i} {} {}",
+                    (end - typed).as_micros(),
+                    (end - begin).as_micros()
+                );
+            }
+            if kind == "table" {
+                app.daemon(delta("\n")).await;
+                app.draw(&mut terminal).unwrap();
+                assert!(drawn_at(&terminal, "next").is_some());
+            }
+        }
+    }
+
     fn alt_n() -> Event {
         Event::Key(event::KeyEvent::new(KeyCode::Char('n'), KeyModifiers::ALT))
     }
