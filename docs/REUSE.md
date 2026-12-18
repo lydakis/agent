@@ -52,6 +52,21 @@ upstream change before a long-lived fork. State unknowns and the experiment
 that would resolve them. Do not declare that nothing suitable exists from this
 bounded candidate review alone.
 
+## Streaming inline Markdown in Sonny
+
+Source review on 2026-12-18. [Pi checks the surrounding inline state](https://github.com/badlogic/pi-mono/blob/ae0b01d516105dd4b77c98b4c9f87251d24ddcae/packages/tui/src/components/markdown.ts#L258-L291)
+before reusing tokens from an unchanged block and processes the last
+block again. [Codex bounds the temporary preview](https://github.com/openai/codex/blob/0fc835be7b8dc3d381674ac11816ffc5c6010f17/codex-rs/tui/src/streaming/prose_preview.rs#L34-L114)
+of an unfinished line and commits from the original source. Sonny
+already hands off settled rows. An edit inside the unfinished line
+can still change where a style starts and how earlier words wrap.
+
+The [terminal fixture](BENCHMARKS.md#typing-while-inline-markdown-streams)
+varies the size of that line independently of the conversation length.
+Check the absolute savings on shorter paragraphs before adding another
+cache. A long unbroken paragraph exaggerates the benefit of avoiding
+repeated layout. The fixture makes no cross-client speed comparison.
+
 ## Measurement tools
 
 2026-09-26 follow-up: the completion-burst probe reuses the existing synthetic

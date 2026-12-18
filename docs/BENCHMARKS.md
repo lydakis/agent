@@ -837,6 +837,37 @@ ranks things for a person to look at, and never gates anything.
 On a synthetic copy of three days at the profile's scale (64,000 turns,
 435,000 audit rows) one read took about half a second.
 
+## Typing while inline Markdown streams
+
+```sh
+CARGO_PROFILE_TEST_DEBUG=0 cargo test --locked -p sonny --bin sonny -- \
+  --ignored --exact tests::streaming_key_latency --nocapture --test-threads 1
+```
+
+How long does a composer key take to draw while the last
+paragraph of a reply changes? The fixture opens a 100 × 24 Ratatui
+test terminal, starts a turn and draws a formatted paragraph of 100,
+300, 600 or 2,400 words. Those are 700, 2,100, 4,200 and 16,800 bytes
+before the first timed piece. The last case is a stress test. Each
+paragraph is one line with bold and inline code in every four words.
+
+Each of 24 frames applies one synthetic text delta, types a character
+and draws once. It checks that the draft and the uniquely numbered
+word both reached the screen. The three streams exercise different
+ways formatting arrives.
+
+- `mixed` adds ordinary words, with bold text every fourth frame.
+- `inline` adds both a bold word and a code span every frame.
+- `split` opens a bold or code span, extends it, closes it and adds
+  plain text over four frames, alternating bold and code.
+
+Each `stream_us` line gives the stream, initial word count, frame number,
+microseconds from key dispatch through drawing, then microseconds from
+applying the delta through the same draw. The latter includes the key
+time. Initial layout, queue delay, network, physical display and final
+commit are outside both measurements. Compare the same build profile
+and paragraph sizes. The default test profile is unoptimized.
+
 ## Long history probe
 
 `bench.long_history` seeds one bot with N stored items through a stdio daemon

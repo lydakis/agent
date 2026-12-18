@@ -52986,6 +52986,59 @@ mod tests {
         })
     }
 
+    /// Measure one arriving piece and one composer key through the same
+    /// frame, with the previous piece already on screen.
+    #[tokio::test]
+    #[ignore = "see terminal streaming benchmarks in docs/BENCHMARKS.md"]
+    async fn streaming_key_latency() {
+        let delta =
+            |text: &str| json!({"event":"text_delta","bot":"b","turn":1,"item":1,"text":text});
+        for words in [100, 300, 600, 2400] {
+            for kind in ["mixed", "inline", "split"] {
+                let repeat = "The **release** is `ready`. ".repeat(words / 4);
+                let mut app = app(daemon_answering(|_| json!({})).await);
+                let mut terminal =
+                    Terminal::new(Shot(ratatui::backend::TestBackend::new(100, 24))).unwrap();
+                app.draw(&mut terminal).unwrap();
+                app.daemon(json!({"event":"accepted","bot":"b","turn":1,"data":{}}))
+                    .await;
+                app.daemon(delta(&repeat)).await;
+                app.draw(&mut terminal).unwrap();
+                for i in 1..=24 {
+                    let word = format!("next{i:02}");
+                    let step = match kind {
+                        "mixed" if i % 4 == 0 => format!(" **new** {word}"),
+                        "inline" => format!(" **{word}** and `code` here."),
+                        // Alternate bold and code, each arriving in three pieces.
+                        "split" => match i % 8 {
+                            1 => format!(" **{word}"),
+                            3 => format!(" {word}**"),
+                            5 => format!(" `{word}"),
+                            7 => format!(" {word}`"),
+                            _ => format!(" {word}"),
+                        },
+                        _ => format!(" {word}"),
+                    };
+                    let piece = delta(&step);
+                    let key = pressed(KeyCode::Char('x'));
+                    let begin = Instant::now();
+                    app.daemon(piece).await;
+                    let typed = Instant::now();
+                    app.key(key).await;
+                    app.draw(&mut terminal).unwrap();
+                    let end = Instant::now();
+                    assert!(drawn_at(&terminal, &"x".repeat(i)).is_some(), "{kind} {i}");
+                    assert!(drawn_at(&terminal, &word).is_some(), "{kind} {words} {i}");
+                    eprintln!(
+                        "stream_us {kind} {words} {i} {} {}",
+                        (end - typed).as_micros(),
+                        (end - begin).as_micros()
+                    );
+                }
+            }
+        }
+    }
+
     fn alt_n() -> Event {
         Event::Key(event::KeyEvent::new(KeyCode::Char('n'), KeyModifiers::ALT))
     }
