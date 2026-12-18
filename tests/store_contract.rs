@@ -25031,6 +25031,52 @@ fn the_hosts_a_call_reached_are_kept_with_its_row_of_the_trail() {
     assert!(trail(&db).is_empty());
 }
 
+/// A step's hosts can come to be kept after its call answered, which
+/// drops the step's row of `steps`: they still go with the step's row of
+/// the trail.
+#[test]
+fn the_hosts_a_step_reached_are_kept_with_it_after_its_call_answered() {
+    use agent_runtime::sandbox::proxy::Reached;
+    use agent_runtime::store::audit::Facts;
+    let mut db = db();
+    let (turn, _) = stepping_turn(&mut db, false);
+    let shell = Facts::given(Some("shell"), Some("sandbox"), Some("write")).unwrap();
+    for step in ["1", "2"] {
+        db.step_announce(
+            "Lead",
+            turn,
+            "c1",
+            step,
+            "run",
+            json!({}),
+            true,
+            None,
+            shell,
+            0,
+        )
+        .unwrap();
+        db.step_result("Lead", turn, "c1", step, false, None)
+            .unwrap();
+    }
+    db.tool_finish(turn, "c1", &result("done")).unwrap();
+    let reached = Reached {
+        at_ms: 5,
+        protocol: "socks5_tcp",
+        host: "git.example".to_owned(),
+        port: 22,
+        reason: "allow",
+    };
+    db.audit_hosts(&[(turn, "c1/2".to_owned(), reached)])
+        .unwrap();
+    let rows = trail(&db);
+    let hosts = |step: &str| {
+        let row = rows.iter().find(|r| r["step"] == step).unwrap();
+        row.get("hosts").map(|h| h[0]["host"].clone())
+    };
+    assert_eq!(hosts("2"), Some(json!("git.example")));
+    assert_eq!(hosts("1"), None);
+}
+
 #[test]
 fn a_call_an_interrupt_a_halt_or_a_crash_cut_off_is_interrupted_in_the_trail() {
     for how in ["interrupt", "pause", "shutdown", "crash"] {

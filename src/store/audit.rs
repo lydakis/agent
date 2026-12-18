@@ -219,9 +219,15 @@ pub fn hosts(
     conn: &Connection,
     heard: &[(i64, String, crate::sandbox::proxy::Reached)],
 ) -> Result<()> {
+    // A step's row of `steps` goes once its call answers, which can come
+    // before its hosts are kept: its row of the trail is then found past
+    // its call's, by its call and step.
     let mut row = conn.prepare_cached(
         "SELECT COALESCE((SELECT audit FROM tools WHERE turn=?1 AND call_id=?2),
-                         (SELECT audit FROM steps WHERE turn=?1 AND call_id=?2))",
+                         (SELECT audit FROM steps WHERE turn=?1 AND call_id=?2),
+                         (SELECT id FROM audit
+                          WHERE id>=(SELECT audit FROM tools WHERE turn=?1 AND call_id=?3)
+                            AND turn=?1 AND call_id=?3 AND step=?4 ORDER BY id LIMIT 1))",
     )?;
     let mut keep = conn.prepare_cached(
         "INSERT INTO audit_hosts(audit,host,port,protocol,reason,first_ms,last_ms,count)
@@ -230,7 +236,9 @@ pub fn hosts(
             last_ms=MAX(last_ms,excluded.last_ms),count=count+1",
     )?;
     for (turn, call, reached) in heard {
-        let audit: Option<i64> = row.query_row(params![turn, call], |r| r.get(0))?;
+        let (launcher, step) = call.split_once('/').unzip();
+        let audit: Option<i64> =
+            row.query_row(params![turn, call, launcher, step], |r| r.get(0))?;
         if let Some(audit) = audit {
             keep.execute(params![
                 audit,
@@ -433,39 +441,32 @@ pub fn read(conn: &Connection, query: &Query) -> Result<Value> {
 /// Each row of a page, newest first, with `hosts`: the hosts its
 /// commands' proxy let through or refused, as Codex's audit events name
 /// them, in the order first reached. A row whose commands reached none
-/// has no `hosts`. One read over the page's ids.
+/// has no `hosts`. One indexed look a row of the page.
 fn attach_hosts(conn: &Connection, rows: &mut [Value]) -> Result<()> {
-    let (Some(newest), Some(oldest)) = (rows.first(), rows.last()) else {
-        return Ok(());
-    };
-    let (high, low) = (newest["id"].as_i64(), oldest["id"].as_i64());
     let mut found = conn.prepare_cached(
-        "SELECT audit,host,port,protocol,reason,first_ms,last_ms,count FROM audit_hosts
-         WHERE audit BETWEEN ?1 AND ?2 ORDER BY audit,first_ms",
+        "SELECT host,port,protocol,reason,first_ms,last_ms,count FROM audit_hosts
+         WHERE audit=? ORDER BY first_ms",
     )?;
-    let mut hosts: std::collections::HashMap<i64, Vec<Value>> = Default::default();
-    let read = found.query_map(params![low, high], |r| {
-        let reason: String = r.get(4)?;
-        Ok((
-            r.get::<_, i64>(0)?,
-            json!({
-                "host": r.get::<_, String>(1)?,
-                "port": r.get::<_, i64>(2)?,
-                "protocol": r.get::<_, String>(3)?,
-                "decision": if reason == "allow" { "allow" } else { "deny" },
-                "reason": reason,
-                "first_ms": r.get::<_, i64>(5)?,
-                "last_ms": r.get::<_, i64>(6)?,
-                "count": r.get::<_, i64>(7)?,
-            }),
-        ))
-    })?;
-    for host in read {
-        let (audit, host) = host?;
-        hosts.entry(audit).or_default().push(host);
-    }
     for row in rows.iter_mut() {
-        if let Some(reached) = row["id"].as_i64().and_then(|id| hosts.remove(&id)) {
+        let Some(id) = row["id"].as_i64() else {
+            continue;
+        };
+        let reached = found
+            .query_map([id], |r| {
+                let reason: String = r.get(3)?;
+                Ok(json!({
+                    "host": r.get::<_, String>(0)?,
+                    "port": r.get::<_, i64>(1)?,
+                    "protocol": r.get::<_, String>(2)?,
+                    "decision": if reason == "allow" { "allow" } else { "deny" },
+                    "reason": reason,
+                    "first_ms": r.get::<_, i64>(4)?,
+                    "last_ms": r.get::<_, i64>(5)?,
+                    "count": r.get::<_, i64>(6)?,
+                }))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if !reached.is_empty() {
             row["hosts"] = Value::Array(reached);
         }
     }
