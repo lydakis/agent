@@ -1455,17 +1455,23 @@ impl Turn {
             agent_runtime::codec::Family::Anthropic => None,
             agent_runtime::codec::Family::Responses => Some(self.no_tools(family)?),
         };
-        // A summarizer not bound is refused when the summary is asked for.
+        let window = self.summarizer_window(summarizer)?;
+        Ok(self.limit_beside(window, |_, tools| instructions.len() + own.unwrap_or(tools)))
+    }
+
+    /// The context window of `summarizer` (provider/model), or the bot's
+    /// model's while its provider is not bound: such a summarizer is
+    /// refused when the summary is asked for.
+    fn summarizer_window(&self, summarizer: &str) -> Result<Option<u64>> {
         let (name, model) = split_model(summarizer)?;
-        let window = match self.providers.get(name) {
+        Ok(match self.providers.get(name) {
             Some(provider) => Some(agent_runtime::provider::context_window(
                 provider,
                 &self.settings().context_windows,
                 model,
             )),
             None => self.window.get().copied(),
-        };
-        Ok(self.limit_beside(window, |_, tools| instructions.len() + own.unwrap_or(tools)))
+        })
     }
 
     /// The configured envelope, or less once `window`'s usable share comes
@@ -2084,8 +2090,10 @@ impl Turn {
         // Nor is one the summarizer refused on the summary the bot has now,
         // and the fallback it has now, while the view fits: each would be
         // billed and refused again. A client's request, a view that no
-        // longer fits, a new summary, summarizer or fallback tries again.
-        if fits && !requested && self.refused_before(record).await? {
+        // longer fits, a new summary, summarizer or fallback tries again;
+        // a view that no longer fits does not after a refusal as too long,
+        // which would only be the same again.
+        if !requested && self.refused_before(record, fits).await? {
             return Ok(Compaction::Skipped);
         }
         let _held = Held::from_now(&self.side.summary_ms);
@@ -2372,7 +2380,7 @@ impl Turn {
         let Some(last) = LastCall::of(sent, true) else {
             return Ok(());
         };
-        if self.refused_before(record).await? {
+        if self.refused_before(record, true).await? {
             return Ok(());
         }
         let Some(share) = self
@@ -3115,23 +3123,10 @@ impl Turn {
             mut choice,
         } = planned;
         let (name, model) = split_model(&reference)?;
-        // Tool results too large for the request whole go as the digests
-        // the summarizer writes of them first.
-        let digests = match self
-            .digests(
-                &mut plan,
-                (&summarizer, model),
-                record,
-                model_rounds,
-                turn,
-                accounting,
-                tools,
-            )
-            .await?
-        {
-            Ok(digests) => digests,
-            Err(ended) => return Ok(ended),
-        };
+        // What the request sends in place of the tool results it digests
+        // once the provider refused it whole, and the room they were made
+        // to fit.
+        let (mut digests, mut digested): (Arc<[(i64, Bytes)]>, _) = (Arc::from([]), None);
         // The most a summary may take, whatever a retry asks for, and the
         // shortest one refused as longer.
         let (limit, mut shortest) = (plan.summary_bytes, usize::MAX);
@@ -3232,16 +3227,82 @@ impl Turn {
                         false => Err(error),
                     };
                 }
+                // Too long for the summarizer, the provider says: a copy
+                // goes again as a request of its own, and that with its
+                // largest tool results as digests, each a smaller request.
+                // Refused as past the window as well, it is not asked for
+                // again until the summary it extends, the summarizer or its
+                // window changes ([`Turn::refused_before`]). An untyped 400
+                // is asked for again, as it may not be about length.
+                Err(error) if too_long(&error.code) && copied && record.exhausted().is_none() => {
+                    accounting.copied = None;
+                    let error = noting(error, json!({"fallback":true}));
+                    self.compaction_failed(turn, &error).await?;
+                    continue;
+                }
+                Err(error) if too_long(&error.code) && !copied => {
+                    accounting.copied = None;
+                    // The refused request counts as filling the window, as
+                    // a turn's own refused view does: the items have the
+                    // usable share of it, less instructions and tools, or
+                    // less still by the estimate.
+                    let fixed = self.own_fixed(family, &instructions, tools)?;
+                    let sent = choice.own_cost.unwrap_or(fixed);
+                    let percent = self.settings().usable_window_percent() as usize;
+                    let estimate = self.summary_limit(family, &instructions, &reference)?.bytes;
+                    let room = estimate.min((sent * percent / 100).saturating_sub(fixed));
+                    let ids = plan.ids.clone();
+                    let kinds = self.store.read("kinds", move |db| db.kinds(&ids)).await?;
+                    if digested.is_none()
+                        && record.exhausted().is_none()
+                        && plan.digest(&kinds, (sent - fixed).saturating_sub(room))
+                    {
+                        let error = noting(error, json!({"fallback":true}));
+                        self.compaction_failed(turn, &error).await?;
+                        digests = match self
+                            .digests(
+                                &mut plan,
+                                room,
+                                (&summarizer, model),
+                                record,
+                                model_rounds,
+                                turn,
+                                accounting,
+                                tools,
+                            )
+                            .await?
+                        {
+                            Ok(digests) => digests,
+                            Err(ended) => return Ok(ended),
+                        };
+                        digested = Some((room, sent - fixed));
+                        choice.own_cost = None;
+                        continue;
+                    }
+                    let largest = (0..kinds.len()).max_by_key(|&i| plan.sizes[i]);
+                    let (room, step) = digested.unwrap_or((room, sent - fixed));
+                    let mut error = noting(
+                        error,
+                        json!({
+                            "step_bytes": step,
+                            "sent_bytes": sent - fixed,
+                            "estimate_bytes": estimate,
+                            "rate": record.sent,
+                            "previous_summary_bytes": plan.previous_summary.as_ref().map_or(0, String::len),
+                            "largest": largest.map(|i| json!({"kind":kinds[i],"bytes":plan.sizes[i]})),
+                            "digests": plan.digests.len(),
+                        }),
+                    );
+                    if error.code == agent_runtime::provider::CONTEXT_FULL {
+                        self.refused(&mut error, record, Some(room))?;
+                    }
+                    self.compaction_failed(turn, &error).await?;
+                    return Ok(Summary::Skipped);
+                }
                 Err(mut error) => {
                     accounting.copied = None;
-                    // A refusal names the summary it would have extended, the
-                    // summarizer's setup and the fallback it went to, if any,
-                    // so the next summary is asked for only once one changes.
                     if error.code == "provider_refusal" {
-                        let facts = error.facts.get_or_insert_default();
-                        facts.insert("base".into(), json!(record.compaction));
-                        facts.insert("setup".into(), json!(record.summary_setup()));
-                        facts.insert("fallback_model".into(), json!(record.fallback));
+                        self.refused(&mut error, record, None)?;
                     }
                     self.compaction_failed(turn, &error).await?;
                     return Ok(Summary::Skipped);
@@ -3311,8 +3372,8 @@ impl Turn {
 
     /// Write the digests `plan` sends that the summarizer has not written
     /// already ([`agent_runtime::store::CompactionPlan::digests`]): a
-    /// request for each piece of each result, as large as a request of the
-    /// summarizer's may be, which each digest's share is split between.
+    /// request for each piece of each result, its items no larger than
+    /// `room`, which each digest's share is split between.
     /// Gives the results as the summary request sends them, `plan` sized
     /// to them, or how the summary ended when a digest was not written,
     /// reported live as a summary's failure is.
@@ -3320,6 +3381,7 @@ impl Turn {
     async fn digests(
         &self,
         plan: &mut agent_runtime::store::CompactionPlan,
+        room: usize,
         (provider, model): (&Provider, &str),
         record: &mut agent_runtime::store::Bot,
         model_rounds: &mut usize,
@@ -3327,14 +3389,8 @@ impl Turn {
         accounting: &mut Accounting,
         tools: &serde_json::value::RawValue,
     ) -> Result<std::result::Result<Arc<[(i64, Bytes)]>, Summary>> {
-        if plan.digests.is_empty() {
-            return Ok(Ok(Arc::from([])));
-        }
         let family = provider.family();
         let instructions = record.compaction_instructions.clone().unwrap_or_default();
-        let room = self
-            .summary_limit(family, &instructions, &summarizer(record))?
-            .bytes;
         let empty = self
             .registry
             .encoded(family, false, &[], &Default::default(), &[], false)?;
@@ -3421,11 +3477,11 @@ impl Turn {
                         };
                     }
                     Err(mut error) => {
-                        if error.code == "provider_refusal" {
-                            let facts = error.facts.get_or_insert_default();
-                            facts.insert("base".into(), json!(record.compaction));
-                            facts.insert("setup".into(), json!(setup));
-                            facts.insert("fallback_model".into(), json!(record.fallback));
+                        // A piece past the window in a request of `room`
+                        // is past it in the next one made so.
+                        let full = error.code == agent_runtime::provider::CONTEXT_FULL;
+                        if error.code == "provider_refusal" || full {
+                            self.refused(&mut error, record, full.then_some(room))?;
                         }
                         self.compaction_failed(turn, &error).await?;
                         return Ok(Err(Summary::Skipped));
@@ -3641,16 +3697,11 @@ impl Turn {
         accounting: &mut Accounting,
     ) -> Result<(Choice, Option<(&'a Window, usize, Strip, Bytes)>)> {
         let family = summarizer.family();
-        // A copy sends results whole, not the digests a plan sends.
-        let span = view
-            .window
-            .as_ref()
-            .filter(|_| plan.digests.is_empty())
-            .and_then(|window| {
-                let at = window.ids.binary_search(plan.ids.first()?).ok()?;
-                let span = at..at + plan.ids.len();
-                (window.ids.get(span.end - 1) == plan.ids.last()).then_some((window, span))
-            });
+        let span = view.window.as_ref().and_then(|window| {
+            let at = window.ids.binary_search(plan.ids.first()?).ok()?;
+            let span = at..at + plan.ids.len();
+            (window.ids.get(span.end - 1) == plan.ids.last()).then_some((window, span))
+        });
         let Some((window, span)) = span else {
             return Ok((Choice::default(), None));
         };
@@ -3810,9 +3861,14 @@ impl Turn {
 
     /// Whether the bot's newest failed summary was refused on the summary
     /// it has now, by the summarizer it has now (model and instructions)
-    /// and with the fallback it has now: a summary is then not asked for
-    /// unless it must be.
-    async fn refused_before(&self, record: &agent_runtime::store::Bot) -> Result<bool> {
+    /// and with the fallback it has now, and, refused as past the window,
+    /// with the summarizer's window it has now: a summary is then not
+    /// asked for unless it must be. A refusal of what the summary says
+    /// counts only while the view `fits`; one as past the window, whatever
+    /// the view, as the same request is as long. The estimate's room is
+    /// not among them: it moves with every call, and a little less of it
+    /// would only make the same digests again, each a call.
+    async fn refused_before(&self, record: &agent_runtime::store::Bot, fits: bool) -> Result<bool> {
         let bot = self.bot.clone();
         let Some(failed) = self
             .store
@@ -3821,9 +3877,40 @@ impl Turn {
         else {
             return Ok(false);
         };
-        Ok(failed["base"] == json!(record.compaction)
+        let same = failed["base"] == json!(record.compaction)
             && failed["setup"] == json!(record.summary_setup())
-            && failed["fallback_model"] == json!(record.fallback))
+            && failed["fallback_model"] == json!(record.fallback);
+        Ok(same
+            && match failed.get("room") {
+                None => fits,
+                Some(_) => failed["window"] == json!(self.summarizer_window(&summarizer(record))?),
+            })
+    }
+
+    /// Name on a refused summary what it was asked for under, so the next
+    /// is asked for only once one changes ([`Turn::refused_before`]): the
+    /// summary it would have extended, the summarizer's setup, the
+    /// fallback it went to, if any, and, refused as past the window, the
+    /// summarizer's window and the `room` the request was made to fit.
+    fn refused(
+        &self,
+        error: &mut Error,
+        record: &agent_runtime::store::Bot,
+        room: Option<usize>,
+    ) -> Result<()> {
+        let window = match room {
+            Some(_) => self.summarizer_window(&summarizer(record))?,
+            None => None,
+        };
+        let facts = error.facts.get_or_insert_default();
+        facts.insert("base".into(), json!(record.compaction));
+        facts.insert("setup".into(), json!(record.summary_setup()));
+        facts.insert("fallback_model".into(), json!(record.fallback));
+        if let Some(room) = room {
+            facts.insert("room".into(), json!(room));
+            facts.insert("window".into(), json!(window));
+        }
+        Ok(())
     }
 
     /// A summary that did not apply, kept as `turn`'s event, with the
@@ -3903,16 +3990,11 @@ impl Turn {
         digests: &Arc<[(i64, Bytes)]>,
     ) -> Result<Items> {
         let bot = self.bot.clone();
-        let (family, refused, instructions, reference) = self
+        let (family, refused) = self
             .store
             .op("inspect", move |db| {
                 let record = db.inspect(&bot)?;
-                Ok((
-                    record.family()?,
-                    record.thinking,
-                    record.compaction_instructions.clone().unwrap_or_default(),
-                    summarizer(&record),
-                ))
+                Ok((record.family()?, record.thinking))
             })
             .await?;
         // A Responses bot's reasoning a provider refused stays out of its
@@ -3935,10 +4017,10 @@ impl Turn {
             plan.previous_summary.as_deref(),
             plan.summary_bytes,
         )?;
+        // Its bytes are the provider's to judge; its items are bounded.
         let total = own_items(family, plan)?.saturating_sub(stripped);
-        let limit = self.summary_limit(family, &instructions, &reference)?;
-        if total > limit.bytes
-            || plan.ids.len() + 1 + usize::from(plan.previous_summary.is_some()) > limit.items
+        if plan.ids.len() + 1 + usize::from(plan.previous_summary.is_some())
+            > self.settings().context_items()
         {
             return fail("compaction_input_limit");
         }
@@ -7776,7 +7858,6 @@ impl AgentCall<'_> {
                 name,
                 message,
                 instructions,
-                agents,
                 profile,
                 model,
                 effort,
@@ -7840,7 +7921,7 @@ impl AgentCall<'_> {
                             &me,
                             &folder,
                             &name,
-                            (instructions, agents, profile),
+                            (instructions, profile),
                             model,
                             effort,
                             settings.as_ref().is_some_and(|s| s.contains_key("sandbox")),
@@ -8009,9 +8090,8 @@ impl AgentCall<'_> {
     /// What `create` makes a fresh agent with, made by this one (`me`, its
     /// record) in `workspace`, the folder this turn works in: its settings
     /// and compaction; the model and effort asked for, the profile's model,
-    /// or its own; instructions as `run --new` gives them (the text given,
-    /// the preamble, or with `agents` or a profile, those a client composes
-    /// for the folder, in the profile's role); the role's tools or its own,
+    /// or its own; instructions as given, or else those a client composes
+    /// for the folder, in the profile's role; the role's tools or its own,
     /// search kept to a model that has it; its settings, in the role's
     /// sandbox unless the call names one (`sandbox_asked`), with why the
     /// daemon will refuse a new agent in it when it is looser; and the
@@ -8022,7 +8102,7 @@ impl AgentCall<'_> {
         me: &Value,
         workspace: &std::path::Path,
         name: &str,
-        (given, agents, profile): (Option<String>, bool, Option<String>),
+        (given, profile): (Option<String>, Option<String>),
         model: Option<String>,
         effort: Option<String>,
         sandbox_asked: bool,
@@ -8034,13 +8114,12 @@ impl AgentCall<'_> {
                 "this agent's folder is not a name the daemon can pass on",
             ));
         };
-        // As `run --new`: the text given, the preamble alone, or, asked
-        // for, the folder's composed in a role or none. Composing reads
-        // the folder's files: off the runtime thread.
-        let (role, instructions) = match (given, agents || profile.is_some()) {
-            (Some(text), _) => (None, text),
-            (None, false) => (None, agent_client::policy::PREAMBLE.to_owned()),
-            (None, true) => {
+        // The text given, else the folder's, composed in a role or none, as
+        // Codex's sub-agents are told their folder's AGENTS.md. Composing
+        // reads the folder's files: off the runtime thread.
+        let (role, instructions) = match given {
+            Some(text) => (None, text),
+            None => {
                 let folder = workspace.clone();
                 // None of the folders kept from its sandbox is read for it,
                 // through a link its folder holds.
@@ -10633,6 +10712,24 @@ fn digest_pieces(output: &str, room: usize) -> Vec<(usize, usize)> {
         pieces.push((from, output.len()));
     }
     pieces
+}
+
+/// Whether a summary's request may have been refused as too long for the
+/// summarizer: past its window, typed so (`provider_context_full`), or an
+/// untyped 400, which a turn's own call takes so too
+/// ([`Accounting::unaccepted`]), since Anthropic and Bedrock refuse a
+/// prompt too long in words alone. Either is asked for again smaller.
+fn too_long(code: &str) -> bool {
+    code == agent_runtime::provider::CONTEXT_FULL || code == "provider_http_400"
+}
+
+/// `error` with `facts` beside those it has, such as the provider's
+/// request id.
+fn noting(mut error: Error, facts: Value) -> Error {
+    if let Value::Object(facts) = facts {
+        error.facts.get_or_insert_default().extend(facts);
+    }
+    error
 }
 
 /// The items of a request of its own for the span, framed, with its

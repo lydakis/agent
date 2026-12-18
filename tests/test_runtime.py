@@ -196,6 +196,24 @@ class Model(http.server.BaseHTTPRequestHandler):
                 self.wfile.write(body)
                 self.wfile.flush()
                 return
+            if is_summary(request) and len(body) > getattr(self.server, 'summary_window', len(body)):
+                # A summary or digest request past the summarizer's window,
+                # as `summary_window` bytes: refused with OpenAI's code, as
+                # Bedrock Mantle refuses it too, or (`summary_refusal`
+                # 'words') in words alone, a 400 naming no code.
+                self.server.refused_summaries = getattr(self.server, 'refused_summaries', []) + [len(body)]
+                error = {'message': 'Your input exceeds the context window of this model.',
+                         'type': 'invalid_request_error'}
+                if getattr(self.server, 'summary_refusal', 'code') == 'code':
+                    error['code'] = 'context_length_exceeded'
+                answer = json.dumps({'error': error}).encode()
+                self.send_response(400)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(answer)))
+                self.end_headers()
+                self.wfile.write(answer)
+                self.wfile.flush()
+                return
             refused = is_summary(request) and getattr(self.server, 'compaction_refusals', 0)
             if refused and is_digest(request) and getattr(self.server, 'digests_first', 0):
                 # Digests answered before the refusals start.
@@ -906,6 +924,19 @@ class AnthropicModel(http.server.BaseHTTPRequestHandler):
             last = request['messages'][-1]
             # Only a turn paused after a hosted search ends with the answer.
             assert last['role'] == 'user' or last['content'][1]['type'] == 'server_tool_use'
+            if summary and len(body) > getattr(self.server, 'summary_window', len(body)):
+                # As on Responses, past `summary_window` bytes: Anthropic and
+                # Bedrock refuse a prompt too long in words alone.
+                self.server.refused_summaries = getattr(self.server, 'refused_summaries', []) + [len(body)]
+                answer = (b'{"type":"error","error":{"type":"invalid_request_error",'
+                          b'"message":"prompt is too long: 250000 tokens > 200000 maximum"}}')
+                self.send_response(400)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(answer)))
+                self.end_headers()
+                self.wfile.write(answer)
+                self.wfile.flush()
+                return
             if summary and getattr(self.server, 'compaction_refusals', 0):
                 # As on Responses: a rate limit whose last wait parks the turn.
                 self.server.compaction_refusals -= 1
@@ -1145,8 +1176,10 @@ class AnthropicModel(http.server.BaseHTTPRequestHandler):
             if full == 'stop':
                 blocks = blocks[:1] + [{'type': 'text', 'text': 'Partial '}]
                 stop = 'model_context_window_exceeded'
+            # Five tokens, or what a `tokens` function counts.
+            counted = self.server.tokens(request) if getattr(self.server, 'tokens', None) else 5
             start = {'model': request['model'] + '-20260926',
-                     'usage': {'input_tokens': 5, 'cache_read_input_tokens': 2,
+                     'usage': {'input_tokens': counted, 'cache_read_input_tokens': 2,
                                **getattr(self.server, 'start_usage', {})}}
             if getattr(self.server, 'report_drops', 0):
                 start['input_transformations'] = [{'type': 'thinking_dropped', 'message_index': 1, 'block_index': 0,

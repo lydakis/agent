@@ -17490,7 +17490,7 @@ fn oversized_backlogs_are_summarized_oldest_first_in_bounded_spans() {
 }
 
 #[test]
-fn catch_up_is_bounded_by_items_and_rejects_a_turn_larger_than_the_budget() {
+fn catch_up_is_bounded_by_items_and_sends_a_turn_larger_than_the_budget_whole() {
     let mut db = db();
     db.create("Bob", Some("/synthetic"), binding()).unwrap();
     for n in 1..=100 {
@@ -17519,11 +17519,13 @@ fn catch_up_is_bounded_by_items_and_rejects_a_turn_larger_than_the_budget() {
             (plan.cut, &plan.ids, &plan.sizes, &plan.prompts)
         );
     }
-    // No whole turn fits: nothing is planned, nothing moves.
-    assert_eq!(
-        compaction_plan(&db, "Bob", 1, 16, 4096).unwrap_err().code,
-        "compaction_span_limit"
-    );
+    // No whole turn fits the byte estimate: the first goes whole, for the
+    // provider to judge.
+    let whole = compaction_plan(&db, "Bob", 1, 16, 4096).unwrap().unwrap();
+    assert_eq!((whole.covered, whole.ids.len()), ((1, 1), 2));
+    assert!(whole.digests.is_empty());
+    // No whole turn fits the items a request takes: nothing is planned,
+    // nothing moves.
     assert_eq!(
         compaction_plan(&db, "Bob", 1, i64::MAX, 1)
             .unwrap_err()
@@ -17820,24 +17822,26 @@ fn a_result_sent_with_pictures_goes_whole_beside_digests() {
     let window = db.window("Bob", i64::MAX, i64::MAX).unwrap().unwrap();
     assert_ne!(window.pictured[7], 0);
     let round: i64 = window.sizes[..13].iter().map(|&s| i64::from(s)).sum();
-    let plan = compaction_plan(&db, "Bob", 1, round * 2 / 3, 256)
+    let mut plan = compaction_plan(&db, "Bob", 1, round * 2 / 3, 256)
         .unwrap()
         .unwrap();
     assert_eq!(plan.ids, window.ids[..13]);
+    let kinds = db.kinds(&plan.ids).unwrap();
+    assert!(plan.digest(&kinds, round as usize / 3));
     assert!(!plan.digests.is_empty());
     assert!(plan.digests.iter().all(|&(node, _)| node != window.ids[7]));
 }
 
 #[test]
-fn a_round_larger_than_a_catch_up_step_goes_with_its_largest_results_as_digests() {
+fn a_round_larger_than_a_catch_up_step_goes_whole_then_with_its_largest_results_as_digests() {
     let mut db = db();
     wide_turn(&mut db, 20);
     let window = db.window("Bob", i64::MAX, i64::MAX).unwrap().unwrap();
     let round: i64 = window.sizes[..13].iter().map(|&s| i64::from(s)).sum();
     // The step is smaller than the round, which has no place to cut inside
-    // it: the round goes, its largest results as digests.
+    // it: the round goes whole, as the estimate never refuses.
     let max_bytes = round * 2 / 3;
-    let plan = compaction_plan(&db, "Bob", 1, max_bytes, 256)
+    let mut plan = compaction_plan(&db, "Bob", 1, max_bytes, 256)
         .unwrap()
         .unwrap();
     assert!(plan.catch_up);
@@ -17846,11 +17850,25 @@ fn a_round_larger_than_a_catch_up_step_goes_with_its_largest_results_as_digests(
         (plan.cut, plan.pinned),
         (window.ids[13], Some(window.ids[0]))
     );
+    assert!(plan.digests.is_empty());
+    let (head, tail) = CompactionPlan::frame(Family::Responses, None, plan.summary_bytes).unwrap();
+    let request = |plan: &CompactionPlan| {
+        let sizes: i64 = plan.sizes.iter().map(|&s| i64::from(s)).sum();
+        sizes + plan.ids.len() as i64 - 1 + (head.len() + tail.len()) as i64
+    };
+    assert!(request(&plan) > max_bytes);
+    // Refused as too long, its largest results go as digests until it fits.
+    let kinds = db.kinds(&plan.ids).unwrap();
+    assert_eq!(kinds[0], "message");
+    assert_eq!(kinds[7..13], ["result"; 6]);
+    // No room for a digest beside the rest changes nothing.
+    let sizes = plan.sizes.clone();
+    assert!(!plan.digest(&kinds, request(&plan) as usize));
+    assert_eq!((&plan.sizes, plan.digests.len()), (&sizes, 0));
+    assert!(plan.digest(&kinds, (request(&plan) - max_bytes) as usize));
     assert!(!plan.digests.is_empty() && plan.digests.len() <= 6);
     let results = &window.ids[7..13];
-    let (head, tail) = CompactionPlan::frame(Family::Responses, None, plan.summary_bytes).unwrap();
-    let sizes: i64 = plan.sizes.iter().map(|&s| i64::from(s)).sum();
-    assert!(sizes + plan.ids.len() as i64 - 1 + (head.len() + tail.len()) as i64 <= max_bytes);
+    assert!(request(&plan) <= max_bytes);
     let setup = db.inspect("Bob").unwrap().summary_setup();
     for &(node, bytes) in &plan.digests {
         assert!(results.contains(&node), "{node} is a result");
@@ -17945,6 +17963,72 @@ fn a_round_with_more_items_than_a_request_takes_is_refused_with_its_sizes() {
     assert!(db.inspect("Bob").unwrap().compaction.is_none());
 }
 
+#[test]
+fn a_round_the_estimate_says_is_too_large_even_as_digests_goes_whole() {
+    // Dec 17 item 8 (0.12.17): a code-mode bot's round whose bulk is not a
+    // text result (here a script in a call's arguments) was refused by the
+    // byte estimate at every step, "even with its tool results as
+    // digests", with no request sent. Each family: the round goes whole now.
+    for family in [Family::Responses, Family::Anthropic] {
+        let mut db = db();
+        let mut binding = binding_for(family);
+        binding.settings.steps_only = Some(vec!["read".into()]);
+        db.create("Bob", Some("/synthetic"), binding).unwrap();
+        let turn = db
+            .begin(
+                "Bob",
+                "t0",
+                "run the script",
+                true,
+                &TurnOptions::default(),
+                allow_provider,
+            )
+            .unwrap()
+            .turn;
+        let script = json!({"script": "x".repeat(300_000)}).to_string();
+        let call = ToolCall {
+            custom: false,
+            name: "exec".into(),
+            call_id: "script".into(),
+            arguments: script.clone(),
+            links: Default::default(),
+        };
+        let item = match family {
+            Family::Responses => {
+                json!({"type":"function_call","call_id":"script","name":"exec","arguments":script})
+            }
+            Family::Anthropic => json!({"role":"assistant","content":[
+                {"type":"tool_use","id":"script","name":"exec","input":{"script":"x".repeat(300_000)}}]}),
+        };
+        db.append(
+            turn,
+            vec![Bytes::from(item.to_string())],
+            std::slice::from_ref(&call),
+            None,
+        )
+        .unwrap();
+        db.tool_start(turn, &call, false, false).unwrap();
+        db.tool_finish(turn, "script", &result("ran")).unwrap();
+        db.append(turn, vec![assistant("done")], &[], None).unwrap();
+        db.finish(turn, None).unwrap();
+        for n in 1..=20 {
+            converse(&mut db, "Bob", n);
+        }
+        // The estimate leaves 200 KB for the request.
+        let mut plan = compaction_plan(&db, "Bob", 1, 200_000, 4096)
+            .unwrap_or_else(|error| panic!("{family:?}: {error:?}"))
+            .unwrap();
+        assert!(plan.catch_up && plan.digests.is_empty(), "{family:?}");
+        assert_eq!(plan.covered, (1, 1), "{family:?}");
+        let sizes: i64 = plan.sizes.iter().map(|&s| i64::from(s)).sum();
+        assert!(sizes > 300_000, "{family:?}: sent whole");
+        // Refused as too long, it has no text result to make smaller.
+        let kinds = db.kinds(&plan.ids).unwrap();
+        assert!(kinds.contains(&"call") && kinds.contains(&"result"));
+        assert!(!plan.digest(&kinds, 150_000), "{family:?}");
+    }
+}
+
 /// One round of a long turn: `calls` calls, each answered with `bytes`.
 fn round_of(db: &mut Database, family: Family, turn: i64, tag: &str, calls: usize, bytes: usize) {
     let calls: Vec<ToolCall> = (0..calls)
@@ -17984,10 +18068,12 @@ fn round_of(db: &mut Database, family: Family, turn: i64, tag: &str, calls: usiz
 
 #[test]
 fn a_long_turn_with_a_round_larger_than_a_step_compacts_at_every_step() {
-    // Before digests, a round of results larger than a summary request left
-    // no place for a step to end, and every later step of that turn and
-    // of every turn after it was refused, unless the bot's results had
-    // stubs. Each family, with stubs and without (code mode hides `read`).
+    // A round of results larger than a summary request once left no place
+    // for a step to end, and every later step of that turn and of every
+    // turn after it was refused, unless the bot's results had stubs; then
+    // refused by the estimate even as digests (Dec 17). The round now goes
+    // whole, for the provider to judge. Each family, with stubs and
+    // without (code mode hides `read`).
     for (family, stubs) in [
         (Family::Responses, false),
         (Family::Anthropic, false),
@@ -18006,7 +18092,7 @@ fn a_long_turn_with_a_round_larger_than_a_step_compacts_at_every_step() {
             bytes: 64 << 20,
             items: 1 << 20,
         };
-        let (mut steps, mut digested) = (0, 0);
+        let (mut steps, mut whole) = (0, 0);
         let mut step = |db: &mut Database| {
             if db.unsummarized_bytes("Bob").unwrap() < at {
                 return;
@@ -18014,7 +18100,12 @@ fn a_long_turn_with_a_round_larger_than_a_step_compacts_at_every_step() {
             let plan = compaction_plan(db, "Bob", 50_000, max_bytes, 4096)
                 .unwrap_or_else(|error| panic!("{family:?} stubs {stubs}: {error:?}"))
                 .unwrap();
-            digested += plan.digests.len();
+            assert!(plan.digests.is_empty());
+            let (head, tail) =
+                CompactionPlan::frame(family, plan.previous_summary.as_deref(), plan.summary_bytes)
+                    .unwrap();
+            let sizes: usize = plan.sizes.iter().map(|&s| s as usize).sum();
+            whole += usize::from(sizes + head.len() + tail.len() > max_bytes as usize);
             let summary = "s".repeat(plan.summary_bytes / 2);
             db.compact("Bob", &plan, &summary, None, 48, limit, Value::Null)
                 .unwrap();
@@ -18050,8 +18141,8 @@ fn a_long_turn_with_a_round_larger_than_a_step_compacts_at_every_step() {
         }
         assert!(steps > 3, "{family:?} stubs {stubs}: {steps} steps");
         assert!(
-            digested > 0,
-            "{family:?} stubs {stubs}: the big round goes as digests"
+            whole > 0,
+            "{family:?} stubs {stubs}: the big round goes whole"
         );
     }
 }

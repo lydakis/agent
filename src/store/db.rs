@@ -3002,6 +3002,14 @@ impl Part {
             Part::Output
         }
     }
+    fn name(self) -> &'static str {
+        match self {
+            Part::Result => "result",
+            Part::Message => "message",
+            Part::Call => "call",
+            Part::Output => "output",
+        }
+    }
     /// Whether a cut may fall at `next`, the item after this one: the
     /// start of a round, after a tool result and not one, so no call is
     /// parted from its result; or a message someone sent the bot after
@@ -3062,10 +3070,9 @@ pub struct CompactionPlan {
     /// more than it, newest first.
     pub keep_bytes: i64,
     /// The tool results the request sends as digests, and the most each
-    /// may take: a round too large for the request whole has its largest
-    /// results read by the summarizer first, each on its own and in pieces
-    /// where it is larger than a request, and what it wrote of each takes
-    /// that result's place. `sizes` counts them at that most.
+    /// may take ([`Self::digest`]): the summarizer reads each first, on its
+    /// own and in pieces where it is larger than a request, and what it
+    /// wrote takes that result's place. `sizes` counts them at that most.
     pub digests: Vec<(i64, usize)>,
 }
 impl CompactionPlan {
@@ -3113,6 +3120,44 @@ impl CompactionPlan {
         self.summary_bytes = self.summary_bytes.min(replaced.saturating_sub(kept));
         self.summary_bytes > 0
     }
+    /// Make the request `over` bytes smaller after the provider refused it
+    /// as too long: the largest tool results of the span, whose `kinds`
+    /// these are ([`Database::kinds`]), go as digests until no result sent
+    /// whole is larger than a digest. A result sent with pictures goes
+    /// whole: a digest is written from text. Each digest takes an even
+    /// share of what the chosen results free beyond `over`, and no more
+    /// than its result or a summary. False, with nothing changed, when
+    /// that leaves a digest no room.
+    pub fn digest(&mut self, kinds: &[&str], over: usize) -> bool {
+        let mut results: Vec<(usize, usize)> = (0..self.ids.len())
+            .filter(|&index| kinds[index] == "result" && self.pictured[index] == 0)
+            .map(|index| (self.sizes[index] as usize, index))
+            .collect();
+        results.sort_unstable_by(|a, b| b.cmp(a));
+        let summary = self.summary_bytes;
+        let share = |freed: usize, chosen: usize| match chosen {
+            0 => 0,
+            n => (freed.saturating_sub(over) / n).min(summary),
+        };
+        let (mut freed, mut chosen) = (0, 0);
+        for &(bytes, _) in &results {
+            if chosen > 0 && share(freed, chosen) >= bytes.max(2) {
+                break;
+            }
+            freed += bytes;
+            chosen += 1;
+        }
+        // One byte at least for a character.
+        let share = share(freed, chosen);
+        if share < 2 {
+            return false;
+        }
+        for &(bytes, index) in &results[..chosen] {
+            self.sizes[index] = share.min(bytes) as u32;
+            self.digests.push((self.ids[index], share.min(bytes)));
+        }
+        true
+    }
     /// What takes a digested result's output in a summary request: a note
     /// on what it is, then what the summarizer wrote of each piece.
     pub fn digest_text(len: usize, pieces: &[String]) -> String {
@@ -3124,7 +3169,7 @@ impl CompactionPlan {
     /// The one item of a request for a digest of one piece of a tool
     /// result, bytes `from..to` of its `len`: the person's messages the step
     /// covers, the call, the piece, and the request to write at most
-    /// `bytes` ([`Self::digests`]).
+    /// `bytes` ([`Self::digest`]).
     pub fn digest_request(
         family: Family,
         prompts: &[(i64, String)],
@@ -9922,7 +9967,7 @@ impl Database {
         // inside the item budget and the piece's oldest row leave SQLite,
         // and prompts only inside the byte budget too, which holds bytes as
         // the summarizer is sent them, without thinking. Rows past the byte
-        // budget size a round no step can hold whole
+        // budget find the end of a round larger than it
         // ([`Database::catch_up_plan`]).
         let mut statement = self.conn.prepare_cached(
             "WITH RECURSIVE chain(id,parent,depth,total_bytes,turn_seq,child,child_seq,k,total_thinking,pictured) AS (
@@ -9992,11 +10037,12 @@ impl Database {
     /// result, or a message that follows another or the model's reply. As
     /// in Pi, the tail targets are aims, not limits: when no end leaves
     /// them, the shortest run that fits is taken, which keeps the most.
-    /// When no end fits, the shortest run that may end a step goes with its
-    /// largest tool results as digests ([`CompactionPlan::digests`]), so the
-    /// summarizer reads every byte of a round larger than its request.
-    /// Refused with `compaction_span_limit` only when that run does not fit
-    /// even so. Nothing when the step takes nothing off the view
+    /// The budget is an estimate of the summarizer's window in bytes, so it
+    /// chooses where to cut but never refuses: when no end fits it, the
+    /// shortest run that may end a step goes whole, and the provider says
+    /// whether it fits ([`CompactionPlan::digest`]). Refused with
+    /// `compaction_span_limit` only when that run has more items than a
+    /// request may take. Nothing when the step takes nothing off the view
     /// ([`CompactionPlan::replaces`]).
     pub fn catch_up_plan(&self, name: &str, walk: CatchUp) -> Result<Option<CompactionPlan>> {
         if !walk.done() {
@@ -10068,10 +10114,13 @@ impl Database {
             Ok(item.query_row([id], |r| Ok(Part::of(r.get_ref(0)?.as_blob()?)))?)
         };
         // The longest step that keeps the tail, newest end first, else the
-        // shortest that does not: a prompt child, or, inside any turn, a
-        // round start or a message after another or after a reply. Only items at candidate ends are read.
+        // shortest that does not, past the budget too when none fits it,
+        // for the provider to judge ([`CompactionPlan::digest`]): a prompt
+        // child, or, inside any turn, a round start or a message after
+        // another or after a reply. Only items at candidate ends are read.
+        let reach = fit(i64::MAX, span_items);
         let mut end = None;
-        'search: for (ends, newest_first) in [(kept, true), (fits - kept, false)] {
+        'search: for (ends, newest_first) in [(kept, true), (reach - kept, false)] {
             for step in 0..ends {
                 let index = if newest_first {
                     kept - 1 - step
@@ -10094,76 +10143,12 @@ impl Database {
                 }
             }
         }
-        // No step fits whole: the shortest goes, with its largest tool
-        // results sent as digests until the rest fits and no result sent
-        // whole is larger than a digest. Each digest takes an even share of
-        // what is left, and no more than its result or a summary.
-        let mut digests = Vec::new();
-        if end.is_none() {
-            // Each row's kind, oldest first, read once.
-            let mut kinds = Vec::new();
-            for index in 0..rows.len() {
-                let (id, depth, .., child, child_seq, _, _, _) = rows[index];
-                if depth - depth_before > span_items {
-                    break;
-                }
-                kinds.push(kind(id)?);
-                let within = match (child_seq, child) {
-                    _ if !prompted(index) => continue,
-                    (Some(_), _) => false,
-                    (None, Some(child)) if kinds[index].starts(kind(child)?) => true,
-                    _ => continue,
-                };
-                let mut sent = before - thinking_before;
-                let mut results = Vec::new();
-                for (index, &(_, _, total, .., thinking, pictured)) in
-                    rows[..=index].iter().enumerate()
-                {
-                    // A result sent with pictures goes whole: a digest is
-                    // written from text.
-                    if kinds[index] == Part::Result && pictured == 0 {
-                        results.push((total - thinking - sent, index));
-                    }
-                    sent = total - thinking;
-                }
-                results.sort_unstable_by(|a, b| b.cmp(a));
-                let mut whole = sent - (before - thinking_before) + depth - depth_before;
-                // A digest's share; one for a character at least.
-                let share = |whole: i64, n: usize| match n {
-                    0 => 0,
-                    n => ((span_bytes - whole) / n as i64).min(summary_bytes as i64),
-                };
-                let mut chosen = Vec::new();
-                for &(bytes, index) in &results {
-                    if !chosen.is_empty() && share(whole, chosen.len()) >= bytes.max(2) {
-                        break;
-                    }
-                    whole -= bytes;
-                    chosen.push((bytes, index));
-                }
-                if share(whole, chosen.len()) < 2 {
-                    return Err(Error::with(
-                        "compaction_span_limit",
-                        "the oldest unsummarized round exceeds the summary request even with its tool results as digests; original history remains available",
-                    )
-                    .facts(json!({"span_bytes":span_bytes,"round_bytes":sent - (before - thinking_before),
-                        "whole_bytes":whole,"results":results.len()})));
-                }
-                let share = share(whole, chosen.len());
-                digests = chosen
-                    .into_iter()
-                    .map(|(bytes, index)| (index, share.min(bytes)))
-                    .collect();
-                end = Some((index, within));
-                break;
-            }
-        }
         let Some((end, within)) = end else {
             return Err(Error::with(
                 "compaction_span_limit",
                 "the oldest unsummarized round has more items than a summary request can take; original history remains available",
             )
-            .facts(json!({"span_bytes":span_bytes,"span_items":span_items})));
+            .facts(json!({"span_items":span_items})));
         };
         // The cut is the node that follows the span on the head's lineage.
         let cut = rows[end].4.ok_or(Error::new("storage_error"))?;
@@ -10185,12 +10170,6 @@ impl Database {
             elided,
         );
         plan.keep_bytes = keep_bytes;
-        for &(index, bytes) in &digests {
-            // Sent as text: its pictures go with its output.
-            plan.sizes[index] = bytes as u32;
-            plan.pictured[index] = 0;
-            plan.digests.push((plan.ids[index], bytes as usize));
-        }
         if let Some((_, turn)) = partial {
             plan.covered = (plan.covered.0.min(turn), plan.covered.1.max(turn));
         }
@@ -10297,6 +10276,21 @@ impl Database {
             keep_bytes: 0,
             digests: Vec::new(),
         }
+    }
+    /// What each of the nodes `ids` holds: a tool `result`, a `message`
+    /// someone sent the bot, the model's `call` of a tool, or its other
+    /// `output`.
+    pub fn kinds(&self, ids: &[i64]) -> Result<Vec<&'static str>> {
+        let mut item =
+            self.conn
+                .prepare_cached(concat!("SELECT ", unpacked!(), " FROM nodes WHERE id=?"))?;
+        ids.iter()
+            .map(|id| {
+                Ok(item
+                    .query_row([id], |r| Ok(Part::of(r.get_ref(0)?.as_blob()?)))?
+                    .name())
+            })
+            .collect()
     }
     /// The most items back from a tool result its call is looked for.
     const DIGEST_CALL_WALK: usize = 4096;
@@ -13984,10 +13978,12 @@ impl Database {
         let Some(running) = self.summary_owner(bot, turn)? else {
             return Ok(());
         };
-        // The bot keeps its newest failure if it was a refusal, apart from
-        // events that retention prunes, so pruning never asks again for a
-        // summary that would be refused again.
-        let refused = (data["error"] == "provider_refusal").then(|| data.to_string());
+        // The bot keeps its newest failure if it was a refusal, of what the
+        // summary says or of a request past the window as small as it was
+        // made (its `room`), apart from events that retention prunes, so
+        // pruning never asks again for a summary refused again.
+        let refused = (data["error"] == "provider_refusal" || data.get("room").is_some())
+            .then(|| data.to_string());
         let tx = self.conn.savepoint()?;
         event(&tx, bot, Some(turn), "compaction_failed", data)?;
         tx.prepare_cached("UPDATE bots SET refused_summary=? WHERE name=?")?

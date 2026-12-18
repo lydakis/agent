@@ -1149,12 +1149,11 @@ struct Note {
     written: Option<i64>,
 }
 
-/// The andon cord while it hangs: who pulled it, why and when; once
+/// The andon cord while it hangs: who pulled it and when; once
 /// resumed, who resumed it and when, until the start has rung out.
 struct Cord {
     /// The agent that pulled it, by name, or none for the person.
     by: Option<String>,
-    reason: String,
     /// When it was pulled here: none for a pause already holding when the
     /// view opened, which hangs without its drop.
     pulled: Option<Instant>,
@@ -2962,7 +2961,6 @@ impl View {
         }
         self.cord = Some(Cord {
             by,
-            reason,
             pulled: live.then_some(now),
             at_ms: pause["at_ms"].as_i64(),
             lifted: None,
@@ -2992,9 +2990,8 @@ impl View {
             .collect();
         self.say(now, said, None, &about);
         // One the view never saw pulled still lifts, from the middle.
-        let cord = self.cord.get_or_insert_with(|| Cord {
+        let cord = self.cord.get_or_insert(Cord {
             by: None,
-            reason: String::new(),
             pulled: None,
             at_ms: None,
             lifted: None,
@@ -4811,7 +4808,7 @@ impl View {
             .dim(),
         ];
         // The cord, while it hangs: by whom and how long, before anything
-        // else is counted; why, at the end, as far as it fits.
+        // else is counted. Why is whole above the composer.
         let hanging = self.cord.as_ref().filter(|cord| cord.lifted.is_none());
         if let Some(cord) = hanging {
             let mut said = format!(" paused by {}", self.called(&cord.by));
@@ -4922,13 +4919,6 @@ impl View {
         let used: usize = spans.iter().map(|span| span.content.width()).sum();
         if used + sent.width() <= width && hanging.is_none() {
             spans.push(Span::raw(sent).dim());
-        }
-        if let Some(cord) = hanging.filter(|cord| !cord.reason.is_empty()) {
-            let used: usize = spans.iter().map(|span| span.content.width()).sum();
-            let room = width.saturating_sub(used + 3);
-            if room >= 8 {
-                spans.push(Span::raw(format!(" · {}", cut(&cord.reason, room))).dim());
-            }
         }
         Line::from(spans)
     }
@@ -7051,13 +7041,11 @@ mod tests {
         );
         assert_eq!(note.hue, Some(NEEDS));
         assert_eq!(note.about, vec!["shop.pricing".to_owned()]);
-        // The footer says by whom and how long, and why where it fits.
+        // The footer says by whom and how long; why is whole above the
+        // composer, not here.
         let footer = text(&[view.footer(120)]);
         assert!(footer.contains("■ paused by pricing, 1m"), "{footer}");
-        assert!(
-            footer.contains("the deploy is about to touch prod"),
-            "{footer}"
-        );
+        assert!(!footer.contains("the deploy"), "{footer}");
         // The cord drops on its puller, in its colour, and the stop rings
         // out from there; the puller's name is drawn in it too.
         let sky = Sky::new(60, 30);
