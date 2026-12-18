@@ -6329,7 +6329,7 @@ fn a_bot_keeps_its_settings_and_a_fork_copies_them() {
         json!({"context_bytes":4096,"context_items":4096,"note_turns":48,"compact_at":75,
             "compact_keep":25,"compact_tokens":null,"post_turn_compact_percent":70,"usable_window_percent":95,"keep_turns":1,"max_rounds":null,"max_drops":3,"max_restarts":null,"approval_hold_ms":2000,"max_output_tokens":null,
             "cache_ttl":"1h","speed":"fast","sandbox":null,"writable":[],"network":false,"outputs":null,"trailer":["sender"],
-            "quiet_background":false,"hold_ms":432000000,"unix_sockets":[],"domains":{},"rules":null,"env":{},
+            "quiet_background":false,"include_permissions_instructions":true,"hold_ms":432000000,"unix_sockets":[],"domains":{},"rules":null,"env":{},
             "approval_policy":null,"steps_only":null,"speeds":{},"context_windows":{},"long_context":{},
             "namespace":null})
     );
@@ -11143,17 +11143,8 @@ impl Searches {
     fn db(&self) -> Database {
         Database::initialize(Connection::open(&self.path).unwrap()).unwrap()
     }
-    fn search(
-        &self,
-        db: &Database,
-        bot: &str,
-        query: &str,
-        before: Option<i64>,
-        own: bool,
-    ) -> Result<Value> {
-        let Some(lag) = self.lag else {
-            return db.history_search(bot, query, before, own);
-        };
+    fn indexed_reader(&self, db: &Database) -> Option<Database> {
+        let lag = self.lag?;
         let index = history_index::path(&self.path);
         for suffix in ["", "-wal", "-shm"] {
             let mut part = index.as_os_str().to_owned();
@@ -11167,8 +11158,33 @@ impl Searches {
             .unwrap()
             .execute("UPDATE progress SET indexed_to=max(0,indexed_to-?)", [lag])
             .unwrap();
-        let reader = Database::reader(Connection::open(&self.path).unwrap(), db.shared()).unwrap();
-        reader.history_search(bot, query, before, own)
+        Some(Database::reader(Connection::open(&self.path).unwrap(), db.shared()).unwrap())
+    }
+    fn search(
+        &self,
+        db: &Database,
+        bot: &str,
+        query: &str,
+        before: Option<i64>,
+        own: bool,
+    ) -> Result<Value> {
+        match self.indexed_reader(db) {
+            Some(reader) => reader.history_search(bot, query, before, own),
+            None => db.history_search(bot, query, before, own),
+        }
+    }
+    fn search_bots(
+        &self,
+        db: &Database,
+        pattern: &str,
+        query: &str,
+        before: Option<i64>,
+        skip: Option<i64>,
+    ) -> Result<Value> {
+        match self.indexed_reader(db) {
+            Some(reader) => reader.history_search_bots(pattern, query, before, skip),
+            None => db.history_search_bots(pattern, query, before, skip),
+        }
     }
 }
 
@@ -11758,7 +11774,9 @@ fn reads_in_pieces_and_misses_nothing(searches: &Searches) {
         .collect();
     assert_eq!(turns, vec![200, 160, 120, 80, 40]);
     assert_eq!(found["done"], true);
-    let found = db.history_search_bots("p.*", "needle", None, None).unwrap();
+    let found = searches
+        .search_bots(&db, "p.*", "needle", None, None)
+        .unwrap();
     let texts: Vec<&str> = found["matches"]
         .as_array()
         .unwrap()
@@ -11777,7 +11795,12 @@ fn reads_in_pieces_and_misses_nothing(searches: &Searches) {
 
 #[test]
 fn history_search_of_a_pattern_searches_every_bot_it_matches_newest_first() {
-    let mut db = db();
+    for searches in Searches::every() {
+        pattern_searches_every_bot_newest_first(&searches);
+    }
+}
+fn pattern_searches_every_bot_newest_first(searches: &Searches) {
+    let mut db = searches.db();
     db.create("p.lead", Some("/synthetic"), binding()).unwrap();
     db.create("p.task", Some("/synthetic"), binding()).unwrap();
     db.create("other", Some("/synthetic"), binding()).unwrap();
@@ -11795,7 +11818,9 @@ fn history_search_of_a_pattern_searches_every_bot_it_matches_newest_first() {
     .unwrap();
     searched_turn(&mut db, "p.side", "k2", "side needle", "ok", true);
     searched_turn(&mut db, "p.lead", "k2", "nothing here", "ok", true);
-    let found = db.history_search_bots("p.*", "needle", None, None).unwrap();
+    let found = searches
+        .search_bots(&db, "p.*", "needle", None, None)
+        .unwrap();
     let matches = found["matches"].as_array().unwrap();
     let bots: Vec<&str> = matches.iter().map(|m| m["bot"].as_str().unwrap()).collect();
     // Newest first by turn ID; the fork's shared first turn is listed once,
@@ -11815,8 +11840,8 @@ fn history_search_of_a_pattern_searches_every_bot_it_matches_newest_first() {
         .unwrap()
         .parse()
         .unwrap();
-    let skipped = db
-        .history_search_bots("*", "needle", None, Some(side))
+    let skipped = searches
+        .search_bots(&db, "*", "needle", None, Some(side))
         .unwrap();
     let bots: Vec<&str> = skipped["matches"]
         .as_array()
@@ -11826,14 +11851,16 @@ fn history_search_of_a_pattern_searches_every_bot_it_matches_newest_first() {
         .collect();
     assert_eq!(bots, vec!["other", "p.task", "p.lead"]);
     assert!(
-        db.history_search_bots("nobody*", "needle", None, None)
+        searches
+            .search_bots(&db, "nobody*", "needle", None, None)
             .unwrap()["matches"]
             .as_array()
             .unwrap()
             .is_empty()
     );
     assert_eq!(
-        db.history_search_bots("*", "", None, None)
+        searches
+            .search_bots(&db, "*", "", None, None)
             .unwrap_err()
             .code,
         "invalid_history_search"
@@ -11842,7 +11869,12 @@ fn history_search_of_a_pattern_searches_every_bot_it_matches_newest_first() {
 
 #[test]
 fn history_search_of_a_pattern_credits_a_fork_with_what_only_it_has() {
-    let mut db = db();
+    for searches in Searches::every() {
+        pattern_credits_a_fork_with_what_only_it_has(&searches);
+    }
+}
+fn pattern_credits_a_fork_with_what_only_it_has(searches: &Searches) {
+    let mut db = searches.db();
     db.create("src", Some("/synthetic"), binding()).unwrap();
     let turn = db
         .begin(
@@ -11876,7 +11908,7 @@ fn history_search_of_a_pattern_credits_a_fork_with_what_only_it_has() {
         .unwrap();
     }
     let bots = |query: &str| -> Vec<String> {
-        db.history_search_bots("f.*", query, None, None).unwrap()["matches"]
+        searches.search_bots(&db, "f.*", query, None, None).unwrap()["matches"]
             .as_array()
             .unwrap()
             .iter()
@@ -11889,8 +11921,8 @@ fn history_search_of_a_pattern_credits_a_fork_with_what_only_it_has() {
     assert_eq!(bots("alpha"), ["f.one"]);
     assert_eq!(bots("between"), ["f.two"]);
     assert!(bots("omega").is_empty());
-    let found = db
-        .history_search_bots("f.*", "between", None, None)
+    let found = searches
+        .search_bots(&db, "f.*", "between", None, None)
         .unwrap();
     assert_eq!(found["matches"][0]["handle"], format!("f.two/{turn}"));
     assert_eq!(found["matches"][0]["turn"], 1);
@@ -11898,7 +11930,12 @@ fn history_search_of_a_pattern_credits_a_fork_with_what_only_it_has() {
 
 #[test]
 fn history_search_of_a_pattern_goes_on_from_where_it_had_enough() {
-    let mut db = db();
+    for searches in Searches::every() {
+        pattern_goes_on_from_where_it_had_enough(&searches);
+    }
+}
+fn pattern_goes_on_from_where_it_had_enough(searches: &Searches) {
+    let mut db = searches.db();
     db.create("a", Some("/synthetic"), binding()).unwrap();
     db.create("b", Some("/synthetic"), binding()).unwrap();
     for n in 1..=15 {
@@ -11907,23 +11944,28 @@ fn history_search_of_a_pattern_goes_on_from_where_it_had_enough() {
                 &mut db,
                 bot,
                 &format!("k{n}"),
-                &format!("{bot} {n} zq"),
+                &format!("{bot} {n} zqx"),
                 "ok",
                 true,
             );
         }
     }
-    let found = db.history_search_bots("[ab]", "zq", None, None).unwrap();
-    assert_eq!(found["matches"].as_array().unwrap().len(), 20);
-    assert_eq!(found["done"], false);
-    let next = found["next_before"].as_i64().unwrap();
-    let rest = db
-        .history_search_bots("[ab]", "zq", Some(next), None)
-        .unwrap();
-    assert_eq!(rest["matches"].as_array().unwrap().len(), 10);
-    assert_eq!(rest["done"], true);
-    assert_eq!(rest["matches"][9]["bot"], "a");
-    assert_eq!(rest["matches"][9]["turn"], 1);
+    // Exercise both short (<3 chars, unindexed) and indexed (>=3 chars) pagination.
+    for query in ["zq", "zqx"] {
+        let found = searches
+            .search_bots(&db, "[ab]", query, None, None)
+            .unwrap();
+        assert_eq!(found["matches"].as_array().unwrap().len(), 20, "{query}");
+        assert_eq!(found["done"], false, "{query}");
+        let next = found["next_before"].as_i64().unwrap();
+        let rest = searches
+            .search_bots(&db, "[ab]", query, Some(next), None)
+            .unwrap();
+        assert_eq!(rest["matches"].as_array().unwrap().len(), 10, "{query}");
+        assert_eq!(rest["done"], true, "{query}");
+        assert_eq!(rest["matches"][9]["bot"], "a", "{query}");
+        assert_eq!(rest["matches"][9]["turn"], 1, "{query}");
+    }
 }
 
 #[test]
