@@ -20075,6 +20075,21 @@ leave `turns` immediately instead of being re-scanned by later
 `step_calls` chunks), cutting peak writer hold by 80–98% and concurrent
 write stalls by 29–95%.
 
+## The domains proxy records every host a call reaches, and answers SOCKS5, 2026-12-18
+
+The proxy now tells each call's recorder of every host it lets through or refuses (one small message a connection, kept by a daemon task in one store job per batch), sniffs the first byte of a connection for SOCKS5, and takes a lone `*` as an allow. The turn path gains one policy clone per sandboxed call that names domains; no work is added per byte.
+
+A one-off screen on Linux (bubblewrap), four alternating rounds a side, main d3f7780 against this change, both release binaries copied. A 256 MiB file and a 2-byte file served on the machine's loopback, reached through the proxy by its literal. Medians:
+
+| Measure | main | This change | Change |
+| --- | ---: | ---: | ---: |
+| `agent tool` sandboxed `true` with `--domain`, ms (n=40) | 16.49 | 15.96 | -3.2% |
+| Plain HTTP forwarded, MB/s (n=12) | 1508 | 1532 | +1.6% |
+| HTTP `CONNECT` tunnel, MB/s (n=12) | 1570 | 1631 | +3.9% |
+| 200 connections in one `agent tool` command, s (n=4) | 1.39 | 1.37 | -1.3% |
+| 200 connections in one daemon call (each recorded on the change), s (n=4) | 1.40 | 1.36 | -2.7% |
+
+- Even: start and throughput within noise, and recording 200 connections in a daemon call costs nothing measurable.
 ## History and omitted-turn walks on narrow lineage, 2026-12-17
 
 `omitted_turns`, `history_turns`, `history_number`, `history_read`, `lineage_from`,
@@ -20159,6 +20174,74 @@ p99 and `+10.7%` CPU/turn seen during the earlier build-contended screen drop to
 `history_read_turn_ms` median moved from `146.42 ms (144.25–148.59)` to
 `131.06 ms (114.87–147.24)` (-10.5%, overlapping under turn commit/fsync
 dominance on the small 200-byte-item fixture).
+
+## The window's ten-second background count reads beside its loop, 2026-12-18
+
+Sonny only. Every ten seconds a window counts what runs in the background
+for its project (automations, follows, the nightly cleanup) for the
+footer's failure count. It read those files on its event loop: with many
+automations whose rows change between counts (each fire rewrites its row),
+it parsed every definition and row again, copied the rows twice and freed
+them, all between two keys. A key typed then waited for it.
+
+Profile: an idle window on p0.lead with 1,000 automations (one firing every
+3 s) and 300 ended rows, its threads' CPU read every 50 ms for 30 s, then
+stacks of the loop thread taken at the beat: the loop thread alone spent
+40 to 80 ms each ten seconds, in `trigger::on_store_until` (a `stat` and a
+parse per automation), the clones `background::triggers` hands out (once
+for the list, once for `forget_done`) and their drops in `behind_counted`.
+
+Now the count's reads (and `forget_done`) run on the blocking pool, the
+daemon asked how fired turns ended beside them as before, and the loop only
+counts the items once they are in.
+
+### Typing on a long tab (`bench.long_tab`, new)
+
+p0.lead's conversation holds 2,500 turns (5,000 messages, every fifth reply
+Markdown with a table), 1,000 automations of its project in HOME, one
+firing every 3 s. 400 keys with the composer empty, 400 at the end of a
+200-line pasted draft, the window made 100 columns wide and back three
+times, then 60 s idle. Two alternating rounds per size, medians of the
+rounds.
+
+| Agents | Measure | main | this change |
+| --- | --- | ---: | ---: |
+| 50 | typing p50 / p99 / max, ms | 1.25 / 4.7 / 68.1 | 1.2 / 3.8 / 6.7 |
+| 50 | draft p50 / p99 / max, ms | 1.25 / 3.9 / 55.8 | 1.25 / 3.0 / 7.5 |
+| 50 | window CPU per key, ms (typing / draft) | 1.57 / 1.56 | 1.49 / 1.51 |
+| 5,000 | typing p50 / p99 / max, ms | 0.95 / 2.3 / 65.4 | 1.0 / 3.0 / 6.8 |
+| 5,000 | draft p50 / p99 / max, ms | 1.25 / 3.4 / 63.5 | 1.2 / 3.5 / 7.2 |
+| 5,000 | window CPU per key, ms (typing / draft) | 2.15 / 1.63 | 2.11 / 1.63 |
+| 10,000 | typing p50 / p99 / max, ms | 0.7 / 2.3 / 58.8 | 0.7 / 2.3 / 4.8 |
+| 10,000 | draft p50 / p99 / max, ms | 1.2 / 3.2 / 57.8 | 1.15 / 2.9 / 5.9 |
+| 10,000 | window CPU per key, ms (typing / draft) | 2.62 / 1.74 | 2.6 / 1.7 |
+| all | width change, to the last frame, ms | 76.6 to 77.5 | 76.6 to 77.4 |
+| all | idle window CPU, % | 0.74 to 0.82 | 0.76 to 0.77 |
+| all | idle, busiest second, % | 11 to 11.5 | 9.5 to 10.5 |
+
+The slowest key on main is the one that lands on the count; the change
+takes it off every size. The count's work is not less, only beside the
+loop, so idle CPU is even. The width change (#2015's laying again) is
+77 ms at every size, and keys on the long tab and in the long draft stay
+near a millisecond: nothing else here is slow. (A width round that reads
+about 1,040 ms caught the window's once-a-second frame after its last one;
+the medians are the change itself.)
+
+### Low and high end (`bench.ends`)
+
+Low: one window on 10 agents. High: 10,000 stored agents, 32 windows spread
+over their own folders, 30 agents busy and 8 running scripts, 20 s. Two
+alternating rounds.
+
+| End | Measure | main | this change |
+| --- | --- | ---: | ---: |
+| low | key p99, ms | 4.12 / 2.26 | 1.94 / 2.97 |
+| low | idle window CPU, % | 0.10 / 0.15 | 0.05 / 0.10 |
+| low | turn p50, ms | 4.30 / 4.56 | 4.04 / 4.10 |
+| high | key p50 / p99, ms | 3.50 / 18.21, 3.64 / 22.88 | 3.22 / 18.59, 3.66 / 20.49 |
+| high | windows CPU, % | 5.78 / 5.76 | 5.18 / 5.51 |
+| high | windows PSS, MiB | 154.3 / 149.8 | 150.9 / 156.4 |
+| high | daemon CPU, % | 171.4 / 170.5 | 170.9 / 170.5 |
 
 ## Chained batch lineage checks in `history_items` and `calls_steps`, 2026-12-17
 

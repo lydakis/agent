@@ -255,7 +255,7 @@ impl Tool {
                 "required":["input"],"additionalProperties":false}),
             ),
             Tool::History => (
-                "Read a conversation turn: one of yours the context left out (numbered from 1; see the context note), or with bot, another agent's, as it stands, including one still running. With bot and no turn, lists that agent's newest turns, newest first: each one's number, handle, status and prompt. Or give handle alone, a message's number as run, wait and the listing give it (BOT/N), to read the turn that took that message in. Returns provider items as JSONL, omitting only encrypted_content from reasoning items; summaries remain. Pages contain at most 64 KiB and may shrink to fit context. Start at offset 0; use next_offset until done. Offsets count UTF-8 bytes of the filtered view. Pages may split records; concatenate text before decoding. With query instead of turn, searches your earlier turns (or with bot, that agent's) for that literal text, ignoring ASCII case, newest first: up to 20 matches, each with its turn, item type, and the JSON text around it; read a turn for all of its matches. When done is false, pass next_before as before to search older turns. With query, bot may also be a pattern of * ? and [...], case-sensitive, such as * for every agent or proj.* for some: it searches every agent it matches at once, newest first; each match then names its bot and its handle. With audit instead, reads the audit trail: every agent's tool calls and their steps, or with bot one agent's, newest first, each with its time, turn, call, tool, kind, place, who approved it, access, outcome and the start of its arguments; audit's fields filter it, and next_before passed as before pages older rows.",
+                "Read a conversation turn: one of yours the context left out (numbered from 1; see the context note), or with bot, another agent's, as it stands, including one still running. With bot and no turn, lists that agent's newest turns, newest first: each one's number, handle, status and prompt. Or give handle alone, a message's number as run, wait and the listing give it (BOT/N), to read the turn that took that message in. Returns provider items as JSONL, omitting only encrypted_content from reasoning items; summaries remain. Pages contain at most 64 KiB and may shrink to fit context. Start at offset 0; use next_offset until done. Offsets count UTF-8 bytes of the filtered view. Pages may split records; concatenate text before decoding. With query instead of turn, searches your earlier turns (or with bot, that agent's) for that literal text, ignoring ASCII case, newest first: up to 20 matches, each with its turn, item type, and the JSON text around it; read a turn for all of its matches. When done is false, pass next_before as before to search older turns. With query, bot may also be a pattern of * ? and [...], case-sensitive, such as * for every agent or proj.* for some: it searches every agent it matches at once, newest first; each match then names its bot and its handle. With audit instead, reads the audit trail: every agent's tool calls and their steps, or with bot one agent's, newest first, each with its time, turn, call, tool, kind, place, who approved it, access, outcome and the start of its arguments, and, for a command whose network goes through the domains proxy, the hosts it reached or was refused; audit's fields filter it, and next_before passed as before pages older rows.",
                 json!({"type":"object","properties":{"bot":{"type":"string","minLength":1,"maxLength":128},
                 "turn":{"type":"integer","minimum":1},"handle":{"type":"string","minLength":1,"maxLength":256},"offset":{"type":"integer","minimum":0},
                 "query":{"type":"string","minLength":1,"maxLength":256},"before":{"type":"integer","minimum":1},
@@ -321,12 +321,11 @@ impl Tool {
                 "required":["reason"],"additionalProperties":false}),
             ),
             Tool::SpawnAgent => (
-                "Start a new agent, made by this one, on work of its own: it works in this agent's folder, in its sandbox and under its approval gates, never more loosely, with this agent's tools, and the message is its first. name is the new agent's whole name, or, with no dot, a name in this agent's namespace, the group its client puts it in: review from shop.lead, in namespace shop, names shop.review. It starts fresh, told the preamble every new agent is told; with agents=true, also the folder's AGENTS.md files, skills and memory; with profile, those in the role its file .agents/agents/PROFILE.md describes, in the folder or the home folder, with the role's model, tools and sandbox; or with instructions, exactly that text instead, which takes neither agents nor profile. model (PROVIDER/MODEL) and effort default to this agent's, or to the profile's model. metadata, keys of 1 to 64 of A-Z a-z 0-9 . _ - and their values, up to 4096 bytes in all, is kept on the new agent and listed with it. With fork=true it starts instead from a copy of this agent's conversation so far, with its instructions, tools, model and metadata, and takes no instructions, agents, profile, model, effort or metadata. A request_id sent again starts nothing new; without one, the call's own is used. schema, a JSON Schema object, makes the reply of its first turn JSON that follows it, as the provider's structured output. Returns the new agent's name and the handle of its first message, BOT/N, which wait and history take; close it with close_agent once its work is done.",
+                "Start a new agent, made by this one, on work of its own: it works in this agent's folder, in its sandbox and under its approval gates, never more loosely, with this agent's tools, and the message is its first. name is the new agent's whole name, or, with no dot, a name in this agent's namespace, the group its client puts it in: review from shop.lead, in namespace shop, names shop.review. It starts fresh, told the preamble every new agent is told and the folder's AGENTS.md files, skills and memory; with profile, those in the role its file .agents/agents/PROFILE.md describes, in the folder or the home folder, with the role's model, tools and sandbox; or with instructions, exactly that text instead, which takes no profile. model (PROVIDER/MODEL) and effort default to this agent's, or to the profile's model. metadata, keys of 1 to 64 of A-Z a-z 0-9 . _ - and their values, up to 4096 bytes in all, is kept on the new agent and listed with it. With fork=true it starts instead from a copy of this agent's conversation so far, with its instructions, tools, model and metadata, and takes no instructions, profile, model, effort or metadata. A request_id sent again starts nothing new; without one, the call's own is used. schema, a JSON Schema object, makes the reply of its first turn JSON that follows it, as the provider's structured output. Returns the new agent's name and the handle of its first message, BOT/N, which wait and history take; close it with close_agent once its work is done.",
                 json!({"type":"object","properties":{
                 "name":{"type":"string","minLength":1,"maxLength":128},
                 "message":{"type":"string","minLength":1},
                 "instructions":{"type":"string","minLength":1},
-                "agents":{"type":"boolean"},
                 "profile":{"type":"string","minLength":1,"maxLength":128},
                 "model":{"type":"string","minLength":1,"maxLength":256},
                 "effort":{"type":"string","minLength":1,"maxLength":32},
@@ -1463,12 +1462,10 @@ pub enum Agents {
     Spawn {
         name: String,
         message: String,
-        /// Its instructions, as given; else composed, or the preamble.
+        /// Its instructions, as given; else composed for its folder: the
+        /// preamble, the folder's AGENTS.md files, skills and memory.
         instructions: Option<String>,
-        /// Composed: the preamble, the folder's AGENTS.md files, skills
-        /// and memory.
-        agents: bool,
-        /// Composed as `agents`, in this role.
+        /// The role those are composed in.
         profile: Option<String>,
         model: Option<String>,
         effort: Option<String>,
@@ -2827,8 +2824,6 @@ impl Registry {
                     name: String,
                     message: String,
                     instructions: Option<String>,
-                    #[serde(default)]
-                    agents: bool,
                     profile: Option<String>,
                     model: Option<String>,
                     effort: Option<String>,
@@ -2865,20 +2860,19 @@ impl Registry {
                 let profile = args.profile.filter(|p| !p.trim().is_empty());
                 if args.fork
                     && (instructions.is_some()
-                        || args.agents
                         || profile.is_some()
                         || args.model.is_some()
                         || args.effort.is_some())
                 {
                     return fail_with(
                         "invalid_tool_arguments",
-                        "a fork keeps this agent's instructions, model and effort: give it no instructions, agents, profile, model or effort",
+                        "a fork keeps this agent's instructions, model and effort: give it no instructions, profile, model or effort",
                     );
                 }
-                if instructions.is_some() && (args.agents || profile.is_some()) {
+                if instructions.is_some() && profile.is_some() {
                     return fail_with(
                         "invalid_tool_arguments",
-                        "agents and profile compose instructions; instructions sets them",
+                        "a profile composes instructions; instructions sets them",
                     );
                 }
                 // A fork keeps its source's settings and compaction; a fresh
@@ -2928,7 +2922,6 @@ impl Registry {
                     name,
                     message: args.message,
                     instructions,
-                    agents: args.agents,
                     profile,
                     model: args.model.filter(|m| !m.trim().is_empty()),
                     effort: args.effort.filter(|e| !e.trim().is_empty()),
