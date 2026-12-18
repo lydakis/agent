@@ -1820,33 +1820,75 @@ struct Shown {
     most: usize,
     rows: Vec<Line<'static>>,
     tail: Tail,
+    /// While a delimiter can still change the preview, keep one screen
+    /// of settled rows and their byte boundary in `partial`.
+    resume: Option<(usize, Vec<Line<'static>>)>,
 }
 
-/// Whether the last soft-wrapped row can grow without parsing again.
-#[derive(Clone, Copy, PartialEq)]
+/// Whether a soft-wrapped row can grow on its own. Even if an earlier
+/// delimiter is unresolved, ordinary words can still extend a plain span.
+#[derive(Clone, Copy)]
 enum Tail {
     Redraw,
-    CheckProse,
-    Words,
+    CheckProse { settled: bool },
+    Words { settled: bool },
+}
+
+/// A delimiter left as literal text might pair with one that arrives
+/// later. Only reuse a formatted prefix if the parser consumed them all.
+fn settled(spans: &[Span<'_>]) -> bool {
+    spans.iter().all(|span| {
+        !span
+            .content
+            .bytes()
+            .any(|b| matches!(b, b'*' | b'_' | b'~' | b'`'))
+    })
+}
+
+/// Links, HTML, escapes and math can change earlier spans.
+fn contextual(text: &str) -> bool {
+    text.bytes().any(|b| {
+        matches!(
+            b,
+            b'[' | b']' | b'<' | b'>' | b'&' | b'\\' | b'$' | b'|' | b'^'
+        )
+    })
+}
+
+/// Reparse the final plain span together with the new text. A temporary
+/// letter keeps leading spaces and punctuation in paragraph context,
+/// even if the span starts with a list mark. The flag says the next
+/// piece must start again here, as the current closing marks may change.
+fn inline_tail(last: &str, added: &str) -> Option<(Vec<Span<'static>>, bool)> {
+    let source = format!("x{last}{added}");
+    let words = closed(&source);
+    let mut spans = inline(&words, Style::new());
+    let head = spans.first_mut().filter(|s| s.content.starts_with('x'))?;
+    head.content.to_mut().remove(0);
+    let tentative = words.len() != source.trim_end().len()
+        || words.ends_with(['*', '_', '~', '`'])
+        || !settled(&spans);
+    Some((spans, tentative))
 }
 
 impl Shown {
     fn append_words(&mut self, partial: &str) -> bool {
-        if self.tail == Tail::Redraw {
-            return false;
-        }
         let Some(extra) = partial.strip_prefix(&self.partial) else {
             return false;
         };
         // The old preview trimmed trailing spaces. Once words follow
         // them those spaces belong to the row again.
-        let before = self.partial.trim_end();
+        let (at, rows) = self
+            .resume
+            .as_ref()
+            .map_or((self.partial.len(), &self.rows), |(at, rows)| (*at, rows));
+        let before = self.partial[..at].trim_end();
         let added = &partial[before.len()..];
-        if !added.is_ascii() || added.contains(INLINE_MARKS) || added.contains('\n') {
+        if !added.is_ascii() || added.contains(['\n', '\r', '\t']) {
             return false;
         }
         // Start at a soft wrap, never in a cut word or on the bullet.
-        let Some(last) = self.rows.last() else {
+        let Some(last) = rows.last() else {
             return false;
         };
         if last.alignment == Some(crate::transcript::CUT)
@@ -1855,18 +1897,11 @@ impl Shown {
         {
             return false;
         }
-        // Check the prefix once, only when plain words actually follow.
-        // Links, HTML, escapes and math can change earlier spans.
-        if self.tail == Tail::CheckProse
-            && before.bytes().any(|b| {
-                matches!(
-                    b,
-                    b'[' | b']' | b'<' | b'>' | b'&' | b'\\' | b'$' | b'|' | b'^'
-                )
-            })
-        {
-            return false;
-        }
+        let stable = match self.tail {
+            Tail::CheckProse { settled } if !contextual(before) => settled,
+            Tail::CheckProse { .. } | Tail::Redraw => return false,
+            Tail::Words { settled } => settled,
+        };
         let mut line = last.clone();
         // Keep the invisible continuation mark so copying across the
         // join still works. wrap_lines supplies the two spaces again.
@@ -1880,7 +1915,36 @@ impl Shown {
         {
             return false;
         }
-        span.content.to_mut().push_str(added.trim_end());
+        let mut tentative = false;
+        if added.contains(INLINE_MARKS) {
+            // Begin at a word boundary in settled prose. Fall back to
+            // the full renderer if the tentative tail gets long.
+            const MAX_INLINE_BYTES: usize = 2 * 1024;
+            if !stable
+                || !added.starts_with(' ')
+                || added.len() > MAX_INLINE_BYTES
+                || contextual(added)
+            {
+                return false;
+            }
+            let Some((spans, open)) = inline_tail(&span.content, added) else {
+                return false;
+            };
+            tentative = open;
+            line.spans.pop();
+            line.spans.extend(spans);
+        } else {
+            span.content.to_mut().push_str(added.trim_end());
+        }
+        if tentative {
+            if let Some((_, base)) = &self.resume {
+                self.rows.clone_from(base);
+            } else {
+                self.resume = Some((at, self.rows.clone()));
+            }
+        } else if let Some((_, rows)) = self.resume.take() {
+            self.rows = rows;
+        }
         self.rows.pop();
         self.rows.extend(wrap_lines(
             line,
@@ -1890,7 +1954,7 @@ impl Shown {
         ));
         self.rows.drain(..self.rows.len().saturating_sub(self.most));
         self.partial.push_str(extra);
-        self.tail = Tail::Words;
+        self.tail = Tail::Words { settled: stable };
         true
     }
 }
@@ -2542,15 +2606,18 @@ impl Markdown {
             None => &[],
         };
         let words = closed(partial);
+        let spans = inline(&words, Style::new());
         // A synthetic closing mark or a delimiter at the edge can
         // change earlier spans as more text arrives.
         let tail =
             if words.len() == partial.trim_end().len() && !words.ends_with(['*', '_', '~', '`']) {
-                Tail::CheckProse
+                Tail::CheckProse {
+                    settled: settled(&spans),
+                }
             } else {
                 Tail::Redraw
             };
-        let shown = prose_rows(&words, width);
+        let shown = wrap_lines(Line::from(spans), width, Line::from("  "), Line::from("  "));
         let mut out = Vec::with_capacity(rows.len() + shown.len() + 1);
         if gap && self.any && !(self.prose.is_some() && self.gapped) {
             out.push(Line::from("  "));
@@ -2606,6 +2673,7 @@ impl Markdown {
         let (rows, tail) = self.preview(partial, width, first, most);
         *cache = Some(Shown {
             tail,
+            resume: None,
             landed,
             colored,
             partial: partial.to_owned(),
@@ -3585,6 +3653,94 @@ mod tests {
         assert!(!open.iter().any(|row| row.contains('│')), "{open:?}");
         let rest = text(&markdown.end(40, false));
         assert!(rest.iter().any(|row| row.contains("│ 1")), "{rest:?}");
+    }
+
+    #[test]
+    fn streaming_inline_marks_match_a_fresh_preview_at_each_piece() {
+        let pieces = [
+            " **bold",
+            " over several",
+            " rows**",
+            " and more.",
+            " `inline",
+            " code",
+            "`",
+            " here.",
+            " *one* and **two**.",
+            " ~~old",
+            " text~~.",
+            " _another_",
+            " word",
+            " **",
+            "more",
+            "**. Some **東京** text.",
+            " **nested *marks",
+            "* here**.",
+            " [link](https://example.org",
+            ") and **more**.",
+        ];
+        for prefix in [
+            "A paragraph with a long plain line of words. ",
+            "A **strong** word and some `code`. ",
+            "A wide 界 character and a café. ",
+            "Words with **a literal delimiter * left over**. ",
+        ] {
+            for width in [10, 17, 32, 80] {
+                for most in [1, 3, usize::MAX] {
+                    let mut markdown = Markdown::default();
+                    let mut source = prefix.repeat(4);
+                    markdown.open_last(&source, width, true, most);
+                    for piece in pieces {
+                        source.push_str(piece);
+                        let expected = markdown.preview(&source, width, true, most).0;
+                        for _ in 0..2 {
+                            assert_eq!(
+                                markdown.open_last(&source, width, true, most),
+                                expected,
+                                "{source:?} at {width} × {most}"
+                            );
+                        }
+                    }
+                    let mut fresh = Markdown::default();
+                    assert_eq!(
+                        markdown.feed(&source, width, true),
+                        fresh.feed(&source, width, true)
+                    );
+                    assert_eq!(markdown.end(width, false), fresh.end(width, false));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_tentative_inline_preview_can_reflow_and_return_to_the_full_source() {
+        let markdown = Markdown::default();
+        let mut source = "The **release** is `ready`. ".repeat(30);
+        markdown.open_last(&source, 40, true, 2);
+        source.push_str(" **one");
+        markdown.open_last(&source, 40, true, 2);
+        assert!(markdown.shown.borrow().as_ref().unwrap().resume.is_some());
+        for piece in [" more", " word**", " here."] {
+            source.push_str(piece);
+            assert_eq!(
+                markdown.open_last(&source, 40, true, 2),
+                markdown.preview(&source, 40, true, 2).0
+            );
+        }
+        assert!(markdown.shown.borrow().as_ref().unwrap().resume.is_none());
+        source.push_str(" `another");
+        markdown.open_last(&source, 40, true, 2);
+        source.push_str(&" word".repeat(500));
+        assert_eq!(
+            markdown.open_last(&source, 40, true, 2),
+            markdown.preview(&source, 40, true, 2).0
+        );
+        assert!(markdown.shown.borrow().as_ref().unwrap().resume.is_none());
+        source.push_str("`.");
+        assert_eq!(
+            markdown.open_last(&source, 25, true, 4),
+            markdown.preview(&source, 25, true, 4).0
+        );
     }
 
     #[test]

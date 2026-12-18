@@ -865,6 +865,46 @@ words fell from 5.540 to 1.290 ms. The 120 frames adding bold text still
 required a full parse (5.567 → 5.577 ms median). Fence and table
 frames do not take the paragraph shortcut.
 
+### Changes to inline formatting
+
+Using the same command and timing boundaries, compare `96a0ff0`
+(the expanded fixture on `4f6f7bf`) with incremental inline previews.
+Linux, Rust 1.100.0, 2026-12-18, unoptimized test profile. Ten rounds
+of before, after, after, before and ten with the order reversed give
+960 frames per build per fixture.
+The two new cases start with the same 16,800-byte formatted paragraph.
+
+- **Complete spans** append a bold word, inline code and ordinary text
+  on every frame.
+- **Split spans** alternate bold and inline code. Each span arrives in
+  three pieces followed by a fourth frame of ordinary text.
+- **Mixed** continues the earlier test with new bold text every fourth
+  frame. The next two rows separate those 240 frames from the other
+  720. The p95 uses the nearest rank within each group.
+
+| Stream | Key through draw, median ms | Key through draw, p95 ms | Delta through draw, median ms |
+|---|---:|---:|---:|
+| Complete spans | 5.557 → 1.332 | 7.996 → 1.886 | 5.573 → 1.347 |
+| Split spans | 5.475 → 1.325 | 10.631 → 2.180 | 5.491 → 1.340 |
+| Mixed | 1.434 → 1.279 | 6.035 → 1.933 | 1.454 → 1.294 |
+| Mixed, bold frames | 5.549 → 1.316 | 8.577 → 2.082 | 5.564 → 1.330 |
+| Mixed, plain frames | 1.348 → 1.260 | 2.010 → 1.892 | 1.362 → 1.273 |
+| Short paragraph | 0.646 → 0.639 | 3.158 → 3.244 | 0.659 → 0.652 |
+| Long paragraph | 1.146 → 1.129 | 1.948 → 1.828 | 1.159 → 1.143 |
+| Formatted paragraph receiving words | 1.282 → 1.254 | 2.401 → 1.850 | 1.296 → 1.268 |
+| Rust fence | 1.163 → 1.159 | 1.379 → 2.061 | 1.316 → 1.315 |
+| Held table | 0.540 → 0.533 | 0.648 → 1.084 | 0.557 → 0.552 |
+
+The fence and table bypass paragraph layout. Their medians barely
+changed but their p95 values rose in both run orders, with slow frames
+clustered in a few processes. As a separate check, pin both test binaries
+to Linux CPU 2 and run five rounds of ABBA BAAB (A before, B after),
+480 frames per fixture per build. Fence p95 went from 1.303 to 1.369 ms
+and table p95 from 0.606 to 0.616 ms. Complete and split span p95 went
+from 5.962 to 1.518 and 5.808 to 1.548 ms respectively. The cause of
+the control variation is uncertain. These timings support a gain for
+inline formatting only.
+
 ## Turn ledger
 
 `python3 -m bench.turn_ledger STORE [--days 3]` reads a store read-only

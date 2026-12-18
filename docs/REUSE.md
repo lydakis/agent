@@ -76,6 +76,25 @@ lets keys bypass that limit](https://github.com/lydakis/agent/blob/9e5cf4cd0cb63
 Keep that policy. This benchmark measures work within a frame, so it
 cannot establish whether changing queue policy would help.
 
+### Inline formatting during a reply
+
+Source review on 2026-12-18. [Pi checks whether earlier inline state
+can affect a block](https://github.com/badlogic/pi-mono/blob/ae0b01d516105dd4b77c98b4c9f87251d24ddcae/packages/tui/src/components/markdown.ts#L258-L291)
+before reusing its tokens, and always processes the final block.
+[Codex tracks a safe source range](https://github.com/openai/codex/blob/0fc835be7b8dc3d381674ac11816ffc5c6010f17/codex-rs/tui/src/streaming/prose_preview.rs#L34-L111)
+for its temporary preview. A single long paragraph in Sonny can have
+hundreds of settled spans even while its final span is still changing.
+
+Reuse those rows only when the parser consumed the earlier delimiters.
+Reparse from the final plain span at a soft wrap, keeping one previous
+viewport while the new marks could still change. The shortcut applies
+to ASCII additions separated by a space. For non-ASCII additions, links,
+HTML, math, uncertain boundaries or more than 2 KiB of tentative text,
+render from the full source. This limit bounds the tentative text without
+truncating the reply. The [inline benchmarks](BENCHMARKS.md#changes-to-inline-formatting)
+compare Sonny revisions with identical events. The cost of the first
+layout and rendering after a fallback remains outside the speedup claim.
+
 ## Measurement tools
 
 2026-09-26 follow-up: the completion-burst probe reuses the existing synthetic
