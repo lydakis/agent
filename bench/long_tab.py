@@ -222,7 +222,7 @@ def run(build, args, size, long):
     window = None
     try:
         window = opened(fleet)
-        window.expect(composer=has('Message'), own=has(f'reply {args.turns - 5}')).wait(300)
+        window.expect(composer=has('Message'), own=has(f'reply {(args.turns - 1) // 5 * 5}')).wait(300)
         quiet([window.pid, fleet.daemon.pid])
         time.sleep(1)
         result['typing'] = type_keys(window, args.keys)
