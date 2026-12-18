@@ -522,6 +522,21 @@ fn unknown(machine: &str, how: &str) -> Failed {
     )
 }
 
+/// When the link of `machine` in `dir`, closed under a call made at
+/// `since`, was last heard, as its session said as it ended, which it says
+/// before it lets the call go: a machine asleep goes quiet first.
+fn last_heard(dir: &Path, machine: &str, since: u64) -> String {
+    let ended = said_in(dir, machine, "ended");
+    match (ended["at"].as_u64(), ended["heard"].as_u64()) {
+        (Some(at), Some(heard)) if at >= since => format!(
+            " (last heard from at {}, {} s before it closed)",
+            crate::asks::clock((heard / 1000) as i64, (at / 1000) as i64),
+            at.saturating_sub(heard) / 1000
+        ),
+        _ => String::new(),
+    }
+}
+
 /// One JSON message from `reader`, at most `max` bytes; none at its end.
 /// `heard`, when given, is set to when the last of its bytes came, so a
 /// frame that takes long to come still says the other end is there.
@@ -1230,6 +1245,7 @@ async fn call_in(
     steps: Option<&Steps>,
     slot: Option<BulkSlot>,
 ) -> Result<Received, Failed> {
+    let started = now_ms();
     let (mut read, mut write) = connect(dir, machine, tool, payload, slot).await?;
     let gone = |_| not_connected(dir, machine);
     // Queued at once while the machine is there, however long the call
@@ -1253,14 +1269,18 @@ async fn call_in(
         let Ok(Some((mut said, slot))) = said else {
             return Err(match (sent, taken) {
                 (false, _) => not_connected(dir, machine),
-                (true, false) => unknown(
-                    machine,
-                    "may have been sent the call, and its link closed before it took it",
-                ),
-                (true, true) => unknown(
-                    machine,
-                    "took the call, then its link closed before the call ended",
-                ),
+                (true, taken) => {
+                    let how = match taken {
+                        false => {
+                            "may have been sent the call, and its link closed before it took it"
+                        }
+                        true => "took the call, then its link closed before the call ended",
+                    };
+                    unknown(
+                        machine,
+                        &(how.to_owned() + &last_heard(dir, machine, started)),
+                    )
+                }
             });
         };
         sent |= said.value.get("sent").is_some();
@@ -1993,6 +2013,7 @@ pub async fn keep(hub: crate::mcp::Hub) {
             tokio::time::sleep(Duration::from_secs(5)).await;
             continue;
         };
+        crate::awake::set(config.sonny.prevent_idle_sleep);
         let links = config.sonny.links;
         running.retain(|key, (link, job)| {
             let kept = links.get(key) == Some(link) && !job.is_finished();
@@ -2558,6 +2579,9 @@ async fn dial(
                         from
                     });
                     let job = running.spawn(async move {
+                        // This machine kept from idle sleep until the call
+                        // ends, aborted too.
+                        let _awake = crate::awake::hold();
                         out.tell(&json!({"id": id, "ack": true}));
                         let answer = match stream {
                             Some(down) => voice::lend(id, &called["payload"], down, &out)
@@ -4751,7 +4775,7 @@ mod tests {
         let helper = dir.join("sonny-voice");
         std::fs::write(
             &helper,
-            "#!/bin/sh\nprintf '%s|%s|%s' \"$SONNY_VOICE_NAME\" \"$SONNY_VOICE_MICROPHONE\" \"$SONNY_VOICE_SPEAKER\" > \"$0.name\"\nexec cat\n",
+            "#!/bin/sh\nprintf '%s|%s|%s|%s' \"$SONNY_VOICE_NAME\" \"$SONNY_VOICE_MICROPHONE\" \"$SONNY_VOICE_SPEAKER\" \"$SONNY_VOICE_SPEAKER_ONLY\" > \"$0.name\"\nexec cat\n",
         )
         .unwrap();
         std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -4762,7 +4786,7 @@ mod tests {
         let (to, down) = mpsc::unbounded_channel();
         let program = helper.clone();
         let lent = tokio::spawn(async move {
-            let payload = json!({"name": "lead", "microphone": "USB Mic"});
+            let payload = json!({"name": "lead", "microphone": "USB Mic", "speaker_only": "1"});
             voice::lend_with(&program, 4, &payload, down, &out).await
         });
         to.send(Message::with_bin(
@@ -4775,7 +4799,7 @@ mod tests {
         assert_eq!(msg.bin, [1, 2, 3]);
         assert_eq!(
             std::fs::read_to_string(dir.join("sonny-voice.name")).unwrap(),
-            "lead|USB Mic|"
+            "lead|USB Mic||1"
         );
         // The call let go here ends it, the helper with it.
         drop(to);
@@ -4885,10 +4909,21 @@ mod tests {
         // Long past `ACK`: a machine that took the call is waited for.
         tokio::time::sleep(ACK + Duration::from_secs(1)).await;
         assert!(!call.is_finished());
+        // Its session says when it last heard the machine as it ends.
+        let at = now_ms();
+        let heard = at - 47_000;
+        let ended = json!({"at": at, "heard": heard, "why": quiet_why()});
+        std::fs::write(lab.dir.join("m.ended"), ended.to_string()).unwrap();
         lab.session.abort();
         let (code, detail) = ended_by(call).await;
         assert_eq!(code, "tool_outcome_unknown", "{detail}");
-        assert!(detail.contains("took the call"), "{detail}");
+        let clock = crate::asks::clock((heard / 1000) as i64, (at / 1000) as i64);
+        assert!(
+            detail.contains(&format!(
+                "took the call, then its link closed before the call ended (last heard from at {clock}, 47 s before it closed)"
+            )),
+            "{detail}"
+        );
     }
 
     #[test]
