@@ -184,9 +184,10 @@ def unpacked_file():
 
 
 def back_137(conn):
-    """The hosts each sandboxed call's proxy let through or refused go; the
-    audit trail's rows of the calls stay."""
+    """The hosts each sandboxed call's proxy let through or refused go, with
+    the index that finds a step's row of the trail; the rows stay."""
     run(conn, "DROP TABLE audit_hosts")
+    run(conn, "DROP INDEX audit_steps")
 
 
 def back_136(conn):

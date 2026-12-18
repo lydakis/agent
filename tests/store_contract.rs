@@ -25062,6 +25062,25 @@ fn a_page_of_the_trail_holds_a_bounded_number_of_hosts() {
     assert_eq!(rows[0]["hosts"].as_array().map(Vec::len), Some(PAGE));
     assert_eq!(rows[0]["hosts"][0]["host"], "h0.example");
     assert_eq!(rows[0]["hosts_more"], 7);
+    // A trim deletes hosts a piece at a time, before their rows.
+    use agent_runtime::store::audit::TRIM_PIECE;
+    let more: Vec<_> = (0..TRIM_PIECE)
+        .map(|n| {
+            let reached = Reached {
+                at_ms: n as i64,
+                protocol: "http",
+                host: format!("t{n}.example"),
+                port: 80,
+                reason: "allow",
+            };
+            Heard::once(turn, "s1".to_owned(), reached)
+        })
+        .collect();
+    db.audit_hosts(&more).unwrap();
+    let bound = rows[0]["id"].as_i64().unwrap() + 1;
+    assert_eq!(db.audit_trim(bound).unwrap(), (0, true));
+    assert_eq!(db.audit_trim(bound).unwrap(), (1, false));
+    assert!(trail(&db).is_empty());
 }
 
 /// A step's hosts can come to be kept after its call answered, which
@@ -25785,8 +25804,8 @@ fn the_trail_outlives_its_bot_and_goes_only_by_a_trim() {
         db.audit_bound(None, Some(0)).unwrap(),
         rows[0]["id"].as_i64().unwrap()
     );
-    assert_eq!(db.audit_trim(bound).unwrap(), 1);
-    assert_eq!(db.audit_trim(bound).unwrap(), 0);
+    assert_eq!(db.audit_trim(bound).unwrap().0, 1);
+    assert_eq!(db.audit_trim(bound).unwrap().0, 0);
     assert!(trail(&db).is_empty());
 }
 
@@ -25825,7 +25844,7 @@ fn a_trim_under_a_running_call_never_hands_its_row_to_another() {
     // The whole trail goes while the first call runs; the next call's row
     // takes a new id, so the first one's end changes nothing of it.
     let bound = db.audit_bound(None, Some(i64::MAX)).unwrap();
-    assert_eq!(db.audit_trim(bound).unwrap(), 1);
+    assert_eq!(db.audit_trim(bound).unwrap().0, 1);
     db.tool_start(turn, &second, false, false).unwrap();
     db.tool_finish(turn, "r1", &result("ok")).unwrap();
     let rows = trail(&db);
@@ -25873,7 +25892,7 @@ fn a_gated_step_is_told_done_once_even_when_its_row_was_trimmed() {
     db.step_check("Lead", turn, "c1/1", 0, false).unwrap();
     // The person trims the whole trail while the step runs.
     let bound = db.audit_bound(None, Some(i64::MAX)).unwrap();
-    assert_eq!(db.audit_trim(bound).unwrap(), 2);
+    assert_eq!(db.audit_trim(bound).unwrap().0, 2);
     let before = db.last_event_id().unwrap();
     db.step_result("Lead", turn, "c1", "1", true, None).unwrap();
     // Its end is still told, once: a judge sees it done.

@@ -3668,11 +3668,17 @@ pub async fn run(config: Configuration) -> Result<()> {
     let _left_kept = left_sender.clone();
     // Each host a sandboxed call's proxy let through or refused, kept with
     // that call in the audit trail.
+    // Its sender is let go at shutdown, whatever still holds the daemon,
+    // so the task keeps what it heard and ends.
     let (reached_sender, reached) = mpsc::unbounded_channel();
-    tokio::spawn(keep_reached(store.clone(), reached));
+    let reached_keeper = tokio::spawn(keep_reached(store.clone(), reached));
+    let reached_open = Arc::new(std::sync::Mutex::new(Some(reached_sender)));
+    let open = reached_open.clone();
     daemon.recording = Some(agent_runtime::sandbox::Recording(Arc::new(
         move |turn, call: &str, heard| {
-            let _ = reached_sender.send((turn, call.to_owned(), heard));
+            if let Some(sender) = open.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                let _ = sender.send((turn, call.to_owned(), heard));
+            }
         },
     )));
     daemon.capabilities = daemon.socket.as_deref().map(|socket| {
@@ -4689,6 +4695,12 @@ pub async fn run(config: Configuration) -> Result<()> {
     let handles = service.handles.clone();
     let firehose_hub = service.hub.clone();
     drop(service);
+    // Every host heard is kept, and the task holding the store ends.
+    reached_open
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    let _ = reached_keeper.await;
     if tokio::time::timeout(Duration::from_secs(5), &mut publisher)
         .await
         .is_err()
@@ -9795,11 +9807,11 @@ impl Service {
                     let result = async {
                         let mut trimmed = 0;
                         loop {
-                            let piece = store
+                            let (piece, more) = store
                                 .op("audit_trim", move |db| db.audit_trim(bound))
                                 .await?;
                             trimmed += piece;
-                            if piece < agent_runtime::store::audit::TRIM_PIECE {
+                            if !more {
                                 return Ok(json!({"trimmed":trimmed,"before":bound}));
                             }
                         }

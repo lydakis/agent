@@ -241,15 +241,12 @@ impl Heard {
 /// and reason, counting how often and when first and last. A call with
 /// no row, as none of a trimmed trail has, keeps none.
 pub fn hosts(conn: &Connection, heard: &[Heard]) -> Result<()> {
-    // A step's row of `steps` goes once its call answers, which can come
-    // before its hosts are kept: its row of the trail is then found past
-    // its call's, by its call and step.
+    // A call's row by its call; a step's by its call and step, as the
+    // step's own row of `steps` goes once its call answers.
     let mut row = conn.prepare_cached(
-        "SELECT COALESCE((SELECT audit FROM tools WHERE turn=?1 AND call_id=?2),
-                         (SELECT audit FROM steps WHERE turn=?1 AND call_id=?2),
-                         (SELECT id FROM audit
-                          WHERE id>=(SELECT audit FROM tools WHERE turn=?1 AND call_id=?3)
-                            AND turn=?1 AND call_id=?3 AND step=?4 ORDER BY id LIMIT 1))",
+        "SELECT CASE WHEN ?3 IS NULL THEN (SELECT audit FROM tools WHERE turn=?1 AND call_id=?2)
+            ELSE (SELECT id FROM audit WHERE turn=?1 AND call_id=?3 AND step=?4
+                  ORDER BY id DESC LIMIT 1) END",
     )?;
     let mut keep = conn.prepare_cached(
         "INSERT INTO audit_hosts(audit,host,port,protocol,reason,first_ms,last_ms,count)
@@ -515,21 +512,26 @@ fn attach_hosts(conn: &Connection, rows: &mut [Value]) -> Result<()> {
     Ok(())
 }
 
-/// Delete up to [`TRIM_PIECE`] of the oldest rows below id `before`, with
-/// the hosts kept with them: how many went. A trim is a series of these
-/// until one deletes none.
-pub fn trim(conn: &Connection, before: i64) -> Result<usize> {
+/// Delete up to [`TRIM_PIECE`] of the oldest rows below id `before`, the
+/// hosts kept with them first, a piece of those at a time: how many rows
+/// went, and whether any row or host below `before` is left. A trim is a
+/// series of these until none is.
+pub fn trim(conn: &Connection, before: i64) -> Result<(usize, bool)> {
+    let hosts = conn
+        .prepare_cached(
+            "DELETE FROM audit_hosts WHERE (audit,host,port,protocol,reason) IN
+                (SELECT audit,host,port,protocol,reason FROM audit_hosts WHERE audit<? LIMIT ?)",
+        )?
+        .execute(params![before, TRIM_PIECE as i64])?;
+    if hosts == TRIM_PIECE {
+        return Ok((0, true));
+    }
     let trimmed = conn
         .prepare_cached(
             "DELETE FROM audit WHERE id IN (SELECT id FROM audit WHERE id<? ORDER BY id LIMIT ?)",
         )?
         .execute(params![before, TRIM_PIECE as i64])?;
-    // Every row older than the oldest left is gone, and its hosts with it.
-    conn.prepare_cached(
-        "DELETE FROM audit_hosts WHERE audit<COALESCE((SELECT MIN(id) FROM audit),?)",
-    )?
-    .execute([i64::MAX])?;
-    Ok(trimmed)
+    Ok((trimmed, trimmed == TRIM_PIECE))
 }
 
 /// The id below which a trim to `before_ms` deletes: the first row at or

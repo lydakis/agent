@@ -5763,6 +5763,7 @@ impl Database {
                 step TEXT, tool TEXT NOT NULL, kind TEXT, place TEXT, approved TEXT NOT NULL,
                 access TEXT NOT NULL, ms INTEGER, outcome TEXT NOT NULL, preview TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS audit_person ON audit(id,bot) WHERE approved='person';
+            CREATE INDEX IF NOT EXISTS audit_steps ON audit(turn,call_id,step) WHERE step IS NOT NULL;
             CREATE TABLE IF NOT EXISTS audit_hosts(audit INTEGER NOT NULL, host TEXT NOT NULL,
                 port INTEGER NOT NULL, protocol TEXT NOT NULL, reason TEXT NOT NULL,
                 first_ms INTEGER NOT NULL, last_ms INTEGER NOT NULL, count INTEGER NOT NULL,
@@ -16211,8 +16212,8 @@ impl Database {
         audit::trim_bound(&self.conn, before, before_ms)
     }
     /// One piece of a trim of the audit trail below id `before`: how many
-    /// rows went.
-    pub fn audit_trim(&mut self, before: i64) -> Result<usize> {
+    /// rows went, and whether any is left.
+    pub fn audit_trim(&mut self, before: i64) -> Result<(usize, bool)> {
         let tx = self.conn.savepoint()?;
         let trimmed = audit::trim(&tx, before)?;
         tx.commit()?;

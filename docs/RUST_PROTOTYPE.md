@@ -4382,7 +4382,10 @@ with the fields of Codex's audit event: the host, the port, the protocol
 `not_allowed_local`), one entry for each, counting how often and when
 first and last. So `*` records where a command went without keeping it
 from anywhere. The proxy tells a daemon task, which writes what it heard
-while its last write ran in one job, off every turn's path. On Linux the command runs
+while its last write ran in one job of at most 4,096, folded by call and
+host, off every turn's path. A step's row is found by its call and step
+(an index of the trail's step rows). A trim deletes hosts a piece at a
+time, before their rows. On Linux the command runs
 under a bridge, the agent binary (`--agent-run-as-proxy`), that listens on
 the sandbox's own loopback and hands each connection to the proxy by a
 descriptor, as the bot's socket is handed; loopback stays the sandbox's
