@@ -15,10 +15,10 @@ use std::path::{Path, PathBuf};
 /// Keys, not documents: bounds the read that starts every daemon.
 pub const MAX: u64 = 64 * 1024;
 
-/// `~/.agent/keys`, the folder the keys file is in and staged in, which
-/// no sandboxed command reads.
+/// `keys` in the agent's home, the folder the keys file is in and staged
+/// in, which no sandboxed command reads.
 pub fn folder() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".agent/keys"))
+    crate::config::home().map(|home| home.join("keys"))
 }
 
 pub fn path() -> Option<PathBuf> {
@@ -40,8 +40,8 @@ pub fn chatgpt_login() -> Option<PathBuf> {
 /// it set nothing moves.
 pub fn move_chatgpt_login() -> std::io::Result<()> {
     let named = std::env::var_os("AGENT_CHATGPT_LOGIN").is_some_and(|path| !path.is_empty());
-    match std::env::var_os("HOME") {
-        Some(home) if !named => move_login(&PathBuf::from(home).join(".agent")),
+    match crate::config::home() {
+        Some(home) if !named => move_login(&home),
         _ => Ok(()),
     }
 }

@@ -65,6 +65,8 @@ The first command starts the daemon in the background. Conversations live in
 `~/.agent/state.sqlite` and survive daemon and machine restarts. `--new`
 creates the named bot; leave it out to continue that conversation.
 `--pretty` renders events for people; omit it for JSON Lines.
+Everything the agent keeps lives in `~/.agent`; set `AGENT_HOME` to keep it
+elsewhere, as `CODEX_HOME` does for Codex.
 
 The CLI runs tools with your permissions unless you select a
 [sandbox](docs/RUST_PROTOTYPE.md#sandbox). Sonny sandboxes agents by default.

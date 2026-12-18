@@ -82,7 +82,7 @@ fn job(places: &Places) -> PathBuf {
 
 /// What its nights did, and the agent under way.
 fn state_path(home: &Path) -> PathBuf {
-    home.join(".agent/sonny/memory-cleanup.json")
+    crate::own::folder_in(home).join("memory-cleanup.json")
 }
 
 fn memory_root(home: &Path) -> PathBuf {
@@ -776,7 +776,7 @@ pub fn by_default(lead: &Value, store: &Path, socket: &Path) {
         socket: Some(socket.to_owned()),
     };
     std::thread::spawn(move || {
-        let record = home.join(".agent/sonny/migrated");
+        let record = crate::own::folder_in(&home).join("migrated");
         if !crate::upgrade::once(&record, MOVED, || moved(&home, &sonny, model.as_deref())) {
             return;
         }
@@ -794,7 +794,7 @@ pub fn by_default(lead: &Value, store: &Path, socket: &Path) {
 /// Where why Sonny could not schedule the nightly cleanup is kept, until
 /// it can.
 pub(crate) fn unscheduled_path(home: &Path) -> PathBuf {
-    home.join(".agent/sonny/cleanup-not-scheduled.json")
+    crate::own::folder_in(home).join("cleanup-not-scheduled.json")
 }
 
 /// Keep why the cleanup could not be scheduled, or, once it was, forget it.

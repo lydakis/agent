@@ -12,13 +12,13 @@ use std::{
 const WINDOW_HEIGHT: u32 = 1600;
 
 /// The folder drawn pages, their pictures and the browser's screenshots
-/// are kept in: Sonny's own, under `~/.agent`, which no sandboxed command
-/// writes, never the shared temporary folder, where an agent could put a
-/// link in a file's place for the browser or Sonny to follow, or a file of
-/// its own where Sonny looks for one it kept.
+/// are kept in: Sonny's own, in the agent's home, which no sandboxed
+/// command writes, never the shared temporary folder, where an agent could
+/// put a link in a file's place for the browser or Sonny to follow, or a
+/// file of its own where Sonny looks for one it kept.
 pub fn pages() -> PathBuf {
-    match std::env::var_os("HOME") {
-        Some(home) => PathBuf::from(home).join(".agent/sonny/pages"),
+    match crate::own::folder() {
+        Some(folder) => folder.join("pages"),
         None => std::env::temp_dir().join("sonny-pages"),
     }
 }

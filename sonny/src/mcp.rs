@@ -488,9 +488,10 @@ impl Live {
     }
 }
 
-/// Where the person's servers' listings are kept: `~/.agent/sonny/mcp`.
+/// Where the person's servers' listings are kept: `mcp` in Sonny's own
+/// folder.
 pub fn cache_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".agent/sonny/mcp"))
+    crate::own::folder().map(|folder| folder.join("mcp"))
 }
 
 /// What `server`'s last listing in `cache` says, if it was made with
