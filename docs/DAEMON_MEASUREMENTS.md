@@ -20273,3 +20273,81 @@ warns. Idle RSS is before any turn runs, where nothing here allocates; two
 more alternating footprint rounds each (head, base, head, base) read
 24.98 to 25.60 MiB on head and 25.36 to 25.83 MiB on base, so the gap above
 is the machine, not the change.
+
+## Indexed `history_search_bots` and tightened `history_search` lineage walks
+
+Observed 2026-12-18 on Linux x86_64 (`perf/daemon-history-search`, based on
+`16f09fd` against `cc05524`, release `--locked` builds). Anchored to
+`bench/load_profile.json` where `store_ops.history_search` was the #3 store
+operation (290.4 s across 91 calls, 3,191 ms mean, 60,159 ms max).
+
+Five changes in `src/store/db.rs` (zero schema changes, zero `unsafe`):
+- `history_search_bots` now uses `history_index.trigrams` when matching bots
+  exceed one `SEARCH_PIECE` (256 total nodes across matching bots via
+  `bots JOIN lineage`): walks only the unindexed tail (`head > indexed_to`),
+  hands off `<= indexed_to` in one snapshot, and resolves each candidate's
+  oldest matching owner in O(1) via `lineage.start` -> `messages(node)` ->
+  `bots` (avoiding `nodes` reads on unrelated bots' turns), falling back to
+  `nodes` + `turns` + `forks` for deleted fork sources and switched branches.
+  Unindexed walks also jump past `before` via `lineage` skip pointers and read
+  size + contains in one `nodes` lookup (`SEARCH_NODE_CONTAINS`).
+- `deepest_at_most_opt` walks `lineage` skip pointers directly instead of
+  calling `ancestor` per binary-search probe (~21x fewer `place()` queries at
+  depth 208k).
+- `history_search` skips `own`/`before` up front via `lineage`, hands off
+  immediately when `first_at <= indexed_to` without preparing unindexed walk
+  statements or fetching/discarding a 256-node `nodes` piece, walks narrow
+  `lineage` (31 B/row vs ~3.2 KiB/row) stopping at `indexed_to`, and combines
+  size + contains in one `nodes` PK lookup.
+- `search_indexed` starts FTS5 at `at + 1` with `chain` positioned at `at`,
+  caches `(last_start, last_turn)`, and bounds `looks` even inside a
+  long-running `newest` turn by walking its remaining lineage nodes directly
+  instead of resetting `looked = 0`.
+
+### Matched release ABBA (`cc05524` vs head)
+
+Four alternating ABBA rounds per side on a 337.1 MiB store (81,629 nodes at
+~3.1 KiB/item across 300+ bots, 12,000-node deep lead, shared forks + deleted
+source, and a newest turn spanning 70k unrelated matching nodes; 8.2 MiB
+`history_index`) plus a tiny 1-bot/2-turn store. Exact JSON parity verified on
+every workload (paginating `glob_star_rare`, `glob_star_before`, and
+`single_newest_bounded` to completion):
+
+| Workload | Base median, ms | Head median, ms | Change | Ranges |
+| --- | ---: | ---: | ---: | --- |
+| `glob_star_rare` (`*`, rare token, Page 1) | 406.60 | 1.45 | -99.6% | 398.97–481.95 vs 1.35–1.61 (no overlap) |
+| `glob_star_before` (`*`, rare token, `before=mid`) | 525.32 | 1.22 | -99.8% | 511.87–533.23 vs 1.21–1.30 (no overlap) |
+| `glob_star_common` (`*`, match-every-row 11-trigram) | 3.48 | 6.45 | +85.4% | 3.11–3.72 vs 6.27–6.72 (no overlap) |
+| `glob_ns0_common` (`ns0.*`, 4 nodes amid 70k hits) | 0.78 | 0.62 | -20.0% | 0.66–0.83 vs 0.56–0.69 |
+| `glob_fork_shared` (`f.*`, shared forks + deleted src) | 0.59 | 0.55 | -6.6% | 0.58–0.80 vs 0.48–0.60 |
+| `single_deep_rare` (12k-node lead, rare token) | 2.09 | 1.11 | -46.6% | 2.02–2.40 vs 1.04–1.15 (no overlap) |
+| `single_deep_before_lt3` (12k-node lead, `<3` char, `before=50`) | 48.15 | 5.20 | -89.2% | 47.38–48.47 vs 5.02–5.39 (no overlap) |
+| `single_newest_bounded` (newest turn spans 70k hits) | 57.85 | 56.96 | -1.5% | 56.95–58.70 vs 56.15–57.91 |
+| `glob_short_lt3_before` (`ns0.*`, `<3` char, `before=mid`) | 0.64 | 0.50 | -21.6% | 0.46–0.75 vs 0.48–0.53 |
+| `tiny_single_indexed` (1 bot / 2 turns) | 0.53 | 0.44 | -16.8% | 0.50–0.73 vs 0.42–0.61 |
+| `tiny_glob_indexed` (1 bot / 2 turns, `*`) | 0.36 | 0.35 | -2.0% | 0.31–0.60 vs 0.29–0.48 |
+| `tiny_single_short` (1 bot / 2 turns, `<3` char) | 0.38 | 0.37 | -2.5% | 0.32–0.65 vs 0.31–0.55 |
+
+On `glob_star_rare`, base exhausted the 64 MiB byte budget on Page 1 with zero
+matches and required 4 pages (~1.6 s) to finish, while head returned all
+matches on Page 1 in 1.45 ms (~1,100x end-to-end). On `glob_star_common`
+(where every recent node matches an 11-trigram query), FTS5 cursor setup adds
++3.0 ms absolute over popping 20 newest nodes directly.
+
+### Daemon hot-path screen (`bench.perf_gate`, 2 alternating rounds)
+
+| Bench | Measure | Base | Head | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 83.134 | 80.554 | -3.1% |
+| admission | burst submit p99, ms | 21.344 | 18.159 | -14.9% |
+| completion | release to terminal p99, ms | 37.947 | 38.814 | +2.3% |
+| footprint | idle RSS, MiB | 19.039 | 20.539 | +7.9% |
+| footprint | per idle bot, KiB | 2.44 | 2.292 | -6.1% |
+| footprint | RSS after a turn each, MiB | 31.562 | 34.623 | +9.7% |
+| footprint | CPU per turn, ms | 1.355 | 1.385 | +2.1% |
+| footprint | written to disk per turn, KiB | 30.902 | 31.072 | +0.6% |
+| lifecycle | CPU, s | 1.405 | 1.305 | -7.1% |
+| lifecycle | p95 turn, ms | 652.531 | 652.795 | +0.0% |
+| lifecycle | peak RSS, MiB | 29.758 | 30.707 | +3.2% |
+
+Zero store-work-per-turn increases, zero failures, and zero warnings.
