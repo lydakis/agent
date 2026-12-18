@@ -845,27 +845,32 @@ fn words(title: &str) -> Vec<String> {
 /// subject, and is left out.
 fn invite_words(dir: &Path, title: &str, text: &str) -> Vec<String> {
     let mut said: HashMap<String, (u32, u32)> = HashMap::new();
-    for word in counted_words(title) {
-        said.entry(word).or_default().0 += 1;
-    }
-    for word in counted_words(text) {
-        said.entry(word).or_default().1 += 1;
-    }
-    said.retain(|word, _| !word.chars().any(|c| c.is_ascii_digit()));
+    let mut lower = String::new();
+    for_each_counted_word(title, &mut lower, |word| {
+        if !word.bytes().any(|b| b.is_ascii_digit()) {
+            if let Some(entry) = said.get_mut(word) {
+                entry.0 += 1;
+            } else {
+                said.insert(word.to_owned(), (1, 0));
+            }
+        }
+    });
+    for_each_counted_word(text, &mut lower, |word| {
+        if !word.bytes().any(|b| b.is_ascii_digit()) {
+            if let Some(entry) = said.get_mut(word) {
+                entry.1 += 1;
+            } else {
+                said.insert(word.to_owned(), (0, 1));
+            }
+        }
+    });
     let mut held = INDEX.lock().unwrap_or_else(|p| p.into_inner());
     let held = held.get_or_insert_with(HashMap::new);
-    index(dir, held);
-    let threads: Vec<&Indexed> = (held.iter())
-        .filter(|(path, thread)| path.starts_with(dir) && thread.posts > 0)
-        .map(|(_, thread)| thread)
-        .collect();
-    let count = threads.len() as f64;
+    let dir_index = refresh_dir(dir, held);
+    let count = dir_index.as_ref().map_or(0, |d| d.active_threads) as f64;
     let mut scored: Vec<(f64, String)> = (said.into_iter())
         .map(|(word, (title, text))| {
-            let holding = threads
-                .iter()
-                .filter(|t| t.words.contains_key(&word))
-                .count() as f64;
+            let holding = dir_index.as_ref().map_or(0, |d| d.df(&word)) as f64;
             let weight = (1.0 + (count - holding + 0.5) / (holding + 0.5)).ln();
             let tf = TITLE_BOOST * f64::from(title) + f64::from(text);
             (weight * tf * (BM25_K1 + 1.0) / (tf + BM25_K1), word)
@@ -2454,106 +2459,490 @@ pub fn pointer_on() -> bool {
 /// A title's or brief's words that matching weighs: those of four letters
 /// or more, as invites take a title's, lowercased, each once.
 fn match_words(text: &str) -> Vec<String> {
-    let mut words: Vec<String> = counted_words(text).collect();
+    let mut words = Vec::new();
+    let mut lower = String::new();
+    for_each_counted_word(text, &mut lower, |word| words.push(word.to_owned()));
     words.sort();
     words.dedup();
     words
 }
 
-/// [`match_words`] as often as `text` says each.
-fn counted_words(text: &str) -> impl Iterator<Item = String> + '_ {
-    (text.split(|c: char| !c.is_alphanumeric()))
-        .filter(|word| word.chars().count() >= 4)
-        .map(str::to_lowercase)
+/// Calls `f` with each word of `text` that [`match_words`] weighs, as often
+/// as `text` says it, reusing `lower` so ASCII words allocate nothing.
+fn for_each_counted_word(text: &str, lower: &mut String, mut f: impl FnMut(&str)) {
+    for word in text.split(|c: char| !c.is_alphanumeric()) {
+        if word.len() < 4 {
+            continue;
+        }
+        if word.is_ascii() {
+            if word.bytes().any(|b| b.is_ascii_uppercase()) {
+                lower.clear();
+                lower.push_str(word);
+                lower.make_ascii_lowercase();
+                f(lower);
+            } else {
+                f(word);
+            }
+        } else if word.chars().count() >= 4 {
+            f(&word.to_lowercase());
+        }
+    }
 }
 
-/// What the pointer keeps of one thread: its words counted, in its title
-/// and in its posts, as far as it read, and what the pointer says of it.
+/// One active thread's counts of one word in the inverted postings list.
+#[derive(Clone, Copy)]
+struct Posting {
+    doc: u32,
+    title: u32,
+    posts: u32,
+}
+
+/// What the pointer keeps of one thread: its name, how far it was read,
+/// its title, the word ids holding postings for it, its length, post count,
+/// last time, and the refresh generation it was last seen in.
 #[derive(Default)]
 struct Indexed {
+    name: String,
     /// The bytes read: whole lines only, so a post being written is read
     /// once it is all there.
     read: u64,
     title: String,
-    /// Each word, how often the title and the posts say it.
-    words: HashMap<String, (u32, u32)>,
+    words: Vec<u32>,
     /// How many words it says in all, BM25's document length.
     length: u64,
     posts: u64,
     /// When its newest post was written.
     at: i64,
+    seen_gen: u64,
 }
 
-impl Indexed {
-    /// The posts in `bytes`, the thread's from where it was read up to.
-    fn add(&mut self, bytes: &[u8]) {
+#[derive(Clone, Copy)]
+struct Candidate {
+    doc: u32,
+    matched: u32,
+    norm: f64,
+    score: f64,
+}
+
+/// One commons directory's incremental thread index and inverted postings,
+/// kept isolated per directory inside [`INDEX`].
+#[derive(Default)]
+struct DirIndex {
+    by_name: HashMap<String, u32>,
+    threads: Vec<Option<Indexed>>,
+    free_docs: Vec<u32>,
+    /// Interned vocabulary and per-term posting lists, kept in ascending `doc`
+    /// order so cold builds append in O(1) with one lookup per word and zero
+    /// per-document string clones, while updates/removals take O(log df).
+    word_to_id: HashMap<std::sync::Arc<str>, u32>,
+    terms: Vec<(Option<std::sync::Arc<str>>, Vec<Posting>)>,
+    free_words: Vec<u32>,
+    active_threads: usize,
+    total_length: u64,
+    generation: u64,
+    /// Sparse-set scratch for [`DirIndex::score`]: `hit_pos[doc]` holds the
+    /// index in `candidates` (or `u32::MAX` when untouched), cleared only for
+    /// touched docs after each query.
+    hit_pos: Vec<u32>,
+    candidates: Vec<Candidate>,
+}
+
+impl DirIndex {
+    fn df(&self, word: &str) -> usize {
+        self.word_to_id
+            .get(word)
+            .map_or(0, |&id| self.terms[id as usize].1.len())
+    }
+
+    fn alloc_thread(&mut self, name: &str, current_gen: u64) -> u32 {
+        let indexed = Indexed {
+            name: name.to_owned(),
+            seen_gen: current_gen,
+            ..Indexed::default()
+        };
+        let doc = if let Some(doc) = self.free_docs.pop() {
+            self.threads[doc as usize] = Some(indexed);
+            doc
+        } else {
+            let doc = self.threads.len() as u32;
+            self.threads.push(Some(indexed));
+            self.hit_pos.push(u32::MAX);
+            doc
+        };
+        self.by_name.insert(name.to_owned(), doc);
+        doc
+    }
+
+    fn clear_thread_contents(&mut self, doc: u32) {
+        let Some(thread) = self.threads[doc as usize].as_mut() else {
+            return;
+        };
+        if thread.posts > 0 {
+            self.active_threads -= 1;
+        }
+        self.total_length -= thread.length;
+        let words = std::mem::take(&mut thread.words);
+        thread.read = 0;
+        thread.title.clear();
+        thread.length = 0;
+        thread.posts = 0;
+        thread.at = 0;
+        for word_id in words {
+            let (slot, list) = &mut self.terms[word_id as usize];
+            if let Ok(idx) = list.binary_search_by_key(&doc, |p| p.doc) {
+                list.remove(idx);
+            }
+            if list.is_empty() {
+                if let Some(word) = slot.take() {
+                    self.word_to_id.remove(word.as_ref());
+                }
+                *list = Vec::new();
+                self.free_words.push(word_id);
+            }
+        }
+    }
+
+    fn prune_unseen(&mut self, current_gen: u64) {
+        for doc in 0..self.threads.len() {
+            if self.threads[doc]
+                .as_ref()
+                .is_none_or(|t| t.seen_gen == current_gen)
+            {
+                continue;
+            }
+            self.clear_thread_contents(doc as u32);
+            if let Some(thread) = self.threads[doc].take() {
+                self.by_name.remove(&thread.name);
+            }
+            self.free_docs.push(doc as u32);
+        }
+        if self.by_name.is_empty() {
+            self.threads.clear();
+            self.free_docs.clear();
+            self.hit_pos.clear();
+            self.word_to_id.clear();
+            self.terms.clear();
+            self.free_words.clear();
+            self.candidates.clear();
+        }
+    }
+
+    fn ingest_bytes(&mut self, doc: u32, bytes: &[u8], lower: &mut String) {
+        let (was_posts, mut posts, mut at) = {
+            let t = self.threads[doc as usize].as_ref().unwrap();
+            (t.posts, t.posts, t.at)
+        };
+        let mut new_title = None;
+        let mut added = 0u64;
+        let mut added_words = Vec::new();
+        let mut bump = |word: &str, in_title: bool| {
+            let id = if let Some(&id) = self.word_to_id.get(word) {
+                id
+            } else {
+                let shared: std::sync::Arc<str> = std::sync::Arc::from(word);
+                let id = if let Some(id) = self.free_words.pop() {
+                    self.terms[id as usize] = (Some(shared.clone()), Vec::new());
+                    id
+                } else {
+                    let id = self.terms.len() as u32;
+                    self.terms.push((Some(shared.clone()), Vec::new()));
+                    id
+                };
+                self.word_to_id.insert(shared, id);
+                id
+            };
+            let list = &mut self.terms[id as usize].1;
+            let (dt, dp) = (u32::from(in_title), u32::from(!in_title));
+            if let Some(last) = list.last_mut().filter(|p| p.doc == doc) {
+                last.title += dt;
+                last.posts += dp;
+            } else if list.last().is_none_or(|p| p.doc < doc) {
+                list.push(Posting {
+                    doc,
+                    title: dt,
+                    posts: dp,
+                });
+                added_words.push(id);
+            } else {
+                match list.binary_search_by_key(&doc, |p| p.doc) {
+                    Ok(i) => {
+                        list[i].title += dt;
+                        list[i].posts += dp;
+                    }
+                    Err(i) => {
+                        list.insert(
+                            i,
+                            Posting {
+                                doc,
+                                title: dt,
+                                posts: dp,
+                            },
+                        );
+                        added_words.push(id);
+                    }
+                }
+            }
+            added += 1;
+        };
         for line in bytes.split(|b| *b == b'\n') {
+            if line.is_empty() {
+                continue;
+            }
             let Ok(post) = serde_json::from_slice::<Value>(line) else {
                 continue;
             };
-            if self.posts == 0 {
-                self.title = post["title"].as_str().unwrap_or_default().to_owned();
-                for word in counted_words(&self.title) {
-                    self.words.entry(word).or_default().0 += 1;
-                    self.length += 1;
-                }
+            if posts == 0 {
+                let title = post["title"].as_str().unwrap_or_default();
+                for_each_counted_word(title, lower, |w| bump(w, true));
+                new_title = Some(title.to_owned());
             }
-            for word in counted_words(post["text"].as_str().unwrap_or_default()) {
-                self.words.entry(word).or_default().1 += 1;
-                self.length += 1;
+            if let Some(text) = post["text"].as_str() {
+                for_each_counted_word(text, lower, |w| bump(w, false));
             }
-            self.posts += 1;
-            self.at = post["at"].as_i64().unwrap_or(self.at);
+            posts += 1;
+            at = post["at"].as_i64().unwrap_or(at);
         }
+        if posts == was_posts {
+            return;
+        }
+        if was_posts == 0 {
+            self.active_threads += 1;
+        }
+        self.total_length += added;
+        let thread = self.threads[doc as usize].as_mut().unwrap();
+        if let Some(title) = new_title {
+            thread.title = title;
+        }
+        if thread.words.is_empty() {
+            thread.words = added_words;
+        } else {
+            thread.words.extend(added_words);
+        }
+        thread.length += added;
+        thread.posts = posts;
+        thread.at = at;
+    }
+
+    fn refresh(&mut self, dir: &Path) -> bool {
+        use std::io::{Read, Seek};
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return false;
+        };
+        self.generation += 1;
+        let current_gen = self.generation;
+        let (mut seen, mut read_buf, mut lower) = (0usize, Vec::new(), String::new());
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            let Some(name) = file_name
+                .to_str()
+                .and_then(|n| n.strip_suffix(".jsonl"))
+                .filter(|n| valid_name(n).is_ok())
+            else {
+                continue;
+            };
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            let size = meta.len();
+            let doc = if let Some(&doc) = self.by_name.get(name) {
+                let thread = self.threads[doc as usize].as_mut().unwrap();
+                if thread.seen_gen != current_gen {
+                    thread.seen_gen = current_gen;
+                    seen += 1;
+                }
+                if size == thread.read {
+                    continue;
+                }
+                if size < thread.read {
+                    self.clear_thread_contents(doc);
+                }
+                doc
+            } else {
+                seen += 1;
+                self.alloc_thread(name, current_gen)
+            };
+            let offset = self.threads[doc as usize].as_ref().unwrap().read;
+            if size <= offset {
+                continue;
+            }
+            let to_read = size - offset;
+            read_buf.clear();
+            read_buf.reserve((to_read as usize).min(4 * 1024 * 1024));
+            let read = std::fs::File::open(entry.path()).and_then(|mut file| {
+                if offset > 0 {
+                    file.seek(std::io::SeekFrom::Start(offset))?;
+                }
+                file.take(to_read).read_to_end(&mut read_buf)
+            });
+            if read.is_err() {
+                continue;
+            }
+            let whole = read_buf
+                .iter()
+                .rposition(|b| *b == b'\n')
+                .map_or(0, |at| at + 1);
+            if whole > 0 {
+                self.ingest_bytes(doc, &read_buf[..whole], &mut lower);
+                self.threads[doc as usize].as_mut().unwrap().read += whole as u64;
+            }
+        }
+        if seen < self.by_name.len() {
+            self.prune_unseen(current_gen);
+        }
+        true
+    }
+
+    /// Scores `briefed` (already sorted and deduplicated) over the inverted
+    /// postings, returning the formatted pointer line and how many candidate
+    /// threads were touched.
+    fn score(&mut self, briefed: &[String]) -> (Option<String>, usize) {
+        if self.active_threads == 0 {
+            return (None, 0);
+        }
+        let count = self.active_threads as f64;
+        let avg_denom = (self.total_length as f64 / count.max(1.0)).max(1.0);
+        let Self {
+            word_to_id,
+            terms,
+            threads,
+            hit_pos,
+            candidates,
+            ..
+        } = self;
+        // Preserve `briefed` order so floating-point sums match left-to-right.
+        let terms_hit: Vec<(&str, f64, &[Posting])> = briefed
+            .iter()
+            .filter_map(|word| {
+                let &id = word_to_id.get(word.as_str())?;
+                let list = terms[id as usize].1.as_slice();
+                let df = list.len() as f64;
+                let weight = (1.0 + (count - df + 0.5) / (df + 0.5)).ln();
+                Some((word.as_str(), weight, list))
+            })
+            .collect();
+        if terms_hit.len() < POINTED_WORDS {
+            return (None, 0);
+        }
+        candidates.clear();
+        for &(_, weight, list) in &terms_hit {
+            for p in list {
+                let doc = p.doc as usize;
+                let slot = hit_pos[doc];
+                let cand = if slot == u32::MAX {
+                    let pos = candidates.len() as u32;
+                    hit_pos[doc] = pos;
+                    let length = threads[doc].as_ref().unwrap().length;
+                    let norm = BM25_K1 * (1.0 - BM25_B + BM25_B * length as f64 / avg_denom);
+                    candidates.push(Candidate {
+                        doc: p.doc,
+                        matched: 0,
+                        norm,
+                        score: 0.0,
+                    });
+                    &mut candidates[pos as usize]
+                } else {
+                    &mut candidates[slot as usize]
+                };
+                let tf = TITLE_BOOST * f64::from(p.title) + f64::from(p.posts);
+                cand.score += weight * tf * (BM25_K1 + 1.0) / (tf + cand.norm);
+                cand.matched += 1;
+            }
+        }
+        let touched = candidates.len();
+        let mut top: Vec<(f64, i64, u32, f64)> = Vec::with_capacity(POINTED + 1);
+        let cmp = |a: &(f64, i64, u32, f64), b: &(f64, i64, u32, f64)| {
+            b.0.total_cmp(&a.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| {
+                    threads[a.2 as usize]
+                        .as_ref()
+                        .unwrap()
+                        .name
+                        .cmp(&threads[b.2 as usize].as_ref().unwrap().name)
+                })
+        };
+        for cand in candidates.drain(..) {
+            hit_pos[cand.doc as usize] = u32::MAX;
+            if (cand.matched as usize) < POINTED_WORDS {
+                continue;
+            }
+            if top.len() == POINTED && top[POINTED - 1].0.total_cmp(&cand.score).is_gt() {
+                continue;
+            }
+            let at = threads[cand.doc as usize].as_ref().unwrap().at;
+            top.push((cand.score, at, cand.doc, cand.norm));
+            top.sort_by(cmp);
+            top.truncate(POINTED);
+        }
+        if top.is_empty() {
+            return (None, touched);
+        }
+        let current_time = now();
+        let mut shared: Vec<(f64, &str)> = Vec::with_capacity(terms_hit.len());
+        let lines: Vec<String> = top
+            .into_iter()
+            .map(|(_, at, doc, norm)| {
+                shared.clear();
+                for &(word, weight, list) in &terms_hit {
+                    if let Ok(idx) = list.binary_search_by_key(&doc, |p| p.doc) {
+                        let p = list[idx];
+                        let tf = TITLE_BOOST * f64::from(p.title) + f64::from(p.posts);
+                        shared.push((weight * tf * (BM25_K1 + 1.0) / (tf + norm), word));
+                    }
+                }
+                shared.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+                let thread = threads[doc as usize].as_ref().unwrap();
+                let posts = thread.posts;
+                let words: Vec<&str> = shared.iter().take(SHOWN_WORDS).map(|(_, w)| *w).collect();
+                format!(
+                    "- {} {} ({posts} post{}, last {}; shares {})",
+                    thread.name,
+                    Value::from(thread.title.as_str()),
+                    if posts == 1 { "" } else { "s" },
+                    ago((current_time - at).max(0)),
+                    words.join(", "),
+                )
+            })
+            .collect();
+        (
+            Some(format!(
+                "[The commons has threads that share words with this brief:\n{}]",
+                lines.join("\n")
+            )),
+            touched,
+        )
+    }
+
+    #[cfg(test)]
+    fn thread_word_counts(&self, name: &str, word: &str) -> Option<(u32, u32)> {
+        let &doc = self.by_name.get(name)?;
+        let &id = self.word_to_id.get(word)?;
+        let list = &self.terms[id as usize].1;
+        let idx = list.binary_search_by_key(&doc, |p| p.doc).ok()?;
+        Some((list[idx].title, list[idx].posts))
     }
 }
 
-/// Each thread's words, by its file, kept for the life of the process
-/// (the tool host makes every task): threads only grow, so a thread is
-/// read again only past what was read of it, one whose file shrank (made
-/// anew) whole, and one gone is forgotten.
-static INDEX: std::sync::Mutex<Option<HashMap<PathBuf, Indexed>>> = std::sync::Mutex::new(None);
+/// Each commons directory's threads and inverted postings, kept for the
+/// life of the process (the tool host makes every task): threads only grow,
+/// so a thread is read again only past what was read of it, one whose file
+/// shrank (made anew) whole, and one gone is forgotten.
+static INDEX: std::sync::Mutex<Option<HashMap<PathBuf, DirIndex>>> = std::sync::Mutex::new(None);
 
-/// [`INDEX`] brought up to the threads in `dir` as they stand.
-fn index(dir: &Path, index: &mut HashMap<PathBuf, Indexed>) {
-    use std::io::{Read, Seek};
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        index.retain(|path, _| !path.starts_with(dir));
-        return;
-    };
-    let mut here = std::collections::HashSet::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let named = (path.file_name().and_then(|n| n.to_str()))
-            .and_then(|n| n.strip_suffix(".jsonl"))
-            .is_some_and(|n| valid_name(n).is_ok());
-        let Some(size) = (named.then(|| entry.metadata().ok()).flatten()).map(|m| m.len()) else {
-            continue;
-        };
-        here.insert(path.clone());
-        let kept = index.entry(path.clone()).or_default();
-        if size == kept.read {
-            continue;
-        }
-        if size < kept.read {
-            *kept = Indexed::default();
-        }
-        let mut grown = Vec::new();
-        let read = std::fs::File::open(&path).and_then(|mut file| {
-            file.seek(std::io::SeekFrom::Start(kept.read))?;
-            file.take(size - kept.read).read_to_end(&mut grown)
-        });
-        if read.is_err() {
-            continue;
-        }
-        let whole = grown
-            .iter()
-            .rposition(|b| *b == b'\n')
-            .map_or(0, |at| at + 1);
-        kept.add(&grown[..whole]);
-        kept.read += whole as u64;
+/// [`INDEX`] brought up to the threads in `dir` as they stand, returning
+/// `None` when `dir` cannot be read (and dropping any stale entries for it).
+fn refresh_dir<'a>(
+    dir: &Path,
+    held: &'a mut HashMap<PathBuf, DirIndex>,
+) -> Option<&'a mut DirIndex> {
+    if !held.contains_key(dir) {
+        held.insert(dir.to_path_buf(), DirIndex::default());
     }
-    index.retain(|path, _| !path.starts_with(dir) || here.contains(path));
+    if !held.get_mut(dir).unwrap().refresh(dir) {
+        held.retain(|path, _| !path.starts_with(dir));
+        return None;
+    }
+    held.get_mut(dir)
 }
 
 /// `brief` with a line under it naming the commons threads that share at
@@ -2596,75 +2985,21 @@ pub fn pointer_line(home: &Path, brief: &str) -> String {
     }
 }
 
-/// A thread the pointer found: its score, when it last moved, its name,
-/// what it keeps of it, and the words it shares with their scores.
-type Found<'a> = (f64, i64, &'a str, &'a Indexed, Vec<(f64, &'a str)>);
-
 fn pointer(dir: &Path, brief: &str) -> Option<String> {
+    pointer_scored(dir, brief).0
+}
+
+fn pointer_scored(dir: &Path, brief: &str) -> (Option<String>, usize) {
     let briefed = match_words(brief);
     if briefed.len() < POINTED_WORDS {
-        return None;
+        return (None, 0);
     }
     let mut held = INDEX.lock().unwrap_or_else(|p| p.into_inner());
     let held = held.get_or_insert_with(HashMap::new);
-    index(dir, held);
-    let threads: Vec<(&PathBuf, &Indexed)> = (held.iter())
-        .filter(|(path, thread)| path.starts_with(dir) && thread.posts > 0)
-        .collect();
-    let count = threads.len() as f64;
-    let average = threads.iter().map(|(_, t)| t.length).sum::<u64>() as f64 / count.max(1.0);
-    let weight: Vec<f64> = (briefed.iter())
-        .map(|word| {
-            let held = threads
-                .iter()
-                .filter(|(_, t)| t.words.contains_key(word))
-                .count() as f64;
-            (1.0 + (count - held + 0.5) / (held + 0.5)).ln()
-        })
-        .collect();
-    let mut found: Vec<Found> = Vec::new();
-    for (path, thread) in &threads {
-        let norm = BM25_K1 * (1.0 - BM25_B + BM25_B * thread.length as f64 / average.max(1.0));
-        let mut shared: Vec<(f64, &str)> = (briefed.iter().zip(&weight))
-            .filter_map(|(word, weight)| {
-                let (title, posts) = thread.words.get(word)?;
-                let tf = TITLE_BOOST * f64::from(*title) + f64::from(*posts);
-                Some((weight * tf * (BM25_K1 + 1.0) / (tf + norm), word.as_str()))
-            })
-            .collect();
-        if shared.len() < POINTED_WORDS {
-            continue;
-        }
-        let score = shared.iter().map(|(score, _)| score).sum();
-        shared.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(b.1)));
-        let name = (path.file_stem().and_then(|n| n.to_str())).unwrap_or_default();
-        found.push((score, thread.at, name, thread, shared));
-    }
-    found.sort_by(|a, b| {
-        (b.0.total_cmp(&a.0))
-            .then_with(|| b.1.cmp(&a.1))
-            .then_with(|| a.2.cmp(b.2))
-    });
-    let lines: Vec<String> = (found.into_iter())
-        .take(POINTED)
-        .map(|(_, at, name, thread, shared)| {
-            let posts = thread.posts;
-            let words: Vec<&str> = shared.iter().take(SHOWN_WORDS).map(|(_, w)| *w).collect();
-            format!(
-                "- {name} {} ({posts} post{}, last {}; shares {})",
-                Value::from(thread.title.as_str()),
-                if posts == 1 { "" } else { "s" },
-                ago((now() - at).max(0)),
-                words.join(", "),
-            )
-        })
-        .collect();
-    (!lines.is_empty()).then(|| {
-        format!(
-            "[The commons has threads that share words with this brief:\n{}]",
-            lines.join("\n")
-        )
-    })
+    let Some(dir_index) = refresh_dir(dir, held) else {
+        return (None, 0);
+    };
+    dir_index.score(&briefed)
 }
 
 /// How long ago `seconds` was, in words: `just now`, `5 minutes ago`,
@@ -5192,12 +5527,17 @@ mod tests {
         };
         let file = dir.join("t.jsonl");
         std::fs::write(&file, line(Some("Cache misses"), "sandbox sandbox")).unwrap();
-        let mut held = HashMap::new();
-        index(&dir, &mut held);
-        let words =
-            |held: &HashMap<PathBuf, Indexed>, word: &str| held[&file].words.get(word).copied();
-        assert_eq!(words(&held, "cache"), Some((1, 0)));
-        assert_eq!(words(&held, "sandbox"), Some((0, 2)));
+        let mut held = DirIndex::default();
+        assert!(held.refresh(&dir));
+        let posts_of = |held: &DirIndex| {
+            held.by_name
+                .get("t")
+                .and_then(|&id| held.threads[id as usize].as_ref())
+                .map(|t| t.posts)
+        };
+        assert_eq!(held.thread_word_counts("t", "cache"), Some((1, 0)));
+        assert_eq!(held.thread_word_counts("t", "sandbox"), Some((0, 2)));
+        assert_eq!((held.active_threads, held.total_length), (1, 4));
         // A post half written is read once it is whole.
         let mut grown = std::fs::OpenOptions::new()
             .append(true)
@@ -5205,20 +5545,449 @@ mod tests {
             .unwrap();
         let reply = line(None, "sandbox again");
         grown.write_all(&reply.as_bytes()[..10]).unwrap();
-        index(&dir, &mut held);
-        assert_eq!((held[&file].posts, words(&held, "again")), (1, None));
+        assert!(held.refresh(&dir));
+        assert_eq!(
+            (posts_of(&held), held.thread_word_counts("t", "again")),
+            (Some(1), None)
+        );
         grown.write_all(&reply.as_bytes()[10..]).unwrap();
-        index(&dir, &mut held);
-        assert_eq!(held[&file].posts, 2);
-        assert_eq!(words(&held, "sandbox"), Some((0, 3)));
-        assert_eq!(words(&held, "again"), Some((0, 1)));
-        // Made anew, shorter: read whole again.
+        assert!(held.refresh(&dir));
+        assert_eq!(posts_of(&held), Some(2));
+        assert_eq!(held.thread_word_counts("t", "sandbox"), Some((0, 3)));
+        assert_eq!(held.thread_word_counts("t", "again"), Some((0, 1)));
+        assert_eq!((held.active_threads, held.total_length), (1, 6));
+        // Made anew, shorter: read whole again, dropping old postings.
         std::fs::write(&file, line(Some("Other"), "words")).unwrap();
-        index(&dir, &mut held);
-        assert_eq!((held[&file].posts, words(&held, "sandbox")), (1, None));
+        assert!(held.refresh(&dir));
+        assert_eq!(
+            (posts_of(&held), held.thread_word_counts("t", "sandbox")),
+            (Some(1), None)
+        );
+        assert_eq!(held.df("sandbox"), 0);
+        assert_eq!(held.df("other"), 1);
+        assert_eq!((held.active_threads, held.total_length), (1, 2));
         std::fs::remove_file(&file).unwrap();
-        index(&dir, &mut held);
-        assert!(held.is_empty());
+        assert!(held.refresh(&dir));
+        assert!(held.by_name.is_empty());
+        assert!(held.word_to_id.is_empty());
+        assert!(held.terms.is_empty());
+        assert_eq!((held.active_threads, held.total_length), (0, 0));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Reference brute-force BM25 pointer matching the original scan over
+    /// `dir`, used to verify exact output equivalence.
+    fn reference_pointer(dir: &Path, brief: &str) -> Option<String> {
+        let mut briefed: Vec<String> = brief
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| w.chars().count() >= 4)
+            .map(str::to_lowercase)
+            .collect();
+        briefed.sort();
+        briefed.dedup();
+        if briefed.len() < POINTED_WORDS {
+            return None;
+        }
+        struct RefThread {
+            name: String,
+            title: String,
+            words: HashMap<String, (u32, u32)>,
+            length: u64,
+            posts: u64,
+            at: i64,
+        }
+        let entries = std::fs::read_dir(dir).ok()?;
+        let mut threads = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_suffix(".jsonl"))
+                .filter(|n| valid_name(n).is_ok())
+                .map(str::to_owned)
+            else {
+                continue;
+            };
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            let whole = bytes
+                .iter()
+                .rposition(|b| *b == b'\n')
+                .map_or(0, |at| at + 1);
+            let mut t = RefThread {
+                name,
+                title: String::new(),
+                words: HashMap::new(),
+                length: 0,
+                posts: 0,
+                at: 0,
+            };
+            for line in bytes[..whole].split(|b| *b == b'\n') {
+                let Ok(post) = serde_json::from_slice::<Value>(line) else {
+                    continue;
+                };
+                if t.posts == 0 {
+                    t.title = post["title"].as_str().unwrap_or_default().to_owned();
+                    for w in t
+                        .title
+                        .split(|c: char| !c.is_alphanumeric())
+                        .filter(|w| w.chars().count() >= 4)
+                        .map(str::to_lowercase)
+                    {
+                        t.words.entry(w).or_default().0 += 1;
+                        t.length += 1;
+                    }
+                }
+                for w in post["text"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .split(|c: char| !c.is_alphanumeric())
+                    .filter(|w| w.chars().count() >= 4)
+                    .map(str::to_lowercase)
+                {
+                    t.words.entry(w).or_default().1 += 1;
+                    t.length += 1;
+                }
+                t.posts += 1;
+                t.at = post["at"].as_i64().unwrap_or(t.at);
+            }
+            if t.posts > 0 {
+                threads.push(t);
+            }
+        }
+        let count = threads.len() as f64;
+        let average = threads.iter().map(|t| t.length).sum::<u64>() as f64 / count.max(1.0);
+        let weight: Vec<f64> = briefed
+            .iter()
+            .map(|word| {
+                let df = threads
+                    .iter()
+                    .filter(|t| t.words.contains_key(word))
+                    .count() as f64;
+                (1.0 + (count - df + 0.5) / (df + 0.5)).ln()
+            })
+            .collect();
+        let mut found = Vec::new();
+        for t in &threads {
+            let norm = BM25_K1 * (1.0 - BM25_B + BM25_B * t.length as f64 / average.max(1.0));
+            let mut shared: Vec<(f64, &str)> = briefed
+                .iter()
+                .zip(&weight)
+                .filter_map(|(word, w)| {
+                    let (title, posts) = t.words.get(word)?;
+                    let tf = TITLE_BOOST * f64::from(*title) + f64::from(*posts);
+                    Some((w * tf * (BM25_K1 + 1.0) / (tf + norm), word.as_str()))
+                })
+                .collect();
+            if shared.len() < POINTED_WORDS {
+                continue;
+            }
+            let score: f64 = shared.iter().map(|(s, _)| s).sum();
+            shared.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+            found.push((score, t.at, t.name.as_str(), t, shared));
+        }
+        found.sort_by(|a, b| {
+            b.0.total_cmp(&a.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| a.2.cmp(b.2))
+        });
+        let current_time = now();
+        let lines: Vec<String> = found
+            .into_iter()
+            .take(POINTED)
+            .map(|(_, at, name, t, shared)| {
+                let words: Vec<&str> = shared.iter().take(SHOWN_WORDS).map(|(_, w)| *w).collect();
+                format!(
+                    "- {name} {} ({} post{}, last {}; shares {})",
+                    Value::from(t.title.as_str()),
+                    t.posts,
+                    if t.posts == 1 { "" } else { "s" },
+                    ago((current_time - at).max(0)),
+                    words.join(", "),
+                )
+            })
+            .collect();
+        (!lines.is_empty()).then(|| {
+            format!(
+                "[The commons has threads that share words with this brief:\n{}]",
+                lines.join("\n")
+            )
+        })
+    }
+
+    #[test]
+    fn pointer_matches_reference_bm25_across_workloads() {
+        let home_a = home("pointer-ref-a");
+        let home_b = home("pointer-ref-b");
+        let dir_a = dir(&home_a);
+        let dir_b = dir(&home_b);
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+
+        let write_thread = |d: &Path, name: &str, posts: &[(&str, &str, i64)]| {
+            let mut out = String::new();
+            for (i, (title, text, at)) in posts.iter().enumerate() {
+                let mut post = json!({"by": "a.x", "at": at, "text": text});
+                if i == 0 {
+                    post["title"] = json!(title);
+                }
+                out.push_str(&format!("{post}\n"));
+            }
+            std::fs::write(d.join(format!("{name}.jsonl")), out).unwrap();
+        };
+
+        // Tie-breaking threads (exact same content/score, different `at` and `name`).
+        write_thread(
+            &dir_a,
+            "tie-b",
+            &[("Identical tiebreak", "common shared words", 1_700_000_100)],
+        );
+        write_thread(
+            &dir_a,
+            "tie-a",
+            &[("Identical tiebreak", "common shared words", 1_700_000_100)],
+        );
+        write_thread(
+            &dir_a,
+            "tie-newer",
+            &[("Identical tiebreak", "common shared words", 1_700_000_200)],
+        );
+        // Unicode including Greek final sigma (ΟΔΥΣΣΕΥΣ -> οδυσσευς).
+        write_thread(
+            &dir_a,
+            "unicode-thread",
+            &[("ΟΔΥΣΣΕΥΣ café", "résumé common shared", 1_700_000_050)],
+        );
+        // High-df threads sharing common terms across almost every thread.
+        for n in 0..40 {
+            let rare = if n % 10 == 0 { "quartz" } else { "pebble" };
+            write_thread(
+                &dir_a,
+                &format!("bulk-{n}"),
+                &[
+                    (
+                        "Common shared thread",
+                        &format!("common shared words alpha beta {rare}"),
+                        1_700_000_000 + n as i64,
+                    ),
+                    (
+                        "",
+                        &format!("followup common alpha {rare} delta epsilon"),
+                        1_700_000_010 + n as i64,
+                    ),
+                ],
+            );
+        }
+        // Empty / invalid-only files (posts == 0) must not distort `count`.
+        std::fs::write(dir_a.join("empty-file.jsonl"), "").unwrap();
+        std::fs::write(dir_a.join("broken-only.jsonl"), "not-json\n").unwrap();
+        std::fs::write(
+            dir_a.join("half-line.jsonl"),
+            r#"{"title":"half","text":"unterminated""#,
+        )
+        .unwrap();
+
+        // Separate dir_b with completely different threads to verify multi-dir isolation.
+        write_thread(
+            &dir_b,
+            "tiny-1",
+            &[("Tiny sandbox", "cache drift", 1_700_000_000)],
+        );
+        write_thread(
+            &dir_b,
+            "tiny-2",
+            &[("Tiny lookout", "digest cache", 1_700_000_001)],
+        );
+        write_thread(
+            &dir_b,
+            "tiny-3",
+            &[("Tiny margin", "sandbox lookout", 1_700_000_002)],
+        );
+
+        let queries_a = [
+            "Identical tiebreak common shared words",
+            "common shared words alpha beta delta epsilon",
+            "quartz delta common shared",
+            "ΟΔΥΣΣΕΥΣ résumé",
+            "nonexistent totallymissing words",
+            "singlematch common",
+        ];
+        for q in queries_a {
+            assert_eq!(
+                pointer(&dir_a, q),
+                reference_pointer(&dir_a, q),
+                "dir_a query: {q}"
+            );
+        }
+        for q in [
+            "sandbox cache drift",
+            "lookout digest",
+            "identical tiebreak",
+        ] {
+            assert_eq!(
+                pointer(&dir_b, q),
+                reference_pointer(&dir_b, q),
+                "dir_b query: {q}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&home_a);
+        let _ = std::fs::remove_dir_all(&home_b);
+    }
+
+    #[test]
+    fn pointer_candidate_count_stays_bounded_as_corpus_scales() {
+        let brief = "Investigate hypervisor snapshotter drift";
+        let mut results = Vec::new();
+        for n in [100usize, 200, 400] {
+            let home = home(&format!("pointer-scale-bound-{n}"));
+            let dir = dir(&home);
+            std::fs::create_dir_all(&dir).unwrap();
+            for i in 0..5 {
+                let line = json!({
+                    "by": "a.x",
+                    "at": 1_700_000_000 + i,
+                    "title": format!("Hypervisor snapshotter case {i}"),
+                    "text": format!("snapshotter drift observed on shard{i}")
+                });
+                std::fs::write(dir.join(format!("hit-{i}.jsonl")), format!("{line}\n")).unwrap();
+            }
+            for i in 0..(n - 5) {
+                let line = json!({
+                    "by": "a.x",
+                    "at": 1_700_000_000 + i,
+                    "title": format!("Unrelated topic {i}"),
+                    "text": format!("background chatter alpha{i} beta{i} gamma{i}")
+                });
+                std::fs::write(dir.join(format!("noise-{i}.jsonl")), format!("{line}\n")).unwrap();
+            }
+            // Warm once, then assert scored candidate count is independent of N.
+            let _ = pointer_scored(&dir, brief);
+            let (out, touched) = pointer_scored(&dir, brief);
+            assert!(out.is_some());
+            assert_eq!(
+                touched, 5,
+                "at N={n}, expected only the 5 matching threads to be scored"
+            );
+            results.push(out);
+            let _ = std::fs::remove_dir_all(&home);
+        }
+        // Top-3 ranked threads are identical at N, 2N, and 4N.
+        assert_eq!(results[0], results[1]);
+        assert_eq!(results[1], results[2]);
+    }
+
+    #[test]
+    fn index_churn_growth_rewrite_deletion_leaves_no_stale_postings_or_leaks() {
+        let home = home("pointer-churn");
+        let dir = dir(&home);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut idx = DirIndex::default();
+
+        let post_line = |title: Option<&str>, text: &str, at: i64| {
+            let mut post = json!({"by": "a.x", "at": at, "text": text});
+            if let Some(title) = title {
+                post["title"] = json!(title);
+            }
+            format!("{post}\n")
+        };
+
+        // Round 1: create 30 threads with distinct + shared words.
+        for i in 0..30 {
+            let content = post_line(
+                Some(&format!("Alpha topic{i}")),
+                &format!("sharedbody unique{i}v1"),
+                1_700_000_000 + i as i64,
+            );
+            std::fs::write(dir.join(format!("t{i}.jsonl")), content).unwrap();
+        }
+        assert!(idx.refresh(&dir));
+        assert_eq!(idx.active_threads, 30);
+        assert_eq!(idx.df("sharedbody"), 30);
+        assert_eq!(idx.df("unique0v1"), 1);
+
+        // Round 2: append to even threads, shrink/rewrite odd threads, delete multiples of 5.
+        for i in 0..30 {
+            let path = dir.join(format!("t{i}.jsonl"));
+            if i % 5 == 0 {
+                std::fs::remove_file(&path).unwrap();
+            } else if i % 2 == 0 {
+                let mut f = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&path)
+                    .unwrap();
+                f.write_all(
+                    post_line(
+                        None,
+                        &format!("appendedword extra{i}"),
+                        1_700_000_100 + i as i64,
+                    )
+                    .as_bytes(),
+                )
+                .unwrap();
+            } else {
+                // Rewrite shorter: replaces previous title/body completely.
+                std::fs::write(
+                    &path,
+                    post_line(Some("Short"), &format!("rewritten{i}"), 1_700_000_200),
+                )
+                .unwrap();
+            }
+        }
+        assert!(idx.refresh(&dir));
+        assert_eq!(idx.active_threads, 24);
+        // Deleted threads' unique words and shrunk threads' old words must be completely gone.
+        for i in 0..30 {
+            if i % 5 == 0 {
+                assert_eq!(idx.df(&format!("unique{i}v1")), 0, "deleted t{i} leaked");
+            } else if i % 2 == 0 {
+                assert_eq!(idx.df(&format!("unique{i}v1")), 1);
+                assert_eq!(idx.df(&format!("extra{i}")), 1);
+            } else {
+                assert_eq!(
+                    idx.df(&format!("unique{i}v1")),
+                    0,
+                    "rewritten t{i} kept stale word"
+                );
+                assert_eq!(idx.df(&format!("rewritten{i}")), 1);
+            }
+        }
+        // Verify pointer() matches brute-force reference after churn.
+        let q = "sharedbody appendedword rewritten1";
+        assert_eq!(pointer(&dir, q), reference_pointer(&dir, q));
+
+        // Round 3: delete all remaining threads and recreate new ones to test slot reuse.
+        for i in 0..30 {
+            let _ = std::fs::remove_file(dir.join(format!("t{i}.jsonl")));
+        }
+        assert!(idx.refresh(&dir));
+        assert_eq!((idx.active_threads, idx.total_length), (0, 0));
+        assert!(idx.by_name.is_empty());
+        assert!(idx.word_to_id.is_empty());
+        assert!(idx.terms.is_empty());
+        assert!(idx.threads.is_empty());
+
+        for i in 0..5 {
+            std::fs::write(
+                dir.join(format!("fresh-{i}.jsonl")),
+                post_line(
+                    Some("Fresh rebuilt"),
+                    &format!("cleanroom token{i}"),
+                    1_700_000_300 + i as i64,
+                ),
+            )
+            .unwrap();
+        }
+        assert!(idx.refresh(&dir));
+        assert_eq!(idx.active_threads, 5);
+        assert_eq!(idx.df("cleanroom"), 5);
+        assert_eq!(
+            pointer(&dir, "fresh cleanroom token2"),
+            reference_pointer(&dir, "fresh cleanroom token2")
+        );
+
         let _ = std::fs::remove_dir_all(&home);
     }
 
@@ -5277,7 +6046,7 @@ mod tests {
                 started.elapsed()
             };
             if let Some(held) = INDEX.lock().unwrap().as_mut() {
-                held.retain(|path, _| !path.starts_with(&dir));
+                held.remove(&dir);
             }
             let cold = time();
             let warm: Vec<_> = (0..5).map(|_| time()).collect();
