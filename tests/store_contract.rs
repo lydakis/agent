@@ -31622,6 +31622,7 @@ fn deletion_chunks_step_calls_per_turn_and_preserves_forked_steps() {
     assert_eq!(kept["steps"].as_array().unwrap().len(), 5, "{kept}");
 }
 
+#[test]
 fn history_lineage_walks_preserve_empty_tiny_forked_and_switched_invariants() {
     let mut db = db();
 
