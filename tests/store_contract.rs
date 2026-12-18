@@ -25096,10 +25096,10 @@ fn the_hosts_a_call_reached_are_kept_with_its_row_of_the_trail() {
     assert_eq!(
         rows[0]["hosts"],
         json!([
-            {"host": "example.com", "port": 443, "protocol": "https_connect", "decision": "allow",
-             "reason": "allow", "first_ms": 10, "last_ms": 15, "count": 2},
             {"host": "blocked.example", "port": 443, "protocol": "https_connect", "decision": "deny",
              "reason": "not_allowed", "first_ms": 12, "last_ms": 12, "count": 1},
+            {"host": "example.com", "port": 443, "protocol": "https_connect", "decision": "allow",
+             "reason": "allow", "first_ms": 10, "last_ms": 15, "count": 2},
             {"host": "git.example", "port": 22, "protocol": "socks5_tcp", "decision": "allow",
              "reason": "allow", "first_ms": 16, "last_ms": 16, "count": 1},
         ])
@@ -25124,7 +25124,7 @@ fn the_hosts_a_call_reached_are_kept_with_its_row_of_the_trail() {
 }
 
 /// A page holds at most `PAGE` hosts in all: a call that reached more says
-/// how many it left out.
+/// so.
 #[test]
 fn a_page_of_the_trail_holds_a_bounded_number_of_hosts() {
     use agent_runtime::sandbox::proxy::Reached;
@@ -25152,7 +25152,7 @@ fn a_page_of_the_trail_holds_a_bounded_number_of_hosts() {
     let rows = trail(&db);
     assert_eq!(rows[0]["hosts"].as_array().map(Vec::len), Some(PAGE));
     assert_eq!(rows[0]["hosts"][0]["host"], "h0.example");
-    assert_eq!(rows[0]["hosts_more"], 7);
+    assert_eq!(rows[0]["hosts_more"], true);
     // A trim deletes hosts a piece at a time, before their rows.
     use agent_runtime::store::audit::TRIM_PIECE;
     let more: Vec<_> = (0..TRIM_PIECE)

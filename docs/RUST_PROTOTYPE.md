@@ -5588,7 +5588,7 @@ sees and only that; nothing is guessed. A row holds:
 | `access` | `read` or `write` only where the tool declares which (the daemon's file, web and agents tools; a client's step); `unknown` otherwise, and always for a shell command |
 | `ms`, `outcome` | How long it ran and how it ended: `completed`, `failed`, `denied`, `interrupted` (an interrupt, a pause, a park, a daemon stop or a crash closed it before its end, so it may have had effects; `ms` runs to the close), or `unknown` while it runs, or for a client's step its client never told |
 | `preview` | The first 256 characters of its arguments |
-| `hosts` | Only on a call or step whose commands reached the network through the [domains](#domains) proxy (protocol 144): each host it let through or refused, oldest first, as `{host, port, protocol, decision, reason, first_ms, last_ms, count}`. A page holds at most 500 hosts in all; a row past that has `hosts_more`, how many it left out |
+| `hosts` | Only on a call or step whose commands reached the network through the [domains](#domains) proxy (protocol 144): each host it let through or refused, by host, as `{host, port, protocol, decision, reason, first_ms, last_ms, count}`. A page holds at most 500 hosts in all; a row with more than it shows has `hosts_more: true` |
 
 A call's row is written in the commit that starts it (or denies it), and
 its end updates the row in the commit that records the result: no store job
