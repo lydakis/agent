@@ -15,6 +15,9 @@ pub enum Slot {
     /// `/voice`'s state while it is on: never goes, as an open
     /// microphone is always said.
     Voice,
+    /// `/listen`'s reading, or auto on: never goes, as what is heard is
+    /// always said.
+    Listen,
     /// The permissions mode, when not Auto.
     Access,
     /// The model with its effort, boost and speed.
