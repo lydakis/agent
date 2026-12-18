@@ -20074,3 +20074,34 @@ overlapping ranges; -17.2% on the `step_calls` seed because drained turns
 leave `turns` immediately instead of being re-scanned by later
 `step_calls` chunks), cutting peak writer hold by 80–98% and concurrent
 write stalls by 29–95%.
+
+## Permissions block on each turn (schema 137), 2026-12-18
+
+Each turn start renders the bot's permissions block and finds it by text (one
+indexed read, an insert only when the block is new); each window read loads
+each distinct block in it once, usually one row, and the request carries it
+as a mark. No new store jobs.
+
+Matched ABBA daemon screen, as the Perf workflow runs it (`d3f7780` base vs
+head, Linux 6.18 x86_64, 4 CPUs, both built `--release --locked --bin agent`,
+2 rounds per side alternating, `bench.perf_gate` medians):
+
+| Bench | Measure | Base (`d3f7780`) | Head | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 35.849 | 32.331 | -9.8% |
+| admission | burst submit p99, ms | 3.685 | 3.886 | +5.5% |
+| completion | release to terminal p99, ms | 9.579 | 8.009 | -16.4% |
+| footprint | idle RSS, MiB | 23.148 | 25.430 | +9.9% (noise, below) |
+| footprint | per idle bot, KiB | 2.012 | 1.590 | -21.0% |
+| footprint | RSS after a turn each, MiB | 41.408 | 43.232 | +4.4% |
+| footprint | CPU per turn, ms | 0.788 | 0.737 | -6.4% |
+| footprint | written to disk per turn, KiB | 48.660 | 44.162 | -9.2% |
+| lifecycle | CPU, s | 0.520 | 0.490 | -5.8% |
+| lifecycle | p95 turn, ms | 581.361 | 573.585 | -1.3% |
+| lifecycle | peak RSS, MiB | 33.992 | 35.031 | +3.1% |
+
+Store work per turn is unchanged (the gate counts no rise), and no measure
+warns. Idle RSS is before any turn runs, where nothing here allocates; two
+more alternating footprint rounds each (head, base, head, base) read
+24.98 to 25.60 MiB on head and 25.36 to 25.83 MiB on base, so the gap above
+is the machine, not the change.
