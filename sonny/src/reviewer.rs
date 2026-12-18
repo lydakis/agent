@@ -1474,11 +1474,14 @@ async fn intent(
     // Read beside one another, as none waits on another: its history, its
     // own answered asks as deep as those of the agents above, past what
     // the transcript shows, and theirs.
-    let ((transcript, mut decisions), (own, _), from_above) = tokio::try_join!(
+    let ((transcript, mut decisions), (own, answers), from_above) = tokio::try_join!(
         transcript(client, bot, &judged),
         answered(client, bot),
         answered_above(client, &above, &mut persons),
     )?;
+    // The person's words since, as for the agents above: what the earlier
+    // prompts showed of them may not reach back that far.
+    later_words(client, bot, None, &answers, &mut persons).await?;
     for decision in own.into_iter().chain(from_above) {
         if !decisions.iter().any(|shown| shown.id == decision.id) {
             decisions.push(decision);
@@ -1958,9 +1961,7 @@ fn depth(agent: &Value) -> u64 {
 /// answered and whose yes `covers` one action ([`answered`]): their answer
 /// counts for the work handed down, as Codex's reviewer of a delegated
 /// agent reads its root thread. With them, the person's words to that bot
-/// since the first, which may take a yes back: newer than most words read
-/// before, they are kept over those when the judge's share runs out, as
-/// it keeps the newest.
+/// since the first ([`later_words`]).
 async fn answered_above(
     client: &Client,
     chain: &[String],
@@ -1970,39 +1971,53 @@ async fn answered_above(
     for bot in chain {
         let (found, answers) = answered(client, bot).await?;
         decisions.extend(found);
-        let Some(&first) = answers.iter().min() else {
-            continue;
-        };
-        let read = client
-            .request(
-                "messages",
-                json!({"bot":bot,"after":first,"from":["person"],"newest":true,"words":true,
-                    "limit":256}),
-            )
-            .await?;
-        let mut later = Vec::new();
-        let mut more = !read["next_before"].is_null();
-        for message in read["messages"].as_array().into_iter().flatten() {
-            let (Some(number), Some(text)) =
-                (message["message"].as_i64(), message["text"].as_str())
-            else {
-                continue;
-            };
-            // A person the client named is not the person.
-            if message.get("person").is_some() || answers.contains(&number) {
-                continue;
-            }
-            // Whole or not at all: a cut could leave a grant without the
-            // limit that follows it.
-            if message["text_cut"] == true || text.len() > PERSON_BYTES {
-                more = true;
-                continue;
-            }
-            later.push(json!({"message":number,"text":text}));
-        }
-        persons.add(Some(bot), &json!({"persons":later,"persons_more":more}));
+        later_words(client, bot, Some(bot), &answers, persons).await?;
     }
     Ok(decisions)
+}
+
+/// The person's words to `bot` since the first of its `answers`, which
+/// may take a yes back, shown as theirs to `agent`: newer than most words
+/// read before, they are kept over those when the judge's share runs out,
+/// as it keeps the newest.
+async fn later_words(
+    client: &Client,
+    bot: &str,
+    agent: Option<&str>,
+    answers: &[i64],
+    persons: &mut Persons,
+) -> std::result::Result<(), Unjudged> {
+    let Some(&first) = answers.iter().min() else {
+        return Ok(());
+    };
+    let read = client
+        .request(
+            "messages",
+            json!({"bot":bot,"after":first,"from":["person"],"newest":true,"words":true,
+                "limit":256}),
+        )
+        .await?;
+    let mut later = Vec::new();
+    let mut more = !read["next_before"].is_null();
+    for message in read["messages"].as_array().into_iter().flatten() {
+        let (Some(number), Some(text)) = (message["message"].as_i64(), message["text"].as_str())
+        else {
+            continue;
+        };
+        // A person the client named is not the person.
+        if message.get("person").is_some() || answers.contains(&number) {
+            continue;
+        }
+        // Whole or not at all: a cut could leave a grant without the
+        // limit that follows it.
+        if message["text_cut"] == true || text.len() > PERSON_BYTES {
+            more = true;
+            continue;
+        }
+        later.push(json!({"message":number,"text":text}));
+    }
+    persons.add(agent, &json!({"persons":later,"persons_more":more}));
+    Ok(())
 }
 
 /// The asks `bot` put to the person that the person answered and whose
