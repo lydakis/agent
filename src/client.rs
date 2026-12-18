@@ -3159,7 +3159,7 @@ fn audit_line(row: &Value) -> String {
 }
 
 /// The hosts a row's commands reached or were refused, after its line:
-/// ` reached HOST:PORT, ... refused HOST:PORT (REASON), ... and N more
+/// ` reached HOST:PORT, ... refused HOST:PORT (REASON), ... and more
 /// hosts`; nothing when it has none.
 fn hosts_said(row: &Value) -> String {
     let hosts = row["hosts"].as_array().map_or(&[][..], Vec::as_slice);
@@ -3181,8 +3181,8 @@ fn hosts_said(row: &Value) -> String {
             said.push_str(&format!(" {word} {}", hosts.join(", ")));
         }
     }
-    if let Some(more) = row["hosts_more"].as_u64() {
-        said.push_str(&format!(" and {more} more hosts"));
+    if row["hosts_more"] == true {
+        said.push_str(" and more hosts");
     }
     said
 }
