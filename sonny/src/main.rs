@@ -7686,6 +7686,7 @@ struct Search {
     /// among equals: their place in `prompts`, and the chars matched.
     found: Vec<(usize, Vec<usize>)>,
     pick: usize,
+    wide: Option<(usize, usize)>,
 }
 
 impl Search {
@@ -7695,6 +7696,7 @@ impl Search {
             typed: String::new(),
             found: Vec::new(),
             pick: 0,
+            wide: None,
         };
         search.narrow();
         search
@@ -7710,13 +7712,54 @@ impl Search {
         (Line::from(keys), cursor as u16)
     }
 
+    /// Only build the rows on screen. The reverse band still reaches the
+    /// widest match, even when it is off screen. Keep that width until
+    /// the filter or terminal width changes, and stop measuring as soon
+    /// as one row fills the available columns.
+    fn rows(&mut self, width: usize, room: usize) -> Vec<Line<'static>> {
+        let shown = list::window(self.found.len(), self.pick, room);
+        if shown.is_empty() {
+            return vec![Line::default()];
+        }
+        let limit = width.saturating_sub(6);
+        let wide = match self.wide {
+            Some((at, wide)) if at == limit => wide,
+            _ => {
+                let mut wide = 0;
+                for &(at, _) in &self.found {
+                    let text = &self.prompts[at].1;
+                    wide = wide.max(transcript::cut_width(text, limit));
+                    if wide >= limit.max(1) {
+                        break;
+                    }
+                }
+                self.wide = Some((limit, wide));
+                wide
+            }
+        };
+        let first = shown.start;
+        let items: Vec<_> = self.found[shown]
+            .iter()
+            .map(|(at, found)| {
+                let text = &self.prompts[*at].1;
+                list::Item::new(transcript::cut(text, limit), "").found(found)
+            })
+            .collect();
+        list::lines_of(&items, first, self.pick, (wide, false), width)
+    }
+
     /// The matches for what is typed now, the best picked.
     fn narrow(&mut self) {
+        self.wide = None;
+        self.pick = 0;
+        if self.typed.is_empty() {
+            self.found = (0..self.prompts.len()).map(|at| (at, Vec::new())).collect();
+            return;
+        }
         let texts = self.prompts.iter().map(|(_, text)| text.as_str());
         self.found = (fuzzy::rank(texts, &self.typed, |_| 0.0).into_iter())
             .map(|(at, found)| (at, found.at))
             .collect();
-        self.pick = 0;
     }
 }
 
@@ -29163,22 +29206,14 @@ impl App {
                 frame.render_widget(Paragraph::new(view.keys(footer.width.into())), footer);
                 return;
             }
-            if let Some(search) = &self.searching {
+            if let Some(search) = &mut self.searching {
                 // Over the composer's band, as the slash menu is, the
                 // draft left in it as it was: what is typed to find goes
                 // under it, where the keys are, as a shell's
                 // reverse-i-search and Codex's are.
-                let found = &search.found;
-                let items: Vec<list::Item> = (found.iter())
-                    .map(|(at, found)| {
-                        let text = &search.prompts[*at].1;
-                        list::Item::new(transcript::cut(text, width.saturating_sub(6)), "")
-                            .found(found)
-                    })
-                    .collect();
                 let room = gap.y as usize;
-                let mut rows = list::lines(&items, search.pick, width, room);
-                if items.is_empty() && room > 1 {
+                let mut rows = search.rows(width, room);
+                if search.found.is_empty() && room > 1 {
                     rows.push(
                         Line::from(format!(
                             "{}{}",
@@ -55272,6 +55307,39 @@ mod tests {
                     ranked.as_micros(),
                     elapsed.as_micros()
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn ctrl_r_draws_the_same_window_as_laying_out_every_match() {
+        let mut prompts: Vec<_> = (0..24).map(|i| (i + 1, format!("日 {i}"))).collect();
+        prompts[18].1 = "a much longer prompt than the rest".repeat(4);
+        let mut search = Search::new(prompts);
+        for typed in ["", "日", "much", "absent", ""] {
+            search.typed = typed.into();
+            search.narrow();
+            for width in [100usize, 15, 6, 44, 100] {
+                let all: Vec<_> = search
+                    .found
+                    .iter()
+                    .map(|(at, found)| {
+                        list::Item::new(
+                            transcript::cut(&search.prompts[*at].1, width.saturating_sub(6)),
+                            "",
+                        )
+                        .found(found)
+                    })
+                    .collect();
+                for pick in 0..all.len().max(1) {
+                    search.pick = pick;
+                    for room in [0, 1, 4, 9, 30] {
+                        assert_eq!(
+                            search.rows(width, room),
+                            list::lines(&all, pick, width, room)
+                        );
+                    }
+                }
             }
         }
     }
