@@ -1428,4 +1428,32 @@ async fn a_reading_holds_what_the_voice_is_to_say_and_the_person_speaking_stops_
     session
         .say(json!({"type": "session.input_transcript.delta", "delta": "Wait.", "start_ms": 100}));
     while run.seen().await != reading("2", Reading::Stopped) {}
+    // What waited for the agent the window left is not said after a
+    // switch.
+    run.window.send(read("3")).unwrap();
+    let mut stream = polly.take().await;
+    stream.texts().await;
+    stream.say(Say::Audio(vec![3000; 8_000]));
+    while run.seen().await != reading("3", Reading::Started) {}
+    let inject = |text: &str| FromWindow::Inject {
+        text: text.into(),
+        reply: true,
+    };
+    run.window.send(inject("[agent] Old.")).unwrap();
+    let name = FromWindow::Name {
+        name: "other".into(),
+        context: String::new(),
+    };
+    run.window.send(name).unwrap();
+    stream.say(Say::Closed);
+    while run.seen().await != reading("3", Reading::Ended) {}
+    assert_eq!(run.named, 1);
+    run.window.send(inject("[agent] New.")).unwrap();
+    loop {
+        let said = session.next_not_audio().await;
+        assert_ne!(said["content"], "[agent] Old.", "{said}");
+        if said["content"] == "[agent] New." {
+            break;
+        }
+    }
 }

@@ -467,8 +467,10 @@ impl Live {
                         // in its instructions as it starts.
                         // What was said to the agent before is not sent
                         // to this one: only a delegation carries words.
+                        // Its words held for a reading go too.
                         FromWindow::Name { name, context } => {
                             self.delegation = None;
+                            self.held.clear();
                             self.words.clear();
                             self.said.take();
                             self.saying.clear();
