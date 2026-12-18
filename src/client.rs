@@ -3155,7 +3155,35 @@ fn audit_line(row: &Value) -> String {
         word("outcome"),
         ms,
         word("preview").replace(['\n', '\r'], " "),
-    )
+    ) + &hosts_said(row)
+}
+
+/// The hosts a row's commands reached or were refused, after its line:
+/// ` reached HOST:PORT, ... refused HOST:PORT (REASON), ...`; nothing when
+/// it has none.
+fn hosts_said(row: &Value) -> String {
+    let Some(hosts) = row["hosts"].as_array() else {
+        return String::new();
+    };
+    let named = |host: &Value| {
+        let at = format!("{}:{}", host["host"].as_str().unwrap_or("-"), host["port"]);
+        match host["decision"].as_str() {
+            Some("allow") => (true, at),
+            _ => (
+                false,
+                format!("{at} ({})", host["reason"].as_str().unwrap_or("-")),
+            ),
+        }
+    };
+    let (reached, refused): (Vec<_>, Vec<_>) = hosts.iter().map(named).partition(|(ok, _)| *ok);
+    let mut said = String::new();
+    for (word, hosts) in [("reached", reached), ("refused", refused)] {
+        if !hosts.is_empty() {
+            let hosts: Vec<String> = hosts.into_iter().map(|(_, at)| at).collect();
+            said.push_str(&format!(" {word} {}", hosts.join(", ")));
+        }
+    }
+    said
 }
 
 /// Calls waiting for a verdict, paged through completely or up to

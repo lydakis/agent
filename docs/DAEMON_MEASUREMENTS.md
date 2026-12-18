@@ -20074,3 +20074,19 @@ overlapping ranges; -17.2% on the `step_calls` seed because drained turns
 leave `turns` immediately instead of being re-scanned by later
 `step_calls` chunks), cutting peak writer hold by 80–98% and concurrent
 write stalls by 29–95%.
+
+## The domains proxy records every host a call reaches, and answers SOCKS5, 2026-12-18
+
+The proxy now tells each call's recorder of every host it lets through or refuses (one small message a connection, kept by a daemon task in one store job per batch), sniffs the first byte of a connection for SOCKS5, and takes a lone `*` as an allow. The turn path gains one policy clone per sandboxed call that names domains; no work is added per byte.
+
+A one-off screen on Linux (bubblewrap), four alternating rounds a side, main d3f7780 against this change, both release binaries copied. A 256 MiB file and a 2-byte file served on the machine's loopback, reached through the proxy by its literal. Medians:
+
+| Measure | main | This change | Change |
+| --- | ---: | ---: | ---: |
+| `agent tool` sandboxed `true` with `--domain`, ms (n=40) | 16.49 | 15.96 | -3.2% |
+| Plain HTTP forwarded, MB/s (n=12) | 1508 | 1532 | +1.6% |
+| HTTP `CONNECT` tunnel, MB/s (n=12) | 1570 | 1631 | +3.9% |
+| 200 connections in one `agent tool` command, s (n=4) | 1.39 | 1.37 | -1.3% |
+| 200 connections in one daemon call (each recorded on the change), s (n=4) | 1.40 | 1.36 | -2.7% |
+
+- Even: start and throughput within noise, and recording 200 connections in a daemon call costs nothing measurable.

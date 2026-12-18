@@ -210,6 +210,41 @@ fn end(conn: &Connection, id: i64, now_ms: i64, outcome: &str) -> Result<()> {
     Ok(())
 }
 
+/// Keep each host a sandboxed call's proxy let through or refused,
+/// `(turn, call, reached)`, with the call's row, or its step's (`CALL/STEP`):
+/// one row for each host, port, protocol and reason, counting how often
+/// and when first and last. A call with no row, as none of a trimmed
+/// trail has, keeps none.
+pub fn hosts(
+    conn: &Connection,
+    heard: &[(i64, String, crate::sandbox::proxy::Reached)],
+) -> Result<()> {
+    let mut row = conn.prepare_cached(
+        "SELECT COALESCE((SELECT audit FROM tools WHERE turn=?1 AND call_id=?2),
+                         (SELECT audit FROM steps WHERE turn=?1 AND call_id=?2))",
+    )?;
+    let mut keep = conn.prepare_cached(
+        "INSERT INTO audit_hosts(audit,host,port,protocol,reason,first_ms,last_ms,count)
+         SELECT ?1,?2,?3,?4,?5,?6,?6,1 WHERE EXISTS(SELECT 1 FROM audit WHERE id=?1)
+         ON CONFLICT DO UPDATE SET first_ms=MIN(first_ms,excluded.first_ms),
+            last_ms=MAX(last_ms,excluded.last_ms),count=count+1",
+    )?;
+    for (turn, call, reached) in heard {
+        let audit: Option<i64> = row.query_row(params![turn, call], |r| r.get(0))?;
+        if let Some(audit) = audit {
+            keep.execute(params![
+                audit,
+                reached.host,
+                reached.port,
+                reached.protocol,
+                reached.reason,
+                reached.at_ms,
+            ])?;
+        }
+    }
+    Ok(())
+}
+
 /// What a read of the trail asks for: newest first, older than `before`
 /// (an id), within `since_ms`..`until_ms`, and only rows that match every
 /// field given; `bot` may be a pattern of * ? and [...].
@@ -387,6 +422,7 @@ pub fn read(conn: &Connection, query: &Query) -> Result<Value> {
     }
     let more = rows.len() > limit;
     rows.truncate(limit);
+    attach_hosts(conn, &mut rows)?;
     let next_before = match more {
         true => rows.last().map(|row| row["id"].clone()),
         false => None,
@@ -394,14 +430,63 @@ pub fn read(conn: &Connection, query: &Query) -> Result<Value> {
     Ok(json!({"rows": rows, "next_before": next_before}))
 }
 
-/// Delete up to [`TRIM_PIECE`] of the oldest rows below id `before`: how
-/// many went. A trim is a series of these until one deletes none.
+/// Each row of a page, newest first, with `hosts`: the hosts its
+/// commands' proxy let through or refused, as Codex's audit events name
+/// them, in the order first reached. A row whose commands reached none
+/// has no `hosts`. One read over the page's ids.
+fn attach_hosts(conn: &Connection, rows: &mut [Value]) -> Result<()> {
+    let (Some(newest), Some(oldest)) = (rows.first(), rows.last()) else {
+        return Ok(());
+    };
+    let (high, low) = (newest["id"].as_i64(), oldest["id"].as_i64());
+    let mut found = conn.prepare_cached(
+        "SELECT audit,host,port,protocol,reason,first_ms,last_ms,count FROM audit_hosts
+         WHERE audit BETWEEN ?1 AND ?2 ORDER BY audit,first_ms",
+    )?;
+    let mut hosts: std::collections::HashMap<i64, Vec<Value>> = Default::default();
+    let read = found.query_map(params![low, high], |r| {
+        let reason: String = r.get(4)?;
+        Ok((
+            r.get::<_, i64>(0)?,
+            json!({
+                "host": r.get::<_, String>(1)?,
+                "port": r.get::<_, i64>(2)?,
+                "protocol": r.get::<_, String>(3)?,
+                "decision": if reason == "allow" { "allow" } else { "deny" },
+                "reason": reason,
+                "first_ms": r.get::<_, i64>(5)?,
+                "last_ms": r.get::<_, i64>(6)?,
+                "count": r.get::<_, i64>(7)?,
+            }),
+        ))
+    })?;
+    for host in read {
+        let (audit, host) = host?;
+        hosts.entry(audit).or_default().push(host);
+    }
+    for row in rows.iter_mut() {
+        if let Some(reached) = row["id"].as_i64().and_then(|id| hosts.remove(&id)) {
+            row["hosts"] = Value::Array(reached);
+        }
+    }
+    Ok(())
+}
+
+/// Delete up to [`TRIM_PIECE`] of the oldest rows below id `before`, with
+/// the hosts kept with them: how many went. A trim is a series of these
+/// until one deletes none.
 pub fn trim(conn: &Connection, before: i64) -> Result<usize> {
-    Ok(conn
+    let trimmed = conn
         .prepare_cached(
             "DELETE FROM audit WHERE id IN (SELECT id FROM audit WHERE id<? ORDER BY id LIMIT ?)",
         )?
-        .execute(params![before, TRIM_PIECE as i64])?)
+        .execute(params![before, TRIM_PIECE as i64])?;
+    // Every row older than the oldest left is gone, and its hosts with it.
+    conn.prepare_cached(
+        "DELETE FROM audit_hosts WHERE audit<COALESCE((SELECT MIN(id) FROM audit),?)",
+    )?
+    .execute([i64::MAX])?;
+    Ok(trimmed)
 }
 
 /// The id below which a trim to `before_ms` deletes: the first row at or

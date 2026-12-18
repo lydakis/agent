@@ -3394,6 +3394,24 @@ fn spawn_models() -> String {
     said.trim_end().to_owned()
 }
 
+/// Keep each host a sandboxed call's proxy let through or refused with
+/// that call's row of the audit trail: what is heard while one write runs
+/// goes in the next, one job for all of it. Ends with the daemon.
+async fn keep_reached(
+    store: Store,
+    mut heard: mpsc::UnboundedReceiver<(i64, String, agent_runtime::sandbox::proxy::Reached)>,
+) {
+    while let Some(first) = heard.recv().await {
+        let mut batch = vec![first];
+        while let Ok(next) = heard.try_recv() {
+            batch.push(next);
+        }
+        let _ = store
+            .op("audit_hosts", move |db| db.audit_hosts(&batch))
+            .await;
+    }
+}
+
 pub async fn run(config: Configuration) -> Result<()> {
     // From the start: the replaced daemon's drain began before this one.
     let owner_until = (config.await_owner)
@@ -3622,8 +3640,18 @@ pub async fn run(config: Configuration) -> Result<()> {
     let (left_sender, mut left_foreground) = mpsc::unbounded_channel::<(i64, String)>();
     // Kept, so the channel never closes while the loop reads it.
     let _left_kept = left_sender.clone();
+    // Each host a sandboxed call's proxy let through or refused, kept with
+    // that call in the audit trail.
+    let (reached_sender, reached) = mpsc::unbounded_channel();
+    tokio::spawn(keep_reached(store.clone(), reached));
     daemon.capabilities = daemon.socket.as_deref().map(|socket| {
-        socket::capabilities(socket, sender.clone(), sessions_next.clone(), left_sender)
+        socket::capabilities(
+            socket,
+            sender.clone(),
+            sessions_next.clone(),
+            left_sender,
+            reached_sender,
+        )
     });
     // Where the daemon is, not a bot's shell's marks: a companion is no
     // bot's command.

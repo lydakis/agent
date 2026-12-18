@@ -131,6 +131,10 @@ pub struct Policy {
     /// `domains`, as Codex's network proxy takes them.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub domains: BTreeMap<String, proxy::Access>,
+    /// For the commands of one call, what the proxy tells of each host it
+    /// lets through or refuses for them ([`Policy::for_call`]).
+    #[serde(skip)]
+    pub recorder: Option<proxy::Recorder>,
     /// What builds it again from the folders as they are now
     /// ([`Policy::rebuilt`]); none for one `lend` sent or one made by hand.
     #[serde(skip)]
@@ -171,24 +175,39 @@ pub const PROXY_FD: &str = "AGENT_PROXY_FD";
 /// domains name any, over any variable its bot's environment set: on
 /// macOS nothing runs between the sandbox and the command to set them
 /// last, and Seatbelt lets it reach the proxy alone, so an inherited
-/// `NO_PROXY` would leave a client no way out. On Linux the bridge sets
-/// them as the command starts.
+/// `NO_PROXY` would leave a client no way out. Git over ssh goes through it
+/// too, as Codex sends it on macOS: unless the command already names its
+/// own ssh, `GIT_SSH_COMMAND` has ssh reach its host by the proxy's SOCKS5.
+/// On Linux the bridge sets the proxy's variables as the command starts.
 pub fn through_proxy(policy: &Policy, command: &mut tokio::process::Command) -> Result<()> {
     #[cfg(target_os = "macos")]
     if !policy.domains.is_empty() {
-        let port = loopback_proxy(&policy.domains)?.port;
-        command.envs(proxy_env(&format!("http://127.0.0.1:{port}")));
+        let port = loopback_proxy(&policy.domains, policy.recorder.as_ref())?.port;
+        let proxy = format!("127.0.0.1:{port}");
+        command.envs(proxy_env(&proxy));
         command.env_remove("NO_PROXY").env_remove("no_proxy");
+        let named = |name: &str| match command.as_std().get_envs().find(|(n, _)| *n == name) {
+            Some((_, value)) => value.is_some(),
+            None => std::env::var_os(name).is_some(),
+        };
+        if !named("GIT_SSH_COMMAND") {
+            command.env(
+                "GIT_SSH_COMMAND",
+                format!("ssh -o ProxyCommand='nc -X 5 -x {proxy} %h %p'"),
+            );
+        }
     }
     #[cfg(not(target_os = "macos"))]
     let _ = (policy, command);
     Ok(())
 }
 
-/// The variables that point a command's HTTP clients at `proxy`, as Codex
-/// sets them.
+/// The variables that point a command's clients at the proxy at `proxy`,
+/// `HOST:PORT`, as Codex sets them: HTTP's at it as an HTTP proxy, and
+/// `ALL_PROXY` and `FTP_PROXY` at it as SOCKS5, which the same port
+/// answers.
 pub fn proxy_env(proxy: &str) -> Vec<(&'static str, String)> {
-    [
+    let http = [
         "HTTP_PROXY",
         "HTTPS_PROXY",
         "WS_PROXY",
@@ -199,8 +218,11 @@ pub fn proxy_env(proxy: &str) -> Vec<(&'static str, String)> {
         "wss_proxy",
     ]
     .into_iter()
-    .map(|name| (name, proxy.to_owned()))
-    .collect()
+    .map(|name| (name, format!("http://{proxy}")));
+    let socks = ["ALL_PROXY", "FTP_PROXY", "all_proxy", "ftp_proxy"]
+        .into_iter()
+        .map(|name| (name, format!("socks5h://{proxy}")));
+    http.chain(socks).collect()
 }
 
 impl Policy {
@@ -317,6 +339,7 @@ impl Policy {
                     kept
                 }),
             domains: BTreeMap::new(),
+            recorder: None,
             rebuild: Some(rebuild),
         }))
     }
@@ -361,6 +384,7 @@ impl Policy {
             owned: Vec::new(),
             unreadable: daemon.unreadable.clone(),
             domains: BTreeMap::new(),
+            recorder: None,
             rebuild: None,
         }
     }
@@ -388,7 +412,7 @@ impl Policy {
     pub fn served(self) -> Result<Policy> {
         #[cfg(target_os = "macos")]
         if !self.domains.is_empty() {
-            let proxy = loopback_proxy(&self.domains)?;
+            let proxy = loopback_proxy(&self.domains, self.recorder.as_ref())?;
             let held = std::sync::Arc::new((self.listening.clone(), proxy));
             return Ok(Policy {
                 listening: Some(Listening(held)),
@@ -682,7 +706,7 @@ pub fn bridge(args: &[String]) -> Result<i32> {
                 });
             }
         })?;
-    let proxy = format!("http://127.0.0.1:{port}");
+    let proxy = format!("127.0.0.1:{port}");
     let status = std::process::Command::new(program)
         .args(rest)
         .env_remove(PROXY_FD)
@@ -1172,6 +1196,10 @@ pub struct Capabilities {
     #[allow(clippy::type_complexity)]
     pub launch:
         Option<std::sync::Arc<dyn Fn(i64, i64, String) -> (Opener, Foreground) + Send + Sync>>,
+    /// What keeps each host the proxy lets through or refuses with the
+    /// call, of its turn, whose command asked for it. It returns at once.
+    #[allow(clippy::type_complexity)]
+    pub reached: Option<std::sync::Arc<dyn Fn(i64, &str, proxy::Reached) + Send + Sync>>,
 }
 
 /// The call a sandboxed command runs for: a turn's call (its id), or a
@@ -1304,6 +1332,36 @@ impl Policy {
                 (Some(std::sync::Arc::new(bound)), Some(foreground))
             }
             (policy, _) => (policy, None),
+        }
+    }
+}
+
+impl Policy {
+    /// This policy for the commands of `call` of `turn`, the hosts its
+    /// proxy lets through or refuses for them kept with that call; as it
+    /// is when it names no domains or the daemon keeps none. On macOS it
+    /// holds a proxy of the call's own, as a command's port says whose it
+    /// is. On the runtime that answers the proxy.
+    pub fn for_call(
+        policy: Option<std::sync::Arc<Policy>>,
+        daemon: &Daemon,
+        turn: i64,
+        call: &str,
+    ) -> Result<Option<std::sync::Arc<Policy>>> {
+        let reached = (daemon.capabilities.as_ref()).and_then(|c| c.reached.clone());
+        match (policy, reached) {
+            (Some(policy), Some(reached)) if !policy.domains.is_empty() => {
+                let call = call.to_owned();
+                let recorder = proxy::Recorder(std::sync::Arc::new(move |heard| {
+                    reached(turn, &call, heard)
+                }));
+                let bound = Policy {
+                    recorder: Some(recorder),
+                    ..Policy::clone(&policy)
+                };
+                Ok(Some(std::sync::Arc::new(bound.served()?)))
+            }
+            (policy, _) => Ok(policy),
         }
     }
 }
@@ -2022,13 +2080,14 @@ mod linux {
                 )
             })?;
             let domains = std::sync::Arc::new(policy.domains.clone());
+            let recorder = policy.recorder.clone();
             let proxied = move || {
-                let domains = domains.clone();
+                let (domains, recorder) = (domains.clone(), recorder.clone());
                 async move {
                     let (ours, theirs) = std::os::unix::net::UnixStream::pair().ok()?;
                     ours.set_nonblocking(true).ok()?;
                     let ours = tokio::net::UnixStream::from_std(ours).ok()?;
-                    tokio::spawn(super::proxy::serve(ours, domains));
+                    tokio::spawn(super::proxy::serve(ours, domains, recorder));
                     Some(theirs)
                 }
             };
@@ -3066,7 +3125,7 @@ mod macos {
         let (mut profile, params) = super::seatbelt(policy);
         let mut command = tokio::process::Command::new(SANDBOX_EXEC);
         if !policy.domains.is_empty() {
-            let port = super::loopback_proxy(&policy.domains)?.port;
+            let port = super::loopback_proxy(&policy.domains, policy.recorder.as_ref())?.port;
             profile = super::proxied(profile, port);
             super::through_proxy(policy, &mut command)?;
         }
@@ -3124,17 +3183,25 @@ impl Drop for Loopback {
 /// lets a command reach its port and nothing else, and for the daemon's
 /// own `web_fetch`. One for each list while anything holds it: a policy,
 /// a command's [`Hold`], a fetch. Others that reach loopback reach it too,
-/// and with it no more than the list lets through.
+/// and with it no more than the list lets through. A call's commands
+/// whose hosts `recorder` keeps have one of their own, so each connection
+/// is known to be theirs.
 pub fn loopback_proxy(
     domains: &BTreeMap<String, proxy::Access>,
+    recorder: Option<&proxy::Recorder>,
 ) -> Result<std::sync::Arc<Loopback>> {
-    type Listeners =
-        std::sync::Mutex<BTreeMap<BTreeMap<String, proxy::Access>, std::sync::Weak<Loopback>>>;
+    // A list, and whose hosts it tells, by its recorder's address.
+    type Key = (BTreeMap<String, proxy::Access>, usize);
+    type Listeners = std::sync::Mutex<BTreeMap<Key, std::sync::Weak<Loopback>>>;
     static LISTENING: std::sync::LazyLock<Listeners> = std::sync::LazyLock::new(Default::default);
+    let whose = recorder.map_or(0, |recorder| {
+        std::sync::Arc::as_ptr(&recorder.0).cast::<()>() as usize
+    });
+    let key = (domains.clone(), whose);
     let mut listening = LISTENING
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(live) = listening.get(domains).and_then(std::sync::Weak::upgrade) {
+    if let Some(live) = listening.get(&key).and_then(std::sync::Weak::upgrade) {
         return Ok(live);
     }
     // The lists nothing holds any more are let go.
@@ -3149,6 +3216,7 @@ pub fn loopback_proxy(
     listener.set_nonblocking(true)?;
     let port = listener.local_addr()?.port();
     let given = std::sync::Arc::new(domains.clone());
+    let recorder = recorder.cloned();
     let accepting = runtime
         .spawn(async move {
             let Ok(listener) = tokio::net::TcpListener::from_std(listener) else {
@@ -3156,7 +3224,7 @@ pub fn loopback_proxy(
             };
             loop {
                 if let Ok((client, _)) = listener.accept().await {
-                    tokio::spawn(proxy::serve(client, given.clone()));
+                    tokio::spawn(proxy::serve(client, given.clone(), recorder.clone()));
                 }
             }
         })
@@ -3166,7 +3234,7 @@ pub fn loopback_proxy(
         client: std::sync::OnceLock::new(),
         accepting,
     });
-    listening.insert(domains.clone(), std::sync::Arc::downgrade(&loopback));
+    listening.insert(key, std::sync::Arc::downgrade(&loopback));
     Ok(loopback)
 }
 
@@ -3405,9 +3473,11 @@ mod tests {
         let profile = super::proxied(profile, 4321);
         assert!(profile.contains("(allow network-outbound (remote ip \"localhost:4321\"))"));
         assert!(!profile.contains("(allow network-outbound)\n"));
-        let set = proxy_env("http://127.0.0.1:4321");
+        let set = proxy_env("127.0.0.1:4321");
         assert!(set.contains(&("HTTPS_PROXY", "http://127.0.0.1:4321".to_owned())));
         assert!(set.contains(&("https_proxy", "http://127.0.0.1:4321".to_owned())));
+        assert!(set.contains(&("ALL_PROXY", "socks5h://127.0.0.1:4321".to_owned())));
+        assert!(set.contains(&("ftp_proxy", "socks5h://127.0.0.1:4321".to_owned())));
     }
 
     /// On macOS a command's bot can't point it past its proxy: the proxy's
@@ -3431,10 +3501,26 @@ mod tests {
         through_proxy(&policy, &mut command).unwrap();
         let envs: BTreeMap<_, _> = command.as_std().get_envs().collect();
         assert_eq!(envs[std::ffi::OsStr::new("NO_PROXY")], None);
-        let port = loopback_proxy(&domains).unwrap().port;
+        let port = loopback_proxy(&domains, None).unwrap().port;
         assert_eq!(
             envs[std::ffi::OsStr::new("HTTPS_PROXY")],
             Some(std::ffi::OsStr::new(&format!("http://127.0.0.1:{port}")))
+        );
+        // Git over ssh goes by the proxy's SOCKS5, as Codex sends it on
+        // macOS, unless the command names its own ssh.
+        assert_eq!(
+            envs[std::ffi::OsStr::new("GIT_SSH_COMMAND")],
+            Some(std::ffi::OsStr::new(&format!(
+                "ssh -o ProxyCommand='nc -X 5 -x 127.0.0.1:{port} %h %p'"
+            )))
+        );
+        let mut own = tokio::process::Command::new("true");
+        own.env("GIT_SSH_COMMAND", "ssh -i synthetic-key");
+        through_proxy(&policy, &mut own).unwrap();
+        let envs: BTreeMap<_, _> = own.as_std().get_envs().collect();
+        assert_eq!(
+            envs[std::ffi::OsStr::new("GIT_SSH_COMMAND")],
+            Some(std::ffi::OsStr::new("ssh -i synthetic-key"))
         );
     }
 
@@ -3446,12 +3532,12 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let domains: BTreeMap<String, proxy::Access> =
             [("only.example".to_owned(), proxy::Access::Allow)].into();
-        let held = loopback_proxy(&domains).unwrap();
+        let held = loopback_proxy(&domains, None).unwrap();
         let port = held.port;
-        assert_eq!(loopback_proxy(&domains).unwrap().port, port);
+        assert_eq!(loopback_proxy(&domains, None).unwrap().port, port);
         let other: BTreeMap<String, proxy::Access> =
             [("other.example".to_owned(), proxy::Access::Allow)].into();
-        let gone = loopback_proxy(&other).unwrap().port;
+        let gone = loopback_proxy(&other, None).unwrap().port;
         // Let go, its listener stops: nothing answers on its port.
         for _ in 0..100 {
             if tokio::net::TcpStream::connect(("127.0.0.1", gone))
@@ -4610,6 +4696,7 @@ mod tests {
             daemons: Vec::new(),
             unreadable: Vec::new(),
             domains: BTreeMap::new(),
+            recorder: None,
             rebuild: None,
         };
         let (profile, params) = seatbelt(&policy);

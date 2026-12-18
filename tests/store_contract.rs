@@ -24965,6 +24965,72 @@ fn each_call_is_kept_in_the_audit_trail_with_its_facts_and_outcome() {
     );
 }
 
+/// The hosts a sandboxed call's proxy let through or refused are kept with
+/// its row, one entry for each host, port, protocol and reason, counted;
+/// a call with no row keeps none, and a trim takes them with their row.
+#[test]
+fn the_hosts_a_call_reached_are_kept_with_its_row_of_the_trail() {
+    use agent_runtime::sandbox::proxy::Reached;
+    let mut db = db();
+    let turn = tooled_turn(&mut db);
+    let (item, shell) = shell_call("fc_1", "s1", "curl https://example.com");
+    db.append(turn, vec![item], std::slice::from_ref(&shell), None)
+        .unwrap();
+    db.tool_start(turn, &shell, true, false).unwrap();
+    let heard = |at_ms, protocol: &'static str, host: &str, port, reason: &'static str| {
+        let reached = Reached {
+            at_ms,
+            protocol,
+            host: host.to_owned(),
+            port,
+            reason,
+        };
+        (turn, "s1".to_owned(), reached)
+    };
+    db.audit_hosts(&[
+        heard(10, "https_connect", "example.com", 443, "allow"),
+        heard(12, "https_connect", "blocked.example", 443, "not_allowed"),
+        heard(15, "https_connect", "example.com", 443, "allow"),
+        heard(16, "socks5_tcp", "git.example", 22, "allow"),
+        // A call that has no row of the trail keeps nothing.
+        (
+            turn,
+            "elsewhere".to_owned(),
+            heard(17, "http", "x.example", 80, "allow").2,
+        ),
+    ])
+    .unwrap();
+    let rows = trail(&db);
+    assert_eq!(
+        rows[0]["hosts"],
+        json!([
+            {"host": "example.com", "port": 443, "protocol": "https_connect", "decision": "allow",
+             "reason": "allow", "first_ms": 10, "last_ms": 15, "count": 2},
+            {"host": "blocked.example", "port": 443, "protocol": "https_connect", "decision": "deny",
+             "reason": "not_allowed", "first_ms": 12, "last_ms": 12, "count": 1},
+            {"host": "git.example", "port": 22, "protocol": "socks5_tcp", "decision": "allow",
+             "reason": "allow", "first_ms": 16, "last_ms": 16, "count": 1},
+        ])
+    );
+    // A row whose commands reached nothing says nothing of hosts.
+    let read = read_call("r1");
+    db.append(turn, vec![], std::slice::from_ref(&read), None)
+        .unwrap();
+    db.tool_start(turn, &read, false, true).unwrap();
+    let rows = trail(&db);
+    assert!(rows[0].get("hosts").is_none(), "{}", rows[0]);
+    assert_eq!(rows[1]["hosts"].as_array().map(Vec::len), Some(3));
+    let newest = rows[0]["id"].as_i64().unwrap();
+    db.audit_trim(newest).unwrap();
+    let rows = trail(&db);
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].get("hosts").is_none());
+    db.audit_trim(newest + 1).unwrap();
+    db.audit_hosts(&[heard(20, "http", "late.example", 80, "allow")])
+        .unwrap();
+    assert!(trail(&db).is_empty());
+}
+
 #[test]
 fn a_call_an_interrupt_a_halt_or_a_crash_cut_off_is_interrupted_in_the_trail() {
     for how in ["interrupt", "pause", "shutdown", "crash"] {
