@@ -178,6 +178,7 @@ fn sonny(table: Option<&toml::Value>) -> Result<Sonny, String> {
         "suggest_ideas",
         "start_at_boot",
         "auto_update",
+        "prevent_idle_sleep",
         "commons",
         "code_mode",
         "agent_tools_in_scripts",
@@ -276,6 +277,7 @@ fn sonny(table: Option<&toml::Value>) -> Result<Sonny, String> {
             "commons_pointer" => Some(&mut sonny.commons_pointer),
             "start_at_boot" => Some(&mut sonny.start_at_boot),
             "auto_update" => Some(&mut sonny.auto_update),
+            "prevent_idle_sleep" => Some(&mut sonny.prevent_idle_sleep),
             "sky_haikus" => Some(&mut sonny.sky_haikus),
             "project_colors" => Some(&mut sonny.project_colors),
             _ => None,
@@ -534,6 +536,10 @@ pub struct Sonny {
     /// next window on it, as Claude Code updates itself; on by default.
     /// Off, `sonny upgrade` still updates.
     pub auto_update: bool,
+    /// Whether this machine is kept from idle sleep while it runs a call
+    /// lent over a link, as Codex's "Prevent sleep while running" keeps it
+    /// while a turn runs; on by default. A Mac only.
+    pub prevent_idle_sleep: bool,
     /// Whether agents have the commons: its tool, skill and the roles'
     /// lines about it.
     pub commons: bool,
@@ -1032,6 +1038,7 @@ impl Default for Sonny {
             drag_width: false,
             start_at_boot: false,
             auto_update: true,
+            prevent_idle_sleep: true,
             margin_opens: MarginOpens::default(),
             margin_notes: MARGIN_NOTES,
             margin_note_lines: MARGIN_NOTE_LINES,
