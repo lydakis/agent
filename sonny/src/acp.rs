@@ -153,6 +153,8 @@ fn write_loop<W: Write>(mut rx: mpsc::Receiver<Value>, out: W) -> std::io::Resul
 struct Out {
     #[cfg(not(test))]
     writer: Writer,
+    #[cfg(test)]
+    writer: Option<Writer>,
     next: AtomicI64,
     waiting: Mutex<HashMap<i64, oneshot::Sender<Value>>>,
     /// Sessions whose history is being replayed, with what else was sent
@@ -169,6 +171,8 @@ impl Default for Out {
         Self {
             #[cfg(not(test))]
             writer: Writer::to_writer(std::io::stdout()),
+            #[cfg(test)]
+            writer: None,
             next: AtomicI64::new(0),
             waiting: Mutex::new(HashMap::new()),
             held: Mutex::new(HashMap::new()),
@@ -201,7 +205,9 @@ impl Out {
     fn write(&self, message: Value) {
         #[cfg(test)]
         {
-            if let Ok(mut written) = self.written.lock() {
+            if let Some(writer) = &self.writer {
+                writer.send(message);
+            } else if let Ok(mut written) = self.written.lock() {
                 written.push(message);
             }
         }
@@ -7705,6 +7711,71 @@ mod tests {
         assert_eq!(cancels(&written(&agent)), [in_b]);
         assert!(a.state.lock().await.forms.is_empty());
         assert!(b.state.lock().await.forms.is_empty());
+    }
+
+    /// Feed live events through a session and the real writer. Measure when a
+    /// reader on the other end of a socket can use the first and last text.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "see ACP streaming in docs/BENCHMARKS.md"]
+    async fn acp_stream_latency() {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::net::UnixStream;
+        use std::time::{Duration, Instant};
+
+        let client = crate::tests::daemon_answering(|_| json!({})).await;
+        for (chunk, delay) in [
+            ("aβ🌱\n", 0),
+            ("aβ🌱\n", 50),
+            ("aβ🌱\n".repeat(32).as_str(), 0),
+        ] {
+            let count = 65536 / chunk.len();
+            let delta = json!({"event":"text_delta","bot":"shop","turn":7,"text":chunk});
+            let mut agent = test_agent();
+            let (write, read) = UnixStream::pair().unwrap();
+            read.set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let out = Arc::get_mut(&mut Arc::get_mut(&mut agent).unwrap().out).unwrap();
+            out.writer = Some(Writer::to_writer(write));
+            let session = bound_session(&agent, "s", client.clone(), "shop", None);
+            let (ready, wait) = std::sync::mpsc::channel();
+            let reader = std::thread::spawn(move || {
+                let mut text = String::new();
+                let mut bytes = 0;
+                let mut frames = 0;
+                let mut first = None;
+                ready.send(()).unwrap();
+                for line in BufReader::new(read).lines() {
+                    let line = line.unwrap();
+                    let frame: Value = serde_json::from_str(&line).unwrap();
+                    let update = &frame["params"]["update"];
+                    assert_eq!(frame["params"]["sessionId"], "s");
+                    assert_eq!(update["messageId"], "shop-7-0");
+                    assert_eq!(update["sessionUpdate"], "agent_message_chunk");
+                    text.push_str(update["content"]["text"].as_str().unwrap());
+                    first.get_or_insert_with(Instant::now);
+                    bytes += line.len() + 1;
+                    frames += 1;
+                    if delay > 0 {
+                        std::thread::sleep(Duration::from_micros(delay));
+                    }
+                }
+                (first.unwrap(), Instant::now(), text, bytes, frames)
+            });
+            wait.recv().unwrap();
+            let start = Instant::now();
+            for _ in 0..count {
+                session.on(&agent, &delta).await;
+            }
+            agent.out.writer.as_ref().unwrap().finish().unwrap();
+            let (first, end, text, bytes, frames) = reader.join().unwrap();
+            assert_eq!(text, chunk.repeat(count));
+            eprintln!(
+                "acp_stream {} {delay} {frames} {bytes} {} {}",
+                chunk.len(),
+                (first - start).as_micros(),
+                (end - start).as_micros()
+            );
+        }
     }
 
     #[test]
