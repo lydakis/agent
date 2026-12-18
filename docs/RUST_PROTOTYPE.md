@@ -785,6 +785,7 @@ when it sets either.
 | `network` (`--network`) | A `workspace-write` bot's commands may use the network. Off, or in `read-only`, the bot is neither offered nor runs `web_fetch` or `web_search` (see [sandbox](#sandbox)). | off |
 | `hold_ms` (`--hold`) | How long a turn waits on a cause a person can fix (a sign-in, a key, a usage limit, a provider down or not set up) before it fails with it ([held turns](#held-turns)), up to 365 days; 0 fails at once. `hold = "5d"` in `~/.agent/config.toml` sets it on the bots the CLI and Sonny make. | 5 days |
 | `trailer` (`--trailer sender,time`) | What the line after each prompt's words names for its model (see [fleet controllers](#fleet-controllers)): `sender`, who wrote it, and `time`, when it was sent, in the daemon's local time; an empty list adds no line. `trailer = [...]` in `~/.agent/config.toml` sets it on the bots the CLI and Sonny make; with none there, Sonny's agents name both. Protocol 75 (`hide_senders` before it). | `["sender"]` |
+| `include_permissions_instructions` (none) | Tell the model its permissions, as Codex's setting of that name does (see [permissions block](#permissions-block)); off, the bot's turns are told none. Protocol 144. | on |
 | `quiet_background` (`--quiet-background`) | The end of a background command no wait collected is left for a wait, untold (see [deferred tool results](#deferred-tool-results)): for a client that collects results itself. Protocol 46. | off |
 | `outputs` (`--outputs`) | An absolute folder that holds each tool output stream cut for the model whole, one file per stream, in place of the store's copy (see [retained outputs](#retained-outputs)). The daemon makes it, owner-only, and writes there only while the bot's sandbox cannot write it; otherwise the stream stays in the store. `agent run --new` and Sonny name `outputs` beside the store unless told otherwise. | none |
 | `unix_sockets` (`--unix-socket`, repeatable) | Absolute Unix sockets, or folders of them, the only ones a sandboxed bot's commands reach, such as a Docker or SSH agent socket (see [sandbox](#sandbox)). Each is stored by its real path while it exists. At most 64. | none |
@@ -4528,6 +4529,39 @@ check`, which are gone; Sonny reads the folder and runs `sonny rules
 check`. A store from before
 schema 75 drops the setting from its bots; Sonny moves its own
 `[sonny] unsandboxed` list into `allow` rules in `default.rules` once.
+
+### Permissions block
+
+Each turn of a bot is told its permissions in Codex's
+`<permissions instructions>` block (openai/codex 907d489,
+codex-rs/prompts/src/permissions_instructions.rs), in Codex's words,
+copied into src/permissions (see NOTICE), with the bot's facts put in: its
+`sandbox` mode, whether its commands reach the network, how its commands are
+approved, the command prefixes its rules `allow`, the folders it may write
+(the folder the turn runs in, each `writable` folder, `$TMPDIR` and `/tmp`, each by its
+real path) and those `serve --unreadable` keeps from it. Codex's approval
+policies map to the bot's gates: `never` when its `approval_policy` is
+`never` or no gate holds `shell`, `on-request` when one does and the bot is
+sandboxed, since a command then asks to run outside it, and `unless-trusted`
+when one does and the bot runs unconfined, since every command a rule
+doesn't allow waits on the gate. Codex names no hosts, and neither does
+the block: `domains` limit a network it calls on.
+
+The block is kept as each turn starts, the same text stored once for
+every turn that had it. A request says it ahead of the first turn of its
+window that kept one and again ahead of each turn whose block differs from
+the one before's, as Codex's world state sends it only on a change
+(core/src/context/world_state/permissions.rs): whole, or, when the only
+change is prefixes allowed since, as `Approved command prefix saved:` and
+the new prefixes. So a bot moved from no sandbox to `workspace-write` is
+told at its next turn, a turn that changes nothing adds nothing, and each
+request starts with the bytes the one before sent, for the cache. A window
+that starts after a compaction says it again, as Codex does. It goes as a
+developer message on Responses, as Codex sends it, and on Claude, which has
+none, as a user message, on every provider route. `include_permissions_instructions`
+off keeps none, so the turns after say nothing; turned on again, the next
+turn says the block whole. A store from before schema 137 keeps none for the
+turns it has.
 
 ### Declared tools
 

@@ -463,7 +463,7 @@ impl Policy {
 /// workspace-write, its folder, the folders its client named, and the
 /// temporary directories, as Codex adds them, each by its real path, which
 /// is what the sandbox sees.
-fn writable_paths(mode: Mode, workspace: Option<&Path>, writable: &[String]) -> Vec<PathBuf> {
+pub fn writable_paths(mode: Mode, workspace: Option<&Path>, writable: &[String]) -> Vec<PathBuf> {
     match mode {
         Mode::ReadOnly | Mode::DangerFullAccess => Vec::new(),
         Mode::WorkspaceWrite => workspace

@@ -3537,6 +3537,15 @@ pub async fn run(config: Configuration) -> Result<()> {
             Ok(std::fs::canonicalize(&folder)?)
         })
         .collect::<Result<Vec<_>>>()?;
+    let named = (unreadable.iter())
+        .map(|folder| folder.to_string_lossy().into_owned())
+        .collect();
+    store
+        .call(move |db| {
+            db.set_unreadable(named);
+            Ok(())
+        })
+        .await?;
     // Made now, so a sandbox started before a socket is in one hides it all
     // the same, and no other user's sockets are in it.
     let walled = (config.walled.iter())

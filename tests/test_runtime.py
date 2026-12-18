@@ -22,6 +22,12 @@ from bench.targets import clean_env
 from bench.runtime_client import PROTECTING, Client, node_item, poll, serve_args
 
 # Longer than 256 bytes, with text a shell would run if pasted unquoted.
+# Settings for a bot whose tests read its requests as the scripted model
+# writes them, item by item or byte by byte: its permissions block, which
+# tests/test_permissions_block.py covers, left out, as Codex's own tests
+# turn off `include_permissions_instructions` where they read other items.
+UNTOLD = {'include_permissions_instructions': False}
+
 ODD_CALL_ID = "odd $(touch pwned) 'x'\n" + 'L' * 300
 
 
@@ -1222,7 +1228,7 @@ class AnthropicRuntimeTests(unittest.TestCase):
         client = Client(root / '.local/target/release/agent', path / 'state.sqlite',
                         f'http://127.0.0.1:{model.server_port}/v1', tools, model='synthetic-claude',
                         key_env='ANTHROPIC_TEST_KEY', env=env, provider='anthropic', family='anthropic',
-                        extra=extra, settings=settings)
+                        extra=extra, settings={**UNTOLD, **(settings or {})})
         self.addCleanup(client.close)
         return client, model, path
 
@@ -2058,7 +2064,7 @@ class SwitchFamilyTests(unittest.TestCase):
         url = lambda server: f'http://127.0.0.1:{server.server_port}/v1'
         env = {**clean_env(), 'ANTHROPIC_TEST_KEY': 'synthetic-anthropic-key'}
         client = Client(root / '.local/target/release/agent', path / 'state.sqlite', url(servers['openai']),
-                        'echo,shell', env=env,
+                        'echo,shell', env=env, settings=UNTOLD,
                         extra=('--provider', f"anthropic=anthropic,{url(servers['anthropic'])},ANTHROPIC_TEST_KEY"))
         self.addCleanup(client.close)
         return client, servers['openai'], servers['anthropic'], path
@@ -3494,7 +3500,7 @@ class RuntimeTests(ModelFixture):
         self.assertEqual(self.model.all_streaming.n_waiting, 0)
 
     def test_kill_restart_resume_historical_fork_and_tool_loop(self):
-        client = self.client()
+        client = self.client(settings=UNTOLD)
         self.assertEqual(client.request('inspect', bot='missing')['error'], 'bot_not_found')
         client.request('create', bot='Bob', workspace=str(self.path))
         first = client.request('submit', bot='Bob', request_id='first', prompt='héllo')['result']['message']
@@ -3503,7 +3509,7 @@ class RuntimeTests(ModelFixture):
         client.finished(second)
         before = client.request('events', bot='Bob', after=0, limit=256)['result']
         client.close(kill=True)
-        client = self.client()
+        client = self.client(settings=UNTOLD)
         self.assertEqual(client.request('inspect', bot='Bob')['result']['status'], 'completed')
         self.assertEqual(client.request('events', bot='Bob', after=0, limit=256)['result'], before)
         self.assertTrue(client.request('submit', bot='Bob', request_id='first', prompt='héllo')['result']['duplicate'])
@@ -3807,7 +3813,7 @@ class RuntimeTests(ModelFixture):
         self.assertEqual(poll(client, 'Bob', later)['result']['text'], 'reply:back')
 
     def test_fork_from_a_mid_turn_message_and_from_the_head(self):
-        client = self.client('echo,shell')
+        client = self.client('echo,shell', settings=UNTOLD)
         client.request('create', bot='Bob', workspace=str(self.path))
         turn = client.request('submit', bot='Bob', request_id='t', prompt='tool:shared')['result']['message']
         self.assertEqual(client.finished(turn)['data']['status'], 'completed')
@@ -3851,7 +3857,7 @@ class RuntimeTests(ModelFixture):
         self.assertEqual(client.request('inspect', bot='other')['error'], 'bot_not_found')
 
     def test_a_fork_takes_its_first_message_in_the_same_commit(self):
-        client = self.client()
+        client = self.client(settings=UNTOLD)
         client.request('create', bot='Bob', workspace=str(self.path))
         first = client.request('submit', bot='Bob', request_id='t', prompt='shared')['result']['message']
         self.assertEqual(client.finished(first)['data']['status'], 'completed')
@@ -4453,7 +4459,7 @@ class RuntimeTests(ModelFixture):
         self.assertEqual(records[2]['content'][0]['text'], 'reply:' + prompt)
 
     def test_long_history_is_windowed_at_turn_boundaries_and_readable_by_ordinal(self):
-        client = self.client(tools='echo,history', settings={'context_items': 6})
+        client = self.client(tools='echo,history', settings={**UNTOLD, 'context_items': 6})
         client.request('create', bot='Bob', workspace=str(self.path))
         for n in range(1, 6):
             turn = client.request('submit', bot='Bob', request_id=f'p{n}', prompt=f'p{n}')['result']['message']
