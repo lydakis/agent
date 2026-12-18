@@ -733,6 +733,11 @@ mod tests {
             &|bytes| set(bytes, 7, entry(9)),
         ];
         for (n, astray) in astray.iter().enumerate() {
+            // Under this thread's lock, so the index is written good again
+            // for certain: a lock nobody holds can still read as taken for
+            // a moment on macOS, while a process another test starts holds
+            // a copy of its file. (The other test covers that path.)
+            let _held = super::super::lock(path.parent().unwrap()).unwrap();
             let mut bytes = good.clone();
             astray(&mut bytes);
             std::fs::write(&index, &bytes).unwrap();
