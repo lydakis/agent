@@ -245,9 +245,10 @@ class AnthropicContextFullTests(Overflow, ModelFixture):
 @unittest.skipUnless(os.environ.get('AGENT_TEST_RUNTIME') == '1', 'requires built Rust runtime')
 class WindowLimitTests(ModelFixture):
     """The model's window is the input limit (Nov 30 item 8): a view, or a
-    summary request, goes only within 95% of it, Codex's usable window, by
-    the bot's last call's bytes a token. A model that refuses a prompt past
-    its window in words alone, as Anthropic and Bedrock do, never sees one."""
+    summary request with a place to cut inside it, goes only within 95% of
+    it, Codex's usable window, by the bot's last call's bytes a token. A
+    model that refuses a prompt past its window in words alone, as
+    Anthropic and Bedrock do, never sees one."""
     WINDOW = 60_000
 
     def setUp(self):
