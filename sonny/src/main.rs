@@ -108,6 +108,7 @@ mod rules;
 mod said;
 mod scheduler;
 mod screen;
+mod secrets;
 mod seed;
 mod served;
 mod settings;
