@@ -6,9 +6,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-/// The protocol `start` names: one other than this is refused. 4 since a
-/// call to send carries the talk that led to it.
-pub const PROTOCOL: u64 = 4;
+/// The protocol `start` names: one other than this is refused. 5 since a
+/// window can have replies read aloud (`start.listen`, `read`,
+/// `stop_reading`, `reading`).
+pub const PROTOCOL: u64 = 5;
 /// The longest frame either side takes.
 pub const MAX_FRAME: usize = 1 << 20;
 
@@ -66,6 +67,14 @@ pub enum FromWindow {
     Background {
         context: String,
     },
+    /// Words to read aloud, word for word, after any reading still playing
+    /// or waiting: `id` names the reply they come from.
+    Read {
+        id: String,
+        text: String,
+    },
+    /// The reading playing ends at once, and those waiting are dropped.
+    StopReading,
     Stop,
     /// The local reader lost the frame boundary; close the session and report it.
     #[serde(skip)]
@@ -77,9 +86,12 @@ pub enum FromWindow {
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct Start {
     pub protocol: u64,
+    /// The voice model, PROVIDER/MODEL. Empty: none, only reading aloud,
+    /// so no mic is opened and only `listen` and `audio` count.
     pub model: String,
     /// `None`: the AWS chain's region.
     pub region: Option<String>,
+    #[serde(default)]
     pub voice: String,
     #[serde(default)]
     pub silence: Silence,
@@ -93,7 +105,9 @@ pub struct Start {
     pub microphone: Option<String>,
     #[serde(default)]
     pub speaker: Option<String>,
+    #[serde(default)]
     pub instructions: String,
+    #[serde(default)]
     pub tools: Vec<Tool>,
     /// Where the mic and speaker are: `"local"` on this machine.
     pub audio: Value,
@@ -102,6 +116,18 @@ pub struct Start {
     /// Codex tells it, and Sonic as history; empty when there is none.
     #[serde(default)]
     pub context: String,
+    /// Set when the window may send [`FromWindow::Read`].
+    #[serde(default)]
+    pub listen: Option<Listen>,
+}
+
+/// How replies are read aloud: Amazon Polly's generative `voice`, in
+/// `region`, else the AWS chain's.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+pub struct Listen {
+    pub voice: String,
+    #[serde(default)]
+    pub region: Option<String>,
 }
 
 impl Start {
@@ -148,6 +174,18 @@ pub enum State {
     Muted,
 }
 
+/// Where a reading is: its first audio `started` playing, it `ended`
+/// played whole, it was `stopped` (by `stop_reading` or the person
+/// speaking over it), or it `failed`, an error frame first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reading {
+    Started,
+    Ended,
+    Stopped,
+    Failed,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Ended {
@@ -170,9 +208,10 @@ pub enum ToWindow {
         text: String,
     },
     /// The meter's two levels, each a height from 0 (no sound) to 7: what
-    /// the mic heard and the voice's speech as played, in the last tenth
-    /// of a second. Sent only while the mic is open, and only when they
-    /// change.
+    /// the mic heard and the voice's speech as played, a reading's
+    /// included, in the last tenth of a second. Sent only while the mic is
+    /// open, and only when they change; with no voice model, only while a
+    /// reading plays, `mic` always 0.
     Levels {
         mic: u8,
         voice: u8,
@@ -192,6 +231,11 @@ pub enum ToWindow {
     /// The window's [`FromWindow::Name`] is taken: what was said to the
     /// agent before is let go, and what follows is for the one named.
     Named,
+    /// Where the reading `id` names is.
+    Reading {
+        id: String,
+        state: Reading,
+    },
     Error {
         code: String,
         detail: String,
