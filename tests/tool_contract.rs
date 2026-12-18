@@ -1845,6 +1845,7 @@ async fn a_terminal_takes_typed_input_and_reports_its_end() {
         daemons: Vec::new(),
         unreadable: Vec::new(),
         domains: Default::default(),
+        recorder: None,
         rebuild: None,
     });
     let error = tools
