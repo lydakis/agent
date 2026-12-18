@@ -1505,9 +1505,9 @@ async fn run(
             }
             // A sandboxed bot's read, which the daemon does outside any
             // sandbox, keeps out of the folders no sandboxed bot reads.
-            false if bot.sandboxed() && matches!(prepared, Prepared::Read { .. }) => Some(
-                Arc::new(agent_runtime::sandbox::Policy::reads(registry.daemon())),
-            ),
+            false if bot.sandboxed() && matches!(prepared, Prepared::Read { .. }) => {
+                Some(turn::read_sandbox(registry.daemon()).await?)
+            }
             false if matches!(prepared, Prepared::WebFetch(_)) => {
                 turn::fetch_sandbox(&bot.settings, registry.daemon())
             }
