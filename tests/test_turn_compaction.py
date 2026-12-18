@@ -3,6 +3,7 @@ earlier rounds and finishes, its prompt kept whole."""
 from contextlib import closing
 import json
 import os
+import queue
 import re
 import sqlite3
 import threading
@@ -30,9 +31,94 @@ def all_events(client, bot):
         after = page[-1]['cursor']
 
 
+def refused_whole(test, client, bot):
+    """The compaction failures of `bot`, each a summary request the provider
+    refused as too long and asked for again smaller."""
+    failed = [e['data'] for e in all_events(client, bot) if e['event'] == 'compaction_failed']
+    for data in failed:
+        test.assertIn(data['error'], ('provider_context_full', 'provider_http_400'), data)
+        test.assertTrue(data.get('fallback'), data)
+    return failed
+
+
+def big_prompt(test, client, bot, family):
+    """Dec 17 item 8 (0.12.17): a turn of a 200 KB prompt and its answer,
+    then calls the provider counts at five tokens a byte, which leaves a
+    summary request about 38 KB by the estimate: less than that turn, which
+    has no tool result to digest. The summarizers' window is 200,000
+    tokens."""
+    turn = client.request('submit', bot=bot, request_id='big', prompt='big:' + 'x' * 200_000)['result']['message']
+    test.assertEqual(client.finished(turn)['data']['status'], 'completed')
+    test.model.tokens = lambda request: len(json.dumps(request)) * 5
+    for n in range(4):
+        turn = client.request('submit', bot=bot, request_id=f'n{n}', prompt=f'next {n}')['result']['message']
+        test.assertEqual(client.finished(turn, timeout=30)['data']['status'], 'completed', family)
+        settle(client, bot, turn)
+
+
+def code_mode(provider, window):
+    """Settings of a bot whose results have no stubs, as in code mode
+    (`read` only inside scripts), its provider's models `window` tokens."""
+    return {'steps_only': ['read'], 'context_windows': {f'{provider}/*': window}}
+
+
+def settle(client, bot, turn):
+    """Let a summary `turn` started as it ended land, if it started one."""
+    try:
+        client.summarized(bot, timeout=3, turn=turn)
+    except queue.Empty:
+        pass
+
+
+def estimate_never_refuses(test, client, family):
+    """The 0.12.17 loop: the estimate refused that turn before any request,
+    at every step. It goes whole now, and the provider takes it."""
+    big_prompt(test, client, 'Bob', family)
+    events = all_events(client, 'Bob')
+    test.assertEqual([e['data'] for e in events if e['event'] == 'compaction_failed'], [], family)
+    compacted = [e['data'] for e in events if e['event'] == 'compacted']
+    test.assertTrue(any(c['covered_turns'][0] == 1 for c in compacted), (family, compacted))
+    sent = [len(json.dumps(r)) for r in drain(test.model) if is_summary(r)]
+    test.assertTrue(any(size > 200_000 for size in sent), (family, sent))
+
+
+def refused_even_so(test, client, family):
+    """The provider refuses that turn whole too, and it has no tool result
+    to digest: a failure with its sizes. Refused as past the window, by
+    OpenAI's code, the same summary is not asked for again while nothing
+    could make it smaller; refused in words alone, a 400 that may not be
+    about length, it is, at later boundaries."""
+    test.model.summary_window = 100_000
+    big_prompt(test, client, 'Bob', family)
+    failed = [e['data'] for e in all_events(client, 'Bob') if e['event'] == 'compaction_failed']
+    test.assertTrue(failed, family)
+    for data in failed:
+        test.assertGreater(data['step_bytes'], 200_000, data)
+        test.assertEqual(data['digests'], 0, data)
+        test.assertIn(data['largest']['kind'], ('message', 'output'), data)
+        test.assertGreater(data['largest']['bytes'], 200_000, data)
+    if family == 'openai':
+        test.assertEqual(len(failed), 1, failed)
+        test.assertEqual((failed[0]['error'], failed[0]['window']), ('provider_context_full', 200_000))
+        test.assertLessEqual(failed[0]['room'], failed[0]['estimate_bytes'])
+        test.assertEqual(len(test.model.refused_summaries), 1)
+    else:
+        test.assertGreater(len(failed), 1, failed)
+        test.assertTrue(all(d['error'] == 'provider_http_400' and 'room' not in d for d in failed), failed)
+    # A window the summarizer gains asks again, whole.
+    del test.model.summary_window
+    test.assertIn('result', client.request('configure', bot='Bob', settings=code_mode(family, 400_000)))
+    turn = client.request('submit', bot='Bob', request_id='wider', prompt='wider')['result']['message']
+    test.assertEqual(client.finished(turn, timeout=30)['data']['status'], 'completed', family)
+    settle(client, 'Bob', turn)
+    compacted = [e['data'] for e in all_events(client, 'Bob') if e['event'] == 'compacted']
+    test.assertTrue(any(c['covered_turns'][0] == 1 for c in compacted), (family, compacted))
+
+
 def digested_round(test, client, bot):
     """A round of three tool results of about 59 KB, admitted whole, then a
-    budget smaller than one of them: each result goes as a digest the
+    budget smaller than one of them and a provider that refuses a summary
+    request past 48 KB: refused whole, each result goes as a digest the
     summarizer writes first, in pieces, and every summary applies."""
     # The model's reply repeats the last result: a short one.
     calls = json.dumps([['shell', {'command': f'seq {k} {k + 10000}'}] for k in range(3)]
@@ -41,6 +127,7 @@ def digested_round(test, client, bot):
     test.assertEqual(client.finished(turn)['data']['status'], 'completed')
     # The bot's budget shrinks below a result, as a smaller model's would.
     test.assertIn('result', client.request('configure', bot=bot, settings={'context_bytes': 32768}))
+    test.model.summary_window = 49152
     for n in range(6):
         turn = client.request('submit', bot=bot, request_id=f'n{n}', prompt=f'next {n}:' + 'x' * 400)['result']['message']
         test.assertEqual(client.finished(turn)['data']['status'], 'completed')
@@ -48,7 +135,10 @@ def digested_round(test, client, bot):
     while not test.model.requests.empty():
         requests.append(test.model.requests.get())
     events = all_events(client, bot)
-    test.assertEqual([e['data'] for e in events if e['event'] == 'compaction_failed'], [])
+    # Sent whole first, as the estimate never refuses; refused so once.
+    test.assertEqual(len(refused_whole(test, client, bot)), 1)
+    test.assertEqual(len(test.model.refused_summaries), 1)
+    test.assertGreater(test.model.refused_summaries[0], 3 * 59_000)
     # Each result is read whole, in pieces no larger than a request.
     digests = [(r.get('input') or r.get('messages'))[0]['content'][-1]['text']
                for r in requests if is_digest(r)]
@@ -71,10 +161,32 @@ def digested_round(test, client, bot):
 
 @skipUnless(os.environ.get('AGENT_TEST_RUNTIME') == '1', 'requires release binary')
 class TurnCompactionTests(ModelFixture):
-    def test_a_round_larger_than_a_summary_request_goes_as_digests(self):
+    def test_a_round_too_long_for_the_provider_goes_as_digests(self):
+        # OpenAI's and Bedrock Mantle's typed refusal.
         client = self.client(tools='echo,shell', settings={'context_bytes': 262144})
         client.request('create', bot='Bob', workspace=str(self.path), compaction_instructions='Summarize.')
         digested_round(self, client, 'Bob')
+
+    def test_a_round_refused_in_words_alone_goes_as_digests(self):
+        # A Responses route that refuses in words alone, as Anthropic does.
+        self.model.summary_refusal = 'words'
+        client = self.client(tools='echo,shell', settings={'context_bytes': 262144})
+        client.request('create', bot='Bob', workspace=str(self.path), compaction_instructions='Summarize.')
+        digested_round(self, client, 'Bob')
+
+    def code_mode(self):
+        """A bot whose results have no stubs, as in code mode."""
+        client = self.client(tools='echo,shell,read')
+        self.assertIn('result', client.request('create', bot='Bob', workspace=str(self.path),
+                                               compaction_instructions='Summarize.',
+                                               settings=code_mode('openai', 200_000)))
+        return client
+
+    def test_a_round_the_estimate_says_is_too_large_goes_whole(self):
+        estimate_never_refuses(self, self.code_mode(), 'openai')
+
+    def test_a_round_too_long_with_nothing_to_digest_is_not_asked_for_again(self):
+        refused_even_so(self, self.code_mode(), 'openai')
 
     def test_a_digest_refused_part_way_goes_on_from_the_pieces_written(self):
         client = self.client(tools='echo,shell', settings={'context_bytes': 262144})
@@ -87,9 +199,11 @@ class TurnCompactionTests(ModelFixture):
         # The first piece's digest is written, then the provider refuses.
         self.model.digests_first, self.model.compaction_refusals = 1, 64
         self.model.compaction_retry_after = '0.001'
+        self.model.summary_window = 49152
         self.assertIn('result', client.request('configure', bot='Bob', settings={'context_bytes': 32768}))
         turn = client.request('submit', bot='Bob', request_id='refused', prompt='next:' + 'x' * 400)['result']['message']
-        failed = client.receive(lambda m: m.get('turn') == turn and m.get('event') == 'compaction_failed', timeout=30)
+        failed = client.receive(lambda m: m.get('turn') == turn and m.get('event') == 'compaction_failed'
+                                and not m['data'].get('fallback'), timeout=30)
         self.assertEqual(failed['data']['error'], 'provider_http_429')
         client.finished(turn)
 
@@ -764,6 +878,36 @@ class TurnCompactionTests(ModelFixture):
 @skipUnless(os.environ.get('AGENT_TEST_RUNTIME') == '1', 'requires release binary')
 class AnthropicTurnCompactionTests(ModelFixture):
     handler = AnthropicModel
+
+    def anthropic(self, tools='echo,shell,read', settings=None):
+        client = Client(self.binary, self.path / 'state.sqlite', self.url,
+                        tools=tools, provider='anthropic', family='anthropic',
+                        model='synthetic-claude', key_env='ANTHROPIC_TEST_KEY',
+                        env={**clean_env(), 'ANTHROPIC_TEST_KEY': 'synthetic-anthropic-key'},
+                        settings=settings)
+        self.addCleanup(client.close)
+        return client
+
+    def code_mode(self):
+        """A bot whose results have no stubs, as in code mode."""
+        client = self.anthropic()
+        self.assertIn('result', client.request('create', bot='Bob', workspace=str(self.path), effort='low',
+                                               compaction_instructions='Summarize.',
+                                               settings=code_mode('anthropic', 200_000)))
+        return client
+
+    def test_a_round_too_long_for_the_provider_goes_as_digests(self):
+        # Anthropic and Bedrock refuse a prompt too long in words alone.
+        client = self.anthropic(settings={'context_bytes': 262144})
+        client.request('create', bot='Bob', workspace=str(self.path), effort='low',
+                       compaction_instructions='Summarize.')
+        digested_round(self, client, 'Bob')
+
+    def test_a_round_the_estimate_says_is_too_large_goes_whole(self):
+        estimate_never_refuses(self, self.code_mode(), 'anthropic')
+
+    def test_a_round_refused_in_words_with_nothing_to_digest_is_asked_for_again(self):
+        refused_even_so(self, self.code_mode(), 'anthropic')
 
     def test_thinking_stays_bound_across_cuts_inside_the_turn(self):
         self.model.bind_thinking = True

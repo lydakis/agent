@@ -6087,19 +6087,36 @@ behind it until the steps reach the tail. The `compacted` event says `catch_up`.
 turns means walking the lineage back from the head, since nodes only point
 to their parents and forks give a node several children. That walk reads
 metadata in pieces of 1,024 nodes, so other bots' reads interleave with it,
-and only rows inside the item budget leave SQLite. A
-round larger than the whole budget goes with its largest tool results as
-digests, until no result sent whole is larger than a digest: the summarizer first reads each such result on its own, in pieces
-as large as its requests where the result is larger, and what it writes of
+and only rows inside the item budget leave SQLite. The byte budget is an
+estimate (the summarizer's window by the bytes a token of the bot's last
+call took), so it chooses where to cut but never refuses: a round larger
+than the whole budget goes whole, and the provider says whether it fits, as
+Codex and Pi send theirs. Only a summary request the provider refuses as
+too long (`provider_context_full`, or an untyped 400, which is how
+Anthropic and Bedrock refuse a prompt too long) is made smaller: a copy of
+the bot's call goes again as a request of its own, and that with its
+largest text tool results as digests, until no result sent whole is larger
+than a digest. The refused request counts as filling the window, as a
+turn's refused view does, so the digests make the request's items fit the
+usable share of it, or the estimate's room where that is less. The
+summarizer first reads each such result on its own, in pieces
+as large as that room where the result is larger, and what it writes of
 it takes the result's place in the summary request, each digest an even
 share of the room the rest of the round leaves (schema 136 keeps them by
 result and summarizer, each piece's as it is written, so a summary asked
-for again, or a turn parked part way, goes on from what is written). Only a
-round whose other items do not fit beside a digest of each result answers
-`compaction_span_limit`, with the sizes that did not fit. Catch-up
+for again, or a turn parked part way, goes on from what is written). A
+request refused even so fails with its sizes (the step, what was sent,
+the estimate, the rate, the previous summary and the largest item and its
+kind). Refused as past the window (`provider_context_full`), the bot keeps
+that refusal, and the same summary is not asked for again, whatever the
+view, until the summary it extends, the summarizer or its window changes;
+an untyped 400 may not be about length, so it is asked for again at a
+later boundary, as a turn's call refused so twice is taken as refused for
+something else. Only a round with more items than a request may take
+answers `compaction_span_limit`. Catch-up
 converges while a step covers more than one round adds. The complete
-summarizer input is byte-bounded including its previous summary and request
-marker and the item count, and the final marker gives the summarizer its
+summarizer input, its previous summary and request marker included, is
+sized by that estimate and bounded by the item count, and the final marker gives the summarizer its
 maximum summary size in characters: half its limit in bytes, since a model
 can aim at characters but not bytes, and Latin, Greek, Cyrillic, Hebrew
 and Arabic letters take at most two bytes. Oversized summaries are rejected above a third of the byte budget

@@ -307,6 +307,45 @@ class QueryPlanTests(unittest.TestCase):
                 "SELECT id FROM bots WHERE name GLOB ?1 AND name >= ?2 AND name < ?2 || CAST(x'ff' AS TEXT)"))
             conn.close()
 
+    def test_history_and_omitted_walks_use_narrow_lineage_table(self):
+        # History and omitted-turn walks must stay on the narrow `lineage`
+        # table (31 B/row) and `nodes_turn` index instead of walking `nodes`.
+        root = Path(__file__).resolve().parent.parent
+        source = (root / 'src/store/db.rs').read_text().split('#[cfg(test)]', 1)[0]
+        ddl = source.split('tx.execute_batch("', 1)[1].split('")?;', 1)[0]
+        all_queries = list(statements(source))
+        conn = connect(':memory:')
+        try:
+            conn.executescript(ddl)
+            [omitted] = [q for q in all_queries if 'JOIN lineage t ON t.node=p.start' in q
+                         and 'FROM openings WHERE node=c.id' in q]
+            steps = [row[3] for row in conn.execute('EXPLAIN QUERY PLAN ' + omitted, (1, 5, 1))]
+            self.assertFalse(any('nodes' in s for s in steps), steps)
+            self.assertIn('SEARCH openings USING INTEGER PRIMARY KEY (rowid=?)', steps)
+
+            [turns] = [q for q in all_queries if 'JOIN lineage t ON t.node=h.start' in q
+                       and 'LEFT JOIN turns t ON t.id=n.turn' in q]
+            steps = [row[3] for row in conn.execute('EXPLAIN QUERY PLAN ' + turns, (1, 20))]
+            self.assertIn('SEARCH h USING INTEGER PRIMARY KEY (rowid=?)', steps)
+            self.assertIn('SEARCH t USING INTEGER PRIMARY KEY (rowid=?)', steps)
+            self.assertIn('SEARCH n USING INTEGER PRIMARY KEY (rowid=?)', steps)
+
+            [number] = [q for q in all_queries
+                        if q == 'SELECT id,turn_seq FROM nodes WHERE turn=?1 AND turn_seq IS NOT NULL LIMIT 1']
+            steps = [row[3] for row in conn.execute('EXPLAIN QUERY PLAN ' + number, (1,))]
+            self.assertEqual(steps, ['SEARCH nodes USING INDEX nodes_turn (turn=?)'])
+
+            lineage_walks = [q for q in all_queries
+                             if 'SELECT node,parent,depth FROM lineage WHERE node=?1' in q]
+            self.assertEqual(len(lineage_walks), 2)
+            for query in lineage_walks:
+                steps = [row[3] for row in conn.execute('EXPLAIN QUERY PLAN ' + query, (10, 1))]
+                self.assertIn('SEARCH lineage USING INTEGER PRIMARY KEY (rowid=?)', steps)
+                self.assertIn('SEARCH l USING INTEGER PRIMARY KEY (rowid=?)', steps)
+                self.assertFalse(any('nodes' in s for s in steps), steps)
+        finally:
+            conn.close()
+
 
 if __name__ == '__main__':
     unittest.main()

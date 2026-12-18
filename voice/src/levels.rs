@@ -117,6 +117,11 @@ impl Meter {
         changed
     }
 
+    /// A slice gone by with no mic open: the speech played in it.
+    pub fn passed(&mut self) -> Option<Levels> {
+        self.heard(&[0; MIC_SLICE])
+    }
+
     /// The window's meter starts again, silent: as the mic opens.
     pub fn quiet(&mut self) {
         self.told = Levels::default();

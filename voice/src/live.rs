@@ -15,10 +15,17 @@
 //! the audio half and the link stay as they are. A session has no
 //! eight-minute cap, so there is no continuation: GPT-Live swaps its own
 //! engine as its context fills.
+//!
+//! A reading aloud (listen.rs) and the voice never talk at once, as in the
+//! Sonic half: a reading drops the voice's speech still to play, the
+//! voice's speech that comes while one plays is not played, and the
+//! window's words for it to say wait until it ends. The person speaking
+//! stops it.
 use crate::audio::{self, AudioLink, FromAudio, SPEAK_RATE, ToAudio};
 use crate::devices::Rate;
 use crate::frames::{Ended, FromWindow, Start, State, ToWindow};
 use crate::levels::Meter;
+use crate::listen::{self, Reader};
 use crate::log::{note, took};
 use crate::session::{Outcome, open};
 use crate::sonic::Failure;
@@ -236,6 +243,11 @@ pub struct Live {
     shown: Option<State>,
     /// The window's meter: what the mic heard and the speech as played.
     meter: Meter,
+    /// Reads replies aloud, when the window may ask.
+    reader: Option<Reader>,
+    /// The window's words for the voice to say, held while a reading
+    /// plays.
+    held: Vec<Value>,
 }
 
 impl Live {
@@ -245,6 +257,7 @@ impl Live {
         endpoint: Arc<Endpoint>,
         window: mpsc::UnboundedSender<ToWindow>,
         audio: AudioLink,
+        reader: Option<Reader>,
     ) -> Live {
         Live {
             start,
@@ -269,6 +282,8 @@ impl Live {
             played_by: Instant::now(),
             shown: None,
             meter: Meter::default(),
+            reader,
+            held: Vec::new(),
         }
     }
 
@@ -413,7 +428,14 @@ impl Live {
                         }
                         FromWindow::Inject { text, .. } => {
                             let delegation = self.delegation.clone();
-                            self.appends("commentary", delegation, &text)
+                            let appends = self.appends("commentary", delegation, &text);
+                            // Behind what is held, in the window's order.
+                            if listen::reading(&self.reader) || !self.held.is_empty() {
+                                self.held.extend(appends);
+                                vec![]
+                            } else {
+                                appends
+                            }
                         }
                         FromWindow::ToolResult { id, content } => {
                             self.appends("thinking", Some(id), &content)
@@ -445,8 +467,10 @@ impl Live {
                         // in its instructions as it starts.
                         // What was said to the agent before is not sent
                         // to this one: only a delegation carries words.
+                        // Its words held for a reading go too.
                         FromWindow::Name { name, context } => {
                             self.delegation = None;
+                            self.held.clear();
                             self.words.clear();
                             self.said.take();
                             self.saying.clear();
@@ -458,6 +482,24 @@ impl Live {
                             }
                             self.start.context = context;
                             self.appends("instructions", None, &told)
+                        }
+                        // A reading drops the voice's speech still to play,
+                        // unless one plays already: readings never cut
+                        // each other off.
+                        FromWindow::Read { id, text } => {
+                            match &mut self.reader {
+                                Some(reader) if reader.reading() => reader.read(id, text),
+                                Some(_) => {
+                                    self.barge_in();
+                                    self.reader.as_mut().unwrap().read(id, text);
+                                }
+                                None => listen::unasked(&self.window),
+                            }
+                            vec![]
+                        }
+                        FromWindow::StopReading => {
+                            self.stop_reading();
+                            vec![]
                         }
                         // GPT-Live keeps its session: it never asks.
                         FromWindow::Background { .. } | FromWindow::Unknown => vec![],
@@ -586,9 +628,29 @@ impl Live {
                 _ = &mut first_mic, if !heard_mic && !asking => {
                     return self.fail(Failure::new("device_lost", "no audio came from the mic"));
                 }
+                down = listen::down(&mut self.reader), if listen::coming(&self.reader) => {
+                    self.reader.as_mut().unwrap().take(down, &mut self.meter);
+                }
                 _ = tick.tick() => {
                     if self.speaking && Instant::now() >= self.played_by {
                         self.spoke();
+                    }
+                    if let Some(reader) = &mut self.reader {
+                        reader.tick();
+                    }
+                    // A reading ended: what the voice was to say goes.
+                    if !self.held.is_empty() && !listen::reading(&self.reader) {
+                        let held = std::mem::take(&mut self.held);
+                        match (conn.as_ref(), started) {
+                            (Some(live_conn), true) => {
+                                for event in held {
+                                    if !live_conn.send(&event).await {
+                                        return self.fail(Failure::new("network", "the connection closed"));
+                                    }
+                                }
+                            }
+                            _ => self.queued.extend(held),
+                        }
                     }
                 }
             }
@@ -630,6 +692,7 @@ impl Live {
     /// The person spoke over queued speech: drop unplayed audio immediately
     /// and reset the voice meter.
     fn barge_in(&mut self) {
+        self.stop_reading();
         self.played_by = Instant::now();
         let _ = self.audio.to.send(ToAudio::Flush);
         self.meter.flush();
@@ -638,12 +701,19 @@ impl Live {
         }
     }
 
+    fn stop_reading(&mut self) {
+        if let Some(reader) = &mut self.reader {
+            reader.stop(&mut self.meter);
+        }
+    }
+
     /// Handles one event from GPT-Live.
     fn output(&mut self, event: &Value) -> Next {
         let text = |key: &str| event[key].as_str().unwrap_or_default();
         match text("type") {
             "session.started" => return Next::Started,
-            "session.output_audio.delta" | "session.output_transcript.delta" if self.hushed => {}
+            "session.output_audio.delta" | "session.output_transcript.delta"
+                if self.hushed || listen::reading(&self.reader) => {}
             "session.output_audio.delta" => {
                 let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(text("delta"))
                 else {
@@ -670,6 +740,7 @@ impl Live {
                     if self.speaking {
                         self.barge_in();
                     }
+                    self.stop_reading();
                 }
                 self.words.push_back(Words {
                     start_ms: event["start_ms"].as_u64().unwrap_or(0),

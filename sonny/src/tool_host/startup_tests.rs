@@ -3,6 +3,12 @@ use super::startup::{PAGE, creators};
 use super::*;
 use std::sync::Mutex;
 
+/// The walks over the agents in use, first in a pass: none here.
+fn in_use(asked: &Value) -> Option<Value> {
+    (asked["op"] == "bots" && (asked["open"] == true || asked["turn_since_ms"].is_i64()))
+        .then(|| json!({"bots": [], "next_after": null}))
+}
+
 fn page(asked: &Value) -> Value {
     assert_ne!(asked["open"], true);
     if asked["after"].is_null() {
@@ -159,6 +165,9 @@ async fn refresh_streams_each_page_and_retries_a_partial_pass() {
     let log = Arc::new(Mutex::new(Vec::new()));
     let seen = log.clone();
     let client = crate::tests::daemon_answering(move |q| {
+        if let Some(none) = in_use(q) {
+            return none;
+        }
         let op = q["op"].as_str().unwrap();
         let mut log = seen.lock().unwrap();
         log.push(op.to_owned());
@@ -224,6 +233,9 @@ async fn a_failed_inspect_retries_only_that_incarnation() {
     let requests = Arc::new(Mutex::new(Vec::new()));
     let seen = requests.clone();
     let client = crate::tests::daemon_answering(move |q| {
+        if let Some(none) = in_use(q) {
+            return none;
+        }
         seen.lock().unwrap().push(q.clone());
         if q["op"] == "bots" {
             return page(q);
@@ -431,6 +443,9 @@ async fn a_busy_agent_retries_by_identity_and_a_pending_non_sonny_list_is_left_a
     let requests = Arc::new(Mutex::new(Vec::new()));
     let seen = requests.clone();
     let client = crate::tests::daemon_answering(move |q| {
+        if let Some(none) = in_use(q) {
+            return none;
+        }
         let mut log = seen.lock().unwrap();
         log.push(q.clone());
         match q["op"].as_str() {
@@ -465,4 +480,48 @@ async fn a_busy_agent_retries_by_identity_and_a_pending_non_sonny_list_is_left_a
     assert_eq!((tally.busy, tally.configured, tally.read), (1, 1, 3));
     let log = requests.lock().unwrap();
     assert_eq!(log.iter().filter(|q| q["op"] == "bots").count(), 2);
+}
+
+#[tokio::test]
+async fn a_pass_brings_the_agents_in_use_first_and_each_once() {
+    let configured = Arc::new(Mutex::new(Vec::new()));
+    let seen = configured.clone();
+    let row = |name: &str, id: i64| json!({"name": name, "bot_id": id});
+    let client = crate::tests::daemon_answering(move |q| match q["op"].as_str() {
+        Some("bots") if q["open"] == true => {
+            json!({"bots": [row("m", 2), row("z", 4)], "next_after": null})
+        }
+        Some("bots") if q["turn_since_ms"].is_i64() => {
+            let week = crate::projects::IDLE_AFTER_MS as i64;
+            let since = crate::fuzzy::now_ms() - q["turn_since_ms"].as_i64().unwrap();
+            assert!((week..week + 60_000).contains(&since));
+            json!({"bots": [row("r", 3), row("z", 4)], "next_after": null})
+        }
+        Some("bots") => {
+            let rows = [row("a", 1), row("m", 2), row("r", 3), row("z", 4)];
+            json!({"bots": rows, "next_after": null})
+        }
+        Some("inspect") => json!({"settings": {},
+            "declared": [{"name": "memory", "answered_by": crate::served::TAG}]}),
+        Some("configure") => {
+            seen.lock()
+                .unwrap()
+                .push(q["bot"].as_str().unwrap().to_owned());
+            // One at work takes it at its turn's end, before its next.
+            if q["bot"] == "m" {
+                json!({"changed": true, "configure_pending": q["settings"].clone()})
+            } else {
+                json!({"changed": true})
+            }
+        }
+        _ => unreachable!(),
+    })
+    .await;
+    let config = agent_client::config::Config::default();
+    let mut pending = Pending::default();
+    let mut tally = Tally::default();
+    refresh(&client, &config, None, None, &mut pending, &mut tally).await;
+    assert_eq!(configured.lock().unwrap().as_slice(), ["m", "z", "r", "a"]);
+    assert_eq!((tally.bots, tally.read, tally.configured), (4, 4, 4));
+    assert!(pending.busy.is_empty() && !pending.rescan);
 }
