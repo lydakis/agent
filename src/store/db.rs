@@ -12137,9 +12137,8 @@ impl Database {
                 "done":true,"next_before":Value::Null}));
         }
         let all_small = small.len() <= SEARCH_PIECE as usize;
-        let target_nodes =
-            all_small.then(|| small.iter().map(|&(.., depth)| depth).sum::<i64>().max(0) as usize);
-        if target_nodes.is_some_and(|n| n <= SEARCH_PIECE as usize) {
+        let sampled_nodes = small.iter().map(|&(.., depth)| depth).sum::<i64>().max(0) as usize;
+        if all_small && sampled_nodes <= SEARCH_PIECE as usize {
             small.sort_unstable_by_key(|(id, ..)| *id);
             let bots: Vec<(String, i64)> = small
                 .into_iter()
@@ -12218,7 +12217,7 @@ impl Database {
                     limit,
                     skip,
                     looks,
-                    target_nodes,
+                    (sampled_nodes, all_small),
                     &mut matches,
                 )?;
                 read.commit()?;
@@ -12373,7 +12372,7 @@ impl Database {
         limit: i64,
         skip: Option<i64>,
         looks: usize,
-        target_nodes: Option<usize>,
+        (sampled_nodes, all_small): (usize, bool),
         matches: &mut Vec<Value>,
     ) -> Result<IndexedBots> {
         let max_head: Option<i64> = if prefix.is_empty() {
@@ -12461,7 +12460,8 @@ impl Database {
         }
         let mut turn_cache: HashMap<i64, Option<CachedTurn>> = HashMap::new();
         let mut head_depth: HashMap<i64, i64> = HashMap::new();
-        let candidate_budget = target_nodes.map_or(looks, |n| n.min(looks));
+        let mut candidate_budget = sampled_nodes.min(looks);
+        let mut budget_exact = all_small || candidate_budget == looks;
         let mut rows = candidates.query(params![fts, upper, 1_i64])?;
         let mut looked = 0;
         let mut outcome = IndexedBots::Done(None);
@@ -12585,6 +12585,23 @@ impl Database {
                 }
             }
             if looked > candidate_budget {
+                if !budget_exact {
+                    budget_exact = true;
+                    let exact_nodes: i64 = self
+                        .conn
+                        .prepare_cached(
+                            "SELECT COALESCE(SUM(l.depth),0) FROM bots b
+                             JOIN lineage l ON l.node=b.head
+                             WHERE b.name GLOB ?1 AND b.name >= ?2
+                               AND b.name < ?2 || CAST(x'ff' AS TEXT)
+                               AND b.head IS NOT NULL AND b.status!='deleting'",
+                        )?
+                        .query_row([pattern, prefix], |r| r.get(0))?;
+                    candidate_budget = (exact_nodes.max(0) as usize).min(looks);
+                    if looked <= candidate_budget {
+                        continue;
+                    }
+                }
                 outcome = if candidate_budget < looks && id > 1 {
                     IndexedBots::Fallback(id)
                 } else {
@@ -32135,6 +32152,174 @@ mod tests {
             assert!(
                 ratio_4k_vs_1k < 1.5 && ticks_by_noise[3] < 900,
                 "target_nodes={target_nodes} must stay bounded under unrelated traffic: ticks={ticks_by_noise:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn indexed_history_search_bots_bounds_work_at_256_and_257_matching_bots() {
+        use super::super::history_index::Indexer;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicU64, Ordering},
+        };
+        let tools = vec!["read".to_owned()];
+        // Keep total depth fixed at 257 nodes while crossing the 256-bot sample
+        // boundary (256 bots with 2 nodes on the first + 1 each vs 257 bots
+        // with 1 node each).
+        for bot_count in [256usize, 257usize] {
+            let mut ticks_by_noise = Vec::new();
+            for unrelated_turns in [0usize, 1024, 4096] {
+                let root = agent_client::test_home::Scratch::new().unwrap();
+                let path = root.path().join("state.sqlite");
+                let mut writer = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+                writer.conn.execute_batch("PRAGMA synchronous=OFF").unwrap();
+                writer
+                    .create("noise.b", Some("/synthetic"), search_test_binding(&tools))
+                    .unwrap();
+                for i in 0..bot_count {
+                    let name = format!("target.{i:04}");
+                    writer
+                        .create(&name, Some("/synthetic"), search_test_binding(&tools))
+                        .unwrap();
+                    if i + 1 < bot_count {
+                        let prompt = if i == 0 {
+                            "first bot needle hit"
+                        } else {
+                            "plain filler prompt"
+                        };
+                        let t = writer
+                            .begin(
+                                &name,
+                                "t1",
+                                prompt,
+                                true,
+                                &TurnOptions::default(),
+                                |_, _| Ok(()),
+                            )
+                            .unwrap()
+                            .turn;
+                        if bot_count == 256 && i == 0 {
+                            writer
+                                .append(t, vec![assistant_bytes("extra pad row")], &[], None)
+                                .unwrap();
+                        }
+                        writer.finish(t, None).unwrap();
+                    }
+                }
+                for i in 0..unrelated_turns {
+                    let bt = writer
+                        .begin(
+                            "noise.b",
+                            &format!("n{i}"),
+                            &format!("noise prompt needle {i}"),
+                            true,
+                            &TurnOptions::default(),
+                            |_, _| Ok(()),
+                        )
+                        .unwrap()
+                        .turn;
+                    writer
+                        .append(
+                            bt,
+                            vec![assistant_bytes(&format!("noise reply needle {i}"))],
+                            &[],
+                            None,
+                        )
+                        .unwrap();
+                    writer.finish(bt, None).unwrap();
+                }
+                // Write the last target bot's prompt after all noise turns so
+                // every unrelated hit sits between `target.0000` and the newest
+                // target head.
+                let last_name = format!("target.{:04}", bot_count - 1);
+                let last_t = writer
+                    .begin(
+                        &last_name,
+                        "t1",
+                        "last bot plain prompt",
+                        true,
+                        &TurnOptions::default(),
+                        |_, _| Ok(()),
+                    )
+                    .unwrap()
+                    .turn;
+                writer.finish(last_t, None).unwrap();
+
+                let indexer = Indexer::open(&path).unwrap();
+                while indexer.step().unwrap() {}
+                drop(indexer);
+
+                let mut conn = Connection::open(&path).unwrap();
+                let ticks = Arc::new(AtomicU64::new(0));
+                let counter = Arc::clone(&ticks);
+                conn.progress_handler(
+                    100,
+                    Some(move || {
+                        counter.fetch_add(1, Ordering::Relaxed);
+                        false
+                    }),
+                )
+                .unwrap();
+                let reader = Database::reader(conn, writer.shared()).unwrap();
+
+                ticks.store(0, Ordering::Relaxed);
+                let mut indexed_matches = Vec::new();
+                let mut before = None;
+                loop {
+                    let page = reader
+                        .history_search_bots("target.*", "needle", before, None)
+                        .unwrap();
+                    indexed_matches.extend(page["matches"].as_array().unwrap().iter().cloned());
+                    if page["done"] == true {
+                        break;
+                    }
+                    before = page["next_before"].as_i64();
+                    assert!(before.is_some());
+                }
+                ticks_by_noise.push(ticks.load(Ordering::Relaxed));
+
+                let bots: Vec<(String, i64)> = (0..bot_count)
+                    .map(|i| {
+                        let name = format!("target.{i:04}");
+                        let head = reader.inspect(&name).unwrap().head.unwrap();
+                        (name, head)
+                    })
+                    .collect();
+                let mut walk_matches = Vec::new();
+                let mut walk_before = None;
+                loop {
+                    let mut searched = 0;
+                    let mut page_matches = Vec::new();
+                    let next = reader
+                        .search_bots_walk(
+                            &bots,
+                            "needle",
+                            walk_before,
+                            None,
+                            0,
+                            &mut page_matches,
+                            &mut searched,
+                        )
+                        .unwrap();
+                    walk_matches.extend(page_matches);
+                    if next.is_none() {
+                        break;
+                    }
+                    walk_before = next;
+                }
+                assert_eq!(
+                    indexed_matches, walk_matches,
+                    "parity mismatch at bot_count={bot_count}, unrelated={unrelated_turns}"
+                );
+                assert_eq!(indexed_matches.len(), 1);
+                assert_eq!(indexed_matches[0]["bot"], "target.0000");
+                drop((reader, writer));
+            }
+            let ratio_4k_vs_1k = ticks_by_noise[2] as f64 / ticks_by_noise[1].max(1) as f64;
+            assert!(
+                ratio_4k_vs_1k < 1.5 && ticks_by_noise[2] < 1_000,
+                "bot_count={bot_count} must stay bounded under unrelated traffic: ticks={ticks_by_noise:?}"
             );
         }
     }
