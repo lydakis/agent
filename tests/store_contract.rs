@@ -31622,6 +31622,7 @@ fn deletion_chunks_step_calls_per_turn_and_preserves_forked_steps() {
     assert_eq!(kept["steps"].as_array().unwrap().len(), 5, "{kept}");
 }
 
+#[test]
 fn batched_lineage_checks_preserve_errors_order_and_duplicate_calls() {
     let mut db = db();
     db.create("empty", Some("/synthetic"), binding()).unwrap();

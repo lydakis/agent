@@ -31667,6 +31667,7 @@ mod tests {
         );
     }
 
+    #[test]
     fn all_in_lineage_handles_forks_orderings_duplicates_and_bounds() {
         let mut db = Database::initialize(Connection::open_in_memory().unwrap()).unwrap();
         let item = br#"{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}"#;
