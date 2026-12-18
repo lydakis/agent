@@ -28252,6 +28252,17 @@ impl App {
             open_rows.clear();
         }
         let reply_rows = open_rows.len();
+        // A pause's rows are pinned over the status row, in every view,
+        // a blank row parting them from what is above: what else is open
+        // gives way to them.
+        let pause_rows: Vec<Line<'static>> = (self.paused.as_ref())
+            .map(|pause| {
+                let rows = self.pause_rows(pause, width.min(measure()));
+                std::iter::once(Line::default()).chain(rows).collect()
+            })
+            .unwrap_or_default();
+        // The composer takes what the pause's rows leave.
+        let typing_room = room.saturating_sub(pause_rows.len()).max(1);
         // What is typed to answer a question has the question over it,
         // as a reply in a chat has what it replies to.
         let heading = width.min(measure());
@@ -28260,9 +28271,9 @@ impl App {
         let answered = answering_row.is_some() && !self.new_brief();
         headings.extend(answering_row);
         // The newest over the words, the room kept for one row of them.
-        let heading_room = room.saturating_sub(1);
+        let heading_room = typing_room.saturating_sub(1);
         headings.drain(..headings.len().saturating_sub(heading_room));
-        let text_room = room - headings.len();
+        let text_room = typing_room - headings.len();
         let (mut composer_rows, (mut cursor_row, cursor_col)) =
             self.composer(width.min(measure()), text_room.max(1));
         // The first of the text's rows shown, for the mouse to find its spot.
@@ -28298,15 +28309,6 @@ impl App {
         if self.projects.is_some() {
             open_rows.clear();
         }
-        // A pause's rows are pinned over the status row, in every view,
-        // a blank row parting them from what is above: what else is open
-        // gives way to them.
-        let pause_rows: Vec<Line<'static>> = (self.paused.as_ref())
-            .map(|pause| {
-                let rows = self.pause_rows(pause, width.min(measure()));
-                std::iter::once(Line::default()).chain(rows).collect()
-            })
-            .unwrap_or_default();
         let spare = room.saturating_sub(composer_rows.len()) + 1;
         let hidden = (open_rows.len() + pause_rows.len()).saturating_sub(spare.max(1));
         open_rows.drain(..hidden.min(open_rows.len()));
@@ -29825,9 +29827,10 @@ impl App {
             let last = reason.pop().unwrap_or_default().to_string();
             let words = last[PAUSE_HANG.len()..].to_owned();
             let room = width.saturating_sub(PAUSE_HANG.len());
+            // Never whole: what follows was left out.
             let cut = match words.width() < room {
                 true => format!("{words}…"),
-                false => cut_at_word(&words, room),
+                false => cut_at_word(&format!("{words} …"), room),
             };
             reason.push(Line::from(vec![hung(), Span::raw(cut)]));
         }
@@ -34514,6 +34517,48 @@ mod tests {
             format!("■ Every agent is paused by {name}")
         );
         assert_eq!(pause_shown(&app, 44)[0], format!("■ Paused by {name}"));
+    }
+
+    #[tokio::test]
+    async fn a_reason_cut_on_a_full_sixth_row_still_says_so() {
+        let mut app = app(daemon_answering(|_| json!({})).await);
+        // Each row of 44 columns holds exactly one pair, its 42 columns.
+        let pair = format!("{} {}", "a".repeat(20), "b".repeat(21));
+        let long = vec![pair.as_str(); 8].join(" ");
+        app.paused = Some(json!({"reason": long, "by": null, "at_ms": 1}));
+        let rows = pause_shown(&app, 44);
+        assert_eq!(rows[5], format!("  {pair}"));
+        assert_eq!(rows[6], format!("  {}…", "a".repeat(20)));
+    }
+
+    #[tokio::test]
+    async fn a_draft_typed_during_a_pause_keeps_its_cursor_in_view() {
+        let mut app = app(daemon_answering(|_| json!({})).await);
+        let long = "words ".repeat(682) + "last";
+        app.paused = Some(json!({"reason": long, "by": null, "at_ms": 1}));
+        app.input.set(
+            &(1..=8)
+                .map(|n| format!("line {n}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+        let mut terminal = Terminal::new(Shot(ratatui::backend::TestBackend::new(60, 20))).unwrap();
+        app.draw(&mut terminal).unwrap();
+        let area = terminal.backend().0.buffer().area;
+        let rows: Vec<String> = (0..area.height)
+            .map(|y| drawn_row(&mut terminal, area, y).0)
+            .collect();
+        let (_, (_, cursor)) = drawn_row(&mut terminal, area, 0);
+        // The whole reason's six rows still stand, and the cursor is on the
+        // draft's last row, which is in view.
+        assert!(
+            rows.iter().any(|row| row.contains("Every agent is paused")),
+            "{rows:#?}"
+        );
+        assert!(
+            rows[cursor as usize].contains("line 8"),
+            "{cursor}: {rows:#?}"
+        );
     }
 
     #[tokio::test]
