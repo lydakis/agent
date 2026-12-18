@@ -317,16 +317,12 @@ impl List {
 
     /// The rows the filter leaves, best first, by their label or detail.
     fn shown(&self, rows: &[Row]) -> Vec<usize> {
-        use crate::fuzzy::{Tier, better, find, order};
+        use crate::fuzzy::{Query, Tier, order};
         if self.literal() {
             return Vec::new();
         }
-        let found = (rows.iter()).map(|row| {
-            better(
-                find(&row.label, &self.filter),
-                find(&row.detail, &self.filter),
-            )
-        });
+        let query = Query::new(&self.filter);
+        let found = rows.iter().map(|row| query.row(&row.label, &row.detail));
         (order(found, |_| 0.0).into_iter())
             .filter(|(_, found)| !self.typed || found.tier != Tier::Letters || found.together())
             .map(|(index, _)| index)

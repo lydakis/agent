@@ -38,45 +38,99 @@ fn breaks(c: char) -> bool {
 }
 
 /// How `name` matches `typed`, ignoring case, if it does.
-pub fn find(name: &str, typed: &str) -> Option<Found> {
+#[cfg(test)]
+fn find(name: &str, typed: &str) -> Option<Found> {
     Query::new(typed).find(name)
 }
 
 /// What is typed, lowered once to match a whole list's names.
-pub struct Query(Vec<char>);
+pub struct Query {
+    text: String,
+    chars: std::cell::OnceCell<Vec<char>>,
+}
 
 impl Query {
     pub fn new(typed: &str) -> Self {
-        Self(typed.chars().flat_map(char::to_lowercase).collect())
+        Self {
+            text: typed.chars().flat_map(char::to_lowercase).collect(),
+            chars: std::cell::OnceCell::new(),
+        }
     }
 
     /// How `name` matches what is typed, ignoring case, if it does.
     pub fn find(&self, name: &str) -> Option<Found> {
-        matched(name, &self.0)
+        if self.text.is_empty() {
+            return Some(Found {
+                tier: Tier::Whole,
+                spread: 0,
+                at: Vec::new(),
+            });
+        }
+        // ASCII byte positions already are the original character positions.
+        // A lowercase name can be searched in place, without either table.
+        if name.is_ascii() {
+            let bytes = name.as_bytes();
+            let folded;
+            let lowered = if bytes.iter().any(u8::is_ascii_uppercase) {
+                folded = bytes.to_ascii_lowercase();
+                &folded[..]
+            } else {
+                bytes
+            };
+            return matched(lowered, self.text.as_bytes());
+        }
+        let typed = self.chars.get_or_init(|| self.text.chars().collect());
+        unicode(name, typed)
+    }
+
+    /// Only the label is drawn with highlights. A better match in the
+    /// detail supplies the rank but has no positions in the label.
+    pub fn row(&self, name: &str, detail: &str) -> Option<Found> {
+        let named = self.find(name);
+        if detail.is_empty() || named.as_ref().is_some_and(|f| f.tier == Tier::Whole) {
+            return named;
+        }
+        better(
+            named,
+            self.find(detail).map(|mut f| {
+                f.at.clear();
+                f
+            }),
+        )
     }
 }
 
-/// How `name` matches `typed`, lowered already, if it does.
-fn matched(name: &str, typed: &[char]) -> Option<Found> {
-    // Nothing typed: every name whole, with nothing lowered for it.
-    if typed.is_empty() {
-        return Some(Found {
-            tier: Tier::Whole,
-            spread: 0,
-            at: Vec::new(),
-        });
+fn unicode(name: &str, typed: &[char]) -> Option<Found> {
+    let count = name.chars().count();
+    let mut lowered = Vec::with_capacity(count);
+    lowered.extend(name.chars().flat_map(char::to_lowercase));
+    let mut found = matched(&lowered, typed)?;
+    // Only an expansion (such as İ to i plus a dot) changes character
+    // positions. Walk the matched indices once, in order, to map them back.
+    if lowered.len() != count {
+        let mut places = found.at.iter_mut().peekable();
+        let mut end = 0;
+        for (at, c) in name.chars().enumerate() {
+            end += c.to_lowercase().count();
+            while places.peek().is_some_and(|place| **place < end) {
+                *places.next().unwrap() = at;
+            }
+            if places.peek().is_none() {
+                break;
+            }
+        }
+        found.at.dedup();
     }
-    // Each lowered char keeps the place of the char it came from, as some
-    // lower into more than one.
-    let (lowered, from): (Vec<char>, Vec<usize>) = (name.chars().enumerate())
-        .flat_map(|(at, c)| c.to_lowercase().map(move |l| (l, at)))
-        .unzip();
-    let places = |found: &[usize]| {
-        let mut at: Vec<usize> = found.iter().map(|&i| from[i]).collect();
-        at.dedup();
-        at
-    };
-    let starts = |at: usize| at == 0 || breaks(lowered[at - 1]);
+    Some(found)
+}
+
+/// The same word boundaries, tiers and tightest runs for bytes and chars.
+/// Both sides are already lowercase and the query is nonempty.
+fn matched<T: Copy + Eq + Into<char>>(lowered: &[T], typed: &[T]) -> Option<Found> {
+    if typed.len() > lowered.len() {
+        return None;
+    }
+    let starts = |at: usize| at == 0 || breaks(lowered[at - 1].into());
     let word = (0..lowered.len()).find(|&at| starts(at) && lowered[at..].starts_with(typed));
     if let Some(start) = word {
         let tier = match (start, lowered.len() == typed.len()) {
@@ -88,7 +142,7 @@ fn matched(name: &str, typed: &[char]) -> Option<Found> {
         return Some(Found {
             tier,
             spread: 0,
-            at: places(&found),
+            at: found,
         });
     }
     // The tightest run of the letters in order: from each word the first
@@ -104,6 +158,9 @@ fn matched(name: &str, typed: &[char]) -> Option<Found> {
         .map(|at| (at, at))
         .collect();
     for &c in &typed[1..] {
+        if runs.is_empty() {
+            return None;
+        }
         let mut seen = Some(0);
         runs.retain_mut(|(_, last)| {
             let from = *last + 1;
@@ -121,7 +178,8 @@ fn matched(name: &str, typed: &[char]) -> Option<Found> {
         });
     }
     let (start, _) = runs.into_iter().min_by_key(|(start, last)| last - start)?;
-    let mut found = vec![start];
+    let mut found = Vec::with_capacity(typed.len());
+    found.push(start);
     for &c in &typed[1..] {
         let from = found[found.len() - 1] + 1;
         found.push(from + lowered[from..].iter().position(|&l| l == c)?);
@@ -129,7 +187,7 @@ fn matched(name: &str, typed: &[char]) -> Option<Found> {
     Some(Found {
         tier: Tier::Letters,
         spread: found[found.len() - 1] - found[0] + 1 - typed.len(),
-        at: places(&found),
+        at: found,
     })
 }
 
@@ -178,7 +236,7 @@ impl Found {
 
 /// The better of two matches of one row, as a row matched by its label
 /// or its detail.
-pub fn better(a: Option<Found>, b: Option<Found>) -> Option<Found> {
+fn better(a: Option<Found>, b: Option<Found>) -> Option<Found> {
     match (a, b) {
         (Some(a), Some(b)) => match (a.tier, a.spread).cmp(&(b.tier, b.spread)) {
             Ordering::Greater => Some(b),
@@ -389,6 +447,41 @@ mod tests {
 
     fn names(found: &[(usize, Found)], from: &[&'static str]) -> Vec<&'static str> {
         found.iter().map(|(at, _)| from[*at]).collect()
+    }
+
+    #[test]
+    fn ascii_matches_keep_the_same_tiers_letter_spans_and_positions() {
+        for typed in [
+            "a", "A", "b", "ab", "ab2", "a2", "bb", "a.", "A-B", "日本", "K", "too long",
+        ] {
+            let query = Query::new(typed);
+            let chars: Vec<_> = typed.chars().flat_map(char::to_lowercase).collect();
+            for name in [
+                "", "ab", "AB", "k", "cab", "a-B.2", "B/AB2", "a ab", "ab-b", "ab. AB2", "a:b a2",
+                "ab/a-b_2",
+            ] {
+                assert_eq!(
+                    query.find(name),
+                    unicode(name, &chars),
+                    "{name:?} {typed:?}"
+                );
+            }
+        }
+        let query = Query::new("i\u{307}x");
+        assert_eq!(query.find("İx").unwrap().at, [0, 1]);
+        assert_eq!(Query::new("日b").find("日本-b").unwrap().at, [0, 3]);
+    }
+
+    #[test]
+    fn only_a_label_match_supplies_highlights_even_if_a_detail_matches_too() {
+        let query = Query::new("ab");
+        let better_detail = query.row("a-b", "AB").unwrap();
+        assert_eq!(better_detail.tier, Tier::Whole);
+        assert!(better_detail.at.is_empty());
+        assert_eq!(query.row("a-b", "a_b").unwrap().at, [0, 2]);
+        assert_eq!(query.row("AB", "ab").unwrap().at, [0, 1]);
+        assert!(query.row("other", "a-b").unwrap().at.is_empty());
+        assert!(query.row("other", "").is_none());
     }
 
     #[test]

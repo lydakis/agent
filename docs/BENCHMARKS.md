@@ -685,6 +685,30 @@ and shift both the opening boundary and fleet throughput. These costs do not
 bound indirect scheduling effects. Do not infer a timing change from the
 diagnostic without a matched observer-on/off calibration.
 
+## Terminal picker matching
+
+```sh
+CARGO_PROFILE_TEST_DEBUG=0 cargo test --locked -p sonny --bin sonny -- \
+  --ignored --exact draw_bench::draw_bench_switch --nocapture --test-threads 1
+```
+
+Read the `switch_type` lines. Each timed sequence filters the same open
+`/switch` picker by `p`, `p1`, `p1.`, `p1.t` and `p1.t2`, collecting the
+matching rows at each step. This includes ranking and building the test
+rows. Opening the picker, fetching agents and drawing are outside the timer.
+
+Linux, 2026-12-18, unoptimized test profile. Compare `9e5cf4c` with the
+picker matching change. Run before, after, after, before three times.
+Each process reports the median of 21 sequences in microseconds. The
+table gives the median of six such readings per build in milliseconds
+for all five filters together.
+
+| Agents | Before (ms) | After (ms) |
+|---:|---:|---:|
+| 50 | 0.282 | 0.100 |
+| 5,000 | 34.648 | 12.555 |
+| 10,000 | 63.344 | 23.690 |
+
 ## Store growth
 
 A plan check cannot see a read that is indexed and still walks more rows as

@@ -289,21 +289,14 @@ impl Picker {
 
     /// The rows ranked for what is typed, of those `left` keeps.
     fn rank(&self, left: Option<Vec<bool>>) -> Vec<(usize, Vec<usize>)> {
-        use crate::fuzzy::{Query, better, order};
+        use crate::fuzzy::{Query, order};
         let kept = |at: usize| left.as_ref().is_none_or(|left| left[at]);
         let query = Query::new(&self.filter);
         let found = (self.rows.iter().enumerate()).map(|(at, (name, about))| {
             if !kept(at) {
                 return None;
             }
-            let named = query.find(name);
-            let best = better(named.clone(), query.find(about));
-            best.map(|mut best| {
-                if named.as_ref() != Some(&best) {
-                    best.at.clear();
-                }
-                best
-            })
+            query.row(name, about)
         });
         let typed = !self.filter.is_empty();
         let now = crate::fuzzy::now_ms();

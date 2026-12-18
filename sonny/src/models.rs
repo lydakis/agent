@@ -173,17 +173,9 @@ impl Picker {
     /// by that name or by its id, as `us.anthropic` finds one Bedrock
     /// region's; found by its id, no letters of the name are marked.
     pub fn found(&self) -> Vec<(&str, Vec<usize>)> {
-        use crate::fuzzy::{better, find, order};
-        let found = self.models.iter().map(|id| {
-            let name = find(&named(id), &self.filter);
-            let best = better(name.clone(), find(id, &self.filter));
-            best.map(|mut best| {
-                if name.as_ref() != Some(&best) {
-                    best.at.clear();
-                }
-                best
-            })
-        });
+        use crate::fuzzy::{Query, order};
+        let query = Query::new(&self.filter);
+        let found = self.models.iter().map(|id| query.row(&named(id), id));
         (order(found, |_| 0.0).into_iter())
             .map(|(at, found)| (self.models[at].as_str(), found.at))
             .collect()
