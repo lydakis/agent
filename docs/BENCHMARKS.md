@@ -628,6 +628,40 @@ the Python interpreter's SQLite version, which can differ from the daemon's
 bundled SQLite. This is a plan check, not a runtime timing benchmark. Open a
 copy of a store once with the current binary to migrate it before auditing.
 
+## Sonny reconnect history
+
+```sh
+CARGO_PROFILE_TEST_DEBUG=0 cargo test --locked -p sonny --bin sonny -- \
+  --ignored --exact tests::reconnect_history_latency --nocapture
+```
+
+This screen times `read_since` from the first request through collecting
+the missing node IDs and their turn mappings in the terminal client. It
+checks every ID, turn and position. A stand-in daemon on a Unix socket
+returns synthetic references, either immediately or after a 2 ms sleep
+per response. Each `reconnect_us` row reports the gap in nodes, requested
+delay in ms, request count and elapsed microseconds. The screen includes
+JSON encoding and decoding on both ends. It excludes database access,
+message bodies and drawing.
+
+Linux on 2026-12-18, unoptimized test executables. Compare `d3222d4`
+(the benchmark alone on `9e5cf4c`) with the larger reference page.
+Run before, after, after, before ten times, giving 20 samples per build.
+The p95 is the 19th sorted observation.
+
+| Missing nodes and delay | Requests | Median ms | p95 ms |
+|---|---:|---:|---:|
+| 50, no delay | 1 → 1 | 1.20 → 1.12 | 2.87 → 2.48 |
+| 10,000, no delay | 50 → 25 | 139.45 → 134.88 | 169.80 → 147.60 |
+| 10,000, 2 ms per reply | 50 → 25 | 243.26 → 185.62 | 299.59 → 211.43 |
+
+Halving the requests saved more time with delayed replies. With no
+added delay, processing the same 10,000 references still accounted for
+most of the elapsed time. A page that reaches the daemon's byte limit
+can hold fewer than 400 references, so other histories can need more
+requests. A reconnect still collects all missing references before
+drawing them.
+
 ## The quiet window's socket
 
 In `bench.sonny_screen`, “quiet” means the fleet's turns belong to other

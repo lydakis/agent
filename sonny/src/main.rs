@@ -269,18 +269,15 @@ fn tick_draws(moving: bool, lively: bool, drawn: Option<Duration>) -> bool {
 /// screenful, drawn at once; the pages above it are read beside the loop
 /// and drawn as they come ([`App::older`]), as on scrolling up.
 const HISTORY_ITEMS: u64 = OLDER_ITEMS;
-/// How many nodes a page of the walk back to the last node drawn reads,
-/// on reconnecting or a repaint: every page is read before any is drawn,
-/// so fewer, larger pages.
-const EVERY_PAGE_NODES: u64 = 200;
 /// The most of a waiting message's words read to stage it: all the
 /// daemon gives one `prompts` read, past what a staged row shows unfolded.
 const PROMPT_READ_BYTES: usize = 256 * 1024;
 /// How much older history is drawn at a time as the view nears its top:
 /// a page drawn while the wheel turns, so small enough not to stall it.
 const OLDER_ITEMS: u64 = 50;
-/// How many nodes the way up to the first turn reads at a time, cut
-/// into pages of [`OLDER_ITEMS`].
+/// A walk through history references, either up to the first turn or
+/// back to the last node drawn on reconnect. Ask for the daemon's full
+/// page. Bodies and the pages drawn on scroll keep their smaller limits.
 const WALKED_ITEMS: u64 = 400;
 /// How long a read that failed, or was cut short, waits before it is
 /// asked again: the pages it would draw wait, and what was drawn of it is
@@ -31457,7 +31454,7 @@ async fn read_since(client: &Client, bot: &str, after: i64, every: bool) -> Opti
     let mut asked = json!({"bot": bot, "limit": HISTORY_ITEMS});
     if every {
         asked["min_node"] = json!(after + 1);
-        asked["limit"] = json!(EVERY_PAGE_NODES);
+        asked["limit"] = json!(WALKED_ITEMS);
     }
     loop {
         let page = client.request("history_nodes", asked.clone()).await.ok()?;
@@ -53634,9 +53631,54 @@ mod tests {
         (app, terminal, reads, tell)
     }
 
+    /// Time the reference walk before a reconnect reads its first bodies.
+    /// See the Sonny reconnect screen in docs/BENCHMARKS.md.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "reconnect benchmark"]
+    async fn reconnect_history_latency() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        for (gap, delay) in [(50, 0), (10_000, 0), (10_000, 2)] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let count = calls.clone();
+            let client = daemon_answering_as_asked(move |asked| {
+                assert_eq!(asked["min_node"], 2);
+                count.fetch_add(1, Ordering::Relaxed);
+                if delay > 0 {
+                    std::thread::sleep(Duration::from_millis(delay));
+                }
+                let from = asked["from"].as_i64().unwrap_or(gap + 1);
+                let limit = asked["limit"].as_i64().unwrap();
+                let first = (from - limit + 1).max(2);
+                let nodes: Vec<Value> = (first..=from)
+                    .rev()
+                    .map(|node| json!({"node":node, "turn":node / 5 + 1, "written_ms":node * 1000}))
+                    .collect();
+                json!({"nodes":nodes, "next_from":(first > 2).then_some(first - 1)})
+            })
+            .await;
+            let start = Instant::now();
+            let history = read_since(&client, "b", 1, true).await.unwrap();
+            let elapsed = start.elapsed();
+            assert!(history.nodes.iter().copied().eq(2..=gap + 1));
+            assert_eq!(history.turns.len(), gap as usize);
+            assert!(
+                history
+                    .nodes
+                    .iter()
+                    .all(|node| history.turns[node] == node / 5 + 1)
+            );
+            eprintln!(
+                "reconnect_us {gap} {delay} {} {}",
+                calls.load(Ordering::Relaxed),
+                elapsed.as_micros()
+            );
+        }
+    }
+
     /// Opening reads one page of [`HISTORY_ITEMS`] nodes; a reconnect
     /// walks every page back to the last node drawn in pages of
-    /// [`EVERY_PAGE_NODES`], newest first, each from where the one before
+    /// [`WALKED_ITEMS`], newest first, each from where the one before
     /// ended.
     #[tokio::test]
     async fn opening_reads_a_screenful_and_a_reconnect_walks_in_large_pages() {
@@ -53665,14 +53707,31 @@ mod tests {
             .collect();
         assert_eq!(
             pages,
-            [
-                (50, None),
-                (200, None),
-                (200, Some(800)),
-                (200, Some(600)),
-                (200, Some(400)),
-                (200, Some(200))
-            ]
+            [(50, None), (400, None), (400, Some(600)), (400, Some(200))]
+        );
+    }
+
+    /// A page can hit the daemon's byte limit before its node limit.
+    /// Node ids need not be consecutive, either.
+    #[tokio::test]
+    async fn a_reconnect_keeps_walking_after_a_short_page_of_references() {
+        let client = daemon_answering_as_asked(|asked| {
+            assert_eq!(asked["min_node"], 12);
+            assert_eq!(asked["limit"], 400);
+            match asked["from"].as_i64() {
+                None => json!({"nodes":[{"node":93,"turn":7},{"node":66,"turn":5}],"next_from":37}),
+                Some(37) => {
+                    json!({"nodes":[{"node":37,"turn":5},{"node":12,"turn":4}],"next_from":null})
+                }
+                other => panic!("unexpected cursor {other:?}"),
+            }
+        })
+        .await;
+        let walked = read_since(&client, "b", 11, true).await.unwrap();
+        assert_eq!(walked.nodes, [12, 37, 66, 93]);
+        assert_eq!(
+            walked.turns,
+            HashMap::from([(12, 4), (37, 5), (66, 5), (93, 7)])
         );
     }
 
