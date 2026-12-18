@@ -1,9 +1,9 @@
 """The turn ledger (bench/turn_ledger.py) read from a store a real daemon
 wrote: who started each turn, what each left behind, and which Lookout
 source woke the turns Lookout started."""
+from contextlib import closing
 import json
 import os
-import shutil
 import sqlite3
 import time
 import unittest
@@ -79,8 +79,10 @@ class TurnLedgerTests(ModelFixture):
         # A script's call is judged by its steps: one that only read, and
         # one whose only step failed, leave what their steps left.
         copy = self.path / 'scripted.sqlite'
-        shutil.copy(self.path / 'state.sqlite', copy)
-        with sqlite3.connect(copy) as db:
+        with closing(sqlite3.connect(self.path / 'state.sqlite')) as source, \
+                closing(sqlite3.connect(copy)) as destination:
+            source.backup(destination)
+        with closing(sqlite3.connect(copy)) as db, db:
             bot_id = db.execute("SELECT id FROM bots WHERE name='shop.lead'").fetchone()[0]
             at = db.execute('SELECT MAX(at_ms) FROM audit').fetchone()[0]
             for call, step, kind, access, outcome in (
