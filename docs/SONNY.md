@@ -1287,8 +1287,9 @@ the agents listed with each one's status, the calls awaiting approval.
 
 ![The steps view: messages sent with send_message folded into one row, list_agents with each agent's status, and a check of approvals](sonny/agent-tools-verbose.png)
 
-They make and close agents with the daemon too: `spawn_agent` starts a
-plain agent in the caller's folder and project, with its first message,
+They make and close agents with the daemon too: `spawn_agent` starts an
+agent in the caller's folder and project, told that folder's `AGENTS.md`
+files, skills and memory, with its first message,
 for a look, a review or a question asked in parallel, and `close_agent`
 closes one it made once its work is done, its history kept. Sonny draws
 `Started` with the agent's name and its first message under it, and

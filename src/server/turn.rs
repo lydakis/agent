@@ -7740,7 +7740,6 @@ impl AgentCall<'_> {
                 name,
                 message,
                 instructions,
-                agents,
                 profile,
                 model,
                 effort,
@@ -7804,7 +7803,7 @@ impl AgentCall<'_> {
                             &me,
                             &folder,
                             &name,
-                            (instructions, agents, profile),
+                            (instructions, profile),
                             model,
                             effort,
                             settings.as_ref().is_some_and(|s| s.contains_key("sandbox")),
@@ -7973,9 +7972,8 @@ impl AgentCall<'_> {
     /// What `create` makes a fresh agent with, made by this one (`me`, its
     /// record) in `workspace`, the folder this turn works in: its settings
     /// and compaction; the model and effort asked for, the profile's model,
-    /// or its own; instructions as `run --new` gives them (the text given,
-    /// the preamble, or with `agents` or a profile, those a client composes
-    /// for the folder, in the profile's role); the role's tools or its own,
+    /// or its own; instructions as given, or else those a client composes
+    /// for the folder, in the profile's role; the role's tools or its own,
     /// search kept to a model that has it; its settings, in the role's
     /// sandbox unless the call names one (`sandbox_asked`), with why the
     /// daemon will refuse a new agent in it when it is looser; and the
@@ -7986,7 +7984,7 @@ impl AgentCall<'_> {
         me: &Value,
         workspace: &std::path::Path,
         name: &str,
-        (given, agents, profile): (Option<String>, bool, Option<String>),
+        (given, profile): (Option<String>, Option<String>),
         model: Option<String>,
         effort: Option<String>,
         sandbox_asked: bool,
@@ -7998,13 +7996,12 @@ impl AgentCall<'_> {
                 "this agent's folder is not a name the daemon can pass on",
             ));
         };
-        // As `run --new`: the text given, the preamble alone, or, asked
-        // for, the folder's composed in a role or none. Composing reads
-        // the folder's files: off the runtime thread.
-        let (role, instructions) = match (given, agents || profile.is_some()) {
-            (Some(text), _) => (None, text),
-            (None, false) => (None, agent_client::policy::PREAMBLE.to_owned()),
-            (None, true) => {
+        // The text given, else the folder's, composed in a role or none, as
+        // Codex's sub-agents are told their folder's AGENTS.md. Composing
+        // reads the folder's files: off the runtime thread.
+        let (role, instructions) = match given {
+            Some(text) => (None, text),
+            None => {
                 let folder = workspace.clone();
                 // None of the folders kept from its sandbox is read for it,
                 // through a link its folder holds.
