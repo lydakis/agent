@@ -34524,7 +34524,7 @@ mod tests {
         let mut app = app(daemon_answering(|_| json!({})).await);
         // Each row of 44 columns holds exactly one pair, its 42 columns.
         let pair = format!("{} {}", "a".repeat(20), "b".repeat(21));
-        let long = vec![pair.as_str(); 8].join(" ");
+        let long = [pair.as_str(); 8].join(" ");
         app.paused = Some(json!({"reason": long, "by": null, "at_ms": 1}));
         let rows = pause_shown(&app, 44);
         assert_eq!(rows[5], format!("  {pair}"));
