@@ -10,9 +10,18 @@ pub(super) const PAGE: usize = 256;
 pub(crate) struct Pages {
     after: Option<String>,
     finished: bool,
+    /// The listing's filters, such as `{"open": true}`; none is every bot.
+    filter: Value,
 }
 
 impl Pages {
+    pub(crate) fn filtered(filter: Value) -> Self {
+        Self {
+            filter,
+            ..Self::default()
+        }
+    }
+
     pub(crate) async fn next(
         &mut self,
         client: &Client,
@@ -22,6 +31,9 @@ impl Pages {
             return Ok(None);
         }
         let mut query = json!({"after": self.after, "limit": PAGE});
+        for (key, value) in self.filter.as_object().into_iter().flatten() {
+            query[key] = value.clone();
+        }
         if let Some(names) = names {
             query["names"] = json!(names);
         }
@@ -155,8 +167,11 @@ impl Pending {
     }
 }
 
-/// A fresh sweep unless the only work is a short list of retries.
-/// Keep the existing one-inspect lookahead within each page.
+/// A fresh sweep unless the only work is a short list of retries. The
+/// agents in use go first, the open ones and those with a turn in the
+/// last week (as a project is idle after), then every other, each once:
+/// none at work waits behind a fleet closed for weeks. Keep the existing
+/// one-inspect lookahead within each page.
 pub(super) async fn refresh(
     client: &Client,
     config: &crate::config_file::Config,
@@ -166,39 +181,49 @@ pub(super) async fn refresh(
     tally: &mut Tally,
 ) {
     let prior = std::mem::take(pending);
-    let mut pages = Pages::default();
-    let mut retry = (!prior.rescan && !prior.busy.is_empty()).then_some(prior.busy);
-    let once = retry.is_some();
-    loop {
-        let bots = match retry.take() {
-            Some(bots) => bots,
-            None => match pages.next(client, None).await {
+    let page = async |bots: Vec<Value>, tally: &mut Tally, pending: &mut Pending| {
+        tally.bots += bots.len();
+        let Ok(live) = creators(client, &bots).await else {
+            tally.failed += 1;
+            tally.incomplete = true;
+            pending.rescan = true;
+            return;
+        };
+        let given = Given {
+            config,
+            prices,
+            rules,
+            live: &live,
+        };
+        apply_config(client, &given, bots, tally, pending).await;
+    };
+    if !prior.rescan && !prior.busy.is_empty() {
+        page(prior.busy, tally, pending).await;
+        return;
+    }
+    let since = crate::fuzzy::now_ms().saturating_sub(crate::projects::IDLE_AFTER_MS as i64);
+    let mut seen = HashSet::new();
+    for filter in [
+        json!({"open": true}),
+        json!({"turn_since_ms": since}),
+        Value::Null,
+    ] {
+        let mut pages = Pages::filtered(filter);
+        loop {
+            let rows = match pages.next(client, None).await {
                 Ok(Some(rows)) => rows,
                 Ok(None) => break,
                 Err(()) => {
                     tally.failed += 1;
                     tally.incomplete = true;
                     pending.rescan = true;
-                    break;
+                    return;
                 }
-            },
-        };
-        tally.bots += bots.len();
-        if let Ok(live) = creators(client, &bots).await {
-            let given = Given {
-                config,
-                prices,
-                rules,
-                live: &live,
             };
-            apply_config(client, &given, bots, tally, pending).await;
-        } else {
-            tally.failed += 1;
-            tally.incomplete = true;
-            pending.rescan = true;
-        }
-        if once {
-            break;
+            let bots: Vec<Value> = (rows.into_iter())
+                .filter(|bot| seen.insert(bot["bot_id"].as_i64()))
+                .collect();
+            page(bots, tally, pending).await;
         }
     }
 }
