@@ -20075,6 +20075,91 @@ leave `turns` immediately instead of being re-scanned by later
 `step_calls` chunks), cutting peak writer hold by 80–98% and concurrent
 write stalls by 29–95%.
 
+## History and omitted-turn walks on narrow lineage, 2026-12-17
+
+`omitted_turns`, `history_turns`, `history_number`, `history_read`, `lineage_from`,
+and `node_depth` in `src/store/db.rs` now walk the narrow `lineage` table
+(31 B/row vs `nodes`'s 3,195 B/row in `bench/load_profile.json`) instead of
+recursively scanning `nodes` node-by-node (`previous_turn_seq` stays on `nodes`
+because its only caller is the schema 6->7 migration before schema 73 creates
+`lineage`).
+
+Matched release builds (`cargo build --release --locked --bin agent` in one
+shared target dir, base `origin/main` `e7dad63`, binary SHA-256 `3d1b2189...`,
+vs this change, `ba37b15c...`), Linux x86_64, both binaries copied afresh into
+the run directory.
+
+### Targeted workload (200 turns × 50 nodes = 10,000 nodes, 61.15 MiB store) and tiny counter-workload (1 turn × 2 nodes)
+
+Four alternating ABBA rounds per side (`base, head, head, base, ...`), 16 calls
+per operation through the daemon socket protocol and a synthetic provider
+(`TCP_NODELAY`), with no `rustc` running (shared host had background load during
+the final rounds, reflected in the tiny-store ranges below). Medians and
+min–max ranges:
+
+| Measure | Base median (min–max) | Head median (min–max) | Change |
+| --- | ---: | ---: | ---: |
+| `deep` `omitted_turns` store sum (ms, 16 calls) | 379.5 (287–683) | 4.0 (4–23) | -98.9% (94.9×) |
+| `deep` `omitted_turns` wall (ms, 16 rounds) | 1,086.9 (943.0–1,759.4) | 737.6 (657.3–904.3) | -32.1% (1.47×) |
+| `deep` `history_turns` store sum (ms, 16 calls) | 168.5 (80–258) | 5.5 (5–10) | -96.7% (30.6×) |
+| `deep` `history_turns` wall (ms, 16 calls) | 610.6 (437.9–805.9) | 509.1 (495.1–542.8) | -16.6% |
+| `deep` `history_read(1)` store sum (ms, 16 calls) | 1,765.0 (785–2,427) | 218.5 (171–260) | -87.6% (8.1×) |
+| `deep` `history_read(1)` wall (ms, 16 calls) | 2,226.0 (1,079.3–2,924.0) | 689.8 (590.1–727.6) | -69.0% (3.23×) |
+| `deep` `history_number(1)` store sum (ms, 16 calls) | 916.0 (523–1,839) | 3.0 (2–3) | -99.7% (305×) |
+| `deep` `history_number(1)+read` wall (ms, 16 calls) | 2,202.3 (1,433.0–4,182.0) | 640.0 (582.3–772.5) | -70.9% (3.44×) |
+| `tiny` `history_turns` store sum (ms, 16 calls) | 1.0 (1–1) | 1.5 (1–4) | overlapping |
+| `tiny` `history_read(1)` store sum (ms, 16 calls) | 21.5 (13–37) | 27.0 (14–36) | overlapping |
+| `tiny` `history_number(1)` store sum (ms, 16 calls) | 1.0 (1–3) | 1.0 (1–1) | 0.0% |
+
+Deterministic SQLite VM steps (`set_progress_handler(1)`):
+- Turn-width scaling (`limit = 20`, 25 turns, width 16 / 32 / 64 nodes/turn):
+  `omitted_turns` base `8,513 / 16,577 / 32,705` vs head `986 / 986 / 986` (O(1) in turn width);
+  `history_turns` base `11,182 / 21,742 / 42,862` vs head `1,206 / 1,206 / 1,206` (O(1) in turn width).
+- Depth scaling (`D = 1,000 / 2,000 / 4,000` nodes, reading turn 1):
+  `history_number` base `27,013 / 54,013 / 108,013` vs head `94 / 94 / 104` (O(log D));
+  `history_read(1)` boundary base `31,508 / 63,008 / 126,008` vs head `2,790 / 3,622 / 4,544` (O(log² D), O(1) for latest two turns).
+- Switched-fork scaling (1-turn, 2-node source forked `N = 32 / 128 / 512` times
+  and switched to Anthropic, `history_number` with `LIMIT 1` `nodes_turn` probe +
+  branch-local ordinal verification): source hit `55 / 55 / 55`, newest switched
+  fork hit `86 / 86 / 86` (vs `89` on base `e7dad63` and `1,390 / 5,326 / 21,070`
+  before the `LIMIT 1` fix), unrelated-bot miss for the copied turn `86 / 86 / 86`,
+  switched-fork miss for an unrelated turn at the same ordinal `86 / 86 / 86`,
+  switched-fork miss for an absent turn `38 / 38 / 38` (strictly O(1) in `N`).
+- Tiny counter-workload (1 turn, 2 nodes): `omitted_turns(1)` `29 -> 9`,
+  `history_turns` `120 -> 87`, `history_number(1)` `67 -> 55`,
+  `history_read(1)` boundary `71 -> 33` VM steps.
+
+### Daemon `perf_gate` screen and `bench.long_history`
+
+Three alternating rounds per side (`base/head`, `head/base`, `base/head`;
+`bench.perf_gate`, daemon benches only; quiet host with no `rustc` running;
+matched release builds in one shared target dir, base `origin/main` `cc05524`,
+binary SHA-256 `1d6b39b9...`, vs head `2135c0fc...`; zero warnings, zero
+failures, and identical store job counts per turn):
+
+| Bench | Measure | Base median (min–max) | Head median (min–max) | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 94.543 (72.882–148.587) | 84.082 (77.122–127.239) | -11.1% |
+| admission | burst submit p99, ms | 25.333 (16.130–36.440) | 26.379 (16.643–35.932) | +4.1% |
+| completion | release to terminal p99, ms | 41.722 (33.632–46.928) | 41.955 (34.298–49.622) | +0.6% |
+| footprint | idle RSS, MiB | 20.812 (20.504–21.391) | 20.842 (20.594–21.273) | +0.1% |
+| footprint | per idle bot, KiB | 2.036 (1.968–2.232) | 2.108 (1.856–2.176) | +3.5% |
+| footprint | RSS after a turn each, MiB | 32.055 (31.637–35.258) | 32.180 (31.031–34.027) | +0.4% |
+| footprint | CPU per turn, ms | 1.399 (1.359–1.586) | 1.386 (1.351–1.457) | -0.9% |
+| footprint | written to disk per turn, KiB | 31.168 (30.448–32.852) | 31.222 (29.896–32.348) | +0.2% |
+| lifecycle (32 bots, socket echo) | CPU, s | 1.300 (1.280–1.380) | 1.380 (1.310–1.400) | +6.2% |
+| lifecycle (32 bots, socket echo) | p95 turn, ms | 661.779 (651.415–686.380) | 662.860 (662.828–663.536) | +0.2% |
+| lifecycle (32 bots, socket echo) | peak RSS, MiB | 30.652 (30.402–30.660) | 30.809 (30.328–30.961) | +0.5% |
+
+Every measure overlaps cleanly (0 failures, 0 warnings); the `+11.4%` completion
+p99 and `+10.7%` CPU/turn seen during the earlier build-contended screen drop to
+`+0.6%` and `-0.9%` on an idle host.
+
+`bench.long_history --items 4000` (2 ABBA rounds per side, 6.8–8.5 MiB store):
+`history_read_turn_ms` median moved from `146.42 ms (144.25–148.59)` to
+`131.06 ms (114.87–147.24)` (-10.5%, overlapping under turn commit/fsync
+dominance on the small 200-byte-item fixture).
+
 ## The window's ten-second background count reads beside its loop, 2026-12-18
 
 Sonny only. Every ten seconds a window counts what runs in the background

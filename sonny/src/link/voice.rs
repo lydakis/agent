@@ -22,12 +22,13 @@ use tokio::sync::mpsc;
 pub const NAME: &str = "voice";
 /// How the helper's audio half is told what it opens with, each carried
 /// down the link under its key: the name of the window's agent, for the
-/// mic lock to say whose window took the mic, and the mic and speaker to
-/// open by name.
-const OPENING: [(&str, &str); 3] = [
+/// mic lock to say whose window took the mic, the mic and speaker to
+/// open by name, and whether to open the speaker alone, for reading aloud.
+const OPENING: [(&str, &str); 4] = [
     ("name", "SONNY_VOICE_NAME"),
     ("microphone", "SONNY_VOICE_MICROPHONE"),
     ("speaker", "SONNY_VOICE_SPEAKER"),
+    ("speaker_only", "SONNY_VOICE_SPEAKER_ONLY"),
 ];
 /// The longest of those carried.
 const OPENING_BYTES: usize = 256;
