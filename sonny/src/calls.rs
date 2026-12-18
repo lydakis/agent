@@ -1230,6 +1230,10 @@ pub fn declared(name: &str, arguments: &Value, failed: bool) -> Option<Said> {
             }
             Some(said)
         }
+        crate::secrets::TOOL => Some(said(
+            "Asked you for",
+            &crate::secrets::call("", arguments).ok()?.label,
+        )),
         crate::plan::TOOL => {
             let steps: Vec<String> = arguments["steps"]
                 .as_array()?

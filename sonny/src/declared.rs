@@ -143,6 +143,7 @@ fn own() -> Vec<Value> {
         crate::reactions::tool(),
         crate::asks::tool(),
         crate::asks::close_tool(),
+        crate::secrets::tool(),
         crate::plan::tool(),
         crate::margin::tool(),
         crate::live::tool(),
