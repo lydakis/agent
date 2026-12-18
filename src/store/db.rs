@@ -5014,23 +5014,29 @@ fn spelled(conn: &Connection, kind: &str, mut data: Value) -> Result<Value> {
     }
     Ok(data)
 }
-/// The texts the kept `configure`s of `bot`'s events hold.
-fn held_by(conn: &Connection, bot: &str) -> Result<Vec<i64>> {
+/// Delete up to `limit` events of `bot`, letting go of the texts only those
+/// deleted events held; how many went. An event retention prunes keeps its
+/// texts counted: they stay, never the other way round.
+fn delete_events(conn: &Connection, bot: &str, limit: i64) -> Result<i64> {
     let mut statement = conn.prepare_cached(
-        "SELECT h.value FROM events e, json_each(e.data,'$.texts') h
-         WHERE e.kind IN ('configure_pending','configure_failed') AND e.bot=?",
+        "DELETE FROM events
+         WHERE id IN (SELECT id FROM events WHERE bot=?1 LIMIT ?2)
+         RETURNING CASE WHEN kind IN ('configure_pending','configure_failed')
+                        THEN json_extract(data,'$.texts') END",
     )?;
-    let held = statement
-        .query_map([bot], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
-    Ok(held)
-}
-/// Delete every event of `bot`, letting go of the texts only they held;
-/// how many went. An event retention prunes keeps its texts counted: they
-/// stay, never the other way round.
-fn delete_events(conn: &Connection, bot: &str) -> Result<i64> {
-    let held = held_by(conn, bot)?;
-    let events = conn.execute("DELETE FROM events WHERE bot=?", [bot])? as i64;
+    let mut events = 0i64;
+    let mut held = Vec::new();
+    let mut rows = statement.query(params![bot, limit])?;
+    while let Some(row) = rows.next()? {
+        events += 1;
+        if let Some(texts) = row.get::<_, Option<String>>(0)?
+            && let Value::Object(map) = serde_json::from_str(&texts)?
+        {
+            held.extend(map.values().filter_map(Value::as_i64));
+        }
+    }
+    drop(rows);
+    drop(statement);
     for id in held {
         conn.prepare_cached("UPDATE texts SET events=events-1 WHERE id=?")?
             .execute([id])?;
@@ -22204,41 +22210,69 @@ impl Database {
                 return Ok(out);
             }
         }
-        // Then the steps its turns kept for calls no node answers, a few
-        // pieces' worth a job, since a turn's script may have taken
-        // thousands. Those a node answers go with that node, which a fork
-        // may still reach.
-        let most = piece * 64;
-        let steps = tx
-            .prepare_cached(
-                "DELETE FROM step_calls WHERE id IN (SELECT s.id FROM turns t
-                    JOIN step_calls s ON s.turn=t.id WHERE t.bot=?1
-                    AND NOT EXISTS(SELECT 1 FROM stepped_calls c WHERE c.turn=s.turn
-                        AND s.call_id>=c.call_id||'/' AND s.call_id<c.call_id||'0')
-                    LIMIT ?2)",
-            )?
-            .execute(params![name, most])?;
-        if steps as i64 == most {
-            out["step_calls"] = json!(steps);
+        // Then any remaining events keyed by the bot alone, bounded per job.
+        // Deleting events before turns avoids touching `turns` or `step_calls`
+        // during event chunks.
+        let event_budget = piece * 256;
+        let events = delete_events(&tx, name, event_budget)?;
+        if events > 0 {
+            out["events"] = json!(out["events"].as_i64().unwrap_or(0) + events);
+        }
+        if events == event_budget {
             tx.commit()?;
             return Ok(out);
         }
-        // Then the turn rows, the messages they opened with, and what
-        // remains keyed by the bot alone.
-        let has_messages: bool = tx
-            .prepare_cached("SELECT EXISTS(SELECT 1 FROM messages WHERE bot=?)")?
-            .query_row([name], |r| r.get(0))?;
-        if has_messages {
-            let events = delete_events(&tx, name)?;
-            out["events"] = json!(out["events"].as_i64().unwrap_or(0) + events);
-            let turns = tx.execute("DELETE FROM turns WHERE bot=?", [name])?;
+        // Then the turn rows, the unstepped script calls they kept, and the
+        // messages up through the same turn ID, bounded per piece: scoping all
+        // three statements to `id <= upto` (from the `turns_bot_id` covering
+        // index) keeps every chunk O(chunk) with no repeated scan of remaining
+        // turns, avoids per-row SQL round-trips, and co-deletes each turn's
+        // opening message in the same transaction. Calls a node answers stay
+        // with that node, which a fork may still reach. Turns go before
+        // messages because turns.id references messages.id, and messages go
+        // before nodes because messages.node references nodes.id.
+        let step_budget = piece * 64;
+        let turn_budget = piece * 128;
+        let upto_row: Option<i64> = tx
+            .prepare_cached("SELECT id FROM turns WHERE bot=?1 ORDER BY id LIMIT 1 OFFSET ?2")?
+            .query_row(params![name, turn_budget - 1], |r| r.get(0))
+            .optional()?;
+        let upto = upto_row.unwrap_or(i64::MAX);
+        let steps = tx
+            .prepare_cached(
+                "DELETE FROM step_calls WHERE id IN (SELECT s.id FROM turns t
+                    JOIN step_calls s ON s.turn=t.id WHERE t.bot=?1 AND t.id<=?2
+                    AND NOT EXISTS(SELECT 1 FROM stepped_calls c WHERE c.turn=s.turn
+                        AND s.call_id>=c.call_id||'/' AND s.call_id<c.call_id||'0')
+                    LIMIT ?3)",
+            )?
+            .execute(params![name, upto, step_budget])? as i64;
+        if steps > 0 {
+            out["step_calls"] = json!(steps);
+        }
+        if steps == step_budget {
+            tx.commit()?;
+            return Ok(out);
+        }
+        let turns = tx
+            .prepare_cached("DELETE FROM turns WHERE bot=?1 AND id<=?2")?
+            .execute(params![name, upto])? as i64;
+        if turns > 0 {
             out["turns"] = json!(turns);
-            tx.execute("DELETE FROM messages WHERE bot=?", [name])?;
-            // Its nodes in the same job only while it was small.
-            if turns as i64 >= piece {
-                tx.commit()?;
-                return Ok(out);
-            }
+        }
+        let messages = tx
+            .prepare_cached(
+                "DELETE FROM messages WHERE id IN (SELECT id FROM messages WHERE bot=?1 AND id<=?2 LIMIT ?3)",
+            )?
+            .execute(params![name, upto, turn_budget])? as i64;
+        if upto_row.is_some() || messages == turn_budget {
+            tx.commit()?;
+            return Ok(out);
+        }
+        // Its nodes in the same job only while it was small.
+        if turns >= piece || messages >= piece {
+            tx.commit()?;
+            return Ok(out);
         }
 
         // Walk back from the head, freeing nodes until one is still reached
@@ -22295,7 +22329,6 @@ impl Database {
                 break;
             }
         }
-        delete_events(&tx, name)?;
         // The identity's name and creation key outlive it, so a resent
         // delete is told apart from a delete of some other identity, and a
         // resent creation never makes the bot again.
@@ -32689,5 +32722,90 @@ mod tests {
                 "due {due}: {few} steps with 200 held, {many} with 10,000"
             );
         }
+    }
+
+    #[test]
+    fn chunked_bot_deletion_scales_linearly_in_vm_steps() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let measure = |turns: i64| -> u64 {
+            let mut conn = Connection::open_in_memory().unwrap();
+            let steps = Arc::new(AtomicU64::new(0));
+            let count = steps.clone();
+            conn.progress_handler(
+                1,
+                Some(move || {
+                    count.fetch_add(1, Ordering::Relaxed);
+                    false
+                }),
+            )
+            .unwrap();
+            let mut db = Database::initialize(conn).unwrap();
+            db.create(
+                "Bob",
+                Some("/synthetic"),
+                Binding {
+                    provider: "openai",
+                    family: Family::Responses,
+                    model: "synthetic",
+                    instructions: "test",
+                    effort: None,
+                    budget_tokens: None,
+                    budget_counts: Default::default(),
+                    tools: &[],
+                    created_by: None,
+                    created_by_id: None,
+                    compaction_instructions: None,
+                    compaction_model: None,
+                    fallback: None,
+                    gate: None,
+                    settings: Default::default(),
+                    declared: None,
+                    sets: None,
+                    select: None,
+                    request_id: None,
+                    starts_line: false,
+                    profile: None,
+                    metadata: None,
+                },
+            )
+            .unwrap();
+            // Pruned turns, matching messages, and bot-level events with zero
+            // retained_turns and zero step_calls exercise every chunked stage.
+            db.conn
+                .execute_batch(&format!(
+                    "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<{turns})
+                     INSERT INTO messages(id,bot,request_id,delivery,status,text)
+                     SELECT i,'Bob','r'||i,'queue','taken','hi' FROM n;
+                     WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<{turns})
+                     INSERT INTO turns(id,bot,status,started_ms)
+                     SELECT i,'Bob','completed',i FROM n;
+                     WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<{turns})
+                     INSERT INTO events(bot,turn,kind,data,written_ms)
+                     SELECT 'Bob',NULL,'note','{{}}',i FROM n;"
+                ))
+                .unwrap();
+            steps.store(0, Ordering::Relaxed);
+            let (id, mut piece) = db
+                .start_delete_bot("Bob", Database::RETENTION_PIECE)
+                .unwrap();
+            while piece["done"] != true {
+                piece = db
+                    .delete_bot_piece("Bob", id, None, Database::RETENTION_PIECE)
+                    .unwrap();
+            }
+            steps.load(Ordering::Relaxed)
+        };
+        let s2k = measure(2_048);
+        let s4k = measure(4_096);
+        let s8k = measure(8_192);
+        let r1 = s4k as f64 / s2k as f64;
+        let r2 = s8k as f64 / s4k as f64;
+        assert!(
+            r1 < 2.2 && r2 < 2.2,
+            "chunked deletion must scale linearly in VM steps: \
+             2k={s2k}, 4k={s4k} ({r1:.2}x), 8k={s8k} ({r2:.2}x)"
+        );
     }
 }

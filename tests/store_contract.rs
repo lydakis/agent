@@ -31350,3 +31350,316 @@ fn a_store_from_133_takes_metadata_and_what_a_way_back_kept() {
         [(json!({"app.title":"Fix the login page"}), None)]
     );
 }
+
+#[test]
+fn deletion_chunks_events_turns_and_messages_and_resumes_cleanly() {
+    let (_root, path) = store_path();
+    let shared_text = "shared rule ".repeat(50);
+    let own_text = "bob only rule ".repeat(50);
+    let shared_cfg = json!({"instructions": shared_text});
+    let own_cfg = json!({"instructions": own_text});
+
+    {
+        let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+        let bob = db
+            .create("Bob", Some("/synthetic"), binding())
+            .unwrap()
+            .0
+            .bot_id;
+        let carol = db
+            .create("Carol", Some("/synthetic"), binding())
+            .unwrap()
+            .0
+            .bot_id;
+        // Give Carol a turn and a held configure text shared with Bob.
+        converse(&mut db, "Carol", 1);
+        db.keep_configure("Carol", carol, 1, &shared_cfg).unwrap();
+
+        // Give Bob 200 turns (exceeding a piece=1 turn+message chunk of 128),
+        // prune retained_turns so stage 1 clears in one piece, and add 300
+        // bot-level configure_pending events (exceeding a piece=1 events chunk
+        // of 256) holding both shared and Bob-only texts.
+        for n in 1..=200 {
+            converse(&mut db, "Bob", n);
+        }
+        db.prune("Bob", 1).unwrap();
+        for n in 1..=150 {
+            db.keep_configure("Bob", bob, n, &shared_cfg).unwrap();
+            db.keep_configure("Bob", bob, n, &own_cfg).unwrap();
+        }
+        assert_eq!(
+            count(&path, "SELECT COUNT(*) FROM retained_turns WHERE bot='Bob'"),
+            1
+        );
+        assert!(count(&path, "SELECT COUNT(*) FROM events WHERE bot='Bob'") > 256);
+        assert_eq!(
+            count(&path, "SELECT COUNT(*) FROM turns WHERE bot='Bob'"),
+            200
+        );
+        assert_eq!(
+            count(&path, "SELECT COUNT(*) FROM messages WHERE bot='Bob'"),
+            200
+        );
+
+        // Piece 1 with piece=1 clears the single remaining retained_turn.
+        let (id, first) = db.start_delete_bot("Bob", 1).unwrap();
+        assert_eq!(id, bob);
+        assert_eq!(first["done"], false, "{first}");
+        assert_eq!(
+            count(&path, "SELECT COUNT(*) FROM retained_turns WHERE bot='Bob'"),
+            0
+        );
+
+        // Next piece hits the chunked events stage (limit piece*256 = 256).
+        let mut piece = db.delete_bot_piece("Bob", id, None, 1).unwrap();
+        assert_eq!(piece["done"], false, "{piece}");
+        assert_eq!(piece["events"], 256, "{piece}");
+        assert_eq!(piece["turns"], 0, "{piece}");
+        // Remaining Bob configure_pending events still hold their texts.
+        let own_events = count(
+            &path,
+            &format!(
+                "SELECT events FROM texts WHERE text='{}'",
+                own_text.replace('\'', "''")
+            ),
+        );
+        assert!(
+            own_events > 0,
+            "bob-only text must stay counted while events remain"
+        );
+        assert_eq!(
+            count(&path, "SELECT COUNT(*) FROM turns WHERE bot='Bob'"),
+            200
+        );
+        assert_eq!(
+            count(&path, "SELECT COUNT(*) FROM messages WHERE bot='Bob'"),
+            200
+        );
+
+        // Drain the rest of Bob's events until turns+messages start chunking
+        // (limit piece*128 = 128 turns and their 128 opening messages together).
+        let mut turns_deleted = 0;
+        while turns_deleted == 0 {
+            piece = db.delete_bot_piece("Bob", id, None, 1).unwrap();
+            assert_eq!(piece["done"], false, "{piece}");
+            turns_deleted = piece["turns"].as_i64().unwrap();
+        }
+        assert_eq!(turns_deleted, 128, "{piece}");
+        assert_eq!(
+            count(&path, "SELECT COUNT(*) FROM events WHERE bot='Bob'"),
+            0
+        );
+        assert_eq!(
+            count(&path, "SELECT COUNT(*) FROM turns WHERE bot='Bob'"),
+            72
+        );
+        assert_eq!(
+            count(&path, "SELECT COUNT(*) FROM messages WHERE bot='Bob'"),
+            72
+        );
+    }
+
+    // Reopen mid-turns/messages deletion: startup finishes the interrupted
+    // deletion cleanly.
+    {
+        let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+        assert_eq!(db.inspect("Bob").unwrap_err().code, "bot_not_found");
+        // Carol's data and shared text survive intact.
+        assert_eq!(stored(&mut db, "Carol").len(), 2);
+        let carol_events = db.events("Carol", 0, 256).unwrap()["events"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert!(
+            carol_events
+                .iter()
+                .any(|e| e["event"] == "configure_pending"
+                    && e["data"]["configure_pending"] == shared_cfg)
+        );
+    }
+
+    // Everything belonging to Bob is gone, Bob-only text is dropped, and Carol's
+    // shared text still has exactly one event reference.
+    for table in ["events", "turns", "messages", "retained_turns"] {
+        assert_eq!(
+            count(
+                &path,
+                &format!("SELECT COUNT(*) FROM {table} WHERE bot='Bob'")
+            ),
+            0,
+            "{table}"
+        );
+    }
+    assert_eq!(
+        count(
+            &path,
+            &format!(
+                "SELECT COUNT(*) FROM texts WHERE text='{}'",
+                own_text.replace('\'', "''")
+            ),
+        ),
+        0
+    );
+    assert_eq!(
+        count(
+            &path,
+            &format!(
+                "SELECT events FROM texts WHERE text='{}'",
+                shared_text.replace('\'', "''")
+            ),
+        ),
+        1
+    );
+}
+
+#[test]
+fn deletion_chunks_step_calls_per_turn_and_preserves_forked_steps() {
+    let (_root, path) = store_path();
+    let answer_node: i64;
+    let t1: i64;
+    let t2: i64;
+    let t3: i64;
+
+    {
+        let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+        db.create("Bob", Some("/synthetic"), binding()).unwrap();
+
+        // Turn 1: answered script call (5 stepped rows kept for a surviving
+        // fork) plus 150 unstepped rows (> piece*64 = 64 for piece=1).
+        t1 = db
+            .begin(
+                "Bob",
+                "r1",
+                "turn 1",
+                true,
+                &TurnOptions::default(),
+                allow_provider,
+            )
+            .unwrap()
+            .turn;
+        let conn = Connection::open(&path).unwrap();
+        let mut step_id = 1_000i64;
+        for s in 0..5 {
+            step_id += 1;
+            conn.execute(
+                "INSERT INTO step_calls(id,turn,call_id,name,arguments,output,failed)
+                 VALUES (?,?,?,'shell','{}','kept',0)",
+                rusqlite::params![step_id, t1, format!("script-kept/{s}")],
+            )
+            .unwrap();
+        }
+        let (_, answered) = exchange(&mut db, t1, "script-kept", "ok");
+        answer_node = answered;
+        db.append(t1, vec![assistant("done 1")], &[], None).unwrap();
+        db.finish(t1, None).unwrap();
+        for s in 0..150 {
+            step_id += 1;
+            conn.execute(
+                "INSERT INTO step_calls(id,turn,call_id,name,arguments,output,failed)
+                 VALUES (?,?,?,'shell','{}','orphan',0)",
+                rusqlite::params![step_id, t1, format!("script-orphan/{s}")],
+            )
+            .unwrap();
+        }
+
+        // Fork Bob right after Turn 1 so Branch keeps answer_node alive.
+        db.fork("Bob", "Branch", Fork::default()).unwrap();
+
+        // Turns 2 and 3: 40 unstepped step_calls each (across multiple turns).
+        let make_turn = |db: &mut Database, req: &str, prefix: &str, id_counter: &mut i64| -> i64 {
+            let t = db
+                .begin(
+                    "Bob",
+                    req,
+                    req,
+                    true,
+                    &TurnOptions::default(),
+                    allow_provider,
+                )
+                .unwrap()
+                .turn;
+            db.append(t, vec![assistant("done")], &[], None).unwrap();
+            db.finish(t, None).unwrap();
+            for s in 0..40 {
+                *id_counter += 1;
+                conn.execute(
+                    "INSERT INTO step_calls(id,turn,call_id,name,arguments,output,failed)
+                     VALUES (?,?,?,'shell','{}','orphan',0)",
+                    rusqlite::params![*id_counter, t, format!("{prefix}/{s}")],
+                )
+                .unwrap();
+            }
+            t
+        };
+        t2 = make_turn(&mut db, "r2", "script-t2", &mut step_id);
+        t3 = make_turn(&mut db, "r3", "script-t3", &mut step_id);
+        drop(conn);
+
+        // Prune Bob to 1 retained_turn; start_delete_bot(..., 1) clears it so
+        // the following pieces exercise step_calls/turns chunking directly.
+        db.prune("Bob", 1).unwrap();
+        assert_eq!(
+            count(&path, "SELECT COUNT(*) FROM retained_turns WHERE bot='Bob'"),
+            1
+        );
+        assert_eq!(
+            count(&path, "SELECT COUNT(*) FROM step_calls"),
+            5 + 150 + 40 + 40
+        );
+
+        let (id, retained) = db.start_delete_bot("Bob", 1).unwrap();
+        assert_eq!(retained["done"], false, "{retained}");
+        assert_eq!(
+            count(&path, "SELECT COUNT(*) FROM retained_turns WHERE bot='Bob'"),
+            0
+        );
+
+        // Pieces 1..3 with piece=1 (step_budget=64): drain 64 unstepped rows
+        // each (192 of 230 total) before deleting the turns in this window.
+        for chunk in 1..=3 {
+            let piece = db.delete_bot_piece("Bob", id, None, 1).unwrap();
+            assert_eq!(piece["done"], false, "chunk {chunk}: {piece}");
+            assert_eq!(piece["step_calls"], 64, "chunk {chunk}: {piece}");
+            assert_eq!(piece["turns"], 0, "chunk {chunk}: {piece}");
+            assert_eq!(
+                count(&path, "SELECT COUNT(*) FROM turns WHERE bot='Bob'"),
+                3
+            );
+        }
+        assert_eq!(count(&path, "SELECT COUNT(*) FROM step_calls"), 5 + 38);
+    }
+
+    // Reopen mid-step_calls deletion: startup finishes draining the remaining
+    // 38 unstepped step_calls, all 3 turns, messages, and unreached nodes.
+    let db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+    assert_eq!(db.inspect("Bob").unwrap_err().code, "bot_not_found");
+    assert_eq!(
+        count(&path, "SELECT COUNT(*) FROM turns WHERE bot='Bob'"),
+        0
+    );
+    assert_eq!(
+        count(
+            &path,
+            &format!("SELECT COUNT(*) FROM step_calls WHERE turn IN ({t2},{t3})")
+        ),
+        0
+    );
+    assert_eq!(
+        count(
+            &path,
+            &format!("SELECT COUNT(*) FROM step_calls WHERE turn={t1}")
+        ),
+        5
+    );
+    let kept = db
+        .step_calls(
+            "Branch",
+            agent_runtime::store::StepsOf::Node(answer_node),
+            "script-kept",
+            None,
+            None,
+            100,
+        )
+        .unwrap();
+    assert_eq!(kept["steps"].as_array().unwrap().len(), 5, "{kept}");
+}
