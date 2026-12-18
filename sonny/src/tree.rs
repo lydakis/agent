@@ -5,10 +5,10 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::Arc;
 use std::time::Instant;
 
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::watch;
 
 use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
@@ -45,53 +45,19 @@ impl Mark {
     }
 }
 
-// A slow git must leave room for directory reads. A superseded read
-// drops its receiver, even when the worker is already in the filesystem.
-static LISTS: Semaphore = Semaphore::const_new(2);
-static STATUS: Semaphore = Semaphore::const_new(2);
-
 type Read<T> = watch::Receiver<Option<Arc<T>>>;
 type Lines = Vec<(Line<'static>, Option<String>)>;
 
-fn beside<T: Send + Sync + 'static>(
-    slots: &'static Semaphore,
-    work: impl FnOnce() -> T + Send + 'static,
-) -> Arc<Read<T>> {
+/// `work` on a blocking thread. A read superseded before it starts is
+/// skipped, and one that ends after it was superseded draws nothing.
+fn beside<T: Send + Sync + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Arc<Read<T>> {
     let (send, receive) = watch::channel(None);
-    tokio::spawn(async move {
-        let slot = tokio::select! {
-            _ = send.closed() => return,
-            permit = slots.acquire() => permit.expect("static semaphore"),
-        };
-        tokio::task::spawn_blocking(move || {
-            let _slot = slot;
-            if !send.is_closed() && send.send(Some(Arc::new(work()))).is_ok() {
-                crate::drawing::ring();
-            }
-        });
+    tokio::task::spawn_blocking(move || {
+        if !send.is_closed() && send.send(Some(Arc::new(work()))).is_ok() {
+            crate::drawing::ring();
+        }
     });
     Arc::new(receive)
-}
-
-// Only concurrent views of the exact same folder share a status read.
-// Keep no completed status cache: reopening a folder asks git again.
-fn status(root: &Path) -> Arc<Read<Status>> {
-    type Pending = (PathBuf, Weak<Read<Status>>);
-    static PENDING: Mutex<Vec<Pending>> = Mutex::new(Vec::new());
-    let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
-    pending.retain(|(_, read)| read.strong_count() > 0);
-    for (folder, read) in pending.iter() {
-        if folder == root
-            && let Some(read) = read.upgrade()
-            && read.borrow().is_none()
-        {
-            return read;
-        }
-    }
-    let folder = root.to_owned();
-    let read = beside(&STATUS, move || Status::read(&folder));
-    pending.push((root.to_owned(), Arc::downgrade(&read)));
-    read
 }
 
 pub struct Tree {
@@ -124,7 +90,10 @@ impl Tree {
             since: Instant::now(),
             listing: None,
             status: Arc::default(),
-            git: Some(status(root)),
+            git: Some(beside({
+                let root = root.to_owned();
+                move || Status::read(&root)
+            })),
         };
         tree.read();
         tree
@@ -155,7 +124,7 @@ impl Tree {
     fn read(&mut self) {
         let root = self.root.clone();
         let open = self.open.clone();
-        self.listing = Some(beside(&LISTS, move || {
+        self.listing = Some(beside(move || {
             let mut rows = Vec::new();
             folder(&root, "", &open, &mut rows);
             rows
@@ -186,7 +155,7 @@ impl Tree {
             changed = true;
         }
         if let Some(status) = take(&mut self.git) {
-            changed |= !status.marks.is_empty() || status.unavailable;
+            changed |= !status.marks.is_empty();
             self.status = status;
         }
         if self.rows.is_none() {
@@ -251,9 +220,6 @@ impl Tree {
         if out.is_empty() {
             out.push((Line::from(" an empty folder").dim(), None));
         }
-        if self.status.unavailable {
-            out.push((Line::from(" git status unavailable").dim(), None));
-        }
         out
     }
 }
@@ -297,19 +263,13 @@ fn folder(path: &Path, guides: &str, opened: &HashSet<PathBuf>, out: &mut Vec<Ro
 
 #[derive(Default)]
 struct Status {
-    unavailable: bool,
     marks: HashMap<PathBuf, Mark>,
     changed: HashSet<PathBuf>,
 }
 
 impl Status {
     fn read(root: &Path) -> Self {
-        let Some(marks) = git_marks(root) else {
-            return Self {
-                unavailable: true,
-                ..Self::default()
-            };
-        };
+        let marks = git_marks(root);
         let mut changed = HashSet::new();
         for (path, mark) in &marks {
             if *mark == Mark::Ignored {
@@ -321,11 +281,7 @@ impl Status {
                 }
             }
         }
-        Self {
-            marks,
-            changed,
-            unavailable: false,
-        }
+        Self { marks, changed }
     }
 
     /// What git says of `path`, or of a folder it is in when git says it
@@ -378,7 +334,7 @@ fn entries_of_one(path: &Path) -> Vec<(bool, String)> {
 
 /// What `git status` says of the paths under `root`, by their full path;
 /// nothing outside a repository.
-fn git_marks(root: &Path) -> Option<HashMap<PathBuf, Mark>> {
+fn git_marks(root: &Path) -> HashMap<PathBuf, Mark> {
     let git = |args: &[&str]| {
         let out = agent_client::process::output(
             std::process::Command::new("git")
@@ -390,12 +346,12 @@ fn git_marks(root: &Path) -> Option<HashMap<PathBuf, Mark>> {
         out.status.success().then_some(out.stdout)
     };
     let Some(top) = git(&["rev-parse", "--show-toplevel"]) else {
-        return Some(HashMap::new());
+        return HashMap::new();
     };
     let top = PathBuf::from(String::from_utf8_lossy(&top).trim_end_matches('\n'));
     // In a read-only sandbox: git runs the repository's fsmonitor and
     // filters to say what changed, which an agent may have written (#597).
-    let status = crate::task::confined_bytes(
+    let Ok(status) = crate::task::confined_bytes(
         root,
         &[
             "--no-optional-locks",
@@ -407,9 +363,10 @@ fn git_marks(root: &Path) -> Option<HashMap<PathBuf, Mark>> {
             ".",
         ],
         &[],
-    )
-    .ok()?;
-    Some(marks(&top, &status))
+    ) else {
+        return HashMap::new();
+    };
+    marks(&top, &status)
 }
 
 /// `git status --porcelain -z` read: each path, from the top of the
@@ -517,44 +474,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_simultaneous_reads_of_the_same_folder_share_git_status() {
-        let root = std::env::temp_dir().join(format!("sonny-tree-shared-{}", std::process::id()));
-        std::fs::create_dir_all(root.join("src")).unwrap();
-        let tree = Tree::new(&root);
-        // No yield between opens: both panes use the same in-flight request.
-        let other = Tree::new(&root);
-        assert!(Arc::ptr_eq(
-            tree.git.as_ref().unwrap(),
-            other.git.as_ref().unwrap()
-        ));
-        assert!(!Arc::ptr_eq(
-            tree.git.as_ref().unwrap(),
-            &status(&root.join("src"))
-        ));
-        other.settled().await;
-        assert!(!Arc::ptr_eq(tree.git.as_ref().unwrap(), &status(&root)));
-        tree.settled().await;
-        std::fs::remove_dir_all(&root).unwrap();
-    }
-
-    #[tokio::test]
-    async fn a_failed_status_before_the_listing_still_leaves_the_folder_browsable() {
-        let root = std::env::temp_dir().join(format!("sonny-tree-failed-{}", std::process::id()));
+    async fn a_status_before_the_listing_still_leaves_the_folder_browsable() {
+        let root = std::env::temp_dir().join(format!("sonny-tree-early-{}", std::process::id()));
         std::fs::create_dir_all(root.join("src")).unwrap();
         let mut tree = Tree::new(&root);
-        let (_, failed) = watch::channel(Some(Arc::new(Status {
-            unavailable: true,
-            ..Status::default()
-        })));
-        tree.git = Some(Arc::new(failed));
-        // The directory read hasn't started on this current-thread runtime yet.
+        let (_, read) = watch::channel(Some(Arc::new(Status::default())));
+        tree.git = Some(Arc::new(read));
+        // The directory read is still out when the status arrives.
+        let (_rows, pending) = watch::channel(None);
+        let listing = tree.listing.replace(Arc::new(pending));
         tree.update(40);
         assert!(tree.loading());
+        tree.listing = listing;
         tree.settled().await;
-        assert_eq!(
-            text(&tree.update(40).unwrap()),
-            [" ▸ src/", " git status unavailable"]
-        );
+        assert_eq!(text(&tree.update(40).unwrap()), [" ▸ src/"]);
         assert!(tree.toggle(&root.join("src")));
         tree.settled().await;
         std::fs::remove_dir_all(&root).unwrap();
@@ -588,7 +521,6 @@ mod tests {
         send.send_replace(Some(Arc::new(Status {
             marks: marks(&root, b" M src/a.rs\0?? b.rs\0"),
             changed: HashSet::from([src]),
-            unavailable: false,
         })));
         let lines = text(&tree.update(20).unwrap());
         assert_eq!(

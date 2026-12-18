@@ -3139,8 +3139,7 @@ the next shows on one row, and what git says of a file shows at its
 row's end (M changed, A added, D deleted, R renamed, U new, a dot on a
 folder that holds a change, ignored ones dim). You can type or leave
 the pane while the folder opens. Its entries can be browsed as soon as
-they appear, even if git is still reading the changes. If the repository
-was found but the status read failed, the tree says so. A click on a picture,
+they appear, even if git is still reading the changes. A click on a picture,
 diagram or page in the conversation opens it in the pane, bigger. A
 link in what the pane shows opens there too, and the pane goes back and
 forward as a browser does: ‹ and › in its title, Ctrl+[ and Ctrl+]
