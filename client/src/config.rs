@@ -128,6 +128,10 @@
 //! profile = "voice"             # the profile the voice model is told, ~/.agents/voice/NAME.md, a folder's .agents/voice/NAME.md first; unset, the model's own (voice, gpt-live)
 //! microphone = "USB Mic"        # the mic it hears through, by the name the system gives it; unset, the system's own
 //! speaker = "AirPods"           # the speaker it speaks through, by name; unset, the system's own
+//! [sonny.listen]                # /listen: agent replies read aloud word for word by Amazon Polly
+//! on = true                     # set up: the listen mark and /listen work; off by default (needs AWS credentials allowed to use Polly)
+//! voice = "Matthew"             # the Polly generative voice it reads in, Matthew by default
+//! region = "us-east-1"          # where Polly runs; unset, the AWS chain's region
 //! [sonny.sources.slack]         # what Sonny's lookout runs for news
 //! command = "~/bin/slack-poll"  # run with sh -c; each line it prints is one event
 //! every = "1m"                  # how long after it exits it runs again
@@ -864,6 +868,8 @@ pub struct Sonny {
     pub workflows: Workflows,
     /// `/voice`, `[sonny.voice]`.
     pub voice: Voice,
+    /// `/listen`, `[sonny.listen]`.
+    pub listen: Listen,
     /// Experimental: whether a window that follows other leads opens with
     /// project colors, its replies about one followed project barred in
     /// that project's color; `/colors` toggles it there.
@@ -1052,6 +1058,51 @@ fn voice(value: &toml::Value) -> Result<Voice, String> {
         }
     }
     Ok(voice)
+}
+
+/// `[sonny.listen]`: an agent's replies read aloud, word for word, by
+/// Amazon Polly's generative voices.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Listen {
+    /// Whether it is set up: off, no listen mark is drawn and `/listen`
+    /// says how to turn it on.
+    pub on: bool,
+    /// The Polly generative voice it reads in.
+    pub voice: String,
+    /// Where Polly runs; unset, the region the AWS chain gives.
+    pub region: Option<String>,
+}
+
+impl Default for Listen {
+    fn default() -> Self {
+        Listen {
+            on: false,
+            voice: "Matthew".into(),
+            region: None,
+        }
+    }
+}
+
+/// `/listen`'s settings `[sonny.listen]` gives.
+fn listen(value: &toml::Value) -> Result<Listen, String> {
+    let at = "sonny.listen";
+    let table = value
+        .as_table()
+        .ok_or_else(|| format!("{at} must be a table"))?;
+    let mut listen = Listen::default();
+    for (key, value) in table {
+        let key_at = format!("{at}.{key}");
+        match key.as_str() {
+            "on" => {
+                listen.on =
+                    (value.as_bool()).ok_or_else(|| format!("{key_at} must be true or false"))?
+            }
+            "voice" => listen.voice = string(&key_at, value)?,
+            "region" => listen.region = Some(string(&key_at, value)?),
+            _ => return Err(format!("unknown key {key_at}")),
+        }
+    }
+    Ok(listen)
 }
 
 /// The `workflow` tool's settings `[sonny.workflows]` gives.
@@ -1284,6 +1335,7 @@ impl Default for Sonny {
             links: BTreeMap::new(),
             workflows: Workflows::default(),
             voice: Voice::default(),
+            listen: Listen::default(),
             project_colors: false,
             project_color: BTreeMap::new(),
         }
@@ -2260,6 +2312,10 @@ fn parse(text: &str) -> Result<Config, String> {
             }
             if (name.as_str(), key.as_str()) == ("sonny", "voice") {
                 config.sonny.voice = voice(value)?;
+                continue;
+            }
+            if (name.as_str(), key.as_str()) == ("sonny", "listen") {
+                config.sonny.listen = listen(value)?;
                 continue;
             }
             if (name.as_str(), key.as_str()) == ("sonny", "notes") {
@@ -3315,6 +3371,22 @@ mod tests {
             (Some("USB Mic"), Some("Desk Speakers"))
         );
         assert!(parse("[sonny.voice]\nmicrophone = \"\"\n").is_err());
+    }
+
+    #[test]
+    fn listen_is_off_until_the_config_turns_it_on() {
+        assert_eq!(parse("").unwrap().sonny.listen, Listen::default());
+        assert!(!Listen::default().on);
+        let config =
+            parse("[sonny.listen]\non = true\nvoice = \"Ruth\"\nregion = \"us-west-2\"\n").unwrap();
+        let listen = &config.sonny.listen;
+        assert!(listen.on);
+        assert_eq!(
+            (listen.voice.as_str(), listen.region.as_deref()),
+            ("Ruth", Some("us-west-2"))
+        );
+        assert!(parse("[sonny.listen]\non = \"yes\"\n").is_err());
+        assert!(parse("[sonny.listen]\nspeed = \"fast\"\n").is_err());
     }
 
     #[test]
