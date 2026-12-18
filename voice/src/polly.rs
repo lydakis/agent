@@ -209,7 +209,10 @@ async fn read_down(
         match stream.next().await {
             Some(Ok(bytes)) => decoder.push(&bytes),
             Some(Err(e)) => return Err(Failure::new("polly_failed", e.to_string())),
-            None => return Ok(()),
+            None => {
+                let detail = "Polly's stream ended before Polly closed it";
+                return Err(Failure::new("polly_failed", detail));
+            }
         }
         loop {
             let message = match decoder.next() {
@@ -318,7 +321,11 @@ pub fn pieces(text: &str) -> Vec<String> {
         };
         let cut = (head.rfind("\n\n").map(|at| at + 2))
             .or_else(|| sentence(head))
-            .or_else(|| head.rfind(char::is_whitespace).map(|at| at + 1))
+            .or_else(|| {
+                (head.char_indices().rev())
+                    .find(|&(_, c)| c.is_whitespace())
+                    .map(|(at, c)| at + c.len_utf8())
+            })
             .filter(|&at| at > 0)
             .unwrap_or(fits);
         pieces.push(rest[..cut].to_owned());
@@ -365,6 +372,11 @@ mod tests {
         // A dot inside a word is no sentence's end: the last space.
         let text = format!("{} v1.2{}", "a".repeat(10), "b".repeat(3000));
         assert_eq!(pieces(&text)[0], format!("{} ", "a".repeat(10)));
+        // A space of more than one byte is cut after, whole.
+        let text = format!("{}\u{a0}{}", "a".repeat(1000), "b".repeat(2500));
+        let cut = pieces(&text);
+        assert_eq!(cut[0], format!("{}\u{a0}", "a".repeat(1000)));
+        assert_eq!(joined(&cut), text);
         // One long word is cut where it must be, by characters, not bytes.
         let text = "é".repeat(PIECE_CHARS * 2 + 1);
         let cut = pieces(&text);

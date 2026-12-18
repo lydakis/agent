@@ -35,6 +35,8 @@ pub enum Say {
     Audio(Vec<i16>),
     Closed,
     Exception(&'static str),
+    /// The response ends with no close.
+    Ended,
 }
 
 /// One stream the stand-in took.
@@ -263,6 +265,10 @@ async fn say_down(
                 },
                 true,
             ),
+            Say::Ended => {
+                let _ = send.send_data(Bytes::new(), true);
+                return;
+            }
         };
         if send.send_data(Bytes::from(message.encode()), last).is_err() || last {
             return;
@@ -504,6 +510,23 @@ async fn polly_s_refusals_are_told_by_their_type_and_the_next_reading_goes_on() 
         );
         assert_eq!(run.seen().await, reading("1", Reading::Failed));
     }
+    // A stream that ends with no close: what it said plays, then it fails.
+    let mut mock = mock(None).await;
+    let mut run = run(mock.endpoint());
+    run.read("1", "Hello.");
+    let mut taken = mock.take().await;
+    taken.texts().await;
+    taken.say(Say::Audio(vec![3000; 1_600]));
+    taken.say(Say::Ended);
+    assert_eq!(run.seen().await, reading("1", Reading::Started));
+    assert_eq!(
+        run.seen().await,
+        ToWindow::error(
+            "polly_failed",
+            "Polly's stream ended before Polly closed it"
+        )
+    );
+    assert_eq!(run.seen().await, reading("1", Reading::Failed));
 }
 
 /// An endpoint nothing is asked of.
