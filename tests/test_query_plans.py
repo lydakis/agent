@@ -346,6 +346,33 @@ class QueryPlanTests(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_items_sent_batched_queries_seek_by_rowid_only(self):
+        # All fixed-arity IN buckets for `items_sent` must seek `nodes` and
+        # `stubs` by INTEGER PRIMARY KEY without table scans or TEMP B-TREEs.
+        root = Path(__file__).resolve().parent.parent
+        source = (root / 'src/store/db.rs').read_text().split('#[cfg(test)]', 1)[0]
+        ddl = source.split('tx.execute_batch("', 1)[1].split('")?;', 1)[0]
+        all_queries = list(statements(source))
+        node_queries = [q for q in all_queries
+                        if q.startswith('SELECT id,item,packed,thinking FROM nodes WHERE id')]
+        stub_queries = [q for q in all_queries
+                        if q.startswith('SELECT node,item FROM stubs WHERE node')]
+        self.assertEqual(len(node_queries), 4, node_queries)
+        self.assertEqual(len(stub_queries), 4, stub_queries)
+        conn = connect(':memory:')
+        try:
+            conn.executescript(ddl)
+            for query in node_queries:
+                arity = query.count('?')
+                steps = [row[3] for row in conn.execute('EXPLAIN QUERY PLAN ' + query, (1,) * arity)]
+                self.assertEqual(steps, ['SEARCH nodes USING INTEGER PRIMARY KEY (rowid=?)'], (query, steps))
+            for query in stub_queries:
+                arity = query.count('?')
+                steps = [row[3] for row in conn.execute('EXPLAIN QUERY PLAN ' + query, (1,) * arity)]
+                self.assertEqual(steps, ['SEARCH stubs USING INTEGER PRIMARY KEY (rowid=?)'], (query, steps))
+        finally:
+            conn.close()
+
 
 if __name__ == '__main__':
     unittest.main()

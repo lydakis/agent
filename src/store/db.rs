@@ -2923,10 +2923,19 @@ pub struct Joined {
 }
 impl Joined {
     fn send(&mut self, out: &mut Vec<u8>, item: &[u8]) {
+        out.reserve(usize::from(self.items) + item.len());
         if self.items {
             out.push(if self.sent { b',' } else { b' ' });
         }
         out.extend_from_slice(item);
+        (self.items, self.sent) = (true, true);
+    }
+    fn send_anchored(&mut self, out: &mut Vec<u8>, item: &[u8], mark: &[u8]) {
+        out.reserve(usize::from(self.items) + item.len() + mark.len());
+        if self.items {
+            out.push(if self.sent { b',' } else { b' ' });
+        }
+        super::context::anchored_into(item, mark, out);
         (self.items, self.sent) = (true, true);
     }
     fn skip(&mut self, out: &mut Vec<u8>, len: usize) {
@@ -11045,7 +11054,7 @@ impl Database {
     /// the item it goes before, is an item of its own sent ahead of it.
     /// Each of `replaced`, by the id of the item it stands for, is sent in
     /// that item's place. The item `anchor` names takes its cache
-    /// breakpoint ([`super::context::anchored`]).
+    /// breakpoint ([`super::context::anchored_into`]).
     #[allow(clippy::too_many_arguments)]
     pub fn items_sent(
         &self,
@@ -11058,69 +11067,292 @@ impl Database {
         anchor: Option<(i64, &[u8])>,
         joined: &mut Joined,
     ) -> Result<Vec<u8>> {
-        let mut statement = self.conn.prepare_cached(concat!(
-            "SELECT ",
-            unpacked!(),
-            ",thinking FROM nodes WHERE id=?"
-        ))?;
-        // A stub replaces its result without the result's row being read.
-        let mut stubs = self
-            .conn
-            .prepare_cached("SELECT item FROM stubs WHERE node=?")?;
         let mut out = Vec::new();
-        for &id in ids {
+        self.items_sent_into(
+            ids, strip, reasoning, elided, marks, replaced, anchor, joined, &mut out,
+        )?;
+        Ok(out)
+    }
+    /// [`Self::items_sent`] appending into a caller-sized buffer `out`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn items_sent_into(
+        &self,
+        ids: &[i64],
+        strip: Strip,
+        reasoning: bool,
+        elided: i64,
+        marks: &[(i64, bytes::Bytes)],
+        replaced: &[(i64, bytes::Bytes)],
+        anchor: Option<(i64, &[u8])>,
+        joined: &mut Joined,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        const NODE_SQLS: [&str; 4] = [
+            "SELECT id,item,packed,thinking FROM nodes WHERE id=?1",
+            "SELECT id,item,packed,thinking FROM nodes WHERE id IN (?1,?2,?3,?4) ORDER BY id",
+            "SELECT id,item,packed,thinking FROM nodes WHERE id IN (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16) ORDER BY id",
+            "SELECT id,item,packed,thinking FROM nodes WHERE id IN (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36,?37,?38,?39,?40,?41,?42,?43,?44,?45,?46,?47,?48,?49,?50,?51,?52,?53,?54,?55,?56,?57,?58,?59,?60,?61,?62,?63,?64) ORDER BY id",
+        ];
+        const STUB_SQLS: [&str; 4] = [
+            "SELECT node,item FROM stubs WHERE node=?1",
+            "SELECT node,item FROM stubs WHERE node IN (?1,?2,?3,?4) ORDER BY node",
+            "SELECT node,item FROM stubs WHERE node IN (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16) ORDER BY node",
+            "SELECT node,item FROM stubs WHERE node IN (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36,?37,?38,?39,?40,?41,?42,?43,?44,?45,?46,?47,?48,?49,?50,?51,?52,?53,?54,?55,?56,?57,?58,?59,?60,?61,?62,?63,?64) ORDER BY node",
+        ];
+        fn bucket(len: usize, sqls: [&'static str; 4]) -> (&'static str, usize) {
+            match len {
+                1 => (sqls[0], 1),
+                2..=4 => (sqls[1], 4),
+                5..=16 => (sqls[2], 16),
+                _ => (sqls[3], 64),
+            }
+        }
+        fn emit_direct(
+            id: i64,
+            item: &[u8],
+            marks: &[(i64, bytes::Bytes)],
+            anchor: Option<(i64, &[u8])>,
+            joined: &mut Joined,
+            out: &mut Vec<u8>,
+        ) {
             if let Ok(at) = marks.binary_search_by_key(&id, |(id, _)| *id) {
-                joined.send(&mut out, &marks[at].1);
+                joined.send(out, &marks[at].1);
             }
-            // The anchor's mark goes into its item, or as spaces when the
-            // item can't take it, so the item's length counts it either way.
-            let mark = anchor.and_then(|(at, mark)| (at == id).then_some(mark));
-            let send = |joined: &mut Joined, out: &mut Vec<u8>, item: &[u8]| match mark {
-                Some(mark) => joined.send(out, &super::context::anchored(item, mark)),
+            match anchor.and_then(|(at, mark)| (at == id).then_some(mark)) {
+                Some(mark) => joined.send_anchored(out, item, mark),
                 None => joined.send(out, item),
-            };
-            // A digest replaces its result as a stub does
-            // ([`CompactionPlan::digests`]).
-            if let Some((_, item)) = replaced.iter().find(|(node, _)| *node == id) {
-                send(joined, &mut out, item);
-                continue;
             }
-            if id <= elided
-                && let Some(stub) = stubs
-                    .query_row([id], |r| Ok(r.get_ref(0)?.as_blob()?.to_vec()))
-                    .optional()?
-            {
-                send(joined, &mut out, &stub);
-                continue;
+        }
+        #[allow(clippy::too_many_arguments)]
+        fn emit_node(
+            id: i64,
+            raw: &[u8],
+            packed: Option<i64>,
+            thinking: i64,
+            strip: Strip,
+            reasoning: bool,
+            marks: &[(i64, bytes::Bytes)],
+            anchor: Option<(i64, &[u8])>,
+            joined: &mut Joined,
+            out: &mut Vec<u8>,
+            decompressor: &mut Option<zstd::bulk::Decompressor<'static>>,
+            scratch: &mut Vec<u8>,
+        ) -> Result<()> {
+            if let Ok(at) = marks.binary_search_by_key(&id, |(id, _)| *id) {
+                joined.send(out, &marks[at].1);
             }
+            let mark = anchor.and_then(|(at, mark)| (at == id).then_some(mark));
             let padding = mark.map_or(0, <[u8]>::len);
-            statement.query_row([id], |r| {
-                let item = r.get_ref(0)?.as_blob()?;
-                if reasoning && strip.strips(id) && super::context::reasoning(item) {
+            let item: &[u8] = match packed {
+                None => raw,
+                Some(len) => {
+                    let len =
+                        usize::try_from(len).map_err(|_| Error::new("store_item_unreadable"))?;
+                    super::pack::unpack_into(decompressor, raw, len, scratch)?
+                }
+            };
+            if reasoning && strip.strips(id) && super::context::reasoning(item) {
+                out.resize(out.len() + padding, b' ');
+                return Ok(());
+            }
+            let item = match (strip.strips(id) && thinking > 0)
+                .then(|| super::without_thinking(item))
+                .flatten()
+            {
+                // Thinking was all it held: left out.
+                Some(kept) if kept.is_empty() => {
                     out.resize(out.len() + padding, b' ');
                     return Ok(());
                 }
-                let item = match (strip.strips(id) && r.get::<_, i64>(1)? > 0)
-                    .then(|| super::without_thinking(item))
-                    .flatten()
-                {
-                    // Thinking was all it held: left out.
-                    Some(kept) if kept.is_empty() => {
-                        out.resize(out.len() + padding, b' ');
-                        return Ok(());
-                    }
-                    Some(kept) => std::borrow::Cow::Owned(kept),
-                    None => std::borrow::Cow::Borrowed(item),
-                };
-                match super::context::without_blank_text(&item) {
-                    Some(kept) if kept.is_empty() => joined.skip(&mut out, item.len() + padding),
-                    Some(kept) => send(joined, &mut out, &kept),
-                    None => send(joined, &mut out, &item),
+                Some(kept) => std::borrow::Cow::Owned(kept),
+                None => std::borrow::Cow::Borrowed(item),
+            };
+            let send = |joined: &mut Joined, out: &mut Vec<u8>, item: &[u8]| match mark {
+                Some(mark) => joined.send_anchored(out, item, mark),
+                None => joined.send(out, item),
+            };
+            match super::context::without_blank_text(&item) {
+                Some(kept) if kept.is_empty() => joined.skip(out, item.len() + padding),
+                Some(kept) => send(joined, out, &kept),
+                None => send(joined, out, &item),
+            }
+            Ok(())
+        }
+        fn blob<'a>(r: &'a rusqlite::Row<'_>, col: usize) -> Result<&'a [u8]> {
+            Ok(r.get_ref(col)?.as_blob().map_err(rusqlite::Error::from)?)
+        }
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut decompressor = None;
+        let mut scratch = Vec::new();
+        let mut emit_one = |id: i64, joined: &mut Joined, out: &mut Vec<u8>| -> Result<()> {
+            if let Some((_, item)) = replaced.iter().find(|(node, _)| *node == id) {
+                emit_direct(id, item, marks, anchor, joined, out);
+                return Ok(());
+            }
+            if id <= elided {
+                let mut stubs = self.conn.prepare_cached(STUB_SQLS[0])?;
+                let mut rows = stubs.query([id])?;
+                if let Some(r) = rows.next()? {
+                    emit_direct(id, blob(r, 1)?, marks, anchor, joined, out);
+                    return Ok(());
+                }
+            }
+            let mut stmt = self.conn.prepare_cached(NODE_SQLS[0])?;
+            let mut rows = stmt.query([id])?;
+            let r = rows.next()?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+            emit_node(
+                id,
+                blob(r, 1)?,
+                r.get(2)?,
+                r.get(3)?,
+                strip,
+                reasoning,
+                marks,
+                anchor,
+                joined,
+                out,
+                &mut decompressor,
+                &mut scratch,
+            )
+        };
+        // Fast path for a single item: zero IN-list or snapshot overhead.
+        if ids.len() == 1 {
+            return emit_one(ids[0], joined, out);
+        }
+        // Unsorted or duplicate ids (direct callers/tests): keep one snapshot
+        // so the reader cache survives concurrent commits.
+        if !ids.windows(2).all(|w| w[0] < w[1]) {
+            return self.snapshot(|| {
+                for &id in ids {
+                    emit_one(id, joined, out)?;
                 }
                 Ok(())
-            })?;
+            });
         }
-        Ok(out)
+        // Strictly ascending ids (all window and summary batches): query in
+        // chunks of up to 64 via fixed-arity IN buckets and stream each row
+        // directly into `out`. Only open a snapshot when more than one query
+        // will run; a single IN query already holds one WAL read-mark.
+        let multi_query = ids.len() > 64 || (elided > 0 && ids[0] <= elided);
+        let mut run_chunks = || -> Result<()> {
+            let mut found_stubs: Vec<(i64, Vec<u8>)> = Vec::new();
+            for chunk in ids.chunks(64) {
+                found_stubs.clear();
+                // Probe stubs first for ids <= elided so stubbed results never
+                // touch their large nodes rows or overflow pages.
+                if elided > 0 && chunk[0] <= elided {
+                    let mut stub_ids = [0i64; 64];
+                    let mut stub_len = 0usize;
+                    for &id in chunk {
+                        if id > elided {
+                            break;
+                        }
+                        if replaced.iter().any(|(node, _)| *node == id) {
+                            continue;
+                        }
+                        stub_ids[stub_len] = id;
+                        stub_len += 1;
+                    }
+                    if stub_len > 0 {
+                        let (sql, arity) = bucket(stub_len, STUB_SQLS);
+                        let mut bound = [None; 64];
+                        for (slot, &id) in bound.iter_mut().zip(&stub_ids[..stub_len]) {
+                            *slot = Some(id);
+                        }
+                        let mut stmt = self.conn.prepare_cached(sql)?;
+                        let mut rows = stmt.query(rusqlite::params_from_iter(&bound[..arity]))?;
+                        while let Some(r) = rows.next()? {
+                            found_stubs.push((r.get(0)?, blob(r, 1)?.to_vec()));
+                        }
+                    }
+                }
+                let mut node_ids = [0i64; 64];
+                let mut node_len = 0usize;
+                let mut stub_scan = 0usize;
+                for &id in chunk {
+                    if replaced.iter().any(|(node, _)| *node == id) {
+                        continue;
+                    }
+                    if stub_scan < found_stubs.len() && found_stubs[stub_scan].0 == id {
+                        stub_scan += 1;
+                        continue;
+                    }
+                    node_ids[node_len] = id;
+                    node_len += 1;
+                }
+                let mut chunk_pos = 0usize;
+                let mut stub_pos = 0usize;
+                let emit_prefix = |target_id: Option<i64>,
+                                   chunk_pos: &mut usize,
+                                   stub_pos: &mut usize,
+                                   joined: &mut Joined,
+                                   out: &mut Vec<u8>| {
+                    while *chunk_pos < chunk.len() {
+                        let cid = chunk[*chunk_pos];
+                        if target_id == Some(cid) {
+                            break;
+                        }
+                        if let Some((_, item)) = replaced.iter().find(|(node, _)| *node == cid) {
+                            emit_direct(cid, item, marks, anchor, joined, out);
+                        } else if *stub_pos < found_stubs.len() && found_stubs[*stub_pos].0 == cid {
+                            emit_direct(cid, &found_stubs[*stub_pos].1, marks, anchor, joined, out);
+                            *stub_pos += 1;
+                        } else {
+                            break;
+                        }
+                        *chunk_pos += 1;
+                    }
+                };
+                if node_len > 0 {
+                    let (sql, arity) = bucket(node_len, NODE_SQLS);
+                    let mut bound = [None; 64];
+                    for (slot, &id) in bound.iter_mut().zip(&node_ids[..node_len]) {
+                        *slot = Some(id);
+                    }
+                    let mut stmt = self.conn.prepare_cached(sql)?;
+                    let mut rows = stmt.query(rusqlite::params_from_iter(&bound[..arity]))?;
+                    let mut node_pos = 0usize;
+                    while let Some(r) = rows.next()? {
+                        let row_id: i64 = r.get(0)?;
+                        let expected = *node_ids
+                            .get(node_pos)
+                            .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+                        if row_id != expected {
+                            return Err(rusqlite::Error::QueryReturnedNoRows.into());
+                        }
+                        emit_prefix(Some(row_id), &mut chunk_pos, &mut stub_pos, joined, out);
+                        emit_node(
+                            row_id,
+                            blob(r, 1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            strip,
+                            reasoning,
+                            marks,
+                            anchor,
+                            joined,
+                            out,
+                            &mut decompressor,
+                            &mut scratch,
+                        )?;
+                        chunk_pos += 1;
+                        node_pos += 1;
+                    }
+                    if node_pos != node_len {
+                        return Err(rusqlite::Error::QueryReturnedNoRows.into());
+                    }
+                }
+                emit_prefix(None, &mut chunk_pos, &mut stub_pos, joined, out);
+            }
+            Ok(())
+        };
+        if multi_query {
+            self.snapshot(run_chunks)
+        } else {
+            run_chunks()
+        }
     }
     /// Every companion, by name, as `put_companion` kept it.
     pub fn companions(&self) -> Result<Vec<(String, String)>> {

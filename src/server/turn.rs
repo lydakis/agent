@@ -293,9 +293,10 @@ fn persistent_turn(
     (effort.or(own) == Some(PERSISTENT)).then_some(*at)
 }
 
-/// Split window items into read-ahead batches by count and by bytes.
-fn batches(ids: &[i64], sizes: &[u32], pictured: &[i32]) -> Vec<Vec<i64>> {
-    let mut out: Vec<Vec<i64>> = Vec::with_capacity(ids.len().div_ceil(WINDOW_BATCH));
+/// Split window items into read-ahead batches by count and by bytes, keeping
+/// each batch's expected output bytes so the reader allocates `out` once.
+fn batches(ids: &[i64], sizes: &[u32], pictured: &[i32]) -> Vec<(Vec<i64>, usize)> {
+    let mut out: Vec<(Vec<i64>, usize)> = Vec::with_capacity(ids.len().div_ceil(WINDOW_BATCH));
     let mut bytes = 0u64;
     for (index, id) in ids.iter().enumerate() {
         // Read as stored: with its pictures' bytes.
@@ -304,13 +305,15 @@ fn batches(ids: &[i64], sizes: &[u32], pictured: &[i32]) -> Vec<Vec<i64>> {
         .max(0) as u64;
         let full = out
             .last()
-            .is_some_and(|b| b.len() >= WINDOW_BATCH || bytes + size > WINDOW_BATCH_BYTES);
+            .is_some_and(|(b, _)| b.len() >= WINDOW_BATCH || bytes + size > WINDOW_BATCH_BYTES);
         if out.is_empty() || full {
-            out.push(Vec::new());
+            out.push((Vec::new(), 0));
             bytes = 0;
         }
-        out.last_mut().unwrap().push(*id);
+        let (batch, cap) = out.last_mut().unwrap();
+        batch.push(*id);
         bytes += size;
+        *cap = (bytes as usize).saturating_add(batch.len());
     }
     out
 }
@@ -321,7 +324,7 @@ fn batches(ids: &[i64], sizes: &[u32], pictured: &[i32]) -> Vec<Vec<i64>> {
 #[allow(clippy::too_many_arguments)]
 fn item_chunks(
     store: Store,
-    chunks: Arc<[Vec<i64>]>,
+    chunks: Arc<[(Vec<i64>, usize)]>,
     strip: Strip,
     reasoning: bool,
     elided: i64,
@@ -345,8 +348,10 @@ fn item_chunks(
             let read = store
                 .read("items_by_ids", move |db| {
                     let mut joined = joined;
-                    let bytes = db.items_sent(
-                        &chunks[index],
+                    let (ids, capacity) = &chunks[index];
+                    let mut bytes = Vec::with_capacity(*capacity);
+                    db.items_sent_into(
+                        ids,
                         strip,
                         reasoning,
                         elided,
@@ -354,6 +359,7 @@ fn item_chunks(
                         &replaced,
                         anchor.as_ref().map(|(id, mark)| (*id, &mark[..])),
                         &mut joined,
+                        &mut bytes,
                     )?;
                     Ok((bytes, joined))
                 })
@@ -12338,15 +12344,21 @@ mod tests {
         let small = vec![10u32; 200];
         let by_count = batches(&ids, &small, &[]);
         assert_eq!(
-            by_count.iter().map(Vec::len).collect::<Vec<_>>(),
+            by_count.iter().map(|(b, _)| b.len()).collect::<Vec<_>>(),
             [64, 64, 64, 8]
         );
         // Two 100 KiB items fill a batch; a 1 MiB item travels alone.
         let sizes = [100 << 10, 100 << 10, 100 << 10, 1 << 20, 10, 10];
-        let by_bytes = batches(&ids[..6], &sizes, &[]);
+        let by_bytes: Vec<_> = batches(&ids[..6], &sizes, &[])
+            .into_iter()
+            .map(|(b, _)| b)
+            .collect();
         assert_eq!(by_bytes, [vec![1, 2], vec![3], vec![4], vec![5, 6]]);
         // A picture's bytes count as read, though it weighs little.
-        let pictured = batches(&ids[..3], &[10, 10, 10], &[1 << 20, 0, 0]);
+        let pictured: Vec<_> = batches(&ids[..3], &[10, 10, 10], &[1 << 20, 0, 0])
+            .into_iter()
+            .map(|(b, _)| b)
+            .collect();
         assert_eq!(pictured, [vec![1], vec![2, 3]]);
         assert!(batches(&[], &[], &[]).is_empty());
     }

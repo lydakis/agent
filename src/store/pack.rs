@@ -41,6 +41,27 @@ pub fn unpack(packed: &[u8], len: usize) -> Result<Vec<u8>> {
     Ok(item)
 }
 
+/// Unpack `packed` into `scratch`, reusing `decompressor` across a batch
+/// so reading packed items creates one zstd context instead of one per row.
+pub fn unpack_into<'a>(
+    decompressor: &mut Option<zstd::bulk::Decompressor<'static>>,
+    packed: &[u8],
+    len: usize,
+    scratch: &'a mut Vec<u8>,
+) -> Result<&'a [u8]> {
+    let decompressor = match decompressor {
+        Some(existing) => existing,
+        None => decompressor.insert(zstd::bulk::Decompressor::new()?),
+    };
+    scratch.clear();
+    scratch.reserve(len);
+    let written = decompressor.decompress_to_buffer(packed, scratch)?;
+    if written != len {
+        return Err(Error::new("store_item_unreadable"));
+    }
+    Ok(scratch.as_slice())
+}
+
 /// `plain`, a file, packed into `into` as one zstd frame at Codex's level,
 /// with its checksum and length, streamed on a worker per core as `zstd
 /// -T0` does: what is held stays a few buffers' worth for each worker

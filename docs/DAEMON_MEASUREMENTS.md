@@ -20453,3 +20453,85 @@ configure that changes nothing sends no event.
 
 `bench.store_growth` (N, grown, lead, agents, store) passes locally on the
 later head, with the host giving each agent its folders one at a time.
+
+## Batched `items_by_ids` / `items_sent`, Rust-side zstd unpack, and byte-level fast-reject, 2026-12-21
+
+Anchored to `bench/load_profile.json`, where `items_by_ids` was the #1 store
+read operation (`361.5 s` across `186,907` calls, `387 ms` slowest). Four
+targeted changes (zero schema changes, zero `unsafe`, zero new dependencies):
+
+- **Fixed-arity `IN` buckets (`1/4/16/64`) + conditional snapshot (`src/store/db.rs`)**:
+  Strictly ascending batches (all `Window` and `CompactionPlan` chunks) probe
+  `stubs` first via `WHERE node IN (...) ORDER BY node` for `id <= elided`
+  (never reading `nodes` overflow pages for stubbed results; a `LEFT JOIN` on
+  `nodes.elided > 0` was rejected after measuring 1.8x slower on dense 64 KiB
+  stubs because `nodes.elided` sits after `nodes.item` in the SQLite record),
+  then stream remaining rows via `WHERE id IN (...) ORDER BY id` directly into
+  `out`. All 8 statements plan as `SEARCH ... USING INTEGER PRIMARY KEY (rowid=?)`
+  under `SQLITE_DBCONFIG_ENABLE_QPSG`. Single-query batches (`<= 64` ids, no
+  `elided` lookup) skip `BEGIN`/`ROLLBACK`; multi-query batches and unsorted
+  fallbacks share one `snapshot` so the reader page cache survives concurrent
+  commits.
+- **Rust-side `zstd` unpack (`src/store/pack.rs`, `src/store/db.rs`)**:
+  Reads raw `(item, packed)` instead of the SQLite `unpack()` UDF, reusing one
+  lazy `zstd::bulk::Decompressor` and scratch buffer per call instead of
+  creating a `ZSTD_DCtx` and copying through SQLite's `SQLITE_TRANSIENT` blob
+  per row.
+- **SWAR byte-level fast-reject (`src/store/context.rs`)**:
+  `without_blank_text`, `without_thinking`, and `reasoning` scan raw bytes
+  8 bytes at a time before UTF-8 validation and JSON parsing; `anchored_into`
+  appends directly into `out`.
+- **Pre-sized batch output buffer (`src/server/turn.rs`, `src/store/db.rs`)**:
+  `batches` retains each chunk's expected byte size so `item_chunks` allocates
+  `out` once via `items_sent_into`; `Joined::send` reserves before pushing the
+  separator byte.
+
+### Matched release ABBA (`eb95d39` vs head)
+
+Eight alternating rounds (`ABBAABBA`, 4 per side) on a 101.6 MiB WAL store
+(30,000 interleaved nodes + 1,000 background stubs) over Unix socket against a
+local synthetic Responses provider, Linux x86_64, release `--locked` builds
+(base `eb95d39` SHA-256 `3429e78c200ef51a5e669ee27382763aa81f551440ca6af2bbf78bd9d8940643`,
+head SHA-256 `24c8eff9b5950d575660282a7927ea811468996cbe56ce0f424db0bf5e0b7d95`).
+Exact byte-for-byte HTTP request-body SHA-256 parity verified across all 6
+workloads. Medians per turn:
+
+| Workload | Base `items_by_ids` `ran_ms` | Head `items_by_ids` `ran_ms` | `ran_ms` delta | Base wall ms (range) | Head wall ms (range) | Wall delta | Base CPU ms | Head CPU ms | CPU delta |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `tiny_2_items` (counter-workload) | 0.16 | 0.08 | -50.0% | 65.51 (64.18–67.11) | 64.97 (64.36–66.99) | -0.8% | 68.80 | 68.80 | +0.0% |
+| `large_window_elided0` (256 mixed, ~480 KiB) | 3.03 | 1.73 | -43.0% | 73.22 (73.14–73.92) | 71.59 (69.81–73.84) | -2.2% | 82.50 | 79.25 | -3.9% |
+| `big_tool_outputs` (16 × 64 KiB, ~1.0 MiB) | 3.47 | 1.17 | -66.3% | 75.38 (73.20–78.43) | 71.86 (69.98–73.52) | -4.7% | 80.33 | 74.67 | -7.1% |
+| `elided_sparse_stubs` (256 items, 5% stubs) | 3.97 | 1.85 | -53.5% | 74.90 (73.51–75.14) | 72.28 (70.51–81.51) | -3.5% | 39.75 | 41.75 | +5.0% |
+| `elided_dense_stubs` (200 items, 50% 64 KiB stubs) | 2.42 | 1.42 | -41.2% | 71.32 (70.54–72.60) | 69.71 (68.83–70.56) | -2.3% | 9.50 | 8.50 | -10.5% |
+| `packed_resumed_bot` (128 zstd-packed, ~600 KiB) | 7.17 | 1.27 | -82.3% | 74.09 (73.34–75.10) | 68.13 (67.27–68.85) | -8.1% | 13.67 | 7.67 | -43.9% |
+
+Direct `Database::items_by_ids` release micro-benchmark on a 50k-node WAL store
+(warm cache, per-call mean): `small_2_items` `12.2 -> 10.1 us` (-17.2%),
+`batch_64_mixed (elided=0)` `810.8 -> 186.8 us` (-77.0%, 4.34x),
+`batch_4_big_64k` `627.2 -> 161.1 us` (-74.3%, 3.89x),
+`batch_64_elided_sparse` `791.3 -> 125.1 us` (-84.2%, 6.33x),
+`batch_64_elided_dense` `550.5 -> 93.4 us` (-83.0%, 5.89x),
+`batch_64_packed` `3233.7 -> 361.6 us` (-88.8%, 8.94x),
+`batch_64_strip_marks_anchor` `775.2 -> 144.9 us` (-81.3%, 5.35x).
+
+### Daemon hot-path screen (`bench.perf_gate`, 2 alternating rounds)
+
+Matched daemon screen (`base/head`, `head/base`), same release binaries, quiet
+CPU (Sonny screen omitted as no Sonny code changed):
+
+| Bench | Measure | Base (`eb95d39`) | Head | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 76.835 | 72.035 | -6.2% |
+| admission | burst submit p99, ms | 24.168 | 16.066 | -33.5% |
+| completion | release to terminal p99, ms | 39.380 | 36.535 | -7.2% |
+| footprint | idle RSS, MiB | 18.752 | 20.115 | +7.3% |
+| footprint | per idle bot, KiB | 2.600 | 2.564 | -1.4% |
+| footprint | RSS after a turn each, MiB | 31.447 | 32.234 | +2.5% |
+| footprint | CPU per turn, ms | 1.271 | 1.289 | +1.4% |
+| footprint | written to disk per turn, KiB | 31.642 | 31.444 | -0.6% |
+| lifecycle | CPU, s | 1.135 | 1.190 | +4.8% |
+| lifecycle | p95 turn, ms | 645.309 | 652.446 | +1.1% |
+| lifecycle | peak RSS, MiB | 29.832 | 30.852 | +3.4% |
+
+Zero store-work-per-turn increases, zero failures, and zero warnings.
+
