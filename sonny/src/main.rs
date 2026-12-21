@@ -4819,6 +4819,8 @@ async fn run() -> Result<bool, String> {
         if let Some(voice) = voice::Voice::left() {
             voice.leave();
         }
+        // Listening this window took as it opened goes back with it.
+        app.listen_leaves();
         return Ok(true);
     }
     // What the window still reads beside it, no one will see: hung up,
