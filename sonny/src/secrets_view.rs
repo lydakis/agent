@@ -19,6 +19,7 @@ use ratatui::{
     style::Stylize,
     text::{Line, Span},
 };
+use unicode_width::UnicodeWidthStr;
 
 /// How many projects are laid out before the rest fold into one row.
 const FIRST: usize = 3;
@@ -386,7 +387,7 @@ impl View {
                 }
                 card.starts.push(card.lines.len());
                 card.lines
-                    .push(self.row(&self.secrets[at], width, picked, now));
+                    .extend(self.row(&self.secrets[at], width, picked, now));
             }
         }
         if !folded.is_empty() {
@@ -408,30 +409,52 @@ impl View {
         card
     }
 
-    /// A secret's row: its label, how many fields it has where more than
-    /// one, then muted who reads it and how long ago it was saved, cut to
-    /// `width` from the label's end.
-    fn row(&self, secret: &Saved, width: usize, picked: bool, now: SystemTime) -> Line<'static> {
-        let mut facts = String::new();
+    /// A secret's rows: its label, how many fields it has where more than
+    /// one, then muted who reads it and how long ago it was saved; those
+    /// go under the label where the row has no room for both.
+    fn row(
+        &self,
+        secret: &Saved,
+        width: usize,
+        picked: bool,
+        now: SystemTime,
+    ) -> Vec<Line<'static>> {
+        let mut facts = Vec::new();
         if secret.fields > 1 {
-            facts.push_str(&format!(" · {}", secret.fields));
+            facts.push(secret.fields.to_string());
         }
-        facts.push_str(&format!(" · {}", Self::reader(secret)));
+        facts.push(Self::reader(secret));
         if let Some(at) = secret.at {
-            let ago = crate::board_view::age(since(now, at) as i64);
-            facts.push_str(&format!(" · {ago} ago"));
+            facts.push(format!(
+                "{} ago",
+                crate::board_view::age(since(now, at) as i64)
+            ));
         }
-        let room = width.saturating_sub(3 + unicode_width::UnicodeWidthStr::width(facts.as_str()));
-        let label = crate::transcript::cut(&secret.label, room.max(8));
-        let mut line = Line::from(vec![
-            Span::raw("  "),
-            Span::raw(label),
-            Span::raw(facts).dim(),
-        ]);
+        let facts = facts.join(" · ");
+        let room = width.saturating_sub(3);
+        let label = &secret.label;
+        let mut lines = match "  ".width() + label.width() + " · ".width() + facts.width() < width
+        {
+            true => vec![Line::from(vec![
+                Span::raw("  "),
+                Span::raw(label.clone()),
+                Span::raw(format!(" · {facts}")).dim(),
+            ])],
+            false => vec![
+                Line::from(vec![
+                    Span::raw("  "),
+                    Span::raw(crate::transcript::cut(label, room)),
+                ]),
+                Line::from(vec![
+                    Span::raw("    "),
+                    Span::raw(crate::transcript::cut(&facts, room.saturating_sub(2))).dim(),
+                ]),
+            ],
+        };
         if picked {
-            crate::list::pick(&mut line);
+            lines.iter_mut().for_each(crate::list::pick);
         }
-        line
+        lines
     }
 }
 
@@ -646,21 +669,23 @@ mod tests {
     }
 
     #[test]
-    fn a_long_label_is_cut_so_who_reads_it_still_shows_at_60_columns() {
+    fn a_label_with_no_room_beside_it_has_who_reads_it_under_it() {
         let root = temp("narrow");
         give(
             &root,
             "tally.halves",
             Scope::Agent,
-            "A very long label for a key that goes on and on",
+            "Mail relay password",
             &[],
         );
         let view = View::open(Some(root.clone()), "tally".to_owned());
-        let row = &texts(&view.card(60, later()))[1];
-        assert!(row.ends_with("… · halves · 3d ago"), "{row}");
-        assert!(
-            unicode_width::UnicodeWidthStr::width(row.as_str()) <= 59,
-            "{row}"
+        assert_eq!(
+            texts(&view.card(36, later()))[1..],
+            ["  Mail relay password", "    halves · 3d ago"]
+        );
+        assert_eq!(
+            texts(&view.card(100, later()))[1],
+            "  Mail relay password · halves · 3d ago"
         );
         let _ = std::fs::remove_dir_all(&root);
     }

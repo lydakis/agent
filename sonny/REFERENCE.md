@@ -1484,7 +1484,7 @@ has something on it, or is off the screen, no time shows.
 
 Type `/` to open the fuzzy command menu (ranked by frequency and recency in `~/.agent/sonny/picks.json`). Typos like `/stauts` stay in the composer instead of sending; paths like `/etc/hosts is wrong` send normally.
 
-**Quick commands:** `/copy` (copy last reply) · `/parts` (open a file or copy one block) · `/verbose` (toggle all tool calls in this window) · `/compact` (confirm & summarize conversation now; daemon also auto-compacts at `compact_tokens` and between turns at 70% context) · `/retry` (inspect and allow one retry of a reviewer-denied call) · `/margin` (reopen margin) · `/mcp` (list MCP servers & tools) · `/audit` (view tool audit trail: `a` all agents, `t` kind, `w` where it ran, `b` who allowed it, `Ctrl+F` finds) · `/problems` (read what agents reported as broken with `report_problem`, every project's: New and Earlier, `enter` opens a report's turn, `y` copies it as Markdown, `Ctrl+F` finds; the first new one says `NAME reported a problem · /problems` on the status row) · `/pause REASON` & `/resume` (fleet-wide andon cord) · `/pin` (pin this agent at the top of Projects, `←` then its number opens it; again unpins) · `/voice` (talk with this agent out loud; below) · `/quit` (exit window, leaving daemon and turns running).
+**Quick commands:** `/copy` (copy last reply) · `/parts` (open a file or copy one block) · `/verbose` (toggle all tool calls in this window) · `/compact` (confirm & summarize conversation now; daemon also auto-compacts at `compact_tokens` and between turns at 70% context) · `/retry` (inspect and allow one retry of a reviewer-denied call) · `/margin` (reopen margin) · `/mcp` (list MCP servers & tools) · `/audit` (view tool audit trail: `a` all agents, `t` kind, `w` where it ran, `b` who allowed it, `Ctrl+F` finds) · `/problems` (read what agents reported as broken with `report_problem`, every project's: New and Earlier, `enter` opens a report's turn, `y` copies it as Markdown, `Ctrl+F` finds; the first new one says `NAME reported a problem · /problems` on the status row) · `/secrets` (the secrets you gave agents, by project; `x` removes one) · `/pause REASON` & `/resume` (fleet-wide andon cord) · `/pin` (pin this agent at the top of Projects, `←` then its number opens it; again unpins) · `/voice` (talk with this agent out loud; below) · `/quit` (exit window, leaving daemon and turns running).
 
 ### `/side` — Mid-turn side chats
 
@@ -1637,6 +1637,14 @@ Renders every open agent on the daemon as a live constellation (you at the cente
 - **Human-only steps (`ask` with no options):** The line to run (e.g., an interactive login) is in the card's why as a code block. Run it inside Sonny with `!COMMAND` while the card is focused to share output and answer the card in one step, or say in words how it went.
 
 ![Three decisions: one the lead goes ahead with meanwhile, one that goes ahead at 21:17 unless you pick, and one that waits for you with a reminder](../docs/sonny/ask-meanwhile.png)
+
+### Secrets (`request_secret`) and `/secrets`
+
+When an agent needs a value only you have (an API key, a password), it asks with a card instead of a question. The composer becomes that card's field: paste or type the value, and it shows eight dots and a count, never the value. `tab` chooses who can read it: only the agent that asked (until it is done), or every agent in its project (until you remove it). `enter` saves, `esc` clears what you typed, and `esc` with nothing typed declines (or, on a card with several fields, goes back a field).
+
+The value is saved to a file of yours alone under `~/.agent/sonny/secrets`, which no agent's sandbox can read except its own folder and its project's. The agent is told only where it went; the value never reaches the daemon, so it is in no history, log, draft or store. `/secrets` lists what you saved by project, with who can read each and when it was saved; `x` removes one after a confirm, and `Ctrl+F` finds.
+
+![The secret card and /secrets on made-up data](../docs/sonny/secrets-dark-100.png)
 
 ### Experimental & SSH notes
 

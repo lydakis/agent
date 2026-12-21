@@ -55103,6 +55103,202 @@ mod tests {
         }
     }
 
+    /// Pictures of the secret card and `/secrets` for a pull request, as
+    /// Sonny draws them, on made-up data: each scene's cells as JSON
+    /// under `SHOT_OUT`, at 60, 100 and 150 columns, in the theme
+    /// `SHOT_THEME` says (dark or light; `NO_COLOR` set for none).
+    #[tokio::test]
+    #[ignore = "makes pictures for a pull request"]
+    async fn secret_pictures() {
+        let out = PathBuf::from(std::env::var("SHOT_OUT").expect("SHOT_OUT"));
+        std::fs::create_dir_all(&out).unwrap();
+        match std::env::var("SHOT_THEME").as_deref() {
+            Ok("light") => {
+                term::heard("\x1b]11;rgb:fafa/fafa/fafa\x07");
+                term::heard("\x1b]10;rgb:1f1f/1f1f/2121\x07");
+            }
+            _ => {
+                term::heard("\x1b]11;rgb:1f1f/1f1f/2121\x07");
+                term::heard("\x1b]10;rgb:e4e4/e4e4/e4e4\x07");
+            }
+        }
+        let stripe = || secrets::Request {
+            id: secrets::id(4, "c1"),
+            label: "Stripe test key".into(),
+            reason: "To charge test cards while I build the checkout.".into(),
+            url: Some("https://dashboard.example.com/test/apikeys".into()),
+            fields: Vec::new(),
+        };
+        let registry = || secrets::Request {
+            id: secrets::id(6, "c2"),
+            label: "Registry sign-in".into(),
+            reason: "To publish the package.".into(),
+            url: None,
+            fields: ["Username", "Password"]
+                .iter()
+                .map(|label| secrets::Field {
+                    name: label.to_lowercase(),
+                    label: (*label).into(),
+                })
+                .collect(),
+        };
+        let root = std::env::temp_dir().join(unique("secret-pictures"));
+        for (bot, label, scope, fields, hours) in [
+            (
+                "tally.halves",
+                "Stripe test key",
+                secrets::Scope::Agent,
+                0,
+                72,
+            ),
+            (
+                "tally.halves",
+                "Registry sign-in",
+                secrets::Scope::Project,
+                2,
+                5,
+            ),
+            (
+                "tally.ledger",
+                "Bank feed token",
+                secrets::Scope::Agent,
+                0,
+                30,
+            ),
+            ("atlas.tiles", "Maps key", secrets::Scope::Agent, 0, 200),
+            (
+                "birch.mail",
+                "Mail relay password",
+                secrets::Scope::Project,
+                0,
+                1,
+            ),
+            ("cedar.ci", "Deploy token", secrets::Scope::Agent, 0, 50),
+            ("dune.sync", "Calendar key", secrets::Scope::Agent, 0, 90),
+            ("dune.sync", "Storage key", secrets::Scope::Project, 0, 9),
+        ] {
+            let request = secrets::Request {
+                label: label.into(),
+                fields: (0..fields)
+                    .map(|n| secrets::Field {
+                        name: format!("f{n}"),
+                        label: format!("Field {n}"),
+                    })
+                    .collect(),
+                ..stripe()
+            };
+            let values = vec!["made-up value".to_owned(); fields.max(1)];
+            let dir = secrets::place(&root, bot, scope).unwrap();
+            secrets::save(&dir, &request, &values).unwrap();
+            let at = dir.join(secrets::name(label));
+            let when = std::time::SystemTime::now() - Duration::from_secs(hours * 3600);
+            std::fs::File::open(&at)
+                .unwrap()
+                .set_modified(when)
+                .unwrap();
+        }
+        let typed = "made-up value, thirty-two chars!";
+        for width in [60u16, 100, 150] {
+            let scenes: [&str; 8] = [
+                "open", "typed", "project", "fields", "settled", "list", "confirm", "pasted",
+            ];
+            for scene in scenes {
+                let mut app = app(daemon_answering(|_| json!({})).await);
+                app.bot = "tally.halves".into();
+                app.width = usize::from(width);
+                app.secrets_root = Some(root.clone());
+                app.commit(vec![
+                    Line::from("Before I can charge a test card I need your Stripe test key."),
+                    Line::default(),
+                ]);
+                match scene {
+                    "fields" => app.commit_secret(registry()),
+                    "settled" => {
+                        for (n, stands) in [
+                            secrets::Stands::Saved(secrets::Scope::Agent),
+                            secrets::Stands::Saved(secrets::Scope::Project),
+                            secrets::Stands::Declined,
+                            secrets::Stands::Gone,
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        {
+                            let request = secrets::Request {
+                                id: secrets::id(4 + n as i64, "c1"),
+                                ..stripe()
+                            };
+                            app.commit_secret(request.clone());
+                            app.settle_secret(&request.id, stands);
+                        }
+                    }
+                    "list" | "confirm" => {}
+                    _ => app.commit_secret(stripe()),
+                }
+                match scene {
+                    "typed" | "project" => {
+                        app.key(Event::Paste(typed.into())).await;
+                        if scene == "project" {
+                            app.key(Event::Key(KeyCode::Tab.into())).await;
+                        }
+                    }
+                    "pasted" => {
+                        let lines = "x".repeat(60) + &"\nx".repeat(27);
+                        app.key(Event::Paste(lines)).await;
+                    }
+                    "fields" => {
+                        app.key(Event::Paste("octo42".into())).await;
+                        app.key(Event::Key(KeyCode::Enter.into())).await;
+                        app.key(Event::Paste(typed.into())).await;
+                    }
+                    "list" | "confirm" => {
+                        app.secrets();
+                        if scene == "confirm" {
+                            app.key(Event::Key(KeyCode::Down.into())).await;
+                            app.key(Event::Key(KeyCode::Down.into())).await;
+                            app.key(Event::Key(KeyCode::Char('x').into())).await;
+                        }
+                    }
+                    _ => {}
+                }
+                let mut terminal =
+                    Terminal::new(Shot(ratatui::backend::TestBackend::new(width, 24))).unwrap();
+                app.draw(&mut terminal).unwrap();
+                app.draw(&mut terminal).unwrap();
+                let buffer = terminal.backend().0.buffer();
+                let rows: Vec<Vec<Value>> = (0..buffer.area.height)
+                    .map(|y| {
+                        (0..buffer.area.width)
+                            .map(|x| {
+                                let cell = &buffer[(x, y)];
+                                let m = cell.modifier;
+                                json!([
+                                    cell.symbol(),
+                                    format!("{:?}", cell.fg),
+                                    format!("{:?}", cell.bg),
+                                    m.contains(Modifier::BOLD),
+                                    m.contains(Modifier::DIM),
+                                    m.contains(Modifier::REVERSED)
+                                ])
+                            })
+                            .collect()
+                    })
+                    .collect();
+                let all: String = rows
+                    .iter()
+                    .flatten()
+                    .map(|cell| cell[0].as_str().unwrap())
+                    .collect();
+                assert!(!all.contains(typed), "{scene} at {width} drew the value");
+                std::fs::write(
+                    out.join(format!("{scene}-{width}.json")),
+                    serde_json::to_string(&rows).unwrap(),
+                )
+                .unwrap();
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// `/secrets` lists what was given, grouped by project, and never a
     /// value.
     #[tokio::test]
