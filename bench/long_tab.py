@@ -48,7 +48,7 @@ from bench.ends import need  # noqa: E402
 from bench.events import nearest_rank  # noqa: E402
 from bench.lookout_scale import cpu_seconds  # noqa: E402
 from bench.project_workspace import project_workspace  # noqa: E402
-from bench.targets import SONNY_HOMES, sonny_settings  # noqa: E402
+from bench.targets import sonny_homes, sonny_settings  # noqa: E402
 from bench.ui_loads import (COLUMNS, ROWS, WORK, Fleet, Term, builds, composer_reads, evict,  # noqa: E402
                             has, input_latencies, quiet)
 
@@ -89,7 +89,7 @@ def automations(fleet, sonny, count):
     """COUNT automations of p0's agents, as their files are: a definition
     each and the row its last fire left, in each home a build may read
     them from. The scheduler never sees them."""
-    places = [fleet.home / home / 'automations' for home in SONNY_HOMES]
+    places = [fleet.home / home / 'automations' for home in sonny_homes(sonny)]
     for place in places:
         (place / 'jobs').mkdir(parents=True)
     store_id = fleet.control.ready['store']['lineage']
@@ -217,7 +217,7 @@ def run(build, args, size, long):
     fleet = Fleet(build['agent'], size, long, work)
     fleet.sonny = build['sonny']
     # Nothing in this HOME reaches for a scheduler.
-    sonny_settings(fleet.home, 'away_minutes = 0\nstart_at_boot = false\nauto_update = false\n')
+    sonny_settings(fleet.home, 'away_minutes = 0\nstart_at_boot = false\nauto_update = false\n', build['sonny'])
     (fleet.work / 'run').mkdir(mode=0o700)
     fleet.env['XDG_RUNTIME_DIR'] = str(fleet.work / 'run')
     places, names, store_id = automations(fleet, build['sonny'], args.automations)

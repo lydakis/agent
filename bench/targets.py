@@ -43,10 +43,16 @@ def moves_home(sonny):
         return text.find(b"Sonny's home moved from ~/.agent to ~/.sonny") >= 0
 
 
+def sonny_homes(sonny=None):
+    """The homes the build `sonny` may read: `~/.sonny` alone for one that
+    moves `~/.agent` there, else each."""
+    return ('.sonny',) if sonny and moves_home(str(sonny)) else SONNY_HOMES
+
+
 def sonny_settings(home, text, sonny=None):
     """Add `text` to Sonny's settings in each home the build `sonny` may
-    read: `~/.sonny` alone for one that moves `~/.agent` there, else each."""
-    for name in ('.sonny',) if sonny and moves_home(str(sonny)) else SONNY_HOMES:
+    read."""
+    for name in sonny_homes(sonny):
         (home / name).mkdir(parents=True, exist_ok=True)
         with open(home / name / 'config.toml', 'a') as config:
             config.write(text)
