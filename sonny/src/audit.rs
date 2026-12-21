@@ -3,9 +3,11 @@
 //! tool, what kind of tool it is and where it ran, who let it run, how it
 //! ended, and the start of what it was given. Filtered by kind (`t`), where
 //! it ran (`w`) and who allowed it (`b`); ↑ and ↓ pick a row and Enter
-//! opens its agent. One daemon read, `audit`, each time a filter changes
-//! and every few seconds while it is open: the newest rows only, which the
-//! trail answers at once.
+//! opens its agent. A call whose commands reached hosts through the
+//! sandbox's proxy opens with → to list them, and says on its row when one
+//! was refused. One daemon read, `audit`, each time a filter changes and
+//! every few seconds while it is open: the newest rows only, which the
+//! trail answers at once, with their hosts.
 use crate::background::Scope;
 use crate::reading::{self, Before};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -14,6 +16,7 @@ use ratatui::{
     text::{Line, Span},
 };
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 use unicode_width::UnicodeWidthStr;
 
@@ -28,6 +31,11 @@ const KINDS: [&str; 7] = [
 ];
 const PLACES: [&str; 3] = ["sandbox", "outside", "external"];
 const APPROVERS: [&str; 4] = ["nobody", "person", "reviewer", "rule"];
+/// The hosts an opened call lists of those it reached; the rest are a
+/// count.
+const REACHED: usize = 5;
+/// A width no row is cut at: what find reads.
+const WIDE: usize = usize::MAX / 2;
 
 /// What a key did to the view.
 #[derive(Debug, PartialEq)]
@@ -37,6 +45,10 @@ pub enum Key {
     /// Open this agent, the picked row's.
     Open(String),
 }
+
+/// What `esc` puts back when it drops a find: the call picked, by its
+/// row's id, and the calls open.
+type Kept = (Option<i64>, HashSet<i64>);
 
 /// `/audit`, open.
 pub struct View {
@@ -54,12 +66,17 @@ pub struct View {
     /// When the person last asked for a read: the view opened, or a key
     /// changed what it shows. The sign's clock counts from it.
     asked: Instant,
-    /// The row ↑ and ↓ picked, by its place in the list.
+    /// The row ↑ and ↓ picked, by its place in the list. A read keeps it
+    /// on its call wherever the call moved.
     pub pick: Option<usize>,
+    /// The calls opened to list their hosts, by their rows' ids, so a
+    /// read keeps each open wherever it moved.
+    open: HashSet<i64>,
     /// `ctrl+f`: what is typed narrows the rows read to those that say
-    /// it, and the pick as it was, which `esc` puts back. It reads
-    /// nothing: the rows are the last read's.
-    finding: Option<crate::find::Find<Option<usize>>>,
+    /// it, in their words or their hosts', and each call left that has
+    /// hosts stands open. `esc` puts back the pick and what was open. It
+    /// reads nothing: the rows are the last read's.
+    finding: Option<crate::find::Find<Kept>>,
     /// Bumped whenever the view's state changes, so [`View::fresh`] skips
     /// rebuilding the card on frames where nothing moved.
     changed: u64,
@@ -85,6 +102,7 @@ impl View {
             at: None,
             asked: Instant::now(),
             pick: None,
+            open: HashSet::new(),
             finding: None,
             changed: 0,
             drawn: None,
@@ -130,11 +148,14 @@ impl View {
         match page {
             Ok(page) => {
                 self.error = None;
+                let picked = self.picked_id();
                 self.rows = page["rows"].as_array().cloned().unwrap_or_default();
-                // With rows, one is always picked: the first to start; while
+                // With rows, one is always picked: the call picked before,
+                // wherever the read put it, else the first to start; while
                 // finding, one that says what is typed.
-                self.pick = (!self.rows.is_empty())
-                    .then(|| self.pick.unwrap_or(0).min(self.rows.len() - 1));
+                self.pick = picked.and_then(|id| self.place_of(id)).or_else(|| {
+                    (!self.rows.is_empty()).then(|| self.pick.unwrap_or(0).min(self.rows.len() - 1))
+                });
                 if self.pick.is_some_and(|at| !self.shown(at)) {
                     self.pick = self.shown_rows().first().copied();
                 }
@@ -143,8 +164,21 @@ impl View {
         }
     }
 
+    /// The picked call's row id.
+    fn picked_id(&self) -> Option<i64> {
+        self.pick.and_then(|at| id(self.rows.get(at)?))
+    }
+
+    /// Where the call whose row id is `id` is in the list.
+    fn place_of(&self, id: i64) -> Option<usize> {
+        self.rows
+            .iter()
+            .position(|row| row["id"].as_i64() == Some(id))
+    }
+
     /// Whether the row at `at` says what is typed to find, in the words
-    /// it is drawn with: every row before anything is typed.
+    /// it is drawn with and those its hosts are listed with: every row
+    /// before anything is typed.
     fn shown(&self, at: usize) -> bool {
         let Some(find) = self.finding.as_ref().filter(|find| find.typed()) else {
             return true;
@@ -153,12 +187,45 @@ impl View {
             return false;
         };
         let name = self.name(row["bot"].as_str().unwrap_or("?"));
-        find.says(&line(row, &name, name.width(), usize::MAX / 2, false).to_string())
+        let mut words = line(row, &name, name.width(), WIDE, false, true).to_string();
+        for host in host_lines(row, WIDE) {
+            words.push('\n');
+            words.push_str(&host.to_string());
+        }
+        find.says(&words)
     }
 
     /// The rows shown, by their place in the list.
     fn shown_rows(&self) -> Vec<usize> {
         (0..self.rows.len()).filter(|at| self.shown(*at)).collect()
+    }
+
+    /// Whether the call at `at` is drawn open, its hosts under it: opened,
+    /// or left by a find, which keeps every call it leaves that has hosts
+    /// open.
+    fn is_open(&self, at: usize) -> bool {
+        let Some(row) = self.rows.get(at).filter(|row| has_hosts(row)) else {
+            return false;
+        };
+        let typed = self.finding.as_ref().is_some_and(|find| find.typed());
+        typed || id(row).is_some_and(|id| self.open.contains(&id))
+    }
+
+    /// Each call shown, by its place in the list, with the row of the card
+    /// it starts on: one line each under the heading, and an open call's
+    /// hosts under it.
+    fn placed(&self) -> Vec<(usize, usize)> {
+        let mut next = 2;
+        (self.shown_rows().into_iter())
+            .map(|at| {
+                let start = next;
+                next += 1;
+                if self.is_open(at) {
+                    next += under(&self.rows[at]);
+                }
+                (at, start)
+            })
+            .collect()
     }
 
     /// Whether a find is under way.
@@ -185,16 +252,51 @@ impl View {
         true
     }
 
+    /// → opens the picked call to list its hosts, ← closes it: whether
+    /// that changed anything. A call with no hosts, or already so, is
+    /// left as it is.
+    pub fn fold(&mut self, open: bool) -> bool {
+        let Some(at) = self.pick.filter(|at| self.shown(*at)) else {
+            return false;
+        };
+        let Some(id) = self.rows.get(at).filter(|row| has_hosts(row)).and_then(id) else {
+            return false;
+        };
+        let changed = match open {
+            true => self.open.insert(id),
+            false => self.open.remove(&id),
+        };
+        if changed {
+            self.changed = self.changed.wrapping_add(1);
+        }
+        changed
+    }
+
+    /// A click on a call's `▸` or `▾`: the call picked, and opened or
+    /// closed.
+    pub fn toggle(&mut self, id: i64) {
+        let Some(at) = self.place_of(id).filter(|at| self.shown(*at)) else {
+            return;
+        };
+        self.pick = Some(at);
+        if !self.open.remove(&id) {
+            self.open.insert(id);
+        }
+        self.changed = self.changed.wrapping_add(1);
+    }
+
     pub fn key(&mut self, key: KeyEvent) -> Key {
         self.changed = self.changed.wrapping_add(1);
         // `ctrl+f`: what is typed narrows the rows, the pick on the first
-        // that says it; `esc` drops the find and puts the pick back. The
-        // arrows and `enter` stay the list's.
+        // that says it; `esc` drops the find and puts back the pick and
+        // what was open. The arrows and `enter` stay the list's.
         if let Some(find) = &mut self.finding {
             match find.key(&key) {
                 crate::find::Typed::Dropped => {
-                    self.pick = (self.finding.take())
-                        .and_then(|find| find.before)
+                    let (picked, open) = self.finding.take().map(|find| find.before).unzip();
+                    self.open = open.unwrap_or_default();
+                    self.pick = (picked.flatten())
+                        .and_then(|id| self.place_of(id))
                         .or(self.pick)
                         .map(|at| at.min(self.rows.len().saturating_sub(1)))
                         .filter(|_| !self.rows.is_empty());
@@ -208,7 +310,10 @@ impl View {
                 crate::find::Typed::Other => {}
             }
         } else if crate::find::opens(&key) {
-            self.finding = Some(crate::find::Find::new(self.pick));
+            self.finding = Some(crate::find::Find::new((
+                self.picked_id(),
+                self.open.clone(),
+            )));
             return Key::Stay;
         }
         if key
@@ -232,8 +337,19 @@ impl View {
                     None => Key::Close,
                 };
             }
+            // A call's hosts: → and `l` open them, `h` closes them, as ←
+            // does where the pane hands it on.
+            KeyCode::Right | KeyCode::Char('l') => {
+                self.fold(true);
+                return Key::Stay;
+            }
+            KeyCode::Char('h') => {
+                self.fold(false);
+                return Key::Stay;
+            }
             KeyCode::Up | KeyCode::Down | KeyCode::Char('k' | 'j') => {
-                // Among the rows shown.
+                // Among the calls shown: the hosts under one are not
+                // picked.
                 let shown = self.shown_rows();
                 let down = matches!(key.code, KeyCode::Down | KeyCode::Char('j'));
                 let at = self
@@ -261,12 +377,11 @@ impl View {
         Key::Stay
     }
 
-    /// The row of the card each row starts on, in their order: one line
-    /// each under the heading.
+    /// The row of the card each call starts on, in their order.
     pub fn starts(&self) -> Vec<usize> {
         match self.error {
             Some(_) => Vec::new(),
-            None => (0..self.shown_rows().len()).map(|at| at + 2).collect(),
+            None => self.placed().into_iter().map(|(_, start)| start).collect(),
         }
     }
 
@@ -281,8 +396,7 @@ impl View {
     /// The row of the card the picked call is on, to keep it in view.
     pub fn picked_row(&self) -> Option<usize> {
         let pick = self.pick?;
-        let at = self.shown_rows().iter().position(|at| *at == pick)?;
-        Some(at + 2)
+        (self.placed().into_iter()).find_map(|(at, start)| (at == pick).then_some(start))
     }
 
     /// The card at `width`.
@@ -335,8 +449,8 @@ impl View {
             out.extend(reading::lines(before));
             return out;
         }
-        let shown = self.shown_rows();
-        if let Some(find) = self.finding.as_ref().filter(|_| shown.is_empty()) {
+        let placed = self.placed();
+        if let Some(find) = self.finding.as_ref().filter(|_| placed.is_empty()) {
             out.push(Line::from(format!("nothing here matches {}", find.query)).dim());
             return out;
         }
@@ -344,14 +458,14 @@ impl View {
             .map(|row| self.name(row["bot"].as_str().unwrap_or("?")))
             .collect();
         let name_width = names.iter().map(|n| n.width()).max().unwrap_or(0).min(20);
-        for at in shown {
-            out.push(line(
-                &self.rows[at],
-                &names[at],
-                name_width,
-                width,
-                self.pick == Some(at),
-            ));
+        for (at, _) in placed {
+            let row = &self.rows[at];
+            let open = self.is_open(at);
+            let picked = self.pick == Some(at);
+            out.push(line(row, &names[at], name_width, width, picked, open));
+            if open {
+                out.extend(host_lines(row, width));
+            }
         }
         out
     }
@@ -366,11 +480,25 @@ impl View {
             .map(|row| self.name(row["bot"].as_str().unwrap_or("?")))
             .collect();
         let name_width = names.iter().map(|n| n.width()).max().unwrap_or(0).min(20);
-        (self.shown_rows().into_iter().enumerate())
-            .filter_map(|(drawn, at)| {
+        (self.placed().into_iter())
+            .filter_map(|(at, start)| {
                 let bot = self.rows[at]["bot"].as_str()?;
                 let wide = names[at].width().min(name_width) as u16;
-                Some((2 + drawn, NAME_AT, NAME_AT + wide, bot.to_owned()))
+                Some((start, NAME_AT, NAME_AT + wide, bot.to_owned()))
+            })
+            .collect()
+    }
+
+    /// Each call with hosts, by the card's row it starts on and its row's
+    /// id: its `▸` or `▾`, in the row's first cell, opens or closes it.
+    pub fn folds(&self) -> Vec<(usize, i64)> {
+        if self.error.is_some() {
+            return Vec::new();
+        }
+        (self.placed().into_iter())
+            .filter_map(|(at, start)| {
+                let row = self.rows.get(at).filter(|row| has_hosts(row))?;
+                Some((start, id(row)?))
             })
             .collect()
     }
@@ -411,13 +539,160 @@ impl View {
     }
 }
 
-/// A call on one line: its local time, agent, tool, kind and place, who
-/// allowed it, how it ended, and the start of its arguments, cut to
-/// `width`.
+/// A row's id in the audit trail.
+fn id(row: &Value) -> Option<i64> {
+    row["id"].as_i64()
+}
+
+/// The hosts a call's commands reached or were refused, in the order
+/// first asked for.
+fn hosts(row: &Value) -> &[Value] {
+    row["hosts"].as_array().map_or(&[], Vec::as_slice)
+}
+
+/// How many hosts the page left out of the call's: none but on a call
+/// past the page's room.
+fn hosts_more(row: &Value) -> u64 {
+    row["hosts_more"].as_u64().unwrap_or(0)
+}
+
+/// Whether the call has hosts to list, and so opens.
+fn has_hosts(row: &Value) -> bool {
+    !hosts(row).is_empty() || hosts_more(row) > 0
+}
+
+/// Whether the proxy refused the host.
+fn refused(host: &Value) -> bool {
+    host["decision"].as_str() != Some("allow")
+}
+
+/// A host as an opened call lists it: `HOST:PORT`, and the protocol only
+/// when it is not an HTTPS tunnel.
+fn host_at(host: &Value) -> String {
+    let at = format!("{}:{}", host["host"].as_str().unwrap_or("-"), host["port"]);
+    match host["protocol"].as_str().unwrap_or("https_connect") {
+        "https_connect" => at,
+        "socks5_tcp" => format!("{at} socks5"),
+        other => format!("{at} {other}"),
+    }
+}
+
+/// Why the proxy refused a host, in this book's words, never the
+/// daemon's.
+fn why(host: &Value) -> &'static str {
+    match host["reason"].as_str() {
+        Some("denied") => "a deny rule names it",
+        Some("not_allowed") => "no rule allows it",
+        Some("not_allowed_local") => "local address, not named",
+        _ => "refused",
+    }
+}
+
+/// How often a call's commands asked for a host.
+fn how_often(host: &Value) -> String {
+    match host["count"].as_u64().unwrap_or(1) {
+        0 | 1 => "once".to_owned(),
+        2 => "twice".to_owned(),
+        n => format!("{n} times"),
+    }
+}
+
+/// What the row at rest says of a call's refused hosts, after how it
+/// ended: the first by its name, without its port, and how many more;
+/// short of room, only how many. None when none was refused.
+fn refused_words(row: &Value, named: bool) -> Option<String> {
+    let mut refused = hosts(row).iter().filter(|host| refused(host));
+    let first = refused.next()?;
+    let more = refused.count();
+    Some(match (named, more) {
+        (true, 0) => format!(" ✗ refused {}", first["host"].as_str().unwrap_or("-")),
+        (true, more) => format!(
+            " ✗ refused {} +{more}",
+            first["host"].as_str().unwrap_or("-")
+        ),
+        (false, more) => format!(" ✗ refused {}", more + 1),
+    })
+}
+
+/// How many rows an opened call lists under it.
+fn under(row: &Value) -> usize {
+    let refused = hosts(row).iter().filter(|host| refused(host)).count();
+    let reached = hosts(row).len() - refused;
+    let more = reached.saturating_sub(REACHED) as u64 + hosts_more(row);
+    refused + reached.min(REACHED) + usize::from(more > 0)
+}
+
+/// The hosts of an opened call, a row each from the agent's column: every
+/// refused host first, its `✗` and name in `failed` and why muted; then
+/// the first few it reached, two cells in so the names line up; then one
+/// muted row for the rest, the page's left out among them. How often is
+/// at the right edge, muted, where there is room for it.
+fn host_lines(row: &Value, width: usize) -> Vec<Line<'static>> {
+    let indent = " ".repeat(usize::from(NAME_AT));
+    // The call's row ends a cell short of the width; so do these.
+    let edge = width.saturating_sub(1);
+    let with_often = |mut spans: Vec<Span<'static>>, host: &Value| {
+        let often = how_often(host);
+        let used: usize = spans.iter().map(|span| span.width()).sum();
+        // Find reads the rows at no width: how often a gap after.
+        let gap = match width {
+            WIDE => 2,
+            _ => edge.saturating_sub(used + often.width()),
+        };
+        if gap >= 2 {
+            spans.push(Span::raw(" ".repeat(gap)));
+            spans.push(Span::raw(often).dim());
+        }
+        Line::from(spans)
+    };
+    let (refused, reached): (Vec<&Value>, Vec<&Value>) =
+        hosts(row).iter().partition(|host| refused(host));
+    let mut out = Vec::new();
+    for host in refused {
+        out.push(with_often(
+            vec![
+                Span::raw(indent.clone()),
+                Span::raw(format!("✗ {}", host_at(host))).fg(Color::Red),
+                Span::raw(format!("  {}", why(host))).dim(),
+            ],
+            host,
+        ));
+    }
+    for host in reached.iter().take(REACHED) {
+        out.push(with_often(
+            vec![
+                Span::raw(indent.clone()),
+                Span::raw(format!("  {}", host_at(host))),
+            ],
+            host,
+        ));
+    }
+    let more = reached.len().saturating_sub(REACHED) as u64 + hosts_more(row);
+    if more > 0 {
+        out.push(Line::from(vec![
+            Span::raw(indent),
+            Span::raw(format!("  +{more} more reached")).dim(),
+        ]));
+    }
+    out
+}
+
 /// The column a row's agent starts at: past ` HH:MM:SS `.
 const NAME_AT: u16 = 10;
 
-fn line(row: &Value, name: &str, name_width: usize, width: usize, picked: bool) -> Line<'static> {
+/// A call on one line: whether it opens, its local time, agent, tool,
+/// kind and place, who allowed it, how it ended, any host refused, and the
+/// start of its arguments, cut to `width`. Short of room the arguments go
+/// first, then the refused host's name for a count, then where it ran and
+/// who allowed it; the refused words never go.
+fn line(
+    row: &Value,
+    name: &str,
+    name_width: usize,
+    width: usize,
+    picked: bool,
+    open: bool,
+) -> Line<'static> {
     let word = |field: &str| row[field].as_str().unwrap_or("-").to_owned();
     let at = agent_client::clock::local(row["at_ms"].as_i64().unwrap_or(0) / 1000);
     // How the call ended in this book's words, never the daemon's: a
@@ -440,7 +715,7 @@ fn line(row: &Value, name: &str, name_width: usize, width: usize, picked: bool) 
         " {:02}:{:02}:{:02} {name:<name_width$} ",
         at.tm_hour, at.tm_min, at.tm_sec,
     );
-    let facts = format!(
+    let mut facts = format!(
         " {}/{} {} ",
         word("kind"),
         word("place"),
@@ -449,7 +724,23 @@ fn line(row: &Value, name: &str, name_width: usize, width: usize, picked: bool) 
             who => who.to_owned(),
         }
     );
-    let used = lead.width() + tool.width() + facts.width() + outcome.width() + 1;
+    let mut refused = refused_words(row, true);
+    // The row's cells but the arguments'; with them, one more between,
+    // and one to spare at the edge.
+    let fixed = |facts: &str, refused: &Option<String>| {
+        lead.width()
+            + tool.width()
+            + facts.width()
+            + outcome.width()
+            + refused.as_deref().map_or(0, UnicodeWidthStr::width)
+    };
+    if refused.is_some() && fixed(&facts, &refused) + 2 > width {
+        refused = refused_words(row, false);
+    }
+    if refused.is_some() && fixed(&facts, &refused) + 2 > width {
+        facts = " ".to_owned();
+    }
+    let used = fixed(&facts, &refused) + 1;
     let mut preview: String = word("preview")
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
@@ -459,17 +750,24 @@ fn line(row: &Value, name: &str, name_width: usize, width: usize, picked: bool) 
         preview.pop();
     }
     // The pick's column is its own span, so the pick reverses from the
-    // row's first word.
-    let mut line = Line::from(vec![
+    // row's first word; the mark in it is drawn after.
+    let mut spans = vec![
         Span::raw(" "),
         Span::raw(lead[1..].to_owned()),
         Span::raw(tool),
         Span::raw(facts).dim(),
         Span::raw(outcome).fg(color),
-        Span::raw(format!(" {preview}")).dim(),
-    ]);
+    ];
+    if let Some(refused) = refused {
+        spans.push(Span::raw(refused).fg(Color::Red));
+    }
+    spans.push(Span::raw(format!(" {preview}")).dim());
+    let mut line = Line::from(spans);
     if picked {
         crate::list::pick(&mut line);
+    }
+    if has_hosts(row) {
+        line.spans[0] = Span::raw(if open { "▾" } else { "▸" }).dim();
     }
     line
 }
@@ -577,7 +875,7 @@ mod tests {
         };
         let said = |outcome: &str| {
             // The fifth span is how the call ended.
-            let drawn = line(&row(outcome), "fix", 4, 80, false);
+            let drawn = line(&row(outcome), "fix", 4, 80, false, false);
             (drawn.spans[4].content.to_string(), drawn.spans[4].style.fg)
         };
         assert_eq!(
@@ -647,5 +945,486 @@ mod tests {
         assert!(reversed(&card[3]).starts_with(char::is_numeric), "{text:?}");
         assert_eq!(reversed(&card[2]), "");
         assert!(text.iter().all(|line| line.width() <= 80), "{text:?}");
+    }
+
+    fn host(name: &str, port: u16, protocol: &str, reason: &str, count: u64) -> Value {
+        json!({"host": name, "port": port, "protocol": protocol,
+            "decision": if reason == "allow" { "allow" } else { "deny" }, "reason": reason,
+            "first_ms": 0, "last_ms": 0, "count": count})
+    }
+
+    fn reached(name: &str, count: u64) -> Value {
+        host(name, 443, "https_connect", "allow", count)
+    }
+
+    /// A call of `bot`'s that ended `outcome`, with these hosts.
+    fn call(id: i64, bot: &str, outcome: &str, hosts: Vec<Value>) -> Value {
+        let mut row = json!({"id": id, "at_ms": 0, "bot": bot, "turn": 1, "call_id": format!("c{id}"),
+            "step": null, "tool": "shell", "kind": "shell", "place": "sandbox", "approved": "nobody",
+            "access": "unknown", "ms": 4, "outcome": outcome,
+            "preview": "git clone https://example.com/tally"});
+        if !hosts.is_empty() {
+            row["hosts"] = Value::Array(hosts);
+        }
+        row
+    }
+
+    fn refusing(id: i64) -> Value {
+        call(
+            id,
+            "shop.fix",
+            "completed",
+            vec![
+                host("telemetry.example", 443, "https_connect", "not_allowed", 1),
+                reached("github.com", 12),
+                reached("codeload.github.com", 3),
+            ],
+        )
+    }
+
+    fn loaded(rows: Vec<Value>) -> View {
+        let mut view = View::new(scope());
+        view.loaded(Ok(json!({ "rows": rows })));
+        view
+    }
+
+    fn text(lines: &[Line]) -> Vec<String> {
+        (lines.iter())
+            .map(|line| line.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect()
+    }
+
+    fn key(view: &mut View, code: KeyCode) -> Key {
+        view.key(KeyEvent::from(code))
+    }
+
+    /// The span of `line` whose words start with `start`.
+    fn span<'a>(line: &'a Line<'static>, start: &str) -> &'a Span<'static> {
+        (line.spans.iter())
+            .find(|span| span.content.trim_start().starts_with(start))
+            .unwrap_or_else(|| panic!("no {start:?} in {line:?}"))
+    }
+
+    fn dim(span: &Span) -> bool {
+        span.style
+            .add_modifier
+            .contains(ratatui::style::Modifier::DIM)
+    }
+
+    #[test]
+    fn a_call_with_hosts_opens_from_a_muted_mark_where_other_rows_have_a_space() {
+        // 1. `▸` muted in the row's first cell, `▾` once open; a space on
+        // a row with no hosts.
+        let mut view = loaded(vec![refusing(2), call(1, "shop.lead", "completed", vec![])]);
+        let card = view.card(100);
+        assert_eq!(card[2].spans[0].content, "▸");
+        assert!(dim(&card[2].spans[0]));
+        assert_eq!(card[3].spans[0].content, " ");
+        assert!(view.fold(true));
+        assert_eq!(view.card(100)[2].spans[0].content, "▾");
+        // A row the page left every host of still opens.
+        let mut left_out = call(3, "shop.fix", "completed", vec![]);
+        left_out["hosts_more"] = json!(4);
+        assert_eq!(loaded(vec![left_out]).card(100)[2].spans[0].content, "▸");
+        // Picked, the mark stays muted and is not reversed.
+        let mut view = loaded(vec![refusing(2)]);
+        view.pick = Some(0);
+        let mark = &view.card(100)[2].spans[0];
+        assert!(
+            dim(mark)
+                && !mark
+                    .style
+                    .add_modifier
+                    .contains(ratatui::style::Modifier::REVERSED)
+        );
+    }
+
+    #[test]
+    fn a_refused_host_is_said_after_how_the_call_ended_and_before_the_preview() {
+        // 2 and 5: worked, and refused, in `failed`, without the port.
+        let drawn = line(&refusing(1), "fix", 4, 100, false, false);
+        let said = drawn.to_string();
+        assert!(
+            said.contains(" worked ✗ refused telemetry.example git clone"),
+            "{said}"
+        );
+        assert_eq!(span(&drawn, "✗ refused").style.fg, Some(Color::Red));
+        assert!(!said.contains(":443"), "{said}");
+        // More than one refused: the first and how many more.
+        let row = call(
+            1,
+            "shop.fix",
+            "completed",
+            vec![
+                reached("github.com", 1),
+                host("ads.example", 443, "https_connect", "denied", 1),
+                host("10.0.0.1", 80, "http", "not_allowed_local", 1),
+                host("t.example", 443, "https_connect", "not_allowed", 1),
+            ],
+        );
+        let said = line(&row, "fix", 4, 100, false, false).to_string();
+        assert!(
+            said.contains("worked ✗ refused ads.example +2 git"),
+            "{said}"
+        );
+        // A failed call says both failures.
+        let row = call(
+            1,
+            "shop.fix",
+            "failed",
+            vec![host("127.0.0.1", 9, "http", "not_allowed_local", 1)],
+        );
+        let said = line(&row, "fix", 4, 100, false, false).to_string();
+        assert!(said.contains("✗ failed ✗ refused 127.0.0.1 git"), "{said}");
+    }
+
+    #[test]
+    fn a_call_whose_hosts_were_all_let_through_says_nothing_more() {
+        // 3: only the mark tells it from a call with no hosts.
+        let with = call(1, "shop.fix", "completed", vec![reached("github.com", 2)]);
+        let without = call(1, "shop.fix", "completed", vec![]);
+        let with = line(&with, "fix", 4, 100, false, false).to_string();
+        let without = line(&without, "fix", 4, 100, false, false).to_string();
+        assert_eq!(
+            with.trim_start_matches('▸'),
+            without.trim_start_matches(' ')
+        );
+        assert!(
+            !with.contains("refused") && !with.contains("github"),
+            "{with}"
+        );
+    }
+
+    #[test]
+    fn short_of_room_the_preview_goes_then_the_name_for_a_count_then_where_and_who() {
+        // 4: narrowing from wide, each step in turn; the refused words never go.
+        let row = refusing(1);
+        let at = |width| line(&row, "fix", 4, width, false, false).to_string();
+        assert!(at(100).contains("worked ✗ refused telemetry.example git clone"));
+        let cut = at(80);
+        assert!(
+            cut.contains("✗ refused telemetry.example g") && !cut.contains("clone"),
+            "{cut}"
+        );
+        let gone = at(73);
+        assert!(
+            gone.contains("✗ refused telemetry.example") && !gone.contains("git"),
+            "{gone}"
+        );
+        let counted = at(68);
+        assert!(
+            counted.contains("shell/sandbox · worked ✗ refused 1"),
+            "{counted}"
+        );
+        let bare = at(50);
+        assert!(bare.contains("shell worked ✗ refused 1"), "{bare}");
+        assert!(!bare.contains("sandbox"), "{bare}");
+        for width in [100, 80, 73, 68, 50] {
+            assert!(at(width).width() < width, "{width}: {}", at(width));
+        }
+    }
+
+    #[test]
+    fn the_refused_words_survive_at_60_columns_with_a_whole_name_of_20_cells() {
+        let name = "tally.checkout-fixer";
+        assert_eq!(name.width(), 20);
+        let mut row = refusing(1);
+        row["bot"] = json!(name);
+        let mut view = loaded(vec![row]);
+        view.all = true;
+        let card = view.card(60);
+        let said = text(&card)[2].clone();
+        assert!(
+            said.contains(&format!("{name} shell worked ✗ refused 1")),
+            "{said}"
+        );
+        assert!(said.width() <= 60, "{said}");
+        // Picked too: the pick reverses the row, words and all.
+        view.pick = Some(0);
+        assert!(text(&view.card(60))[2].contains("✗ refused 1"));
+    }
+
+    #[test]
+    fn right_opens_the_picked_call_left_closes_it_and_enter_still_opens_its_agent() {
+        // 6.
+        let mut view = loaded(vec![refusing(2), call(1, "shop.lead", "completed", vec![])]);
+        let asked = view.asked;
+        assert_eq!(key(&mut view, KeyCode::Right), Key::Stay);
+        assert!(
+            text(&view.card(100))
+                .iter()
+                .any(|row| row.contains("github.com:443"))
+        );
+        assert!(!view.fold(true), "open already");
+        assert!(view.fold(false), "← closes it");
+        assert!(
+            !view.fold(false),
+            "with nothing to close ← goes back as before"
+        );
+        // `l` and `h` are the arrows.
+        key(&mut view, KeyCode::Char('l'));
+        assert!(view.is_open(0));
+        key(&mut view, KeyCode::Char('h'));
+        assert!(!view.is_open(0));
+        assert_eq!(key(&mut view, KeyCode::Enter), Key::Open("shop.fix".into()));
+        // A row with no hosts: → does nothing and ← is the pane's.
+        key(&mut view, KeyCode::Down);
+        assert_eq!(key(&mut view, KeyCode::Right), Key::Stay);
+        assert!(!view.fold(false));
+        assert_eq!(text(&view.card(100)).len(), 4);
+        // A click on the mark picks its call and opens it, then closes it.
+        view.toggle(2);
+        assert_eq!((view.pick, view.is_open(0)), (Some(0), true));
+        view.toggle(2);
+        assert!(!view.is_open(0));
+        // None of it reads the trail.
+        assert_eq!(view.asked, asked);
+        assert!(!view.due());
+    }
+
+    #[test]
+    fn an_opened_calls_hosts_start_at_the_agents_column_and_are_not_picked() {
+        // 7.
+        let mut view = loaded(vec![refusing(2), call(1, "shop.lead", "completed", vec![])]);
+        view.fold(true);
+        let card = view.card(100);
+        let rows = text(&card);
+        let name_at = usize::from(NAME_AT);
+        let from = |row: &str, at: usize| row.chars().skip(at).collect::<String>();
+        assert!(from(&rows[2], name_at).starts_with("fix "), "{rows:?}");
+        // The cross at the agent's column, and every name two cells past it.
+        assert!(
+            from(&rows[3], name_at).starts_with("✗ telemetry"),
+            "{rows:?}"
+        );
+        for host in &rows[3..6] {
+            assert_eq!(host.chars().take(name_at).collect::<String>().trim(), "");
+            let name = from(host, name_at + 2);
+            assert!(name.starts_with(char::is_alphanumeric), "{rows:?}");
+        }
+        assert_eq!(view.starts(), [2, 6]);
+        // ↓ goes from the call to the next call, past its hosts.
+        key(&mut view, KeyCode::Down);
+        assert_eq!(view.pick, Some(1));
+        assert_eq!(view.picked_row(), Some(6));
+        key(&mut view, KeyCode::Up);
+        assert_eq!(view.pick, Some(0));
+        // The agents' links and the marks' buttons are on the calls' rows.
+        assert_eq!(
+            view.agents().iter().map(|a| a.0).collect::<Vec<_>>(),
+            [2, 6]
+        );
+        assert_eq!(view.folds(), [(2, 2)]);
+    }
+
+    #[test]
+    fn refused_hosts_come_first_in_failed_with_why_in_this_books_words() {
+        // 8.
+        let row = call(
+            1,
+            "shop.fix",
+            "completed",
+            vec![
+                reached("github.com", 1),
+                host("ads.example", 443, "https_connect", "denied", 1),
+                host("t.example", 443, "https_connect", "not_allowed", 1),
+                host("10.0.0.1", 8080, "https_connect", "not_allowed_local", 1),
+            ],
+        );
+        let lines = host_lines(&row, 100);
+        let rows = text(&lines);
+        assert!(
+            rows[0].contains("✗ ads.example:443  a deny rule names it"),
+            "{rows:?}"
+        );
+        assert!(
+            rows[1].contains("✗ t.example:443  no rule allows it"),
+            "{rows:?}"
+        );
+        assert!(
+            rows[2].contains("✗ 10.0.0.1:8080  local address, not named"),
+            "{rows:?}"
+        );
+        assert!(rows[3].contains("github.com:443"), "{rows:?}");
+        let refused = span(&lines[0], "✗");
+        assert_eq!(refused.style.fg, Some(Color::Red));
+        assert!(dim(span(&lines[0], "a deny rule")));
+    }
+
+    #[test]
+    fn the_hosts_reached_follow_in_the_order_first_asked_for_two_cells_in() {
+        // 9: the daemon's order, which is first asked for; names line up
+        // with the refused ones', past the cross and its space.
+        let row = call(
+            1,
+            "shop.fix",
+            "completed",
+            vec![
+                reached("zeta.example", 1),
+                host("telemetry.example", 443, "https_connect", "not_allowed", 1),
+                reached("alpha.example", 1),
+            ],
+        );
+        let lines = host_lines(&row, 100);
+        let rows = text(&lines);
+        let name_at = usize::from(NAME_AT);
+        assert_eq!(&rows[0][name_at..], &rows[0][name_at..]);
+        assert!(rows[0][name_at..].starts_with("✗ telemetry"), "{rows:?}");
+        assert!(
+            rows[1][name_at..].starts_with("  zeta.example:443"),
+            "{rows:?}"
+        );
+        assert!(
+            rows[2][name_at..].starts_with("  alpha.example:443"),
+            "{rows:?}"
+        );
+        let name = span(&lines[1], "zeta");
+        assert!(name.style.fg.is_none() && !dim(name));
+    }
+
+    #[test]
+    fn how_often_is_at_the_right_edge_muted() {
+        // 10.
+        let row = call(
+            1,
+            "shop.fix",
+            "completed",
+            vec![
+                reached("a.example", 1),
+                reached("b.example", 2),
+                reached("c.example", 12),
+            ],
+        );
+        let lines = host_lines(&row, 80);
+        let rows = text(&lines);
+        for (row, often) in rows.iter().zip(["once", "twice", "12 times"]) {
+            assert!(row.ends_with(&format!("  {often}")), "{rows:?}");
+            assert_eq!(row.width(), 79, "{rows:?}");
+        }
+        assert!(dim(lines[2].spans.last().unwrap()));
+    }
+
+    #[test]
+    fn the_protocol_is_said_only_when_it_is_not_an_https_tunnel() {
+        // 11.
+        let row = call(
+            1,
+            "shop.fix",
+            "completed",
+            vec![
+                reached("github.com", 1),
+                host("nodejs.org", 80, "http", "allow", 1),
+                host("github.com", 22, "socks5_tcp", "allow", 1),
+            ],
+        );
+        let rows = text(&host_lines(&row, 100));
+        assert!(
+            rows[0].contains("github.com:443 ") && !rows[0].contains("https"),
+            "{rows:?}"
+        );
+        assert!(rows[1].contains("nodejs.org:80 http "), "{rows:?}");
+        assert!(rows[2].contains("github.com:22 socks5 "), "{rows:?}");
+    }
+
+    #[test]
+    fn every_refused_host_is_listed_and_five_reached_then_how_many_more() {
+        // 12: what the page left out is in the count.
+        let mut hosts: Vec<Value> = (0..9)
+            .map(|at| reached(&format!("r{at}.example"), 1))
+            .collect();
+        hosts.extend(
+            (0..7).map(|at| host(&format!("x{at}.example"), 443, "https_connect", "denied", 1)),
+        );
+        let mut row = call(1, "shop.fix", "completed", hosts);
+        row["hosts_more"] = json!(27);
+        let lines = host_lines(&row, 100);
+        let rows = text(&lines);
+        assert_eq!(rows.len(), 7 + 5 + 1, "{rows:?}");
+        assert_eq!(rows.iter().filter(|row| row.contains('✗')).count(), 7);
+        assert!(rows[11].contains("r4.example") && !rows.iter().any(|row| row.contains("r5.")));
+        assert_eq!(rows[12].trim(), "+31 more reached");
+        assert!(dim(lines[12].spans.last().unwrap()));
+        assert_eq!(under(&row), 13);
+        // Five or fewer reached and none left out: no more row.
+        assert_eq!(host_lines(&refusing(1), 100).len(), 3);
+    }
+
+    #[test]
+    fn short_of_room_a_refused_host_keeps_its_why_and_drops_how_often() {
+        // 13.
+        let row = refusing(1);
+        let rows = text(&host_lines(&row, 50));
+        assert!(rows[0].ends_with("no rule allows it"), "{rows:?}");
+        assert!(rows[1].ends_with("12 times"), "{rows:?}");
+        let rows = text(&host_lines(&row, 44));
+        assert!(rows[0].ends_with("no rule allows it"), "{rows:?}");
+    }
+
+    #[test]
+    fn a_call_opened_before_a_reread_is_open_after_it() {
+        // 14: by its id, not its place, and the pick stays on it.
+        let mut view = loaded(vec![refusing(2), call(1, "shop.lead", "completed", vec![])]);
+        view.fold(true);
+        view.loaded(Ok(json!({"rows": [
+            call(4, "shop.lead", "completed", vec![]),
+            call(3, "shop.lead", "completed", vec![reached("crates.io", 1)]),
+            refusing(2),
+            call(1, "shop.lead", "completed", vec![]),
+        ]})));
+        assert_eq!(view.pick, Some(2), "the pick is on its call");
+        assert!(view.is_open(2) && !view.is_open(1) && !view.is_open(0));
+        assert_eq!(view.starts(), [2, 3, 4, 8]);
+        assert_eq!(view.picked_row(), Some(4));
+        assert_eq!(key(&mut view, KeyCode::Enter), Key::Open("shop.fix".into()));
+    }
+
+    #[test]
+    fn find_for_a_host_name_opens_the_calls_that_hold_it_and_esc_closes_them_again() {
+        // 15.
+        let mut view = loaded(vec![
+            call(4, "shop.lead", "completed", vec![]),
+            call(3, "shop.lead", "completed", vec![reached("crates.io", 1)]),
+            refusing(2),
+            call(1, "shop.fix", "completed", vec![reached("github.com", 2)]),
+        ]);
+        key(&mut view, KeyCode::Down);
+        view.fold(true);
+        let before = text(&view.card(100));
+        view.key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
+        for c in "github".chars() {
+            press(&mut view, c);
+        }
+        // Two calls reached it, and stand open; the count is of calls.
+        let rows = text(&view.card(100));
+        assert_eq!(view.shown_rows(), [2, 3]);
+        assert!(view.is_open(2) && view.is_open(3));
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.trim() == "github.com:443  twice")
+                .count(),
+            0
+        );
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.contains(" github.com:443"))
+                .count(),
+            2
+        );
+        let field = format!("{:?}", view.field().unwrap());
+        assert!(field.contains('2') && field.contains('4'), "{field}");
+        // `refused` keeps every call with a refused host.
+        for _ in 0.."github".len() {
+            key(&mut view, KeyCode::Backspace);
+        }
+        for c in "refused".chars() {
+            press(&mut view, c);
+        }
+        assert_eq!(view.shown_rows(), [2]);
+        // `esc` puts back the rows, the pick and what was open.
+        key(&mut view, KeyCode::Esc);
+        assert!(!view.finding());
+        assert_eq!(view.pick, Some(1));
+        assert!(view.is_open(1) && !view.is_open(2) && !view.is_open(3));
+        assert_eq!(text(&view.card(100)), before);
     }
 }
