@@ -9062,15 +9062,19 @@ fn seat_profile(made: Option<&str>, lead: bool, folder: &std::path::Path) -> Opt
 
 /// A notice `width` wide that ends in a door, the words after its last
 /// ` · `: too long, the words before it are cut at a word with `…` and
-/// the door stays, as a way on is what the notice is for.
+/// the door stays, as a way on is what the notice is for. A word's
+/// trailing `:`, `;` or `,` goes with the cut.
 fn keep_door(notice: &str, width: usize) -> String {
     match notice.rsplit_once(" · ") {
-        Some((why, door)) if notice.width() > width && door.width() + 3 < width => {
-            let cut = cut_at_word(why, width - door.width() - 3);
-            let cut = cut.strip_suffix('…').map_or(cut.clone(), |kept| {
-                format!("{}…", kept.trim_end_matches([':', ';', ',']))
-            });
-            format!("{cut} · {door}")
+        Some((why, door)) if notice.width() > width && door.width() + 4 < width => {
+            let room = width - door.width() - 4;
+            let ends = why.match_indices(' ').map(|(at, _)| at);
+            let kept = ends
+                .map(|at| why[..at].trim_end_matches([' ', ':', ';', ',']))
+                .take_while(|kept| kept.width() <= room)
+                .last()
+                .unwrap_or_default();
+            format!("{kept}… · {door}")
         }
         _ => notice.to_owned(),
     }
@@ -59795,11 +59799,14 @@ mod tests {
             app.status_row(100).to_string(),
             "✗ listen stopped: this AWS account can't use Polly · add polly:StartSpeechSynthesisStream"
         );
-        let short = app.status_row(60);
+        // A 60-column window's row is 56 cells, and `stopped`'s colon goes
+        // with the cut.
+        let short = app.status_row(56);
         assert_eq!(
             short.to_string(),
             "✗ listen stopped… · add polly:StartSpeechSynthesisStream"
         );
+        assert_eq!(app.status_row(60).to_string(), short.to_string());
         assert_eq!(short.spans[0], Span::raw("✗ ").fg(Color::Red));
         // A little more room, more of the why, cut at a word.
         assert_eq!(
