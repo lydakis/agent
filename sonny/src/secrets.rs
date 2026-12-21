@@ -625,7 +625,7 @@ fn thousands(n: usize) -> String {
     let digits = n.to_string();
     let mut out = String::new();
     for (at, digit) in digits.chars().enumerate() {
-        if at > 0 && (digits.len() - at) % 3 == 0 {
+        if at > 0 && (digits.len() - at).is_multiple_of(3) {
             out.push(',');
         }
         out.push(digit);
@@ -1047,7 +1047,7 @@ mod tests {
         );
     }
 
-    /// 9. An agent's secret is gone once the agent is done, and a
+    /// Item 9: An agent's secret is gone once the agent is done, and a
     /// project's is not.
     #[test]
     fn an_agent_s_secret_is_gone_once_it_is_done_and_its_project_s_is_not() {
@@ -1174,7 +1174,7 @@ mod tests {
         );
     }
 
-    /// 20. Several fields: a row each after the link, given ones with
+    /// Item 20: Several fields: a row each after the link, given ones with
     /// their count, the next live, the rest to come, then who reads it.
     #[test]
     fn several_fields_are_one_card_with_a_row_each() {
@@ -1205,7 +1205,7 @@ mod tests {
         assert!(dim(span(&fresh[3], "□ ")));
     }
 
-    /// 11. The empty field's hint.
+    /// Item 11: The empty field's hint.
     #[test]
     fn the_empty_field_says_what_to_do() {
         let text =
@@ -1226,7 +1226,7 @@ mod tests {
         );
     }
 
-    /// 12, 13, 21. Typed: the keys over the field, eight dots whatever
+    /// Item 12, 13, 21: Typed: the keys over the field, eight dots whatever
     /// the length, and the count.
     #[test]
     fn typed_the_field_shows_eight_dots_and_a_count_and_the_keys_over_it() {

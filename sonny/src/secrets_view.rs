@@ -31,6 +31,9 @@ pub enum Key {
     Close,
 }
 
+/// Projects, each with its secrets by their place in those read.
+type Groups = Vec<(String, Vec<usize>)>;
+
 /// What the pick stands on: a secret, by its place in those read, or the
 /// row of the projects folded away.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -132,8 +135,8 @@ impl View {
 
     /// The projects with a secret that shows, the window's first and the
     /// rest by name, each with its secrets by label.
-    fn groups(&self) -> Vec<(String, Vec<usize>)> {
-        let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
+    fn groups(&self) -> Groups {
+        let mut groups: Groups = Vec::new();
         for (at, secret) in self.secrets.iter().enumerate() {
             if !self.says(secret) {
                 continue;
@@ -158,7 +161,7 @@ impl View {
     }
 
     /// The projects laid out, and those folded into the last row.
-    fn split(&self) -> (Vec<(String, Vec<usize>)>, Vec<(String, Vec<usize>)>) {
+    fn split(&self) -> (Groups, Groups) {
         let mut shown = self.groups();
         let folded = match self.every() || shown.len() <= FIRST {
             true => Vec::new(),
