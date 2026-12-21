@@ -273,32 +273,30 @@ class AgentToolsTests(ModelFixture):
         look = client.request('inspect', bot='other.look')['result']
         self.assertEqual((look['created_by'], look.get('effort')), ('shop.lead', 'low'), look)
 
-    def test_a_new_agent_takes_what_run_new_takes(self):
+    def test_a_new_agent_is_told_its_folders_agents_md_unless_given_instructions(self):
         (self.path / 'AGENTS.md').write_text('Folder rule: tabs.\n')
         client = self.client(TOOLS)
         client.request('create', bot='shop.lead', workspace=str(self.path), settings=grouped('shop.lead'), tools=TOOLS.split(','))
         self.run_calls(client, 'shop.lead', 'go',
-                       ('spawn_agent', {'name': 'plain', 'message': 'q'}),
-                       ('spawn_agent', {'name': 'told', 'message': 'q', 'agents': True}),
+                       ('spawn_agent', {'name': 'told', 'message': 'q'}),
                        ('spawn_agent', {'name': 'set', 'message': 'q', 'instructions': 'Only this.',
                                         'settings': {'max_rounds': 3}, 'budget_tokens': 50000}),
-                       ('spawn_agent', {'name': 'both', 'message': 'q', 'instructions': 'x', 'agents': True}),
+                       ('spawn_agent', {'name': 'both', 'message': 'q', 'instructions': 'x', 'profile': 'any'}),
                        ('spawn_agent', {'name': 'narrow', 'message': 'q', 'tools': ['echo']}),
                        ('spawn_agent', {'name': 'copy', 'message': 'q', 'fork': True, 'allow': ['echo']}),
                        ('spawn_agent', {'name': 'copy', 'message': 'q', 'fork': True}))
-        plain = client.request('inspect', bot='shop.plain')['result']
+        # As Codex's sub-agents: the preamble and the folder's AGENTS.md.
         told = client.request('inspect', bot='shop.told')['result']
-        self.assertNotIn('Folder rule', plain['instructions'])
         self.assertIn('Folder rule: tabs.', told['instructions'])
-        self.assertTrue(told['instructions'].startswith(plain['instructions'][:40]), told['instructions'][:200])
+        self.assertTrue(told['instructions'].startswith('Other agents on this machine are reached'), told['instructions'][:200])
         kept = client.request('inspect', bot='shop.set')['result']
         self.assertEqual((kept['instructions'], kept['tools'], kept['settings']['max_rounds'], kept['budget_tokens']),
                          ('Only this.', TOOLS.split(','), 3, 50000))
-        self.assertIn('instructions sets them', self.output(client, 'shop.lead', 'spawn_agent-4'))
+        self.assertIn('instructions sets them', self.output(client, 'shop.lead', 'spawn_agent-3'))
         # A model names no tools for the agent it makes, as Codex's names
         # none: it has the caller's, and only a profile narrows them.
+        self.assertIn('invalid_tool_arguments', self.output(client, 'shop.lead', 'spawn_agent-4'))
         self.assertIn('invalid_tool_arguments', self.output(client, 'shop.lead', 'spawn_agent-5'))
-        self.assertIn('invalid_tool_arguments', self.output(client, 'shop.lead', 'spawn_agent-6'))
         self.assertEqual(client.request('inspect', bot='shop.narrow')['error'], 'bot_not_found')
         copy = client.request('inspect', bot='shop.copy')['result']
         self.assertEqual((copy['tools'], copy.get('allowed')), (TOOLS.split(','), None), copy)
@@ -307,7 +305,7 @@ class AgentToolsTests(ModelFixture):
         (self.path / 'AGENTS.md').write_text('First rule.\n')
         client = self.client(TOOLS)
         client.request('create', bot='shop.lead', workspace=str(self.path), settings=grouped('shop.lead'))
-        spawn = ('spawn_agent', {'name': 'look', 'message': 'q', 'agents': True, 'request_id': 'once'})
+        spawn = ('spawn_agent', {'name': 'look', 'message': 'q', 'request_id': 'once'})
         self.run_calls(client, 'shop.lead', 'go', spawn)
         (self.path / 'AGENTS.md').write_text('Second rule.\n')
         # Sent again from another turn: the agent the first call made stands
@@ -322,7 +320,7 @@ class AgentToolsTests(ModelFixture):
         self.assertIn('First rule.', look['instructions'])
         # One that sets differently what it set itself is another request.
         self.run_calls(client, 'shop.lead', 'other',
-                       ('spawn_agent', {'name': 'look', 'message': 'q', 'agents': True,
+                       ('spawn_agent', {'name': 'look', 'message': 'q',
                                         'request_id': 'once', 'budget_tokens': 9000}))
         events = client.request('events', bot='shop.lead', after=0, limit=256)['result']['events']
         node = [e for e in events if e['event'] == 'tool_completed'][-1]['data']['node']
@@ -510,7 +508,7 @@ class AgentToolsTests(ModelFixture):
         self.addCleanup(client.close)
         client.request('create', bot='shop.lead', workspace=str(self.path), settings=grouped('shop.lead'))
         self.run_calls(client, 'shop.lead', 'go',
-                       ('spawn_agent', {'name': 'told', 'message': 'q', 'agents': True}),
+                       ('spawn_agent', {'name': 'told', 'message': 'q'}),
                        ('spawn_agent', {'name': 'stuck', 'message': 'q', 'profile': 'stuck'}))
         told = json.loads(self.output(client, 'shop.lead', 'spawn_agent-1'))
         self.assertEqual(told['error'], 'instructions_unreadable', told)
@@ -566,6 +564,8 @@ class AgentToolsTests(ModelFixture):
         self.assertNotIn('metadata', client.request('inspect', bot='shop.plain')['result'])
         # Its client changes it while a turn runs: made at once, nothing kept
         # for the turn's end, and said by the change's event.
+        made = json.loads(self.output(client, 'shop.lead', 'spawn_agent-1'))
+        client.finished(int(made['handle'].rsplit('/', 1)[1]))
         busy = client.request('submit', bot='shop.fix', request_id='busy', prompt='wait')['result']['message']
         self.model.requests.get(timeout=3)
         changed = client.request('configure', bot='shop.fix',

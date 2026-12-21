@@ -777,6 +777,7 @@ Settings live in `~/.sonny/config.toml` (editable via `/config`) and can be over
 | Away, and back | `[sonny] away_minutes` | — | `20` (`0` = never): minutes without your use of any window or a message through `sonny acp` before every lead is told you are away; it raises only decisions until you are back, then gives the rest in one message. A lead hears you are back when you look at it: use its window, open it, switch to it, or write to it through `sonny acp`; the others stay away until you do. On, Sonny starts its scheduler, which tells them, with no automation; a lead the daemon did not answer for is told again each minute |
 | Start daemon at boot | `[sonny] start_at_boot` | — | `false` |
 | Auto update (release install) | `[sonny] auto_update` | — | `true` |
+| Keep a linked Mac awake while it runs a lent call | `[sonny] prevent_idle_sleep` | — | `true` |
 | External lookout sources | `[sonny.sources.NAME]` | — | `command`, `every`, `digest`, `steer`, `watch`, `wants`, `icon` |
 | Lookout note trailer | `[sonny] lookout_trailer` | — | By default: unseen news, not instructions; no routine updates unless asked (`""` for none) |
 
