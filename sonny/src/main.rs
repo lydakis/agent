@@ -4734,9 +4734,10 @@ async fn run() -> Result<bool, String> {
     app.pinned = settings.project_color.clone();
     set_measure(settings.text_width);
     app.drag_width = settings.drag_width;
-    app.screen.listen = settings.listen;
-    // Listening the window before left on is this one's now.
+    // Listening the window before left on is this one's now, unless
+    // listen was turned off meanwhile.
     app.listen = listen::Listen::left();
+    app.listen_turned(settings.listen);
     margin::set_limits(settings.margin_notes, settings.margin_note_lines);
     app.blanks.store = Some(app.options.store.clone());
     app.set_template_settings(&settings);
