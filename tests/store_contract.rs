@@ -6329,7 +6329,7 @@ fn a_bot_keeps_its_settings_and_a_fork_copies_them() {
         json!({"context_bytes":4096,"context_items":4096,"note_turns":48,"compact_at":75,
             "compact_keep":25,"compact_tokens":null,"post_turn_compact_percent":70,"usable_window_percent":95,"keep_turns":1,"max_rounds":null,"max_drops":3,"max_restarts":null,"approval_hold_ms":2000,"max_output_tokens":null,
             "cache_ttl":"1h","speed":"fast","sandbox":null,"writable":[],"network":false,"outputs":null,"trailer":["sender"],
-            "quiet_background":false,"hold_ms":432000000,"unix_sockets":[],"domains":{},"rules":null,"env":{},
+            "quiet_background":false,"include_permissions_instructions":true,"hold_ms":432000000,"unix_sockets":[],"domains":{},"rules":null,"env":{},
             "approval_policy":null,"steps_only":null,"speeds":{},"context_windows":{},"long_context":{},
             "namespace":null})
     );
@@ -11143,17 +11143,8 @@ impl Searches {
     fn db(&self) -> Database {
         Database::initialize(Connection::open(&self.path).unwrap()).unwrap()
     }
-    fn search(
-        &self,
-        db: &Database,
-        bot: &str,
-        query: &str,
-        before: Option<i64>,
-        own: bool,
-    ) -> Result<Value> {
-        let Some(lag) = self.lag else {
-            return db.history_search(bot, query, before, own);
-        };
+    fn indexed_reader(&self, db: &Database) -> Option<Database> {
+        let lag = self.lag?;
         let index = history_index::path(&self.path);
         for suffix in ["", "-wal", "-shm"] {
             let mut part = index.as_os_str().to_owned();
@@ -11167,8 +11158,33 @@ impl Searches {
             .unwrap()
             .execute("UPDATE progress SET indexed_to=max(0,indexed_to-?)", [lag])
             .unwrap();
-        let reader = Database::reader(Connection::open(&self.path).unwrap(), db.shared()).unwrap();
-        reader.history_search(bot, query, before, own)
+        Some(Database::reader(Connection::open(&self.path).unwrap(), db.shared()).unwrap())
+    }
+    fn search(
+        &self,
+        db: &Database,
+        bot: &str,
+        query: &str,
+        before: Option<i64>,
+        own: bool,
+    ) -> Result<Value> {
+        match self.indexed_reader(db) {
+            Some(reader) => reader.history_search(bot, query, before, own),
+            None => db.history_search(bot, query, before, own),
+        }
+    }
+    fn search_bots(
+        &self,
+        db: &Database,
+        pattern: &str,
+        query: &str,
+        before: Option<i64>,
+        skip: Option<i64>,
+    ) -> Result<Value> {
+        match self.indexed_reader(db) {
+            Some(reader) => reader.history_search_bots(pattern, query, before, skip),
+            None => db.history_search_bots(pattern, query, before, skip),
+        }
     }
 }
 
@@ -11758,7 +11774,9 @@ fn reads_in_pieces_and_misses_nothing(searches: &Searches) {
         .collect();
     assert_eq!(turns, vec![200, 160, 120, 80, 40]);
     assert_eq!(found["done"], true);
-    let found = db.history_search_bots("p.*", "needle", None, None).unwrap();
+    let found = searches
+        .search_bots(&db, "p.*", "needle", None, None)
+        .unwrap();
     let texts: Vec<&str> = found["matches"]
         .as_array()
         .unwrap()
@@ -11777,7 +11795,12 @@ fn reads_in_pieces_and_misses_nothing(searches: &Searches) {
 
 #[test]
 fn history_search_of_a_pattern_searches_every_bot_it_matches_newest_first() {
-    let mut db = db();
+    for searches in Searches::every() {
+        pattern_searches_every_bot_newest_first(&searches);
+    }
+}
+fn pattern_searches_every_bot_newest_first(searches: &Searches) {
+    let mut db = searches.db();
     db.create("p.lead", Some("/synthetic"), binding()).unwrap();
     db.create("p.task", Some("/synthetic"), binding()).unwrap();
     db.create("other", Some("/synthetic"), binding()).unwrap();
@@ -11795,7 +11818,9 @@ fn history_search_of_a_pattern_searches_every_bot_it_matches_newest_first() {
     .unwrap();
     searched_turn(&mut db, "p.side", "k2", "side needle", "ok", true);
     searched_turn(&mut db, "p.lead", "k2", "nothing here", "ok", true);
-    let found = db.history_search_bots("p.*", "needle", None, None).unwrap();
+    let found = searches
+        .search_bots(&db, "p.*", "needle", None, None)
+        .unwrap();
     let matches = found["matches"].as_array().unwrap();
     let bots: Vec<&str> = matches.iter().map(|m| m["bot"].as_str().unwrap()).collect();
     // Newest first by turn ID; the fork's shared first turn is listed once,
@@ -11815,8 +11840,8 @@ fn history_search_of_a_pattern_searches_every_bot_it_matches_newest_first() {
         .unwrap()
         .parse()
         .unwrap();
-    let skipped = db
-        .history_search_bots("*", "needle", None, Some(side))
+    let skipped = searches
+        .search_bots(&db, "*", "needle", None, Some(side))
         .unwrap();
     let bots: Vec<&str> = skipped["matches"]
         .as_array()
@@ -11826,14 +11851,16 @@ fn history_search_of_a_pattern_searches_every_bot_it_matches_newest_first() {
         .collect();
     assert_eq!(bots, vec!["other", "p.task", "p.lead"]);
     assert!(
-        db.history_search_bots("nobody*", "needle", None, None)
+        searches
+            .search_bots(&db, "nobody*", "needle", None, None)
             .unwrap()["matches"]
             .as_array()
             .unwrap()
             .is_empty()
     );
     assert_eq!(
-        db.history_search_bots("*", "", None, None)
+        searches
+            .search_bots(&db, "*", "", None, None)
             .unwrap_err()
             .code,
         "invalid_history_search"
@@ -11842,7 +11869,12 @@ fn history_search_of_a_pattern_searches_every_bot_it_matches_newest_first() {
 
 #[test]
 fn history_search_of_a_pattern_credits_a_fork_with_what_only_it_has() {
-    let mut db = db();
+    for searches in Searches::every() {
+        pattern_credits_a_fork_with_what_only_it_has(&searches);
+    }
+}
+fn pattern_credits_a_fork_with_what_only_it_has(searches: &Searches) {
+    let mut db = searches.db();
     db.create("src", Some("/synthetic"), binding()).unwrap();
     let turn = db
         .begin(
@@ -11876,7 +11908,7 @@ fn history_search_of_a_pattern_credits_a_fork_with_what_only_it_has() {
         .unwrap();
     }
     let bots = |query: &str| -> Vec<String> {
-        db.history_search_bots("f.*", query, None, None).unwrap()["matches"]
+        searches.search_bots(&db, "f.*", query, None, None).unwrap()["matches"]
             .as_array()
             .unwrap()
             .iter()
@@ -11889,8 +11921,8 @@ fn history_search_of_a_pattern_credits_a_fork_with_what_only_it_has() {
     assert_eq!(bots("alpha"), ["f.one"]);
     assert_eq!(bots("between"), ["f.two"]);
     assert!(bots("omega").is_empty());
-    let found = db
-        .history_search_bots("f.*", "between", None, None)
+    let found = searches
+        .search_bots(&db, "f.*", "between", None, None)
         .unwrap();
     assert_eq!(found["matches"][0]["handle"], format!("f.two/{turn}"));
     assert_eq!(found["matches"][0]["turn"], 1);
@@ -11898,7 +11930,12 @@ fn history_search_of_a_pattern_credits_a_fork_with_what_only_it_has() {
 
 #[test]
 fn history_search_of_a_pattern_goes_on_from_where_it_had_enough() {
-    let mut db = db();
+    for searches in Searches::every() {
+        pattern_goes_on_from_where_it_had_enough(&searches);
+    }
+}
+fn pattern_goes_on_from_where_it_had_enough(searches: &Searches) {
+    let mut db = searches.db();
     db.create("a", Some("/synthetic"), binding()).unwrap();
     db.create("b", Some("/synthetic"), binding()).unwrap();
     for n in 1..=15 {
@@ -11907,23 +11944,28 @@ fn history_search_of_a_pattern_goes_on_from_where_it_had_enough() {
                 &mut db,
                 bot,
                 &format!("k{n}"),
-                &format!("{bot} {n} zq"),
+                &format!("{bot} {n} zqx"),
                 "ok",
                 true,
             );
         }
     }
-    let found = db.history_search_bots("[ab]", "zq", None, None).unwrap();
-    assert_eq!(found["matches"].as_array().unwrap().len(), 20);
-    assert_eq!(found["done"], false);
-    let next = found["next_before"].as_i64().unwrap();
-    let rest = db
-        .history_search_bots("[ab]", "zq", Some(next), None)
-        .unwrap();
-    assert_eq!(rest["matches"].as_array().unwrap().len(), 10);
-    assert_eq!(rest["done"], true);
-    assert_eq!(rest["matches"][9]["bot"], "a");
-    assert_eq!(rest["matches"][9]["turn"], 1);
+    // Exercise both short (<3 chars, unindexed) and indexed (>=3 chars) pagination.
+    for query in ["zq", "zqx"] {
+        let found = searches
+            .search_bots(&db, "[ab]", query, None, None)
+            .unwrap();
+        assert_eq!(found["matches"].as_array().unwrap().len(), 20, "{query}");
+        assert_eq!(found["done"], false, "{query}");
+        let next = found["next_before"].as_i64().unwrap();
+        let rest = searches
+            .search_bots(&db, "[ab]", query, Some(next), None)
+            .unwrap();
+        assert_eq!(rest["matches"].as_array().unwrap().len(), 10, "{query}");
+        assert_eq!(rest["done"], true, "{query}");
+        assert_eq!(rest["matches"][9]["bot"], "a", "{query}");
+        assert_eq!(rest["matches"][9]["turn"], 1, "{query}");
+    }
 }
 
 #[test]
@@ -25056,6 +25098,186 @@ fn each_call_is_kept_in_the_audit_trail_with_its_facts_and_outcome() {
     );
 }
 
+/// The hosts a sandboxed call's proxy let through or refused are kept with
+/// its row, one entry for each host, port, protocol and reason, counted;
+/// a call with no row keeps none, and a trim takes them with their row.
+#[test]
+fn the_hosts_a_call_reached_are_kept_with_its_row_of_the_trail() {
+    use agent_runtime::sandbox::proxy::Reached;
+    use agent_runtime::store::audit::Heard;
+    let mut db = db();
+    let turn = tooled_turn(&mut db);
+    let (item, shell) = shell_call("fc_1", "s1", "curl https://example.com");
+    db.append(turn, vec![item], std::slice::from_ref(&shell), None)
+        .unwrap();
+    db.tool_start(turn, &shell, true, false).unwrap();
+    let heard = |at_ms, protocol: &'static str, host: &str, port, reason: &'static str| {
+        let reached = Reached {
+            at_ms,
+            protocol,
+            host: host.to_owned(),
+            port,
+            reason,
+        };
+        Heard::once(turn, "s1".to_owned(), reached)
+    };
+    db.audit_hosts(&[
+        heard(10, "https_connect", "example.com", 443, "allow"),
+        heard(12, "https_connect", "blocked.example", 443, "not_allowed"),
+        heard(15, "https_connect", "example.com", 443, "allow"),
+        heard(16, "socks5_tcp", "git.example", 22, "allow"),
+        // A call that has no row of the trail keeps nothing.
+        Heard::once(
+            turn,
+            "elsewhere".to_owned(),
+            heard(17, "http", "x.example", 80, "allow").reached,
+        ),
+    ])
+    .unwrap();
+    let rows = trail(&db);
+    assert_eq!(
+        rows[0]["hosts"],
+        json!([
+            {"host": "example.com", "port": 443, "protocol": "https_connect", "decision": "allow",
+             "reason": "allow", "first_ms": 10, "last_ms": 15, "count": 2},
+            {"host": "blocked.example", "port": 443, "protocol": "https_connect", "decision": "deny",
+             "reason": "not_allowed", "first_ms": 12, "last_ms": 12, "count": 1},
+            {"host": "git.example", "port": 22, "protocol": "socks5_tcp", "decision": "allow",
+             "reason": "allow", "first_ms": 16, "last_ms": 16, "count": 1},
+        ])
+    );
+    // A row whose commands reached nothing says nothing of hosts.
+    let read = read_call("r1");
+    db.append(turn, vec![], std::slice::from_ref(&read), None)
+        .unwrap();
+    db.tool_start(turn, &read, false, true).unwrap();
+    let rows = trail(&db);
+    assert!(rows[0].get("hosts").is_none(), "{}", rows[0]);
+    assert_eq!(rows[1]["hosts"].as_array().map(Vec::len), Some(3));
+    let newest = rows[0]["id"].as_i64().unwrap();
+    db.audit_trim(newest).unwrap();
+    let rows = trail(&db);
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].get("hosts").is_none());
+    db.audit_trim(newest + 1).unwrap();
+    db.audit_hosts(&[heard(20, "http", "late.example", 80, "allow")])
+        .unwrap();
+    assert!(trail(&db).is_empty());
+}
+
+/// A page holds at most `PAGE` hosts in all: a call that reached more says
+/// how many it left out.
+#[test]
+fn a_page_of_the_trail_holds_a_bounded_number_of_hosts() {
+    use agent_runtime::sandbox::proxy::Reached;
+    use agent_runtime::store::audit::Heard;
+    use agent_runtime::store::audit::PAGE;
+    let mut db = db();
+    let turn = tooled_turn(&mut db);
+    let (item, shell) = shell_call("fc_1", "s1", "crawl");
+    db.append(turn, vec![item], std::slice::from_ref(&shell), None)
+        .unwrap();
+    db.tool_start(turn, &shell, true, false).unwrap();
+    let heard: Vec<_> = (0..PAGE + 7)
+        .map(|n| {
+            let reached = Reached {
+                at_ms: n as i64,
+                protocol: "https_connect",
+                host: format!("h{n}.example"),
+                port: 443,
+                reason: "allow",
+            };
+            Heard::once(turn, "s1".to_owned(), reached)
+        })
+        .collect();
+    db.audit_hosts(&heard).unwrap();
+    let rows = trail(&db);
+    assert_eq!(rows[0]["hosts"].as_array().map(Vec::len), Some(PAGE));
+    assert_eq!(rows[0]["hosts"][0]["host"], "h0.example");
+    assert_eq!(rows[0]["hosts_more"], 7);
+    // A trim deletes hosts a piece at a time, before their rows.
+    use agent_runtime::store::audit::TRIM_PIECE;
+    let more: Vec<_> = (0..TRIM_PIECE)
+        .map(|n| {
+            let reached = Reached {
+                at_ms: n as i64,
+                protocol: "http",
+                host: format!("t{n}.example"),
+                port: 80,
+                reason: "allow",
+            };
+            Heard::once(turn, "s1".to_owned(), reached)
+        })
+        .collect();
+    db.audit_hosts(&more).unwrap();
+    let bound = rows[0]["id"].as_i64().unwrap() + 1;
+    assert_eq!(db.audit_trim(bound).unwrap(), (0, true));
+    assert_eq!(db.audit_trim(bound).unwrap(), (1, false));
+    assert!(trail(&db).is_empty());
+}
+
+/// A step's hosts can come to be kept after its call answered, which
+/// drops the step's row of `steps`: they still go with the step's row of
+/// the trail.
+#[test]
+fn the_hosts_a_step_reached_are_kept_with_it_after_its_call_answered() {
+    use agent_runtime::sandbox::proxy::Reached;
+    use agent_runtime::store::audit::Facts;
+    use agent_runtime::store::audit::Heard;
+    let mut db = db();
+    let (turn, _) = stepping_turn(&mut db, false);
+    let shell = Facts::given(Some("shell"), Some("sandbox"), Some("write")).unwrap();
+    for step in ["1", "2"] {
+        db.step_announce(
+            "Lead",
+            turn,
+            "c1",
+            step,
+            "run",
+            json!({}),
+            true,
+            None,
+            shell,
+            0,
+        )
+        .unwrap();
+        db.step_result("Lead", turn, "c1", step, false, None)
+            .unwrap();
+    }
+    db.tool_finish(turn, "c1", &result("done")).unwrap();
+    let reached = Reached {
+        at_ms: 5,
+        protocol: "socks5_tcp",
+        host: "git.example".to_owned(),
+        port: 22,
+        reason: "allow",
+    };
+    db.audit_hosts(&[Heard::once(turn, "c1/2".to_owned(), reached.clone())])
+        .unwrap();
+    // Folded before it came: two more, the last later.
+    let folded = Heard {
+        last_ms: 9,
+        count: 2,
+        ..Heard::once(turn, "c1/2".to_owned(), reached)
+    };
+    db.audit_hosts(&[folded]).unwrap();
+    let rows = trail(&db);
+    let hosts = |step: &str| {
+        let row = rows.iter().find(|r| r["step"] == step).unwrap();
+        row.get("hosts").map(|h| h[0]["host"].clone())
+    };
+    assert_eq!(hosts("2"), Some(json!("git.example")));
+    let two = rows.iter().find(|r| r["step"] == "2").unwrap();
+    assert_eq!(
+        (
+            two["hosts"][0]["count"].clone(),
+            two["hosts"][0]["last_ms"].clone()
+        ),
+        (json!(3), json!(9))
+    );
+    assert_eq!(hosts("1"), None);
+}
+
 #[test]
 fn a_call_an_interrupt_a_halt_or_a_crash_cut_off_is_interrupted_in_the_trail() {
     for how in ["interrupt", "pause", "shutdown", "crash"] {
@@ -25715,8 +25937,8 @@ fn the_trail_outlives_its_bot_and_goes_only_by_a_trim() {
         db.audit_bound(None, Some(0)).unwrap(),
         rows[0]["id"].as_i64().unwrap()
     );
-    assert_eq!(db.audit_trim(bound).unwrap(), 1);
-    assert_eq!(db.audit_trim(bound).unwrap(), 0);
+    assert_eq!(db.audit_trim(bound).unwrap().0, 1);
+    assert_eq!(db.audit_trim(bound).unwrap().0, 0);
     assert!(trail(&db).is_empty());
 }
 
@@ -25755,7 +25977,7 @@ fn a_trim_under_a_running_call_never_hands_its_row_to_another() {
     // The whole trail goes while the first call runs; the next call's row
     // takes a new id, so the first one's end changes nothing of it.
     let bound = db.audit_bound(None, Some(i64::MAX)).unwrap();
-    assert_eq!(db.audit_trim(bound).unwrap(), 1);
+    assert_eq!(db.audit_trim(bound).unwrap().0, 1);
     db.tool_start(turn, &second, false, false).unwrap();
     db.tool_finish(turn, "r1", &result("ok")).unwrap();
     let rows = trail(&db);
@@ -25803,7 +26025,7 @@ fn a_gated_step_is_told_done_once_even_when_its_row_was_trimmed() {
     db.step_check("Lead", turn, "c1/1", 0, false).unwrap();
     // The person trims the whole trail while the step runs.
     let bound = db.audit_bound(None, Some(i64::MAX)).unwrap();
-    assert_eq!(db.audit_trim(bound).unwrap(), 2);
+    assert_eq!(db.audit_trim(bound).unwrap().0, 2);
     let before = db.last_event_id().unwrap();
     db.step_result("Lead", turn, "c1", "1", true, None).unwrap();
     // Its end is still told, once: a judge sees it done.
@@ -32082,5 +32304,177 @@ fn history_lineage_walks_preserve_empty_tiny_forked_and_switched_invariants() {
             .as_str()
             .unwrap()
             .contains("sw reply 3")
+    );
+}
+
+#[test]
+fn batched_lineage_checks_preserve_errors_order_and_duplicate_calls() {
+    let mut db = db();
+    db.create("empty", Some("/synthetic"), binding()).unwrap();
+    db.create("main", Some("/synthetic"), binding()).unwrap();
+
+    // First turn on main.
+    let t1 = db
+        .begin(
+            "main",
+            "r1",
+            "first",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    db.append(
+        t1,
+        vec![assistant("a1"), assistant("a2"), assistant("a3")],
+        &[],
+        None,
+    )
+    .unwrap();
+    db.finish(t1, None).unwrap();
+
+    // Fork at t1, then advance the fork first so its IDs sit BELOW main's later turns.
+    db.fork("main", "sibling", Fork::default()).unwrap();
+    let tf = db
+        .begin(
+            "sibling",
+            "rf1",
+            "fork turn",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    db.append(tf, vec![assistant("f1"), assistant("f2")], &[], None)
+        .unwrap();
+    db.finish(tf, None).unwrap();
+    let fork_older_node = db.inspect("sibling").unwrap().head.unwrap();
+
+    // Advance main past the fork so main has nodes with IDs > fork_older_node.
+    let t2 = db
+        .begin(
+            "main",
+            "r2",
+            "second",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    db.append(t2, vec![assistant("m1"), assistant("m2")], &[], None)
+        .unwrap();
+    db.finish(t2, None).unwrap();
+
+    // Advance sibling again so it also has a node with ID > main's head.
+    let tf2 = db
+        .begin(
+            "sibling",
+            "rf2",
+            "fork turn 2",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    db.append(tf2, vec![assistant("f3")], &[], None).unwrap();
+    db.finish(tf2, None).unwrap();
+    let fork_newer_node = db.inspect("sibling").unwrap().head.unwrap();
+
+    let main_ids: Vec<i64> = db.history_nodes("main", None, 100, None, false).unwrap()["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["node"].as_i64().unwrap())
+        .collect();
+    assert!(main_ids.len() >= 6);
+
+    // Unsorted, ascending, and descending batches all succeed and preserve exact caller order.
+    let unsorted = vec![
+        main_ids[3],
+        main_ids[0],
+        *main_ids.last().unwrap(),
+        main_ids[1],
+    ];
+    let items = db.history_items("main", &unsorted).unwrap()["items"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let got_ids: Vec<i64> = items
+        .iter()
+        .map(|row| row["node"].as_i64().unwrap())
+        .collect();
+    assert_eq!(got_ids, unsorted);
+
+    // `calls_steps` accepts duplicate node IDs (multiple calls on the same node) in caller order.
+    let dup_calls = vec![
+        (main_ids[2], "c1".into()),
+        (main_ids[0], "c2".into()),
+        (main_ids[2], "c3".into()),
+        (*main_ids.last().unwrap(), "c4".into()),
+    ];
+    let pages = db.calls_steps("main", &dup_calls, None, 10).unwrap()["calls"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let got_calls: Vec<(i64, String)> = pages
+        .iter()
+        .map(|p| {
+            (
+                p["node"].as_i64().unwrap(),
+                p["call_id"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(got_calls, dup_calls);
+
+    // Sibling fork nodes (both < head and > head) at index 0, middle, and last all fail with
+    // exact error code `item_not_in_bot_history` for both `history_items` and `calls_steps`.
+    for bad in [fork_older_node, fork_newer_node, 999_999] {
+        for batch in [
+            vec![bad, main_ids[0], *main_ids.last().unwrap()],
+            vec![main_ids[0], bad, *main_ids.last().unwrap()],
+            vec![main_ids[0], *main_ids.last().unwrap(), bad],
+        ] {
+            let err = db.history_items("main", &batch).unwrap_err();
+            assert_eq!(err.code, "item_not_in_bot_history");
+            let calls: Vec<(i64, String)> = batch
+                .iter()
+                .enumerate()
+                .map(|(i, &n)| (n, format!("c{i}")))
+                .collect();
+            let err = db.calls_steps("main", &calls, None, 10).unwrap_err();
+            assert_eq!(err.code, "item_not_in_bot_history");
+        }
+    }
+
+    // Empty bot (`head == None`) rejects both single and multi-node batches cleanly.
+    assert_eq!(
+        db.history_items("empty", &[main_ids[0]]).unwrap_err().code,
+        "item_not_in_bot_history"
+    );
+    assert_eq!(
+        db.history_items("empty", &main_ids[..2]).unwrap_err().code,
+        "item_not_in_bot_history"
+    );
+    assert_eq!(
+        db.calls_steps("empty", &[(main_ids[0], "c1".into())], None, 10)
+            .unwrap_err()
+            .code,
+        "item_not_in_bot_history"
+    );
+    assert_eq!(
+        db.calls_steps(
+            "empty",
+            &[(main_ids[0], "c1".into()), (main_ids[1], "c2".into())],
+            None,
+            10
+        )
+        .unwrap_err()
+        .code,
+        "item_not_in_bot_history"
     );
 }
