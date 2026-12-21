@@ -31,7 +31,8 @@ const GONE_AFTER: Duration = Duration::from_secs(30);
 /// The events that tell the host a call waits, that a turn whose calls
 /// it runs ended, that a script it runs is asked to yield, that a turn
 /// started, whose task's worktree it makes again if it was removed, that
-/// an agent was closed, whose open questions it withdraws, or that an
+/// an agent was closed, whose open questions it withdraws and whose own
+/// secrets it removes, or that an
 /// agent made another, whose maker it has follow it. The calls themselves
 /// it reads from the daemon.
 const KINDS: [&str; 9] = [
@@ -145,7 +146,8 @@ async fn serve(store: PathBuf, socket: PathBuf) -> Result<(), String> {
                                 {
                                     let (client, bot) = (client.clone(), bot.to_owned());
                                     tokio::spawn(async move {
-                                        crate::asks::withdraw_closed(&client, &bot).await
+                                        crate::asks::withdraw_closed(&client, &bot).await;
+                                        crate::secrets::forget_closed(&client, &bot).await;
                                     });
                                 }
                                 if let Some(maker) = maker(&event) {
@@ -278,6 +280,7 @@ async fn settle_asks(client: &Client, record: &Path, imported: bool) {
             "ms": started.elapsed().as_millis() as u64}));
     }
     crate::asks::withdraw_all_closed(client).await;
+    crate::secrets::forget_all_closed(client).await;
 }
 
 /// Where the host's stream starts again: after the last event it saw, or,

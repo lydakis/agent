@@ -22,7 +22,7 @@ fn root() -> Option<PathBuf> {
 /// The XDG state home: `$XDG_STATE_HOME` when it is an absolute path, as
 /// the specification ignores a relative one, else `~/.local/state`.
 #[cfg(not(test))]
-fn base() -> Option<PathBuf> {
+pub fn base() -> Option<PathBuf> {
     let given = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from);
     match given.filter(|path| path.is_absolute()) {
         Some(path) => Some(path),
@@ -33,7 +33,7 @@ fn base() -> Option<PathBuf> {
 /// Tests keep their state apart from the person's, and from each other's
 /// runs.
 #[cfg(test)]
-fn base() -> Option<PathBuf> {
+pub fn base() -> Option<PathBuf> {
     Some(std::env::temp_dir().join(format!("sonny-state-{}", std::process::id())))
 }
 

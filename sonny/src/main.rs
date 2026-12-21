@@ -7921,6 +7921,20 @@ struct App {
     cards: HashMap<String, (u64, asks::Ask, bool)>,
     /// How many cards were drawn, which numbers the next.
     card_count: u64,
+    /// The secret cards drawn here, by request id: the number their rows
+    /// are tagged with, and the request.
+    secret_cards: HashMap<String, (u64, secrets::Request)>,
+    /// The requests that wait on the person here, by id, oldest first.
+    /// The composer is the first one's field ([`App::secret_field`]).
+    secrets_open: Vec<String>,
+    /// How each request settled, as heard or answered from here.
+    secrets_settled: HashMap<String, secrets::Stands>,
+    /// What is typed for the first open request. Never sent as a message,
+    /// kept in the composer's history or a draft, or written to a log.
+    secret_typing: secrets::Typing,
+    /// Whether the open cards were last drawn with this agent closed,
+    /// when their requests went away.
+    secrets_gone: bool,
     /// The questions of agents below answered from this agent's windows,
     /// kept beside its reactions so a replay draws each where it was
     /// ([`answered`]).
@@ -10463,6 +10477,11 @@ impl App {
             unpinned: Vec::new(),
             cards: HashMap::new(),
             card_count: 0,
+            secret_cards: HashMap::new(),
+            secrets_open: Vec::new(),
+            secrets_settled: HashMap::new(),
+            secret_typing: Default::default(),
+            secrets_gone: false,
             answered: answered::Answered::default(),
             drawn_after: HashMap::new(),
             cards_kept: 0,
@@ -11192,6 +11211,7 @@ impl App {
             changed |= self.started_in().await;
             // What the person sent lands before the events after it.
             self.wrote();
+            changed |= self.secrets_went_away();
             self.hear();
             changed |= self.drawings();
             changed |= self.prepared().await;
@@ -12024,6 +12044,7 @@ impl App {
                     }
                 }
                 Wrote::TaskAnswered(answering, reply) => self.task_answered(*answering, reply),
+                Wrote::Secret(id, outcome, said) => self.secret_answered(id, outcome, said),
                 // What it wrote stands; one refused is as before it was
                 // asked.
                 Wrote::Reacted(node, wanted, related, error) => {
@@ -13317,6 +13338,16 @@ impl App {
         }
         // A question closed shows on its card, not as a row of its own.
         if name == asks::CLOSE && !failed {
+            return;
+        }
+        // A secret asked for stands out where it was asked, as a question
+        // does; the composer is its field while it waits.
+        if name == secrets::TOOL
+            && !failed
+            && let Some(turn) = turn
+            && let Ok(request) = secrets::call(&secrets::id(turn, id), arguments)
+        {
+            self.commit_secret(request);
             return;
         }
         // A decision for the person stands out where it was asked, each
@@ -22456,6 +22487,11 @@ impl App {
             }
             return;
         }
+        // While a secret waits, the composer is its field: what is typed
+        // or pasted there goes nowhere else.
+        if self.secret_composing().is_some() && self.secret_key(&event) {
+            return;
+        }
         // Tab takes the guess at the next message into the composer, as
         // Claude Code and Codex take theirs; it is not sent. Tab does what
         // it does otherwise when none shows.
@@ -25395,6 +25431,7 @@ impl App {
                 let state = self.ledger.state(&id);
                 self.settle(&id, state);
             }
+            self.read_secrets(turn, item);
             self.read_reactions(*node, item);
         }
     }
@@ -25431,6 +25468,16 @@ impl App {
             }
             return;
         }
+        // A secret request answered, from here or another window.
+        if let Some(outcome) = secrets::outcome(relation) {
+            let id = (self.secret_cards.keys())
+                .find(|id| secrets::named(id).is_some_and(|(_, of)| of == call))
+                .cloned();
+            if let Some(id) = id {
+                self.settle_secret(&id, outcome.into());
+            }
+            return;
+        }
         let Some(state) = asks::state_of(relation) else {
             return;
         };
@@ -25442,6 +25489,290 @@ impl App {
             self.settle_asks();
         }
     }
+
+    /// `request`'s card where the conversation is now, its rows tagged so
+    /// it is drawn again in place as its fields are given or it settles.
+    /// Unless it settled already, it waits, oldest first, and the
+    /// composer is the first one's field.
+    fn commit_secret(&mut self, request: secrets::Request) {
+        let id = request.id.clone();
+        let tag = self.card_count;
+        self.card_count += 1;
+        self.secret_cards.insert(id.clone(), (tag, request));
+        if !self.secrets_settled.contains_key(&id) && !self.secrets_open.contains(&id) {
+            let turn = |id: &str| secrets::named(id).map(|(turn, _)| turn);
+            let at = (self.secrets_open.iter())
+                .position(|open| turn(open) > turn(&id))
+                .unwrap_or(self.secrets_open.len());
+            self.secrets_open.insert(at, id.clone());
+        }
+        let (rows, marks) = self.secret_rows(&id);
+        let from = self.pending.len() + usize::from(self.any_history);
+        let count = rows.len();
+        self.commit(rows);
+        self.marks
+            .extend(marks.into_iter().map(|(row, mark)| (from + row, mark)));
+        let tag = screen::Mark::Tag(screen::Tag::Secret(tag));
+        self.marks
+            .extend((from..from + count).map(|row| (row, tag.clone())));
+    }
+
+    /// The rows of request `id`'s card as it stands, with the lead each
+    /// goes on with when drawn narrower.
+    fn secret_rows(&self, id: &str) -> (Vec<Line<'static>>, Vec<(usize, screen::Mark)>) {
+        let Some((_, request)) = self.secret_cards.get(id) else {
+            return Default::default();
+        };
+        let given = match self.secret_typing.id == id {
+            true => self.secret_typing.counts(),
+            false => Vec::new(),
+        };
+        let stands = self.secret_stands(id);
+        let scope = match self.secret_typing.id == id {
+            true => self.secret_typing.scope,
+            false => secrets::Scope::Agent,
+        };
+        let (name, project) = self.secret_asker();
+        let asker = secrets::Asker {
+            name: &name,
+            project: &project,
+        };
+        let rows = secrets::card(request, stands, &asker, &given, scope, self.width);
+        let hang = match stands {
+            secrets::Stands::Open => Line::from(Span::raw(asks::BAR).dim()),
+            _ => Line::from("  "),
+        };
+        let marks = (0..rows.len())
+            .map(|row| (row, screen::Mark::Hangs(hang.clone())))
+            .collect();
+        (rows, marks)
+    }
+
+    /// Request `id`'s card drawn again where it is, as it stands now.
+    fn draw_secret(&mut self, id: &str) {
+        let Some((tag, _)) = self.secret_cards.get(id) else {
+            return;
+        };
+        let tag = *tag;
+        let (lines, marks) = self.secret_rows(id);
+        self.flush();
+        self.screen
+            .replace_tagged(screen::Tag::Secret(tag), lines, marks);
+    }
+
+    /// Where request `id` stands: as it settled, else gone while this
+    /// agent is closed, else open.
+    fn secret_stands(&self, id: &str) -> secrets::Stands {
+        match self.secrets_settled.get(id) {
+            Some(stands) => *stands,
+            None if self.own_closed => secrets::Stands::Gone,
+            None => secrets::Stands::Open,
+        }
+    }
+
+    /// The asking agent as its secret cards name it, plain in its own
+    /// window: a lead as the composer names it, a task without its
+    /// project. And its project.
+    fn secret_asker(&self) -> (String, String) {
+        let name = match self.bot.split_once('.') {
+            _ if project::is_lead(&self.bot) => self.named(),
+            Some((_, short)) => short.to_owned(),
+            None => self.bot.clone(),
+        };
+        (name, served::project_of(&self.bot))
+    }
+
+    /// Who the person has chosen to read the secret the composer is the
+    /// field of.
+    fn secret_scope(&self) -> secrets::Scope {
+        match self.secret_field() {
+            Some(request) if request.id == self.secret_typing.id => self.secret_typing.scope,
+            _ => secrets::Scope::Agent,
+        }
+    }
+
+    /// Request `id` settled as `stands`: no longer waiting, what was
+    /// typed for it gone, and its card, if drawn, drawn again to say so.
+    fn settle_secret(&mut self, id: &str, stands: secrets::Stands) {
+        self.secrets_settled.insert(id.to_owned(), stands);
+        self.secrets_open.retain(|open| open != id);
+        if self.secret_typing.id == id {
+            self.secret_typing = Default::default();
+        }
+        self.draw_secret(id);
+    }
+
+    /// What the relations on `item`, of `turn`, say of this agent's secret
+    /// requests: each answer settles its card.
+    fn read_secrets(&mut self, turn: Option<i64>, item: &Value) {
+        let Some(turn) = turn else {
+            return;
+        };
+        for relation in item["relations"].as_array().into_iter().flatten() {
+            if let (Some(outcome), Some(call)) =
+                (secrets::outcome(relation), relation["call_id"].as_str())
+            {
+                self.settle_secret(&secrets::id(turn, call), outcome.into());
+            }
+        }
+    }
+
+    /// The open cards drawn again once this agent is closed, their
+    /// requests gone, or opened again: whether any was.
+    fn secrets_went_away(&mut self) -> bool {
+        if self.secrets_gone == self.own_closed {
+            return false;
+        }
+        self.secrets_gone = self.own_closed;
+        self.secret_typing = Default::default();
+        for id in self.secrets_open.clone() {
+            self.draw_secret(&id);
+        }
+        !self.secrets_open.is_empty()
+    }
+
+    /// The request the composer is the field of: the oldest open one,
+    /// while this agent is not closed.
+    fn secret_field(&self) -> Option<&secrets::Request> {
+        let id = self.secrets_open.first().filter(|_| !self.own_closed)?;
+        self.secret_cards.get(id).map(|(_, request)| request)
+    }
+
+    /// The request the composer is the field of now: none while the pane
+    /// has the keys, an approval waits on them, or something else is
+    /// open over the composer, all of which were there first.
+    fn secret_composing(&self) -> Option<&secrets::Request> {
+        let over = self.pane_keys
+            || self.waiting().is_some()
+            || self.listing_open()
+            || self.config.is_some()
+            || self.finding.is_some()
+            || self.choosing.is_some()
+            || self.confirming.is_some()
+            || self.approving.is_some()
+            || self.reacting.is_some();
+        self.secret_field().filter(|_| !over)
+    }
+
+    /// The field being typed, from 0, of the request the composer is the
+    /// field of.
+    fn secret_at(&self) -> usize {
+        match self.secret_field() {
+            Some(request) if request.id == self.secret_typing.id => self.secret_typing.given.len(),
+            _ => 0,
+        }
+    }
+
+    /// What is typed in the field of the request the composer is the
+    /// field of.
+    fn secret_typed(&self) -> &str {
+        match self.secret_field() {
+            Some(request) if request.id == self.secret_typing.id => &self.secret_typing.typed,
+            _ => "",
+        }
+    }
+
+    /// A key or a paste while the composer is a secret's field: what it
+    /// types goes to that field alone, `enter` takes the field and saves
+    /// on the last, `esc` clears what is typed, else goes back a field,
+    /// else declines. Whether the event was the field's: the keys a
+    /// window has anywhere (`ctrl+c`, scrolling, function keys) pass.
+    fn secret_key(&mut self, event: &Event) -> bool {
+        let Some(request) = self.secret_field().cloned() else {
+            return false;
+        };
+        if self.secret_typing.id != request.id {
+            self.secret_typing = secrets::Typing {
+                id: request.id.clone(),
+                ..Default::default()
+            };
+        }
+        let key = match event {
+            Event::Paste(text) => {
+                self.secret_typing.typed.push_str(&secrets::pasted(text));
+                return true;
+            }
+            Event::Key(key) if key.kind != KeyEventKind::Release => key,
+            _ => return false,
+        };
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let typing = &mut self.secret_typing;
+        match key.code {
+            KeyCode::Char('u') if control => typing.typed.clear(),
+            _ if control || alt => return false,
+            KeyCode::Tab => {
+                typing.scope = typing.scope.other();
+                self.draw_secret(&request.id);
+            }
+            KeyCode::Char(c) => typing.typed.push(c),
+            KeyCode::Backspace => {
+                typing.typed.pop();
+            }
+            KeyCode::Esc if !typing.typed.is_empty() => typing.typed.clear(),
+            KeyCode::Esc if !typing.given.is_empty() => {
+                typing.given.pop();
+                self.draw_secret(&request.id);
+            }
+            KeyCode::Esc => self.answer_secret(&request, None),
+            KeyCode::Enter if typing.typed.is_empty() => {}
+            KeyCode::Enter => {
+                let value = std::mem::take(&mut typing.typed);
+                typing.given.push(value);
+                match typing.given.len() >= request.fields.len().max(1) {
+                    true => {
+                        let values = std::mem::take(&mut typing.given);
+                        self.answer_secret(&request, Some(values));
+                    }
+                    false => self.draw_secret(&request.id),
+                }
+            }
+            // Scrolling, paging and the function keys stay the window's.
+            KeyCode::PageUp | KeyCode::PageDown | KeyCode::Home | KeyCode::End | KeyCode::F(_) => {
+                return false;
+            }
+            _ => {}
+        }
+        true
+    }
+
+    /// The person's answer to `request`: `values` saved and told to the
+    /// agent, or with none, declined. It waits no more meanwhile, beside
+    /// the window, which never waits on the daemon. One that fails waits
+    /// again, and the notice says why.
+    fn answer_secret(&mut self, request: &secrets::Request, values: Option<Vec<String>>) {
+        let scope = std::mem::take(&mut self.secret_typing).scope;
+        self.secrets_open.retain(|open| *open != request.id);
+        let outcome = match values {
+            Some(_) => secrets::Outcome::Saved(scope),
+            None => secrets::Outcome::Declined,
+        };
+        let Some(root) = secrets::root() else {
+            let why = "no folder to save it in".to_owned();
+            self.secret_answered(request.id.clone(), outcome, Err(why));
+            return;
+        };
+        let (client, bot, request) = (self.client.clone(), self.bot.clone(), request.clone());
+        self.write(async move {
+            let said = secrets::give(&client, &bot, &request, None, root, scope, values).await;
+            Wrote::Secret(request.id.clone(), outcome, said.map(|_| ()))
+        });
+    }
+
+    /// What came of the person's answer to request `id`: settled, or
+    /// waiting again, first, with why not in the notice.
+    fn secret_answered(&mut self, id: String, outcome: secrets::Outcome, said: Result<(), String>) {
+        match said {
+            Ok(()) => self.settle_secret(&id, outcome.into()),
+            Err(error) => {
+                self.notice = Some(error);
+                if !self.secrets_settled.contains_key(&id) && !self.secrets_open.contains(&id) {
+                    self.secrets_open.insert(0, id);
+                }
+            }
+        }
+    }
+
 
     /// The questions answered and not read yet that this window hears
     /// of, by agent and call: its own agent's, and those below it.
@@ -29555,6 +29886,18 @@ impl App {
     /// The row over what is typed while it picks an option of a
     /// question: which, and which of those open.
     fn answering_over(&self, width: usize) -> Option<Line<'static>> {
+        // A secret's field says over what is typed what it is for and
+        // its keys; with nothing typed the hint says it.
+        if let Some(request) = self.secret_composing() {
+            let (name, project) = self.secret_asker();
+            let asker = secrets::Asker {
+                name: &name,
+                project: &project,
+            };
+            return (!self.secret_typed().is_empty()).then(|| {
+                secrets::keys_row(request, self.secret_at(), &asker, self.secret_scope(), width)
+            });
+        }
         // `/new`'s first message has what it starts over it.
         if self.new_brief()
             && let Some(making) = &self.making
@@ -29588,6 +29931,26 @@ impl App {
         // once sent; the cursor at a full row's end goes in the band's
         // column past it ([`typed`]).
         let typed = typed(width);
+        // While a secret waits, the composer is its field: its hint, or a
+        // dot for each character typed and the count, and nothing else.
+        if let Some(request) = self.secret_composing() {
+            let lead = Span::raw("? ").bold().fg(Color::Yellow);
+            let typed = self.secret_typed();
+            let mut spans = vec![lead];
+            match typed.is_empty() {
+                true => spans.extend(secrets::hint(
+                    request,
+                    self.secret_at(),
+                    width.saturating_sub(prompt::LEAD),
+                )),
+                false => spans.extend(secrets::field(typed)),
+            }
+            let col = match typed.is_empty() {
+                true => prompt::LEAD,
+                false => prompt::LEAD + "••••••••".width(),
+            };
+            return (vec![Line::from(spans)], (0, col));
+        }
         // What is sent answers the open question in focus.
         let answering = self.asking();
         // The guess at the next message, for Tab to take.
@@ -30399,6 +30762,10 @@ impl App {
         for ask in &self.asks {
             let bot = (ask.task.as_ref()).map_or(self.bot.as_str(), |task| task.bot.as_str());
             *cards.entry(bot).or_default() += 1;
+        }
+        // And this agent's secret cards, which only its window draws.
+        if self.secret_field().is_some() {
+            *cards.entry(self.bot.as_str()).or_default() += self.secrets_open.len();
         }
         let known = |bot: &str| {
             let shown = cards.get(bot).copied().unwrap_or(0);
@@ -31919,6 +32286,9 @@ enum Wrote {
     Compacted(agent_client::Result<Value>),
     /// An answer to a task's question, and what the daemon said of it.
     TaskAnswered(Box<TaskAnswering>, Result<Value, String>),
+    /// The person's answer to a secret request, by its id, and whether it
+    /// was saved and told, or why not.
+    Secret(String, secrets::Outcome, Result<(), String>),
 }
 
 /// An answer to a call that waits on the person ([`App::answer`]).

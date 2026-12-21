@@ -1,28 +1,35 @@
 //! Secrets the person gives an agent without its conversation holding
 //! them, as T3 Code's `request_secret` with its `file` delivery: the
 //! agent calls [`TOOL`], Sonny shows a card where the person types the
-//! value hidden, and saves it to a file of the person's alone, under the
-//! state folder the agent shares with its lead ([`crate::state`]). The
-//! agent hears where it went, or that they declined, as their next
-//! message; the value never goes to the daemon, so no history, log or
-//! store holds it. The agent's commands can read the file, as any other
-//! agent of the person's can: it is theirs, on their machine.
+//! value hidden, and saves it to a file of the person's alone. The agent
+//! hears where it went, or that they declined, as their next message; the
+//! value never goes to the daemon, so no history, log or store holds it.
 //!
-//! A file stays until the person removes it ([`remove`]), and a new
-//! request with the same label replaces it.
+//! As they save, the person chooses who reads it ([`Scope`]): the agent
+//! that asked, whose secrets go when it is closed ([`forget`]), or every
+//! agent in its project, whose stay until the person removes them
+//! ([`remove`]). Each is kept in its own folder under [`root`], beside the
+//! agents' state folders and not in one, since agents write those. A new
+//! request with the same label replaces what an earlier one saved there.
+use ratatui::{
+    style::{Color, Stylize},
+    text::{Line, Span},
+};
 use serde_json::{Value, json};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use unicode_width::UnicodeWidthStr;
 
 /// The name of the tool an agent asks with.
 pub const TOOL: &str = "request_secret";
 /// The kind of the relation the person's answer carries about the call:
 /// its body says whether they saved or declined ([`Outcome`]).
 pub const ANSWERED: &str = "secret";
-/// The folder in a state folder that holds the saved secrets.
-const FOLDER: &str = "secrets";
 /// The most values one card asks for, as T3 Code's.
 const FIELDS: usize = 8;
+/// The file in a secrets folder that keeps each secret's label by its
+/// name, for [`saved`].
+const LABELS: &str = ".labels";
 
 /// What an agent asked for.
 #[derive(Clone, Debug, PartialEq)]
@@ -48,10 +55,29 @@ pub struct Field {
     pub label: String,
 }
 
+/// Who reads a secret: the agent that asked, or every agent in its
+/// project.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Scope {
+    #[default]
+    Agent,
+    Project,
+}
+
+impl Scope {
+    /// The other one, as `tab` turns to it.
+    pub fn other(self) -> Self {
+        match self {
+            Scope::Agent => Scope::Project,
+            Scope::Project => Scope::Agent,
+        }
+    }
+}
+
 /// What the person did with a card.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Outcome {
-    Saved,
+    Saved(Scope),
     Declined,
 }
 
@@ -59,6 +85,12 @@ pub enum Outcome {
 /// ([`crate::asks::id`]).
 pub fn id(turn: i64, call: &str) -> String {
     format!("secret:{turn}/{call}")
+}
+
+/// The turn and call request `id` names, as [`id`] wrote it.
+pub fn named(id: &str) -> Option<(i64, &str)> {
+    let (turn, call) = id.strip_prefix("secret:")?.split_once('/')?;
+    (!call.is_empty()).then_some((turn.parse().ok()?, call))
 }
 
 /// The tool as Sonny declares it on an agent, answered by its tool host.
@@ -168,21 +200,40 @@ pub fn name(label: &str) -> String {
     name.trim_end_matches('-').to_owned()
 }
 
+
+/// Where secrets are kept: `~/.local/state/sonny/secrets`, beside the
+/// agents' state folders ([`crate::state`]).
+pub fn root() -> Option<PathBuf> {
+    crate::state::base().map(|base| base.join("sonny/secrets"))
+}
+
+/// The folder under `root` holding what `scope` lets read, for the agent
+/// `bot`: `agents/BOT`, or `projects/PROJECT` for its project. None for a
+/// name that is not one folder's.
+pub fn place(root: &Path, bot: &str, scope: Scope) -> Option<PathBuf> {
+    let (kind, name) = match scope {
+        Scope::Agent => ("agents", bot.to_owned()),
+        Scope::Project => ("projects", crate::served::project_of(bot)),
+    };
+    let one = !name.is_empty() && !name.contains('/') && !name.bytes().all(|b| b == b'.');
+    one.then(|| root.join(kind).join(name))
+}
+
 /// Save `values`, one for each of `request`'s fields or the one value, in
-/// the state folder `state`: a file of the person's alone, or a folder of
-/// files, one a field, in place of what an earlier request with the
-/// same label saved. Each is written whole beside it first, then moved
-/// in, so a command never reads half of one. The paths, in the order of
-/// the values.
-pub fn save(state: &Path, request: &Request, values: &[String]) -> std::io::Result<Vec<PathBuf>> {
+/// the folder `dir` ([`place`]): a file of the person's alone, or a
+/// folder of files, one a field, in place of what an earlier request with
+/// the same label saved. Each is written whole beside it first, then
+/// moved in, so a command never reads half of one. The paths, in the
+/// order of the values.
+pub fn save(dir: &Path, request: &Request, values: &[String]) -> std::io::Result<Vec<PathBuf>> {
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     let wanted = request.fields.len().max(1);
     if values.len() != wanted || values.iter().any(String::is_empty) {
         return Err(std::io::Error::other(format!("{wanted} values to save")));
     }
-    let folder = folder(state)?;
+    made(dir)?;
     let name = name(&request.label);
-    let partial = folder.join(format!(".{name}.{}", std::process::id()));
+    let partial = dir.join(format!(".{name}.{}", std::process::id()));
     remove_path(&partial)?;
     let write = |path: &Path, value: &str| {
         let mut file = std::fs::OpenOptions::new()
@@ -193,7 +244,7 @@ pub fn save(state: &Path, request: &Request, values: &[String]) -> std::io::Resu
         file.write_all(value.as_bytes())?;
         file.sync_all()
     };
-    let at = folder.join(&name);
+    let at = dir.join(&name);
     let paths = match request.fields.is_empty() {
         true => {
             write(&partial, &values[0])?;
@@ -212,28 +263,42 @@ pub fn save(state: &Path, request: &Request, values: &[String]) -> std::io::Resu
     // A folder takes no other's place, so what was there goes first.
     remove_path(&at)?;
     std::fs::rename(&partial, &at)?;
+    let mut labels = labels(dir);
+    labels.insert(name, Value::from(request.label.clone()));
+    write_labels(dir, &labels)?;
     Ok(paths)
 }
 
-/// The secrets folder in the state folder `state`, made for the person
-/// alone. An agent writes its state folder, so one it put there that is
-/// no folder of its own, such as a link to another, is refused: a save
-/// replaces what is in it.
-fn folder(state: &Path) -> std::io::Result<PathBuf> {
+/// `dir` made for the person alone, as are the folders made above it. One
+/// that is no folder of its own, such as a link to another, is refused: a
+/// save replaces what is in it.
+fn made(dir: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-    let folder = state.join(FOLDER);
-    match std::fs::DirBuilder::new().mode(0o700).create(&folder) {
-        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e),
-        _ => {}
-    }
-    if !std::fs::symlink_metadata(&folder)?.is_dir() {
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)?;
+    if !std::fs::symlink_metadata(dir)?.is_dir() {
         return Err(std::io::Error::other(format!(
             "{} is not a folder",
-            folder.display()
+            dir.display()
         )));
     }
-    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700))?;
-    Ok(folder)
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+}
+
+/// The labels of the secrets in `dir`, by name.
+fn labels(dir: &Path) -> serde_json::Map<String, Value> {
+    (std::fs::read(dir.join(LABELS)).ok())
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+/// `labels` kept in `dir`, written whole beside it first.
+fn write_labels(dir: &Path, labels: &serde_json::Map<String, Value>) -> std::io::Result<()> {
+    let partial = dir.join(format!("{LABELS}.{}", std::process::id()));
+    std::fs::write(&partial, Value::Object(labels.clone()).to_string())?;
+    std::fs::rename(&partial, dir.join(LABELS))
 }
 
 /// Take away `path`, a file, a link or a folder with what is in it, if
@@ -250,50 +315,120 @@ fn remove_path(path: &Path) -> std::io::Result<()> {
     }
 }
 
-/// A secret saved in a state folder: its name, the fields of one saved
-/// as a folder, and when it was saved.
+/// A saved secret: who reads it, an agent or a project, by name; its own
+/// name and label; how many fields one saved as a folder has; and when it
+/// was saved.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Saved {
+    pub scope: Scope,
+    pub owner: String,
     pub name: String,
-    pub fields: Vec<String>,
+    pub label: String,
+    pub fields: usize,
     pub at: Option<std::time::SystemTime>,
 }
 
-/// The secrets saved in the state folder `state`, by name.
-pub fn saved(state: &Path) -> Vec<Saved> {
-    let names = |dir: &Path| -> Vec<String> {
-        let mut names: Vec<String> = (std::fs::read_dir(dir).into_iter().flatten().flatten())
-            .filter_map(|entry| entry.file_name().into_string().ok())
-            .filter(|name| !name.starts_with('.'))
-            .collect();
-        names.sort();
-        names
-    };
-    let folder = state.join(FOLDER);
-    (names(&folder).into_iter())
-        .map(|name| {
-            let path = folder.join(&name);
-            let meta = std::fs::symlink_metadata(&path).ok();
-            Saved {
-                fields: match meta.as_ref().is_some_and(|meta| meta.is_dir()) {
-                    true => names(&path),
-                    false => Vec::new(),
-                },
-                at: meta.and_then(|meta| meta.modified().ok()),
-                name,
-            }
-        })
-        .collect()
+/// The folders' entries that are not a partial save or the labels.
+fn names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = (std::fs::read_dir(dir).into_iter().flatten().flatten())
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| !name.starts_with('.'))
+        .collect();
+    names.sort();
+    names
 }
 
-/// Remove the secret `name` saved in the state folder `state`.
-pub fn remove(state: &Path, name: &str) -> std::io::Result<()> {
-    if name.is_empty() || name.starts_with('.') || name.contains('/') {
-        return Err(std::io::Error::other(format!("no secret is named {name}")));
+/// The secrets saved under `root`, a project's, then an agent's, each by
+/// name.
+pub fn saved(root: &Path) -> Vec<Saved> {
+    let mut all = Vec::new();
+    for (scope, kind) in [(Scope::Project, "projects"), (Scope::Agent, "agents")] {
+        for owner in names(&root.join(kind)) {
+            let dir = root.join(kind).join(&owner);
+            let labels = labels(&dir);
+            for name in names(&dir) {
+                let meta = std::fs::symlink_metadata(dir.join(&name)).ok();
+                all.push(Saved {
+                    scope,
+                    owner: owner.clone(),
+                    label: (labels.get(&name).and_then(Value::as_str))
+                        .unwrap_or(&name)
+                        .to_owned(),
+                    fields: match meta.as_ref().is_some_and(|meta| meta.is_dir()) {
+                        true => names(&dir.join(&name)).len(),
+                        false => 0,
+                    },
+                    at: meta.and_then(|meta| meta.modified().ok()),
+                    name,
+                });
+            }
+        }
     }
-    let path = state.join(FOLDER).join(name);
+    all
+}
+
+/// Remove `secret`, as [`saved`] lists it, from under `root`.
+pub fn remove(root: &Path, secret: &Saved) -> std::io::Result<()> {
+    let kind = match secret.scope {
+        Scope::Agent => "agents",
+        Scope::Project => "projects",
+    };
+    let bad = |name: &str| name.is_empty() || name.starts_with('.') || name.contains('/');
+    if bad(&secret.owner) || bad(&secret.name) {
+        return Err(std::io::Error::other(format!("no secret is named {}", secret.name)));
+    }
+    let dir = root.join(kind).join(&secret.owner);
+    let path = dir.join(&secret.name);
     std::fs::symlink_metadata(&path)?;
-    remove_path(&path)
+    remove_path(&path)?;
+    let mut labels = labels(&dir);
+    if labels.remove(&secret.name).is_some() {
+        write_labels(&dir, &labels)?;
+    }
+    Ok(())
+}
+
+/// The secrets of the agent `bot` alone, removed once it is closed: its
+/// project's stay.
+pub fn forget(root: &Path, bot: &str) -> std::io::Result<()> {
+    match place(root, bot, Scope::Agent) {
+        Some(dir) => remove_path(&dir),
+        None => Ok(()),
+    }
+}
+
+/// The agents with secrets of their own under `root`, as [`forget`]
+/// takes them.
+pub fn agents(root: &Path) -> Vec<String> {
+    names(&root.join("agents"))
+}
+
+/// [`forget`] for `bot`, as the tool host hears it was closed, unless it
+/// is open again by now. Nothing is asked of the daemon for one with no
+/// secrets of its own.
+pub async fn forget_closed(client: &agent_client::Client, bot: &str) {
+    let Some(root) = root() else {
+        return;
+    };
+    if !agents(&root).iter().any(|own| own == bot) {
+        return;
+    }
+    match client.request("inspect", json!({"bot": bot})).await {
+        Ok(record) if record["closed_ms"].is_null() => return,
+        Ok(_) => {}
+        Err(error) if error.code == "bot_not_found" => {}
+        Err(_) => return,
+    }
+    let bot = bot.to_owned();
+    let _ = tokio::task::spawn_blocking(move || forget(&root, &bot)).await;
+}
+
+/// [`forget_closed`] for every agent with secrets of its own: at each
+/// connect of the tool host, for a close it missed.
+pub async fn forget_all_closed(client: &agent_client::Client) {
+    for bot in root().map(|root| agents(&root)).unwrap_or_default() {
+        forget_closed(client, &bot).await;
+    }
 }
 
 /// The person's message answering `request`: where its values went, or
@@ -313,43 +448,58 @@ pub fn answer(request: &Request, saved: Option<&[PathBuf]>) -> String {
 /// that asked `request`.
 pub fn relation(request: &Request, node: i64, outcome: Outcome) -> Value {
     let call = request.id.split_once('/').map_or("", |(_, call)| call);
-    json!({"kind": ANSWERED, "target": {"node": node, "call_id": call},
-    "body": {"outcome": match outcome {
-        Outcome::Saved => "saved",
-        Outcome::Declined => "declined",
-    }}})
+    let body = match outcome {
+        Outcome::Saved(Scope::Agent) => json!({"outcome": "saved", "for": "agent"}),
+        Outcome::Saved(Scope::Project) => json!({"outcome": "saved", "for": "project"}),
+        Outcome::Declined => json!({"outcome": "declined"}),
+    };
+    json!({"kind": ANSWERED, "target": {"node": node, "call_id": call}, "body": body})
 }
 
-/// What the person did with the request a call `item` made, read from
-/// the relations its entry carries about it ([`crate::asks::related_to`]):
-/// none while it waits for them.
-pub fn outcome_of(item: &Value) -> Option<Outcome> {
-    let answered = (item["relations"].as_array().into_iter().flatten())
-        .find(|relation| relation["kind"] == ANSWERED)?;
-    match answered["body"]["outcome"].as_str()? {
-        "saved" => Some(Outcome::Saved),
-        "declined" => Some(Outcome::Declined),
+/// What the person did with a request, as `relation`, one a history
+/// or a live event carries, says it: none for another kind.
+pub fn outcome(relation: &Value) -> Option<Outcome> {
+    if relation["kind"] != ANSWERED {
+        return None;
+    }
+    let body = &relation["body"];
+    match (body["outcome"].as_str()?, body["for"].as_str()) {
+        ("saved", Some("project")) => Some(Outcome::Saved(Scope::Project)),
+        ("saved", _) => Some(Outcome::Saved(Scope::Agent)),
+        ("declined", _) => Some(Outcome::Declined),
         _ => None,
     }
 }
 
 /// Give `bot` the person's answer to `request`, made by the call at
-/// `node`: with `values`, saved in the state folder `state` first, then
-/// the message saying where; with none, that they declined. Sent once,
+/// `node`: with `values`, saved for `scope` under `root` first, then the
+/// message saying where; with none, that they declined. Sent once,
 /// whichever window sends it, as an ask's answer is
 /// ([`crate::submit_once`]).
 pub async fn give(
     client: &agent_client::Client,
     bot: &str,
     request: &Request,
-    node: i64,
-    state: &Path,
+    node: Option<i64>,
+    root: PathBuf,
+    scope: Scope,
     values: Option<Vec<String>>,
 ) -> Result<Value, String> {
+    // Heard live, the call's node is looked up, as an ask's is.
+    let node = match (node, named(&request.id)) {
+        (Some(node), _) => node,
+        (None, Some((turn, call))) => {
+            crate::asks::call_node(client, bot, &crate::asks::id(turn, call))
+                .await
+                .ok_or("could not find that request; nothing was saved")?
+        }
+        (None, None) => return Err("could not find that request; nothing was saved".into()),
+    };
     let saved = match values {
         Some(values) => {
-            let (state, request) = (state.to_owned(), request.clone());
-            let saved = tokio::task::spawn_blocking(move || save(&state, &request, &values))
+            let dir = place(&root, bot, scope).ok_or("no folder to save it in")?;
+            let request = request.clone();
+            let saved = tokio::task::spawn_blocking(move || save(&dir, &request, &values))
                 .await
                 .map_err(|e| e.to_string())?;
             Some(saved.map_err(|e| format!("could not save it: {e}"))?)
@@ -357,7 +507,7 @@ pub async fn give(
         None => None,
     };
     let outcome = match saved {
-        Some(_) => Outcome::Saved,
+        Some(_) => Outcome::Saved(scope),
         None => Outcome::Declined,
     };
     let submitted = json!({"bot": bot, "prompt": answer(request, saved.as_deref()),
@@ -370,12 +520,263 @@ pub async fn give(
     })
 }
 
+/// Where a card stands, as it is drawn.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Stands {
+    /// It waits on the person.
+    Open,
+    Saved(Scope),
+    Declined,
+    /// The agent stopped, or took it back, before an answer.
+    Gone,
+}
+
+impl From<Outcome> for Stands {
+    fn from(outcome: Outcome) -> Self {
+        match outcome {
+            Outcome::Saved(scope) => Stands::Saved(scope),
+            Outcome::Declined => Stands::Declined,
+        }
+    }
+}
+
+/// What the person typed for a request in the composer: the values of
+/// its fields given so far, the one being typed, and who they chose to
+/// read it. Nothing else holds the values until they are saved, and
+/// nothing prints them.
+#[derive(Default)]
+pub struct Typing {
+    /// The request typed for, by id.
+    pub id: String,
+    pub given: Vec<String>,
+    pub typed: String,
+    pub scope: Scope,
+}
+
+impl Typing {
+    /// The counts of the values given, as the card's field rows say them.
+    pub fn counts(&self) -> Vec<String> {
+        self.given.iter().map(|value| count(value)).collect()
+    }
+}
+
+/// The dots the field draws, whatever was typed: the count says how much.
+const DOTS: usize = 8;
+
+/// How much was typed or pasted, as the field and a field's row say it,
+/// with nothing else of it: `32 characters`, `1,704 characters, 28 lines`.
+pub fn count(value: &str) -> String {
+    let n = value.chars().count();
+    let chars = match n {
+        1 => "1 character".to_owned(),
+        n => format!("{} characters", thousands(n)),
+    };
+    match value.lines().count() {
+        lines if lines > 1 => format!("{chars}, {} lines", thousands(lines)),
+        _ => chars,
+    }
+}
+
+/// `n` with a comma between each three digits.
+fn thousands(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (at, digit) in digits.chars().enumerate() {
+        if at > 0 && (digits.len() - at) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
+}
+
+/// Text pasted into the field as a file holds it: a terminal's carriage
+/// returns are line ends.
+pub fn pasted(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+/// Who asked and where: the agent as the card names it, and its project.
+pub struct Asker<'a> {
+    pub name: &'a str,
+    pub project: &'a str,
+}
+
+/// The row that says who reads it, `scope` as chosen: `Only halves` or
+/// `Every agent in tally` in the text's weight, how long muted.
+fn readers(asker: &Asker, scope: Scope) -> Line<'static> {
+    let (who, rest) = match scope {
+        Scope::Agent => (format!("Only {}", asker.name), " can read it, until it is done."),
+        Scope::Project => (
+            format!("Every agent in {}", asker.project),
+            " can read it, until you remove it.",
+        ),
+    };
+    Line::from(vec![Span::raw(who), Span::raw(rest).dim()])
+}
+
+/// `request`'s card in `width` columns, asked by `asker`: open, its head,
+/// the agent's why, the setup link whole, a row for each field, `given`
+/// the counts of those given and the next one being typed, and who reads
+/// it as `scope` says; settled, one row. No value is ever drawn.
+pub fn card(
+    request: &Request,
+    stands: Stands,
+    asker: &Asker,
+    given: &[String],
+    scope: Scope,
+    width: usize,
+) -> Vec<Line<'static>> {
+    let width = width.min(crate::measure());
+    let label = request.label.clone();
+    match stands {
+        Stands::Saved(scope) => {
+            let whom = match scope {
+                Scope::Agent => asker.name.to_owned(),
+                Scope::Project => format!("all of {}", asker.project),
+            };
+            return vec![Line::from(vec![
+                Span::raw("✓ ").fg(Color::Green),
+                Span::raw(format!("{label} saved for {whom}")),
+            ])];
+        }
+        Stands::Declined => {
+            return vec![Line::from(vec![
+                Span::raw("✗ ").fg(Color::Red),
+                Span::raw(format!("You declined {label}")),
+            ])];
+        }
+        Stands::Gone => {
+            return vec![Line::from(format!("– The request for {label} went away")).dim()];
+        }
+        Stands::Open => {}
+    }
+    let bar = || Line::from(Span::raw(crate::asks::BAR).dim());
+    let wrapped = |line: Line<'static>, first: Line<'static>| {
+        crate::transcript::wrap_lines(line, width, first, bar())
+    };
+    let mut rows = wrapped(
+        Line::from(format!("Secret for {}: {label}", asker.name)).bold(),
+        Line::from(Span::raw("? ").fg(Color::Yellow).bold()),
+    );
+    for line in request.reason.lines().filter(|line| !line.trim().is_empty()) {
+        rows.extend(wrapped(Line::from(line.trim().to_owned()), bar()));
+    }
+    if let Some(url) = &request.url {
+        rows.extend(wrapped(Line::from(url.clone()), bar()));
+    }
+    let wide = (request.fields.iter())
+        .map(|field| field.label.width())
+        .max()
+        .unwrap_or(0);
+    for (at, field) in request.fields.iter().enumerate() {
+        let mark = match at.cmp(&given.len()) {
+            std::cmp::Ordering::Less => Span::raw("✓ ").fg(Color::Green),
+            std::cmp::Ordering::Equal => Span::raw("→ ").fg(Color::Cyan),
+            std::cmp::Ordering::Greater => Span::raw("□ ").dim(),
+        };
+        let mut spans = vec![mark, Span::raw(field.label.clone())];
+        if let Some(count) = given.get(at) {
+            let pad = wide - field.label.width() + 3;
+            spans.push(Span::raw(format!("{}{count}", " ".repeat(pad))).dim());
+        }
+        rows.extend(wrapped(Line::from(spans), bar()));
+    }
+    rows.extend(wrapped(readers(asker, scope), bar()));
+    rows
+}
+
+/// The empty composer's hint while `request` waits, its `at`th field
+/// next: `Secret “Stripe test key”: paste or type · esc decline`, with
+/// ` · Password (2 of 2)` after the label for several. `esc` goes back a
+/// field past the first. Short of room the label shortens, then goes;
+/// then which field; the keys stay.
+pub fn hint(request: &Request, at: usize, width: usize) -> Vec<Span<'static>> {
+    let esc = match at {
+        0 => crate::hint::Esc::Decline,
+        _ => crate::hint::Esc::Back,
+    };
+    let keys = crate::hint::Keys::new().esc(esc).text();
+    let mut which = match request.fields.get(at) {
+        Some(field) => format!(" · {} ({} of {})", field.label, at + 1, request.fields.len()),
+        None => String::new(),
+    };
+    let rest =
+        |which: &str| "Secret".width() + which.width() + ": paste or type · ".width() + keys.width();
+    if rest(&which) > width {
+        which = String::new();
+    }
+    let room = width.saturating_sub(rest(&which) + " “”".width());
+    let label = match &request.label {
+        label if label.width() <= room => format!(" “{label}”"),
+        label if room >= 4 => format!(" “{}”", crate::transcript::cut(label, room)),
+        _ => String::new(),
+    };
+    let mut spans = vec![
+        Span::raw(format!("Secret{label}{which}: paste or type")).dim(),
+        Span::raw(" · ").dim(),
+    ];
+    spans.extend(crate::hint::spans(&keys));
+    spans
+}
+
+/// The row over what is typed for `request`'s `at`th field, keys only:
+/// `tab all of tally · enter save · esc clear`, `tab halves only` once
+/// widened, and `enter next` before the last field. For several, the
+/// field leads: `Password (2 of 2) · …`, its count going short of room,
+/// then the keys giving way as every row of keys does, `esc` last.
+pub fn keys_row(
+    request: &Request,
+    at: usize,
+    asker: &Asker,
+    scope: Scope,
+    width: usize,
+) -> Line<'static> {
+    let enter = match at + 1 >= request.fields.len() {
+        true => "save",
+        false => "next",
+    };
+    let tab = match scope {
+        Scope::Agent => format!("all of {}", asker.project),
+        Scope::Project => format!("{} only", asker.name),
+    };
+    let keys = format!("tab {tab} · enter {enter} · esc clear");
+    let width = width.saturating_sub(2);
+    let field = request.fields.get(at).map(|field| {
+        let counted = format!("{} ({} of {})", field.label, at + 1, request.fields.len());
+        match counted.width() + " · ".width() + keys.width() <= width {
+            true => counted,
+            false => field.label.clone(),
+        }
+    });
+    let mut spans = vec![Span::raw("  ")];
+    if let Some(field) = field {
+        let room = width.saturating_sub(field.width() + " · ".width());
+        spans.push(Span::raw(field));
+        spans.push(Span::raw(" · ").dim());
+        spans.extend(crate::hint::spans(&crate::hint::fit(&keys, room)));
+    } else {
+        spans.extend(crate::hint::spans(&crate::hint::fit(&keys, width)));
+    }
+    Line::from(spans)
+}
+
+/// The field's row: eight dots for anything typed, whatever its length,
+/// then the count, muted; the lead is the composer's.
+pub fn field(typed: &str) -> Vec<Span<'static>> {
+    vec![
+        Span::raw("•".repeat(DOTS)),
+        Span::raw(format!(" {}", count(typed))).dim(),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ratatui::style::Modifier;
     use std::os::unix::fs::PermissionsExt;
 
-    fn state() -> PathBuf {
+    fn root() -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "sonny-secrets-{}-{}",
             std::process::id(),
@@ -389,11 +790,47 @@ mod tests {
         std::fs::metadata(path).unwrap().permissions().mode() & 0o777
     }
 
+    fn texts(lines: &[Line]) -> Vec<String> {
+        (lines.iter())
+            .map(|line| line.spans.iter().map(|span| span.content.as_ref()).collect())
+            .collect()
+    }
+
+    fn stripe() -> Request {
+        call(
+            "secret:4/c1",
+            &json!({"label": "Stripe test key",
+                "reason": "To run the checkout tests in Stripe's test mode.",
+                "url": "https://dashboard.stripe.com/test/apikeys"}),
+        )
+        .unwrap()
+    }
+
+    fn registry() -> Request {
+        call("secret:5/c2", &json!({"label": "Registry sign-in", "reason": "To publish.",
+            "fields": [{"name": "user", "label": "Username"}, {"name": "password", "label": "Password"}]}))
+        .unwrap()
+    }
+
+    /// The span of `line` that reads `text`.
+    fn span<'a>(line: &'a Line<'static>, text: &str) -> &'a Span<'static> {
+        (line.spans.iter())
+            .find(|span| span.content == text)
+            .unwrap_or_else(|| panic!("no {text:?} in {line:?}"))
+    }
+
+    fn dim(span: &Span) -> bool {
+        span.style.add_modifier.contains(Modifier::DIM)
+    }
+
+    const HALVES: Asker = Asker {
+        name: "halves",
+        project: "tally",
+    };
+
     #[test]
     fn a_call_is_checked_as_the_tool_says() {
-        let asked = json!({"label": " Stripe test key ", "reason": "Charges in tests.",
-            "url": "https://dashboard.stripe.com/test/apikeys"});
-        let request = call("secret:4/c1", &asked).unwrap();
+        let request = stripe();
         assert_eq!(request.label, "Stripe test key");
         assert_eq!(
             request.url.as_deref(),
@@ -429,6 +866,15 @@ mod tests {
         )
         .unwrap();
         assert_eq!(said["id"], "secret:4/c1");
+        // 10. The agent can't ask for its project: there is no such
+        // argument, and one given is refused by the schema.
+        let tool = tool();
+        let properties = tool["parameters"]["properties"].as_object().unwrap();
+        assert_eq!(
+            properties.keys().collect::<Vec<_>>(),
+            ["fields", "label", "reason", "url"]
+        );
+        assert_eq!(tool["parameters"]["additionalProperties"], false);
     }
 
     #[test]
@@ -442,41 +888,55 @@ mod tests {
     }
 
     #[test]
+    fn an_agent_s_secrets_and_its_project_s_have_folders_of_their_own() {
+        let root = Path::new("/s");
+        assert_eq!(
+            place(root, "tally.halves", Scope::Agent),
+            Some(PathBuf::from("/s/agents/tally.halves"))
+        );
+        assert_eq!(
+            place(root, "tally.halves", Scope::Project),
+            Some(PathBuf::from("/s/projects/tally"))
+        );
+        assert_eq!(
+            place(root, "tally.lead", Scope::Project),
+            Some(PathBuf::from("/s/projects/tally"))
+        );
+        assert_eq!(place(root, "..", Scope::Agent), None);
+    }
+
+    #[test]
     fn a_value_is_saved_for_the_person_alone_and_replaced_by_the_next() {
-        let state = state();
-        let request = call(
-            "secret:4/c1",
-            &json!({"label": "Stripe test key", "reason": "x"}),
-        )
-        .unwrap();
-        let paths = save(&state, &request, &["sk_test_1 ".into()]).unwrap();
-        assert_eq!(paths, vec![state.join("secrets/stripe-test-key")]);
+        let root = root();
+        let dir = place(&root, "tally.halves", Scope::Agent).unwrap();
+        let request = stripe();
+        let paths = save(&dir, &request, &["made-up one ".into()]).unwrap();
+        assert_eq!(paths, vec![dir.join("stripe-test-key")]);
         // Kept as typed: a space in a password is part of it.
-        assert_eq!(std::fs::read_to_string(&paths[0]).unwrap(), "sk_test_1 ");
+        assert_eq!(std::fs::read_to_string(&paths[0]).unwrap(), "made-up one ");
         assert_eq!(mode(&paths[0]), 0o600);
-        assert_eq!(mode(&state.join("secrets")), 0o700);
-        save(&state, &request, &["sk_test_2".into()]).unwrap();
-        assert_eq!(std::fs::read_to_string(&paths[0]).unwrap(), "sk_test_2");
+        assert_eq!(mode(&dir), 0o700);
+        assert_eq!(mode(&root.join("agents")), 0o700);
+        save(&dir, &request, &["made-up two".into()]).unwrap();
+        assert_eq!(std::fs::read_to_string(&paths[0]).unwrap(), "made-up two");
         // Nothing half-written is left beside it.
-        assert_eq!(saved(&state).len(), 1);
-        assert!(save(&state, &request, &[String::new()]).is_err());
-        assert!(save(&state, &request, &["a".into(), "b".into()]).is_err());
+        assert_eq!(saved(&root).len(), 1);
+        assert!(save(&dir, &request, &[String::new()]).is_err());
+        assert!(save(&dir, &request, &["a".into(), "b".into()]).is_err());
     }
 
     #[test]
     fn fields_are_saved_as_a_folder_listed_and_removed() {
-        let state = state();
+        let root = root();
+        let dir = place(&root, "tally.halves", Scope::Project).unwrap();
         let one = call(
             "secret:4/c1",
-            &json!({"label": "GitHub login", "reason": "x"}),
+            &json!({"label": "Registry sign-in", "reason": "x"}),
         )
         .unwrap();
-        save(&state, &one, &["old".into()]).unwrap();
-        let two = call("secret:5/c2", &json!({"label": "GitHub login", "reason": "x",
-            "fields": [{"name": "user", "label": "User"}, {"name": "password", "label": "Password"}]}))
-        .unwrap();
-        let paths = save(&state, &two, &["octo".into(), "hunter2".into()]).unwrap();
-        let at = state.join("secrets/github-login");
+        save(&dir, &one, &["old".into()]).unwrap();
+        let paths = save(&dir, &registry(), &["octo".into(), "hunter2".into()]).unwrap();
+        let at = dir.join("registry-sign-in");
         assert_eq!(paths, vec![at.join("user"), at.join("password")]);
         assert_eq!(mode(&at), 0o700);
         assert_eq!(
@@ -484,44 +944,71 @@ mod tests {
             "hunter2"
         );
         assert_eq!(mode(&at.join("password")), 0o600);
-        let listed = saved(&state);
+        let listed = saved(&root);
         assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].name, "github-login");
-        assert_eq!(listed[0].fields, vec!["password", "user"]);
-        assert!(remove(&state, "../secrets").is_err());
-        assert!(remove(&state, "nothing").is_err());
-        remove(&state, "github-login").unwrap();
-        assert!(saved(&state).is_empty());
+        let secret = &listed[0];
+        assert_eq!(
+            (secret.scope, secret.owner.as_str(), secret.name.as_str()),
+            (Scope::Project, "tally", "registry-sign-in")
+        );
+        assert_eq!((secret.label.as_str(), secret.fields), ("Registry sign-in", 2));
+        let wrong = Saved {
+            name: "../projects".into(),
+            ..secret.clone()
+        };
+        assert!(remove(&root, &wrong).is_err());
+        let nothing = Saved {
+            name: "nothing".into(),
+            ..secret.clone()
+        };
+        assert!(remove(&root, &nothing).is_err());
+        remove(&root, secret).unwrap();
+        assert!(saved(&root).is_empty());
     }
 
     #[test]
     fn a_secrets_folder_that_is_a_link_is_refused() {
-        let (state, elsewhere) = (state(), state());
+        let (root, elsewhere) = (root(), root());
         std::fs::write(elsewhere.join("stripe-test-key"), "keep").unwrap();
-        std::os::unix::fs::symlink(&elsewhere, state.join("secrets")).unwrap();
-        let request = call(
-            "secret:4/c1",
-            &json!({"label": "Stripe test key", "reason": "x"}),
-        )
-        .unwrap();
-        assert!(save(&state, &request, &["sk".into()]).is_err());
+        std::fs::create_dir_all(root.join("agents")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, root.join("agents/tally.halves")).unwrap();
+        let dir = place(&root, "tally.halves", Scope::Agent).unwrap();
+        assert!(save(&dir, &stripe(), &["sk".into()]).is_err());
         assert_eq!(
             std::fs::read_to_string(elsewhere.join("stripe-test-key")).unwrap(),
             "keep"
         );
     }
 
+    /// 9. An agent's secret is gone once the agent is done, and a
+    /// project's is not.
+    #[test]
+    fn an_agent_s_secret_is_gone_once_it_is_done_and_its_project_s_is_not() {
+        let root = root();
+        let own = place(&root, "tally.halves", Scope::Agent).unwrap();
+        let shared = place(&root, "tally.halves", Scope::Project).unwrap();
+        save(&own, &stripe(), &["sk_own".into()]).unwrap();
+        save(&shared, &registry(), &["octo".into(), "pw".into()]).unwrap();
+        let other = place(&root, "tally.split", Scope::Agent).unwrap();
+        save(&other, &stripe(), &["sk_other".into()]).unwrap();
+        assert_eq!(agents(&root), ["tally.halves", "tally.split"]);
+        forget(&root, "tally.halves").unwrap();
+        assert!(!own.exists());
+        assert!(shared.join("registry-sign-in/password").exists());
+        assert!(other.join("stripe-test-key").exists());
+        assert_eq!(agents(&root), ["tally.split"]);
+        // Forgetting one with none is no error.
+        forget(&root, "tally.halves").unwrap();
+    }
+
     #[test]
     fn the_answer_says_where_and_its_relation_how() {
-        let request = call(
-            "secret:4/c1",
-            &json!({"label": "Stripe test key", "reason": "x"}),
-        )
-        .unwrap();
-        let path = PathBuf::from("/s/secrets/stripe-test-key");
+        let request = stripe();
+        let path = PathBuf::from("/s/agents/tally.halves/stripe-test-key");
         assert_eq!(
             answer(&request, Some(&[path])),
-            "You asked for Stripe test key (secret:4/c1): saved to /s/secrets/stripe-test-key."
+            "You asked for Stripe test key (secret:4/c1): saved to \
+             /s/agents/tally.halves/stripe-test-key."
         );
         assert_eq!(
             answer(&request, None),
@@ -529,13 +1016,162 @@ mod tests {
         );
         // An answer never reads as an ask's.
         assert_eq!(crate::asks::answered(&answer(&request, None)), None);
-        let related = relation(&request, 7, Outcome::Declined);
-        assert_eq!(related["target"], json!({"node": 7, "call_id": "c1"}));
-        let item = json!({"type": "function_call", "name": TOOL, "relations": [related]});
-        assert_eq!(outcome_of(&item), Some(Outcome::Declined));
+        for outcome in [
+            Outcome::Declined,
+            Outcome::Saved(Scope::Agent),
+            Outcome::Saved(Scope::Project),
+        ] {
+            let related = relation(&request, 7, outcome);
+            assert_eq!(related["target"], json!({"node": 7, "call_id": "c1"}));
+            assert_eq!(self::outcome(&related), Some(outcome));
+        }
         assert_eq!(
-            outcome_of(&json!({"type": "function_call", "name": TOOL})),
+            outcome(&json!({"kind": "answer", "body": {"outcome": "saved"}})),
             None
         );
+    }
+
+    /// 1-6. The open card: `?` in the needs-you hue, the head bold, the
+    /// why and the link whole in the text's weight, then who reads it with
+    /// no empty row before, and never a value.
+    #[test]
+    fn the_open_card_reads_as_ruled() {
+        let rows = card(&stripe(), Stands::Open, &HALVES, &[], Scope::Agent, 100);
+        assert_eq!(
+            texts(&rows),
+            [
+                "? Secret for halves: Stripe test key",
+                "┃ To run the checkout tests in Stripe's test mode.",
+                "┃ https://dashboard.stripe.com/test/apikeys",
+                "┃ Only halves can read it, until it is done.",
+            ]
+        );
+        let lead = span(&rows[0], "? ");
+        assert_eq!(lead.style.fg, Some(Color::Yellow));
+        assert!(lead.style.add_modifier.contains(Modifier::BOLD));
+        let head = span(&rows[0], "Secret for halves: Stripe test key");
+        assert!(head.style.add_modifier.contains(Modifier::BOLD));
+        for row in &rows[1..] {
+            assert!(dim(span(row, "┃ ")));
+        }
+        assert!(!dim(span(&rows[1], "To run the checkout tests in Stripe's test mode.")));
+        assert!(!dim(span(&rows[2], "https://dashboard.stripe.com/test/apikeys")));
+        let last = rows.last().unwrap();
+        assert!(!dim(span(last, "Only halves")));
+        assert!(dim(span(last, " can read it, until it is done.")));
+        // 8. Widened to the project.
+        let rows = card(&stripe(), Stands::Open, &HALVES, &[], Scope::Project, 100);
+        assert_eq!(
+            texts(&rows).last().unwrap(),
+            "┃ Every agent in tally can read it, until you remove it."
+        );
+        // 4. The link wraps whole at 30 columns, never cut or shortened.
+        let narrow = texts(&card(&stripe(), Stands::Open, &HALVES, &[], Scope::Agent, 30));
+        let link: String = (narrow.iter())
+            .map(|row| row.trim_start_matches("┃ ").trim_end())
+            .collect::<Vec<_>>()
+            .concat();
+        assert!(link.contains("https://dashboard.stripe.com/test/apikeys"));
+        assert!(narrow.iter().all(|row| !row.contains('…')));
+    }
+
+    /// 16-19. Settled, one row, with no length and no value.
+    #[test]
+    fn a_settled_card_is_one_row() {
+        let one = |stands| texts(&card(&stripe(), stands, &HALVES, &[], Scope::Agent, 100));
+        assert_eq!(
+            one(Stands::Saved(Scope::Agent)),
+            ["✓ Stripe test key saved for halves"]
+        );
+        assert_eq!(
+            one(Stands::Saved(Scope::Project)),
+            ["✓ Stripe test key saved for all of tally"]
+        );
+        assert_eq!(one(Stands::Declined), ["✗ You declined Stripe test key"]);
+        assert_eq!(
+            one(Stands::Gone),
+            ["– The request for Stripe test key went away"]
+        );
+    }
+
+    /// 20. Several fields: a row each after the link, given ones with
+    /// their count, the next live, the rest to come, then who reads it.
+    #[test]
+    fn several_fields_are_one_card_with_a_row_each() {
+        let given = vec![count("octo42")];
+        let rows = card(&registry(), Stands::Open, &HALVES, &given, Scope::Agent, 100);
+        assert_eq!(
+            texts(&rows),
+            [
+                "? Secret for halves: Registry sign-in",
+                "┃ To publish.",
+                "┃ ✓ Username   6 characters",
+                "┃ → Password",
+                "┃ Only halves can read it, until it is done.",
+            ]
+        );
+        assert_eq!(span(&rows[2], "✓ ").style.fg, Some(Color::Green));
+        assert!(dim(span(&rows[2], "   6 characters")));
+        assert_eq!(span(&rows[3], "→ ").style.fg, Some(Color::Cyan));
+        let fresh = card(&registry(), Stands::Open, &HALVES, &[], Scope::Agent, 100);
+        assert_eq!(texts(&fresh)[3], "┃ □ Password");
+        assert!(dim(span(&fresh[3], "□ ")));
+    }
+
+    /// 11. The empty field's hint.
+    #[test]
+    fn the_empty_field_says_what_to_do() {
+        let text = |spans: Vec<Span>| -> String { spans.iter().map(|s| s.content.as_ref()).collect() };
+        assert_eq!(
+            text(hint(&stripe(), 0, 100)),
+            "Secret “Stripe test key”: paste or type · esc decline"
+        );
+        assert_eq!(
+            text(hint(&registry(), 1, 100)),
+            "Secret “Registry sign-in” · Password (2 of 2): paste or type · esc back"
+        );
+        // Short of room the label shortens, then goes, and esc stays.
+        assert!(text(hint(&stripe(), 0, 44)).ends_with("esc decline"));
+        assert_eq!(text(hint(&stripe(), 0, 30)), "Secret: paste or type · esc decline");
+    }
+
+    /// 12, 13, 21. Typed: the keys over the field, eight dots whatever
+    /// the length, and the count.
+    #[test]
+    fn typed_the_field_shows_eight_dots_and_a_count_and_the_keys_over_it() {
+        let text = |line: Line| -> String { line.spans.iter().map(|s| s.content.as_ref()).collect() };
+        let row = keys_row(&stripe(), 0, &HALVES, Scope::Agent, 100);
+        assert_eq!(text(row.clone()), "  tab all of tally · enter save · esc clear");
+        assert!(!dim(span(&row, "tab")));
+        assert!(dim(span(&row, " all of tally")));
+        assert_eq!(
+            text(keys_row(&stripe(), 0, &HALVES, Scope::Project, 100)),
+            "  tab halves only · enter save · esc clear"
+        );
+        assert_eq!(
+            text(keys_row(&registry(), 0, &HALVES, Scope::Agent, 100)),
+            "  Username (1 of 2) · tab all of tally · enter next · esc clear"
+        );
+        assert_eq!(
+            text(keys_row(&registry(), 1, &HALVES, Scope::Agent, 100)),
+            "  Password (2 of 2) · tab all of tally · enter save · esc clear"
+        );
+        assert_eq!(
+            text(keys_row(&registry(), 1, &HALVES, Scope::Agent, 60)),
+            "  Password · tab all of tally · enter save · esc clear"
+        );
+        let value = "made-up value, thirty-two chars!";
+        for typed in ["q", value, &"x".repeat(1704)] {
+            let spans = field(typed);
+            assert_eq!(spans[0].content, "••••••••");
+            assert!(spans[1].style.add_modifier.contains(Modifier::DIM));
+            assert!(!spans.iter().any(|s| s.content.contains(typed)));
+        }
+        assert_eq!(field(value)[1].content, " 32 characters");
+        assert_eq!(count("a"), "1 character");
+        let lines = "x".repeat(60) + &"\nx".repeat(27);
+        assert_eq!(count(&lines), "114 characters, 28 lines");
+        assert_eq!(count(&"y".repeat(1704)), "1,704 characters");
+        assert_eq!(pasted("a\r\nb\rc"), "a\nb\nc");
     }
 }
