@@ -1612,6 +1612,13 @@ async fn called(reach: &Reach, invocation: &Invocation, name: &str, arguments: &
             .map_err(|e| ("tool_failed", e.to_string()))?
             .map_err(|e| ("ask_refused", e))
         }
+        crate::secrets::TOOL => {
+            let Some(turn) = invocation.turn else {
+                return Err(("no_caller", "the call names no turn".into()));
+            };
+            crate::secrets::served(arguments, turn, &invocation.call)
+                .map_err(|e| ("secret_refused", e))
+        }
         AUTOMATIONS => {
             // The daemon's store says whose automations are the caller's:
             // its id there, as fires deliver to it.
@@ -2532,7 +2539,13 @@ pub enum Admitted {
 fn needs_place(call: &Value) -> bool {
     match call["name"].as_str() {
         Some(
-            EXEC | BROWSER | DESKTOP | WORKFLOW | crate::reactions::TOOL | crate::problems::TOOL,
+            EXEC
+            | BROWSER
+            | DESKTOP
+            | WORKFLOW
+            | crate::reactions::TOOL
+            | crate::problems::TOOL
+            | crate::secrets::TOOL,
         ) => false,
         Some(AUTOMATIONS) => looks(&call["arguments"]),
         _ => true,
@@ -5692,6 +5705,7 @@ mod tests {
             WORKFLOW,
             crate::asks::TOOL,
             crate::asks::CLOSE,
+            crate::secrets::TOOL,
             crate::plan::TOOL,
             crate::margin::TOOL,
             crate::live::TOOL,

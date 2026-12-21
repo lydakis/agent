@@ -672,6 +672,13 @@ pub fn programs() -> Option<PathBuf> {
     home().map(|home| home.join("programs"))
 }
 
+/// Where Sonny keeps the secrets the person gives agents, `secrets` in the
+/// agent's home: kept from agents ([`crate::hidden`]), each of which reads
+/// its own part of it again by its `readable` setting.
+pub fn secrets() -> Option<PathBuf> {
+    home().map(|home| home.join("secrets"))
+}
+
 /// Where the agent's clients keep the sockets of programs they run outside
 /// the sandbox for bots, `run` in the agent's home, such as Sonny's
 /// agent-desktop host and agent-browser sessions: the daemon walls it off
@@ -1329,6 +1336,7 @@ mod tests {
         assert_eq!(home(), Some(person.join(".agent")));
         assert_eq!(home_in(Path::new("/h")), Path::new("/h/.agent"));
         assert_eq!(path(), Some(person.join(".agent/config.toml")));
+        assert_eq!(secrets(), Some(person.join(".agent/secrets")));
         // Named: `~` read as the home, a relative path from here.
         let named = |given: &str| named_home(std::ffi::OsStr::new(given), Some(Path::new("/h")));
         assert_eq!(named("~/apps/.sonny"), Some("/h/apps/.sonny".into()));

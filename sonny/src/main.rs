@@ -17,6 +17,7 @@ mod asks;
 mod attach;
 mod audit;
 mod auto_update;
+mod awake;
 mod away;
 mod background;
 mod banner;
@@ -67,6 +68,7 @@ mod key_loop_test;
 mod link;
 mod links;
 mod list;
+mod listen;
 mod live;
 mod login;
 mod look;
@@ -110,6 +112,8 @@ mod rules;
 mod said;
 mod scheduler;
 mod screen;
+mod secrets;
+mod secrets_view;
 mod seed;
 mod served;
 mod settings;
@@ -216,11 +220,10 @@ const IDLE_FRAME: Duration = Duration::from_secs(1);
 /// template's blanks read: a margin's file poll's pace.
 const SOURCES_FRESH: Duration = Duration::from_secs(1);
 /// How often a window looks round (its jobs' answers, what it reads now
-/// and then, what moves) while something on it moves or it heard from the
-/// person or the daemon within [`LIVELY_FOR`]; otherwise once a frame, so
-/// an idle window wakes once a second, not ten times.
+/// and then, what moves) while something on it moves ([`App::moving`]);
+/// otherwise once a frame, so a still window wakes once a second, not ten
+/// times. Keys and the daemon's events wake it at once either way.
 const LIVELY_TICK: Duration = Duration::from_millis(100);
-const LIVELY_FOR: Duration = Duration::from_secs(5);
 
 /// The terminal's keys, mouse and answers, sent on as they come until the
 /// window lets go of `keys`. The read blocks until the terminal says
@@ -250,38 +253,19 @@ async fn read_keys(keys: tokio::sync::mpsc::UnboundedSender<Event>) {
     }
 }
 
-/// How long a window waits before it looks round again: [`LIVELY_TICK`]
-/// while something on it moves or it heard from the person or the daemon
-/// within [`LIVELY_FOR`], `quiet` ago; otherwise a frame.
-fn tick_every(moving: bool, quiet: Duration) -> Duration {
-    match moving || quiet < LIVELY_FOR {
-        true => LIVELY_TICK,
-        false => IDLE_FRAME,
-    }
-}
-
-/// Whether looking round redraws the window: while something moves, on an
-/// idle window's tick, which is its frame and moves its clocks on, and
-/// once a frame has passed since the last draw (`drawn` ago).
-fn tick_draws(moving: bool, lively: bool, drawn: Option<Duration>) -> bool {
-    moving || !lively || drawn.is_none_or(|ago| ago >= IDLE_FRAME)
-}
 /// How much history a window reads in its first batch: about a
 /// screenful, drawn at once; the pages above it are read beside the loop
 /// and drawn as they come ([`App::older`]), as on scrolling up.
 const HISTORY_ITEMS: u64 = OLDER_ITEMS;
-/// How many nodes a page of the walk back to the last node drawn reads,
-/// on reconnecting or a repaint: every page is read before any is drawn,
-/// so fewer, larger pages.
-const EVERY_PAGE_NODES: u64 = 200;
 /// The most of a waiting message's words read to stage it: all the
 /// daemon gives one `prompts` read, past what a staged row shows unfolded.
 const PROMPT_READ_BYTES: usize = 256 * 1024;
 /// How much older history is drawn at a time as the view nears its top:
 /// a page drawn while the wheel turns, so small enough not to stall it.
 const OLDER_ITEMS: u64 = 50;
-/// How many nodes the way up to the first turn reads at a time, cut
-/// into pages of [`OLDER_ITEMS`].
+/// A walk through history references, either up to the first turn or
+/// back to the last node drawn on reconnect. Ask for the daemon's full
+/// page. Bodies and the pages drawn on scroll keep their smaller limits.
 const WALKED_ITEMS: u64 = 400;
 /// How long a read that failed, or was cut short, waits before it is
 /// asked again: the pages it would draw wait, and what was drawn of it is
@@ -2221,6 +2205,7 @@ async fn read_status_of(
             },
             _ => Seen {
                 asks: Vec::from_iter(ask),
+                ..Default::default()
             },
         };
         // Done: closed, by itself, its lead or the person, once no turn of
@@ -2481,7 +2466,7 @@ async fn fill_status(
     // Cached positives from an earlier refresh may have closed without
     // a new turn. Keep the negatives and this pass's own fresh results.
     if view.waiting.is_none() {
-        asks_seen.retain(|_, (_, seen)| seen.asks.is_empty());
+        asks_seen.retain(|_, (_, seen)| seen.is_empty());
     }
     // The agents unread as the card opened: once each is read, the rest is
     // read as a refresh reads it, whole.
@@ -2707,7 +2692,7 @@ async fn read_asks(
         .filter(|bot| bot.head.is_some() && bot.running_turn.is_none())
         .filter_map(|bot| Some((bot.name.as_str(), bot.last.as_ref()?.turn)))
         .filter(|(name, last)| {
-            (asks_seen.get(*name)).is_none_or(|(turn, seen)| turn != last || !seen.asks.is_empty())
+            (asks_seen.get(*name)).is_none_or(|(turn, seen)| turn != last || !seen.is_empty())
         })
         .collect();
     if unread.is_empty() {
@@ -4830,6 +4815,11 @@ async fn run() -> Result<bool, String> {
     app.pinned = settings.project_color.clone();
     set_measure(settings.text_width);
     app.drag_width = settings.drag_width;
+    // Listening the window before left on is this one's now, unless
+    // listen was turned off meanwhile: stopped once voice, which may be
+    // reading, has come too ([`App::voice_comes`]).
+    app.listen = listen::Listen::left();
+    app.screen.listen = settings.listen;
     margin::set_limits(settings.margin_notes, settings.margin_note_lines);
     app.blanks.store = Some(app.options.store.clone());
     app.set_template_settings(&settings);
@@ -4911,6 +4901,8 @@ async fn run() -> Result<bool, String> {
         if let Some(voice) = voice::Voice::left() {
             voice.leave();
         }
+        // Listening this window took as it opened goes back with it.
+        app.listen_leaves();
         return Ok(true);
     }
     // What the window still reads beside it, no one will see: hung up,
@@ -6548,10 +6540,11 @@ fn unknown_command(prompt: &str) -> Option<String> {
 /// the slash: name and what it does, in the Sonny Rulebook's order (talk,
 /// agents, this agent, work without you, every project, Sonny). Each
 /// has one name.
-const COMMANDS: [(&str, &str); 31] = [
+const COMMANDS: [(&str, &str); 33] = [
     ("/side", "Start a side chat with a copy of this agent"),
     ("/zen", "Talk about one thing and keep the rest for later"),
     ("/voice", "Talk with this agent out loud"),
+    ("/listen", "Hear one of the agent's replies read aloud"),
     ("/reply", "Quote one of the agent's replies to answer it"),
     ("/react", "React to one of the agent's replies"),
     ("/copy", "Copy the last reply as Markdown"),
@@ -6567,6 +6560,10 @@ const COMMANDS: [(&str, &str); 31] = [
     (
         "/memory",
         "Show what agents remember about you and this project",
+    ),
+    (
+        "/secrets",
+        "Show the secrets you gave agents, and remove them",
     ),
     ("/model", "Pick the model, effort and speed"),
     (
@@ -6608,6 +6605,9 @@ const ZEN_ENDS: &str = "End zen and hear what was kept";
 
 /// `/voice`'s line while voice is on.
 const VOICE_ENDS: &str = "Stop voice";
+
+/// `/listen`'s line while a reading plays or waits.
+const LISTEN_ENDS: &str = "Stop reading aloud";
 
 /// `/pin`'s line while this window's agent is pinned.
 const UNPIN: &str = "Unpin this agent";
@@ -7171,6 +7171,18 @@ enum Switching {
     Failed(String),
 }
 
+/// Whose the list of the bot's replies is, open over the composer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum RepliesFor {
+    /// `/react`'s: the pick answers the emoji sent next.
+    #[default]
+    React,
+    /// `/reply`'s: the pick is quoted.
+    Reply,
+    /// `/listen`'s: the pick is read aloud.
+    Listen,
+}
+
 /// What waits on a reply's first line ([`App::reply_first`]).
 enum AfterFirst {
     /// Picked for the emoji sent next.
@@ -7509,6 +7521,8 @@ struct Watch {
     sky: Option<sky::View>,
     /// `/problems` holds it instead.
     problems: Option<problems_view::View>,
+    /// `/secrets` holds it instead.
+    secrets: Option<secrets_view::View>,
     /// The row of the picked item (`/background`'s, `/commons`'s or
     /// `/status`'s) as the pane last drew it, so a new pick scrolls to it
     /// and scrolling otherwise stays put.
@@ -7694,6 +7708,7 @@ impl Watch {
             && self.memory.is_none()
             && self.sky.is_none()
             && self.problems.is_none()
+            && self.secrets.is_none()
     }
 
     /// `/status` as rows of its own: no other view and no run's page over
@@ -7764,6 +7779,7 @@ struct Search {
     /// among equals: their place in `prompts`, and the chars matched.
     found: Vec<(usize, Vec<usize>)>,
     pick: usize,
+    wide: Option<(usize, usize)>,
 }
 
 impl Search {
@@ -7773,6 +7789,7 @@ impl Search {
             typed: String::new(),
             found: Vec::new(),
             pick: 0,
+            wide: None,
         };
         search.narrow();
         search
@@ -7788,13 +7805,54 @@ impl Search {
         (Line::from(keys), cursor as u16)
     }
 
+    /// Only build the rows on screen. The reverse band still reaches the
+    /// widest match, even when it is off screen. Keep that width until
+    /// the filter or terminal width changes, and stop measuring as soon
+    /// as one row fills the available columns.
+    fn rows(&mut self, width: usize, room: usize) -> Vec<Line<'static>> {
+        let shown = list::window(self.found.len(), self.pick, room);
+        if shown.is_empty() {
+            return vec![Line::default()];
+        }
+        let limit = width.saturating_sub(6);
+        let wide = match self.wide {
+            Some((at, wide)) if at == limit => wide,
+            _ => {
+                let mut wide = 0;
+                for &(at, _) in &self.found {
+                    let text = &self.prompts[at].1;
+                    wide = wide.max(transcript::cut_width(text, limit));
+                    if wide >= limit.max(1) {
+                        break;
+                    }
+                }
+                self.wide = Some((limit, wide));
+                wide
+            }
+        };
+        let first = shown.start;
+        let items: Vec<_> = self.found[shown]
+            .iter()
+            .map(|(at, found)| {
+                let text = &self.prompts[*at].1;
+                list::Item::new(transcript::cut(text, limit), "").found(found)
+            })
+            .collect();
+        list::lines_of(&items, first, self.pick, (wide, false), width)
+    }
+
     /// The matches for what is typed now, the best picked.
     fn narrow(&mut self) {
+        self.wide = None;
+        self.pick = 0;
+        if self.typed.is_empty() {
+            self.found = (0..self.prompts.len()).map(|at| (at, Vec::new())).collect();
+            return;
+        }
         let texts = self.prompts.iter().map(|(_, text)| text.as_str());
         self.found = (fuzzy::rank(texts, &self.typed, |_| 0.0).into_iter())
             .map(|(at, found)| (at, found.at))
             .collect();
-        self.pick = 0;
     }
 }
 
@@ -7974,6 +8032,22 @@ struct App {
     cards: HashMap<String, (u64, asks::Ask, bool)>,
     /// How many cards were drawn, which numbers the next.
     card_count: u64,
+    /// The secret cards drawn here, by request id: the number their rows
+    /// are tagged with, and the request.
+    secret_cards: HashMap<String, (u64, secrets::Request)>,
+    /// The requests that wait on the person here, by id, oldest first.
+    /// The composer is the first one's field ([`App::secret_field`]).
+    secrets_open: Vec<String>,
+    /// How each request settled, as heard or answered from here.
+    secrets_settled: HashMap<String, secrets::Stands>,
+    /// What is typed for the first open request. Never sent as a message,
+    /// kept in the composer's history or a draft, or written to a log.
+    secret_typing: secrets::Typing,
+    /// Whether the open cards were last drawn with this agent closed,
+    /// when their requests went away.
+    secrets_gone: bool,
+    /// Where the secrets the person gives are kept ([`secrets::root`]).
+    secrets_root: Option<PathBuf>,
     /// The questions of agents below answered from this agent's windows,
     /// kept beside its reactions so a replay draws each where it was
     /// ([`answered`]).
@@ -8212,8 +8286,9 @@ struct App {
     /// replies as they were when it opened: one that comes or goes while
     /// it is open moves no row onto another reply.
     reacting: Option<(Vec<(i64, String)>, list::Picker)>,
-    /// The list is `/reply`'s: the pick is quoted, not reacted to.
-    quoting: bool,
+    /// Whose that list is: `/react`'s, `/reply`'s (the pick quoted) or
+    /// `/listen`'s (the pick read aloud).
+    replies_for: RepliesFor,
     /// The messages quoted over what is being written, in the order
     /// picked: each one row over the composer, sent with the words.
     quotes: Vec<Quote>,
@@ -8569,6 +8644,12 @@ struct App {
     /// The conversation being read for the voice model, beside the
     /// window, as voice starts here or comes here ([`App::voice_seeded`]).
     voice_seed: Option<tokio::task::JoinHandle<Vec<Value>>>,
+    /// `/listen`: replies read aloud, and auto.
+    listen: listen::Listen,
+    /// Replies to read aloud, each read from the daemon beside the
+    /// window, in the order asked ([`App::listen_reads_came`]).
+    listen_reads:
+        std::collections::VecDeque<(i64, tokio::sync::oneshot::Receiver<Result<String, String>>)>,
     /// The running turn, or the newest, was started by something other
     /// than the person: another agent, a task's news, the lookout.
     elsewhere: bool,
@@ -8765,8 +8846,8 @@ struct App {
     /// When what runs for this agent in the background was last read, for
     /// what of it failed.
     behind_read: Option<Instant>,
-    /// How the turns fires sent ended, asked beside the loop.
-    behind: Option<tokio::task::JoinHandle<HashMap<String, Value>>>,
+    /// What runs for this agent in the background, read beside the loop.
+    behind: Option<tokio::task::JoinHandle<Option<Behind>>>,
     /// Keep the last disk and temporary-folder alerts as the next sample
     /// runs, at most one per window even across closing and reopening.
     temp_read: Option<(Instant, Alerts)>,
@@ -9084,6 +9165,26 @@ fn seat_profile(made: Option<&str>, lead: bool, folder: &std::path::Path) -> Opt
             .ok()
             .and_then(|info| project::lead_profile(&info).ok()),
         (None, false) => None,
+    }
+}
+
+/// A notice `width` wide that ends in a door, the words after its last
+/// ` · `: too long, the words before it are cut at a word with `…` and
+/// the door stays, as a way on is what the notice is for. A word's
+/// trailing `:`, `;` or `,` goes with the cut.
+fn keep_door(notice: &str, width: usize) -> String {
+    match notice.rsplit_once(" · ") {
+        Some((why, door)) if notice.width() > width && door.width() + 4 < width => {
+            let room = width - door.width() - 4;
+            let ends = why.match_indices(' ').map(|(at, _)| at);
+            let kept = ends
+                .map(|at| why[..at].trim_end_matches([' ', ':', ';', ',']))
+                .take_while(|kept| kept.width() <= room)
+                .last()
+                .unwrap_or_default();
+            format!("{kept}… · {door}")
+        }
+        _ => notice.to_owned(),
     }
 }
 
@@ -10516,6 +10617,12 @@ impl App {
             unpinned: Vec::new(),
             cards: HashMap::new(),
             card_count: 0,
+            secret_cards: HashMap::new(),
+            secrets_open: Vec::new(),
+            secrets_settled: HashMap::new(),
+            secret_typing: Default::default(),
+            secrets_gone: false,
+            secrets_root: secrets::root(),
             answered: answered::Answered::default(),
             drawn_after: HashMap::new(),
             cards_kept: 0,
@@ -10612,7 +10719,7 @@ impl App {
             quote_reading: None,
             picking: None,
             reading_first: std::collections::VecDeque::new(),
-            quoting: false,
+            replies_for: RepliesFor::React,
             quotes: Vec::new(),
             reacting: None,
             finding: None,
@@ -10747,6 +10854,8 @@ impl App {
             zen: None,
             voice: None,
             voice_seed: None,
+            listen: listen::Listen::default(),
+            listen_reads: std::collections::VecDeque::new(),
             elsewhere: false,
             colors: false,
             pinned: BTreeMap::new(),
@@ -10963,7 +11072,6 @@ impl App {
         mut keys: tokio::sync::mpsc::UnboundedReceiver<Event>,
     ) -> Result<(), String> {
         let mut ticked = Instant::now();
-        let mut heard = Instant::now();
         // A terminal waking with the Mac can be slow to answer the cursor
         // query a resize makes, and a draw then fails; the next tick draws
         // again, and only a terminal that keeps failing ends the client.
@@ -11055,6 +11163,7 @@ impl App {
                 // not taken yet is the next window's.
                 if self.switch_to.is_some() {
                     self.voice_leaves();
+                    self.listen_leaves();
                     let mut left = KEYS_LEFT.lock().unwrap_or_else(|e| e.into_inner());
                     while let Ok(event) = keys.try_recv() {
                         if matches!(event, Event::Key(_) | Event::Paste(_)) {
@@ -11064,14 +11173,15 @@ impl App {
                 }
                 return Ok(());
             }
-            let every = tick_every(self.moving(), heard.elapsed());
-            let lively = every == LIVELY_TICK;
+            let every = match self.moving() {
+                true => LIVELY_TICK,
+                false => IDLE_FRAME,
+            };
             let next_tick = ticked + every;
             // The event the last burst of the wheel's notches stopped at,
             // before any newer.
             if let Some(key) = held.take() {
                 keyed = true;
-                heard = Instant::now();
                 self.key(key).await;
                 continue;
             }
@@ -11079,20 +11189,20 @@ impl App {
             // any key typed after.
             if self.switching_to.is_none() && !self.typed_ahead.is_empty() {
                 keyed = true;
-                heard = Instant::now();
                 self.key_typed_ahead().await;
                 continue;
             }
             if let Some(at) = reading::next_change() {
                 sign_due = Some(sign_due.map_or(at, |due| due.min(at)));
             }
-            let meter_due = (self.voice.as_ref()).and_then(|voice| voice.meter.due());
+            let meter_due = (self.voice.as_ref())
+                .and_then(|voice| voice.meter.due())
+                .or(self.listen.helper.as_ref().and(self.listen.meter.due()));
             tokio::select! {
                 // Keys first: whatever else is ready waits for them.
                 biased;
                 Some(key) = keys.recv() => {
                     keyed = true;
-                    heard = Instant::now();
                     let (wheel, chat) = (is_wheel(&key), self.over_chat(&key));
                     self.key(key).await;
                     if wheel {
@@ -11127,7 +11237,6 @@ impl App {
                         continue;
                     }
                     changed = true;
-                    heard = Instant::now();
                     match event {
                         Some(event) => self.unheard = Some(event),
                         None => self.cut = true,
@@ -11145,7 +11254,6 @@ impl App {
                     }
                 } => {
                     changed = true;
-                    heard = Instant::now();
                     // What the layout's worker said, between the daemon's events.
                     let event = match news {
                         Ok(event) => event,
@@ -11212,13 +11320,21 @@ impl App {
                     changed = true;
                     self.voice_came(came);
                 }
+                // What the helper reading aloud said, while voice is off.
+                came = self.listen.came() => {
+                    changed = true;
+                    self.listen_came(came);
+                }
                 // The meter's next cell, while it moves.
                 _ = tokio::time::sleep_until(meter_due.unwrap_or(next_tick).into()), if meter_due.is_some() => {
                     changed |= (self.voice.as_mut()).is_some_and(|voice| voice.meter.advance(Instant::now()));
+                    changed |= self.listen.helper.is_some() && self.listen.meter.advance(Instant::now());
                 }
                 _ = tokio::time::sleep_until(next_tick.into()) => {
+                    // Each tick is a frame: what moves moves on, and a
+                    // still window's clocks count on.
                     ticked = Instant::now();
-                    changed |= tick_draws(self.moving(), lively, drawn.map(|at| at.elapsed()));
+                    changed = true;
                 }
                 _ = tokio::time::sleep_until(sign_due.unwrap_or(next_tick).into()), if sign_due.is_some() => {
                     sign_due = None;
@@ -11226,7 +11342,6 @@ impl App {
                 }
                 _ = self.woken.notified() => {
                     changed = true;
-                    heard = Instant::now();
                 }
                 Some(error) = self.web.failure() => {
                     self.notice = Some(error);
@@ -11254,6 +11369,7 @@ impl App {
             changed |= self.started_in().await;
             // What the person sent lands before the events after it.
             self.wrote();
+            changed |= self.secrets_went_away();
             self.hear();
             changed |= self.drawings();
             changed |= self.prepared().await;
@@ -11327,6 +11443,7 @@ impl App {
             self.switch_came();
             self.side_came();
             self.first_came().await;
+            self.listen_reads_came();
             changed |= self.repaint_came().await;
             self.reached();
             self.switch_asked();
@@ -12032,6 +12149,7 @@ impl App {
             self.switch_came();
             self.side_came();
             self.first_came().await;
+            self.listen_reads_came();
             self.repaint_came().await;
             // Read every few seconds, it wakes no one: waited on here.
             if let Some(job) = self.raising.take() {
@@ -12049,6 +12167,7 @@ impl App {
                 && self.switch_reading.is_none()
                 && self.siding.is_empty()
                 && self.reading_first.is_empty()
+                && self.listen_reads.is_empty()
             {
                 return;
             }
@@ -12086,6 +12205,8 @@ impl App {
                     }
                 }
                 Wrote::TaskAnswered(answering, reply) => self.task_answered(*answering, reply),
+                Wrote::Secret(id, said) => self.secret_answered(id, said),
+                Wrote::SecretsWaiting(waiting) => self.secrets_waiting(waiting),
                 // What it wrote stands; one refused is as before it was
                 // asked.
                 Wrote::Reacted(node, wanted, related, error) => {
@@ -13104,6 +13225,7 @@ impl App {
                         staged: self.staged.iter().map(|(message, _)| *message).collect(),
                         in_line: self.held_in_line(),
                         reviews: approvals::reviews(self.mode).then(|| self.model.clone()),
+                        secrets: self.secrets_open.clone(),
                     };
                     let woken = self.woken.clone();
                     self.reattaching = Some(tokio::spawn(async move {
@@ -13174,7 +13296,11 @@ impl App {
             began,
             approvals,
             notices,
+            secrets: answered,
         } = back;
+        for (id, outcome) in answered {
+            self.settle_secret(&id, outcome.into());
+        }
         self.paused = caught.paused(&client);
         self.catchup.reconnect(
             &self.options.store,
@@ -13331,9 +13457,9 @@ impl App {
         if !self.words() && name == workflow::NAME && !failed {
             self.set_going(name, arguments, output);
         }
-        // Words only, the agent's questions are all of its calls drawn,
-        // and its plan is the margin's alone.
-        let asking = name == asks::TOOL && !asks::lists(arguments);
+        // Words only, the agent's questions and its secret requests are
+        // all of its calls drawn, and its plan is the margin's alone.
+        let asking = (name == asks::TOOL && !asks::lists(arguments)) || name == secrets::TOOL;
         if self.words() && !asking && name != live::TOOL {
             if name == plan::TOOL
                 && !failed
@@ -13379,6 +13505,16 @@ impl App {
         }
         // A question closed shows on its card, not as a row of its own.
         if name == asks::CLOSE && !failed {
+            return;
+        }
+        // A secret asked for stands out where it was asked, as a question
+        // does; the composer is its field while it waits.
+        if name == secrets::TOOL
+            && !failed
+            && let Some(turn) = turn
+            && let Ok(request) = secrets::call(&secrets::id(turn, id), arguments)
+        {
+            self.commit_secret(request);
             return;
         }
         // A decision for the person stands out where it was asked, each
@@ -14361,6 +14497,13 @@ impl App {
     /// react mark under a reply, picks it for the next emoji, and
     /// `unreact/NODE/EMOJI`, one of the person's reactions, takes it off.
     async fn press_row(&mut self, button: &str) {
+        // The listen mark under a reply: read aloud, or stopped.
+        if let Some(node) = button
+            .strip_prefix("listen/")
+            .and_then(|node| node.parse::<i64>().ok())
+        {
+            self.listen_node(node);
+        }
         // The react mark under a reply: picked, as `/react` picks one, for
         // the emoji sent next.
         if let Some(node) = button
@@ -16132,8 +16275,14 @@ impl App {
             self.unpaired = unpaired;
         }
         // Its questions, however far back, read beside the window: pinned
-        // and settled once in ([`App::asks_in`]).
+        // and settled once in ([`App::asks_in`]). Its secret requests too.
         self.asks_bring(from_start);
+        if from_start && self.options.side.is_none() {
+            let (client, bot) = (self.client.clone(), self.bot.clone());
+            self.write(async move {
+                Wrote::SecretsWaiting(secrets::waiting(&client, &bot).await.unwrap_or_default())
+            });
+        }
         if every {
             self.recheck_reactions().await;
         }
@@ -17587,6 +17736,7 @@ impl App {
                 {
                     self.voice_reply(turn);
                 }
+                self.listen_answer();
                 // A reaction was drawn when it was sent.
                 if let Some(node) = data["node"].as_i64()
                     && let Some(item) = read.items.first()
@@ -17742,6 +17892,12 @@ impl App {
                             voice.keep_reply();
                             voice.reply = Some(reply.clone());
                             voice.called = false;
+                        }
+                        if self.listen.auto
+                            && let Some(node) = data["node"].as_i64()
+                        {
+                            self.listen.answer = Some((node, reply.clone()));
+                            self.listen.called = false;
                         }
                         self.keep_reply(reply);
                     }
@@ -17923,6 +18079,7 @@ impl App {
                 if let Some(voice) = &mut self.voice {
                     voice.called = true;
                 }
+                self.listen.called = true;
                 self.said.clear();
                 self.unseen.clear();
                 self.thought.clear();
@@ -18269,6 +18426,7 @@ impl App {
                     _ => {}
                 }
                 self.voice_reply(turn);
+                self.listen_answer();
             }
             "related" => {
                 if margin::is_related(data) {
@@ -18342,6 +18500,7 @@ impl App {
                 || (watch.memory.as_ref()).is_some_and(|view| view.finding())
                 || (watch.audit.as_ref()).is_some_and(|view| view.finding())
                 || (watch.problems.as_ref()).is_some_and(|view| view.finding())
+                || (watch.secrets.as_ref()).is_some_and(|view| view.finding())
         })
     }
 
@@ -18386,6 +18545,7 @@ impl App {
             memory: None,
             sky: None,
             problems: None,
+            secrets: None,
             picked: None,
             pick: None,
             helpers: Vec::new(),
@@ -18654,6 +18814,7 @@ impl App {
             memory: None,
             sky: None,
             problems: None,
+            secrets: None,
             picked: None,
             pick: None,
             helpers: Vec::new(),
@@ -18804,6 +18965,7 @@ impl App {
             memory: None,
             sky: None,
             problems: None,
+            secrets: None,
             picked: None,
             pick: None,
             helpers: Vec::new(),
@@ -18842,6 +19004,7 @@ impl App {
             memory: None,
             sky: None,
             problems: None,
+            secrets: None,
             picked: None,
             pick: None,
             helpers: Vec::new(),
@@ -18919,6 +19082,7 @@ impl App {
             memory: Some(view),
             sky: None,
             problems: None,
+            secrets: None,
             picked: None,
             pick: None,
             helpers: Vec::new(),
@@ -18959,6 +19123,7 @@ impl App {
             memory: None,
             sky: None,
             problems: Some(view),
+            secrets: None,
             picked: None,
             pick: None,
             helpers: Vec::new(),
@@ -18972,6 +19137,41 @@ impl App {
             sent: None,
         });
         self.open_pane(pane::Pane::card("problems", STATUS_KEYS));
+    }
+
+    /// The secrets the person gave agents, every project's, this one's
+    /// first: `/secrets` in the pane, as `/memory` is, until Esc.
+    fn secrets(&mut self) {
+        let view = secrets_view::View::open(self.secrets_root.clone(), self.scope().project);
+        self.watch = Some(Watch {
+            project: self.scope().project,
+            rows: Vec::new(),
+            read: Instant::now(),
+            alerts: Vec::new(),
+            machine: Vec::new(),
+            machine_open: false,
+            open: Vec::new(),
+            background: None,
+            usage: None,
+            audit: None,
+            commons: None,
+            memory: None,
+            sky: None,
+            problems: None,
+            secrets: Some(view),
+            picked: None,
+            pick: None,
+            helpers: Vec::new(),
+            more: false,
+            run: None,
+            stop: None,
+            listed: true,
+            drawn: Default::default(),
+            finding: None,
+            asked: Default::default(),
+            sent: None,
+        });
+        self.open_pane(pane::Pane::card("secrets", STATUS_KEYS));
     }
 
     /// What the agents of every project share: `/commons` in the pane,
@@ -18998,6 +19198,7 @@ impl App {
             memory: None,
             sky: None,
             problems: None,
+            secrets: None,
             picked: None,
             pick: None,
             helpers: Vec::new(),
@@ -19065,6 +19266,7 @@ impl App {
                 self.woken.clone(),
             )),
             problems: None,
+            secrets: None,
             picked: None,
             pick: None,
             helpers: Vec::new(),
@@ -19161,7 +19363,7 @@ impl App {
         // `/memory` reads when it opens, on `a` and after a removal only;
         // `/problems` as it opens and as a report comes.
         if let Some(watch) = &mut self.watch
-            && (watch.memory.is_some() || watch.problems.is_some())
+            && (watch.memory.is_some() || watch.problems.is_some() || watch.secrets.is_some())
         {
             watch.read = Instant::now();
             return;
@@ -19501,16 +19703,14 @@ impl App {
     }
 
     /// Count what runs for this agent in the background again, every ten
-    /// seconds, and what failed of what `/background` lists: files read
-    /// again only once they changed, and the daemon asked at once how the
-    /// turns fires sent ended.
+    /// seconds, and what failed of what `/background` lists: read beside
+    /// the loop (files read again only once they changed, the daemon asked
+    /// how the turns fires sent ended), counted here once the read is in.
     async fn count_behind(&mut self) {
         if let Some(job) = self.behind.take_if(|job| job.is_finished())
-            && let Ok(ended) = job.await
+            && let Ok(Some((turns, items))) = job.await
         {
-            self.turns.extend(ended);
-            let items = self.read_behind();
-            self.behind_counted(items);
+            self.behind_counted(turns, items);
         }
         if self.behind.is_some()
             || self
@@ -19521,49 +19721,47 @@ impl App {
             return;
         }
         self.behind_read = Some(Instant::now());
-        let items = self.read_behind();
-        // How the turns fires sent ended is asked beside the loop, and
-        // counted again once it is told.
-        let unended = background::unended(&items, &self.turns);
-        if !unended.is_empty() {
-            let (client, woken) = (self.client.clone(), self.woken.clone());
-            self.behind = Some(tokio::spawn(async move {
+        let (client, woken) = (self.client.clone(), self.woken.clone());
+        let (store, scope, mut turns) =
+            (self.options.store.clone(), self.scope(), self.turns.clone());
+        self.behind = Some(tokio::spawn(async move {
+            let read = |turns: HashMap<String, Value>| {
+                let (store, scope, store_id) = (
+                    store.clone(),
+                    scope.clone(),
+                    client.store().map(str::to_owned),
+                );
+                tokio::task::spawn_blocking(move || {
+                    read_behind(&store, store_id.as_deref(), &turns, &scope)
+                })
+            };
+            let mut items = read(turns.clone()).await.ok()?;
+            // How the turns fires sent ended is asked, and what failed read
+            // again once it is told.
+            let unended = background::unended(&items, &turns);
+            if !unended.is_empty() {
                 let ended = trigger::ended(&client, unended).await;
                 if !ended.is_empty() {
+                    turns.extend(ended);
+                    items = read(turns.clone()).await.ok()?;
                     woken.notify_one();
                 }
-                ended
-            }));
-        }
-        self.behind_counted(items);
+            }
+            Some((turns, items))
+        }));
     }
 
-    /// What runs for this agent in the background, as its files say.
-    fn read_behind(&self) -> Vec<background::Item> {
-        let scope = self.scope();
-        background::read_around(
-            &self.options.store,
-            self.client.store(),
-            &self.turns,
-            &scope,
-        )
-    }
-
-    /// What [`App::read_behind`] read, counted: what failed of what
+    /// What [`read_behind`] read, counted: what failed of what
     /// `/background` lists, and the triggers' turns kept.
-    fn behind_counted(&mut self, mut items: Vec<background::Item>) {
-        // A trigger that ended goes once its last turn did well, also one
-        // that ended after its turn did, and a one-off its `--if` said no
-        // to. Found among the
-        // rows as read: only those that go are read again.
-        if let Some(store) = self.client.store()
-            && background::forget_done(store, &self.turns) > 0
-        {
-            items = self.read_behind();
-        }
+    fn behind_counted(
+        &mut self,
+        mut turns: HashMap<String, Value>,
+        mut items: Vec<background::Item>,
+    ) {
         let fired: std::collections::HashSet<&String> =
             items.iter().filter_map(|i| i.handle.as_ref()).collect();
-        self.turns.retain(|handle, _| fired.contains(handle));
+        turns.retain(|handle, _| fired.contains(handle));
+        self.turns = turns;
         let scope = self.scope();
         items.retain(|item| background::shown(&scope, item));
         self.count_failures(background::failures(&items));
@@ -20224,6 +20422,7 @@ impl App {
             .map(|&(name, about)| match name {
                 "/zen" if self.zen.is_some() => (name, ZEN_ENDS),
                 "/voice" if self.voice.is_some() => (name, VOICE_ENDS),
+                "/listen" if self.listen.busy() => (name, LISTEN_ENDS),
                 "/pin" if self.pins.has(&self.bot) => (name, UNPIN),
                 _ => (name, about),
             })
@@ -20324,6 +20523,14 @@ impl App {
                 if self.pane_keys
                     && self.finding.is_none()
                     && let Some(view) = self.watch.as_mut().and_then(|w| w.problems.as_mut())
+                    && view.paste(text) =>
+            {
+                return true;
+            }
+            Event::Paste(text)
+                if self.pane_keys
+                    && self.finding.is_none()
+                    && let Some(view) = self.watch.as_mut().and_then(|w| w.secrets.as_mut())
                     && view.paste(text) =>
             {
                 return true;
@@ -20566,6 +20773,7 @@ impl App {
             && watch.memory.is_none()
             && watch.sky.is_none()
             && watch.problems.is_none()
+            && watch.secrets.is_none()
         {
             let plain = !(key.modifiers)
                 .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER);
@@ -20702,6 +20910,7 @@ impl App {
             && watch.memory.is_none()
             && watch.sky.is_none()
             && watch.problems.is_none()
+            && watch.secrets.is_none()
             && watch.run.is_none()
             && watch.stop.is_none()
         {
@@ -20975,8 +21184,13 @@ impl App {
                     KeyCode::Char(' ') if !view.finding() => pane.screen.page(false),
                     KeyCode::Home => pane.screen.hold(usize::MAX),
                     KeyCode::End => pane.screen.latest(),
-                    // Nothing in `/audit` opens or closes.
-                    KeyCode::Left if key.modifiers.is_empty() => self.left_ends(),
+                    // `←` closes the picked call's hosts; with none open,
+                    // it goes back as in every view.
+                    KeyCode::Left if key.modifiers.is_empty() => {
+                        if !view.fold(false) {
+                            self.left_ends();
+                        }
+                    }
                     _ => match view.key(*key) {
                         audit::Key::Stay => {}
                         audit::Key::Close => self.close_pane(true),
@@ -21021,6 +21235,30 @@ impl App {
                         problems_view::Key::Scroll(up) => {
                             pane.screen.scroll(if up { 1 } else { -1 })
                         }
+                    },
+                }
+                return true;
+            }
+            // `/secrets` takes its own keys: picking, `x` to remove and
+            // its confirm, a find.
+            if self.pane_keys
+                && pane.is_card()
+                && let Some(view) = self.watch.as_mut().and_then(|w| w.secrets.as_mut())
+            {
+                match key.code {
+                    _ if switches(key) || key.code == KeyCode::Tab => self.pane_keys = false,
+                    _ if copy && let Some(text) = pane.screen.selected() => {
+                        pane.screen.unselect();
+                        self.copied(&text);
+                    }
+                    KeyCode::PageUp => pane.screen.page(true),
+                    KeyCode::PageDown => pane.screen.page(false),
+                    KeyCode::Char(' ') if !view.finding() => pane.screen.page(false),
+                    KeyCode::Home => pane.screen.hold(usize::MAX),
+                    KeyCode::End => pane.screen.latest(),
+                    _ => match view.key(*key) {
+                        secrets_view::Key::Stay => {}
+                        secrets_view::Key::Close => self.close_pane(true),
                     },
                 }
                 return true;
@@ -21098,7 +21336,8 @@ impl App {
                             && watch.commons.is_none()
                             && watch.memory.is_none()
                             && watch.sky.is_none()
-                            && watch.problems.is_none() =>
+                            && watch.problems.is_none()
+                            && watch.secrets.is_none() =>
                     {
                         watch.more = !watch.more
                     }
@@ -21113,6 +21352,7 @@ impl App {
                             && watch.memory.is_none()
                             && watch.sky.is_none()
                             && watch.problems.is_none()
+                            && watch.secrets.is_none()
                             && let Some(Picked::Agent(bot)) = watch.pick.and_then(|pick| {
                                 card_picks(watch, self.width.max(40)).into_iter().nth(pick)
                             })
@@ -21847,6 +22087,10 @@ impl App {
             }
             // The footer's voice: what f9 does.
             "voice" => self.voice_mute(),
+            // The footer's listen: what reads and what waits stopped; auto
+            // stays on, and with nothing read it does nothing. A reply's
+            // listen mark, `listen/NODE`, is a row's.
+            "listen" if id.is_empty() => self.listen_stop(),
             "status" if self.options.side.is_none() => self.status().await,
             "projects" if self.projects_here() => self.open_projects().await,
             "projects" => {}
@@ -21863,6 +22107,16 @@ impl App {
             },
             "background" if self.options.side.is_none() => self.background(),
             "status" | "background" => {}
+            // A call's `▸` or `▾` in `/audit` clicked: picked, and its
+            // hosts opened or closed.
+            "audit-fold" => {
+                if let Ok(id) = id.parse::<i64>()
+                    && let Some(view) = self.watch.as_mut().and_then(|w| w.audit.as_mut())
+                {
+                    view.toggle(id);
+                    self.pane_keys = true;
+                }
+            }
             // A row of a list in the pane clicked: picked, then `enter`.
             "row" => {
                 let Ok(at) = id.parse::<usize>() else {
@@ -21880,6 +22134,10 @@ impl App {
                         // page, as `/memory`'s rows do.
                         view.click(at);
                         watch.picked = None;
+                        self.pane_keys = true;
+                        return;
+                    } else if let Some(view) = &mut watch.secrets {
+                        view.click(at);
                         self.pane_keys = true;
                         return;
                     } else {
@@ -22039,6 +22297,9 @@ impl App {
             view.keep();
         }
         if let Some(view) = &mut watch.memory {
+            view.keep();
+        }
+        if let Some(view) = &mut watch.secrets {
             view.keep();
         }
         if watch.stop.take().is_some() {
@@ -22520,6 +22781,11 @@ impl App {
             }
             return;
         }
+        // While a secret waits, the composer is its field: what is typed
+        // or pasted there goes nowhere else.
+        if self.secret_composing().is_some() && self.secret_key(&event) {
+            return;
+        }
         // Tab takes the guess at the next message into the composer, as
         // Claude Code and Codex take theirs; it is not sent. Tab does what
         // it does otherwise when none shows.
@@ -22535,6 +22801,7 @@ impl App {
             self.discard_suggestion();
             return;
         }
+        let pane_had = self.pane_keys;
         if self.full_screen(&event) {
             for what in std::mem::take(&mut self.pressed) {
                 self.press(&what).await;
@@ -22544,18 +22811,28 @@ impl App {
             }
             return;
         }
+        // A paste over the pane hands the keys back to the composer, so
+        // it is the secret's field again.
+        if pane_had && self.secret_composing().is_some() && self.secret_key(&event) {
+            return;
+        }
         if let Some((replies, list)) = &mut self.reacting {
             match list.event(&event) {
                 list::Act::Take(at) => {
                     let picked = replies.get(at).cloned();
                     self.reacting = None;
-                    match std::mem::take(&mut self.quoting) {
-                        true => {
+                    match std::mem::take(&mut self.replies_for) {
+                        RepliesFor::Reply => {
                             if let Some((node, _)) = picked {
                                 self.pressed.push(format!("reply/{node}"));
                             }
                         }
-                        false => self.react_to = picked,
+                        RepliesFor::Listen => {
+                            if let Some((node, _)) = picked {
+                                self.listen_node(node);
+                            }
+                        }
+                        RepliesFor::React => self.react_to = picked,
                     }
                 }
                 list::Act::Close => self.reacting = None,
@@ -22649,6 +22926,7 @@ impl App {
             self.margin_opens = settings.margin_opens;
             self.agent_opens = settings.agent_opens;
             self.drag_width = settings.drag_width;
+            self.listen_turned(settings.listen);
             margin::set_limits(settings.margin_notes, settings.margin_note_lines);
             self.set_template_settings(&settings);
             if self.view != settings.view {
@@ -23425,6 +23703,15 @@ impl App {
             }
             return;
         }
+        if prompt == "/secrets" {
+            self.input.clear();
+            if self.options.side.is_some() {
+                self.notice = Some("/secrets is for the agent itself, not a side chat".into());
+            } else {
+                self.secrets();
+            }
+            return;
+        }
         if prompt == "/usage" {
             self.input.clear();
             if self.options.side.is_some() {
@@ -23521,22 +23808,21 @@ impl App {
             self.confirming = Some(Confirm::Compact);
             return;
         }
+        if let Some(rest) = prompt
+            .strip_prefix("/listen")
+            .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+        {
+            self.input.clear();
+            self.listen_command(rest.trim());
+            return;
+        }
         if prompt == "/react" || prompt == "/reply" {
             self.input.clear();
-            self.quoting = prompt == "/reply";
-            if self.replies.is_empty() {
-                self.notice = Some(match self.quoting {
-                    true => "no reply to answer yet".into(),
-                    false => "no reply to react to yet".into(),
-                });
-            } else {
-                // Found by what they say; reactions are no part of a reply.
-                let rows = (self.replies.iter())
-                    .map(|(_, said)| (said.clone(), String::new()))
-                    .collect();
-                let list = list::Picker::new(rows, self.replies.len() - 1);
-                self.reacting = Some((self.replies.clone(), list));
-            }
+            self.replies_for = match prompt.as_str() {
+                "/reply" => RepliesFor::Reply,
+                _ => RepliesFor::React,
+            };
+            self.open_replies();
             return;
         }
         if prompt == "/retry" {
@@ -23767,6 +24053,9 @@ impl App {
         pictures: &[attach::Picture],
         then: Then,
     ) -> Sent {
+        // Every message the person sends stops every reading, however it
+        // is sent: typed, picked, a command's or a zen focus.
+        self.listen_stop();
         // A message to a busy bot joins its running turn, on that turn's
         // model, unless explicitly queued.
         let steer = !queue && (join || self.running.is_some());
@@ -24168,6 +24457,8 @@ impl App {
             self.notice = Some("that question is not a task's".into());
             return;
         };
+        // An answer stops every reading, as a message does.
+        self.listen_stop();
         let mut submitted = json!({"bot": task.bot, "prompt": prompt,
             "delivery": "steer", "images": attach::submitted(pictures)});
         // Said, by voice call `call`: spoken, with the talk behind it, as
@@ -24910,11 +25201,13 @@ impl App {
             job.abort();
         }
         if self.voice.take().is_some() {
+            // What it read aloud went with it.
+            self.listen.cleared();
             self.notice = Some("voice off".into());
             return;
         }
         let config = match crate::config_file::load() {
-            Ok(config) => config.sonny.voice,
+            Ok(config) => config.sonny,
             Err(error) => {
                 self.notice = Some(error);
                 return;
@@ -24923,14 +25216,21 @@ impl App {
         let here = std::path::Path::new(&self.workspace);
         // Over SSH, the mic and speaker of the machine typed from, lent
         // over a link; else this machine's.
-        let started = voice::instructions(here, config.profile()).and_then(|lines| {
+        let started = voice::instructions(here, config.voice.profile()).and_then(|lines| {
             let audio = link::voice::audio()?;
-            voice::Voice::start(&config, &lines, &audio, &self.bot)
+            voice::Voice::start(voice::start_frame(&config, &lines, &audio, &self.bot))
         });
         match started {
             Ok(voice) => {
                 self.voice = Some(voice);
                 self.notice = Some("voice on · f9 mute".into());
+                // Voice's helper takes the place of the one reading, and
+                // voice speaks each answer itself.
+                self.listen.helper = None;
+                self.listen.cleared();
+                if std::mem::take(&mut self.listen.auto) {
+                    self.notice = Some("voice on · f9 mute · listen auto off".into());
+                }
                 // It starts from the conversation as history, which it
                 // does not answer, so it waits for the person.
                 self.voice_seed();
@@ -24993,6 +25293,9 @@ impl App {
             None => self.history().await,
         }
         self.voice_comes();
+        if !self.screen.listen {
+            self.listen_turned(false);
+        }
     }
 
     fn voice_comes(&mut self) {
@@ -25122,6 +25425,11 @@ impl App {
                     voice.result(&id, &content);
                 }
             }
+            voice::Came::Reading { id, state } => self.listen.reading(&id, &state),
+            // A reading's failure stops that reading, not voice.
+            voice::Came::Error { code, .. } if listen::reading_error(&code) => {
+                self.notice = Some(listen::error_notice(&code, &link::this_machine()));
+            }
             voice::Came::Error { code, detail } => {
                 let host = link::this_machine();
                 let live = self.voice.as_ref().is_some_and(|voice| voice.live);
@@ -25129,6 +25437,7 @@ impl App {
             }
             voice::Came::Ended(reason, to) => {
                 self.voice = None;
+                self.listen.cleared();
                 match reason.as_str() {
                     "moved" => {
                         let to = to.as_deref().map_or("another window".into(), spoken);
@@ -25198,6 +25507,239 @@ impl App {
             voice.wait(id);
         }
         id.to_owned()
+    }
+
+    /// The list of the bot's latest replies, for `/react`, `/reply` or
+    /// `/listen` as [`App::replies_for`] says.
+    fn open_replies(&mut self) {
+        if self.replies.is_empty() {
+            self.notice = Some(match self.replies_for {
+                RepliesFor::Reply => "no reply to answer yet".into(),
+                RepliesFor::React => "no reply to react to yet".into(),
+                RepliesFor::Listen => "no reply to hear yet".into(),
+            });
+            return;
+        }
+        // Found by what they say; reactions are no part of a reply.
+        let rows = (self.replies.iter())
+            .map(|(_, said)| (said.clone(), String::new()))
+            .collect();
+        let list = list::Picker::new(rows, self.replies.len() - 1);
+        self.reacting = Some((self.replies.clone(), list));
+    }
+
+    /// Whether listen is set up, `[sonny.listen] on` as the window last
+    /// read it: said when it isn't.
+    fn listen_set_up(&mut self) -> bool {
+        if !self.screen.listen {
+            self.notice = Some(listen::NOT_SET_UP.into());
+        }
+        self.screen.listen
+    }
+
+    /// `/listen`: a reply picked to be read aloud, or what reads stopped;
+    /// `/listen auto`: each turn's final answer read as the turn ends, or
+    /// no longer.
+    fn listen_command(&mut self, rest: &str) {
+        if !self.listen_set_up() {
+            return;
+        }
+        match rest {
+            "" if self.listen.busy() || !self.listen_reads.is_empty() => self.listen_stop(),
+            "" => {
+                self.replies_for = RepliesFor::Listen;
+                self.open_replies();
+            }
+            "auto" if self.voice.is_some() => self.notice = Some(listen::AUTO_WITH_VOICE.into()),
+            "auto" => {
+                self.listen.auto = !self.listen.auto;
+                self.listen.answer = None;
+                self.notice = Some(match self.listen.auto {
+                    true => "listen auto on".into(),
+                    false => "listen auto off".into(),
+                });
+                self.listen_release();
+            }
+            _ => self.notice = Some("/listen takes auto, or nothing".into()),
+        }
+    }
+
+    /// The reply at `node` read aloud in place of what reads and waits,
+    /// its words read from the daemon beside the window; stopped, with
+    /// every reading, when it is already reading or waiting to.
+    fn listen_node(&mut self, node: i64) {
+        if self.listen.has(node) || self.listen_reads.iter().any(|(asked, _)| *asked == node) {
+            self.listen_stop();
+            return;
+        }
+        if !self.listen_set_up() {
+            return;
+        }
+        self.listen_halt();
+        let (send, receive) = tokio::sync::oneshot::channel();
+        let (client, woken, bot) = (self.client.clone(), self.woken.clone(), self.bot.clone());
+        tokio::spawn(async move {
+            let read = client
+                .request("history_items", json!({"bot": bot, "nodes": [node]}))
+                .await;
+            let said = read
+                .map(|read| text(&read["items"][0]["item"]))
+                .map_err(|error| error.to_string());
+            let _ = send.send(said);
+            woken.notify_one();
+        });
+        self.listen_reads.push_back((node, receive));
+    }
+
+    /// The replies read for [`App::listen_node`] that came, sent to be
+    /// read in the order they were asked.
+    fn listen_reads_came(&mut self) {
+        while let Some((node, reading)) = self.listen_reads.front_mut() {
+            let node = *node;
+            let said = match reading.try_recv() {
+                Ok(said) => said,
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => return,
+                Err(_) => Err("the read was dropped".into()),
+            };
+            self.listen_reads.pop_front();
+            match said {
+                Ok(said) => self.listen_send(node, &said),
+                Err(_) => {
+                    self.notice =
+                        Some("✗ listen stopped: the reply could not be read · try again".into())
+                }
+            }
+        }
+    }
+
+    /// `reply`, the bot's at `node`, sent to be read aloud: to voice's
+    /// helper while voice is on, else to one started for reading.
+    fn listen_send(&mut self, node: i64, reply: &str) {
+        let words = listen::words(reply);
+        if words.is_empty() {
+            self.notice = Some("nothing in that reply to read aloud".into());
+            return;
+        }
+        if let Some(voice) = &mut self.voice {
+            // Started before listen was on, voice's helper has no voice
+            // to read with.
+            if !voice.reads {
+                self.notice = Some(
+                    "✗ listen stopped: voice started before listen was on · turn /voice off and on"
+                        .into(),
+                );
+                return;
+            }
+            voice.read(&self.listen.queued(node), words);
+            return;
+        }
+        if self.listen.helper.is_none() {
+            let started = crate::config_file::load().and_then(|config| {
+                let audio = link::voice::audio()?;
+                voice::Voice::start(voice::listen_frame(&config.sonny, &audio))
+            });
+            match started {
+                Ok(mut helper) => {
+                    helper.begin(String::new());
+                    self.listen.helper = Some(helper);
+                }
+                Err(error) => {
+                    self.notice = Some(error);
+                    return;
+                }
+            }
+        }
+        let id = self.listen.queued(node);
+        if let Some(helper) = &mut self.listen.helper {
+            helper.read(&id, words);
+        }
+    }
+
+    /// Listen set up or not, as `/config` has it: turned off, nothing more
+    /// is read, auto going off and what reads or waits stopping.
+    fn listen_turned(&mut self, on: bool) {
+        self.screen.listen = on;
+        if !on {
+            self.listen.auto = false;
+            self.listen.answer = None;
+            self.listen_stop();
+        }
+    }
+
+    /// Every reading stopped, the one read and those waiting, the
+    /// replies still being read for one let go, and the helper with them
+    /// unless auto keeps it.
+    fn listen_stop(&mut self) {
+        self.listen_halt();
+        self.listen_release();
+    }
+
+    /// Every reading stopped, the helper kept for one to come.
+    fn listen_halt(&mut self) {
+        self.listen_reads.clear();
+        if !self.listen.busy() {
+            return;
+        }
+        match (&mut self.voice, &mut self.listen.helper) {
+            (Some(voice), _) => voice.stop_reading(),
+            (None, Some(helper)) => helper.stop_reading(),
+            (None, None) => {}
+        }
+        self.listen.cleared();
+    }
+
+    /// The helper started for reading let go once nothing waits on it.
+    fn listen_release(&mut self) {
+        if self.listen.idle() {
+            self.listen.helper = None;
+        }
+    }
+
+    /// What the helper started for reading said: `None` once it can say
+    /// no more.
+    fn listen_came(&mut self, came: Option<voice::Came>) {
+        match came.unwrap_or_else(|| voice::Came::Ended("gone".into(), None)) {
+            voice::Came::Reading { id, state } => {
+                self.listen.reading(&id, &state);
+                self.listen_release();
+            }
+            voice::Came::Levels(levels) => self.listen.meter.told(levels, Instant::now()),
+            voice::Came::Error { code, .. } => {
+                self.notice = Some(listen::error_notice(&code, &link::this_machine()));
+            }
+            voice::Came::Ended(reason, _) => {
+                self.listen.helper = None;
+                self.listen.cleared();
+                if reason == "gone" {
+                    self.notice = Some(listen::error_notice("gone", &link::this_machine()));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The turn's final answer, read aloud while `/listen auto` is on:
+    /// the answer voice would narrate, word for word and whatever its
+    /// length.
+    fn listen_answer(&mut self) {
+        // A reply a call came after was a step, not the turn's answer, even
+        // when the turn ends there, stopped or failed: let go unread.
+        if let Some((node, answer)) = self.listen.answer.take()
+            && !self.listen.called
+            && self.listen.auto
+            && self.voice.is_none()
+        {
+            self.listen_send(node, &answer);
+        }
+    }
+
+    /// Going to another agent: listening goes where typing goes, as
+    /// voice does.
+    fn listen_leaves(&mut self) {
+        self.listen_reads.clear();
+        let mut listen = std::mem::take(&mut self.listen);
+        listen.answer = None;
+        listen.leave();
     }
 
     /// The questions and approvals that come to wait on the person here,
@@ -25459,6 +26001,7 @@ impl App {
                 let state = self.ledger.state(&id);
                 self.settle(&id, state);
             }
+            self.read_secrets(turn, item);
             self.read_reactions(*node, item);
         }
     }
@@ -25495,6 +26038,18 @@ impl App {
             }
             return;
         }
+        // A secret request answered, from here or another window.
+        if let Some(outcome) = secrets::outcome(relation) {
+            // Of its call's requests, the one still open: a provider may
+            // name calls of another turn the same, and those were answered.
+            let id = (self.secrets_open.iter())
+                .find(|id| secrets::named(id).is_some_and(|(_, of)| of == call))
+                .cloned();
+            if let Some(id) = id {
+                self.settle_secret(&id, outcome.into());
+            }
+            return;
+        }
         let Some(state) = asks::state_of(relation) else {
             return;
         };
@@ -25504,6 +26059,308 @@ impl App {
         if let Some(id) = self.own_ask(node, call) {
             self.settle(&id, state);
             self.settle_asks();
+        }
+    }
+
+    /// `request`'s card where the conversation is now, its rows tagged so
+    /// it is drawn again in place as its fields are given or it settles.
+    /// Unless it settled already, it waits, oldest first, and the
+    /// composer is the first one's field.
+    fn commit_secret(&mut self, request: secrets::Request) {
+        let id = request.id.clone();
+        let tag = self.card_count;
+        self.card_count += 1;
+        self.secret_cards.insert(id.clone(), (tag, request));
+        self.open_secret(&id);
+        let (rows, marks) = self.secret_rows(&id);
+        let from = self.pending.len() + usize::from(self.any_history);
+        let count = rows.len();
+        self.commit(rows);
+        self.marks
+            .extend(marks.into_iter().map(|(row, mark)| (from + row, mark)));
+        let tag = screen::Mark::Tag(screen::Tag::Secret(tag));
+        self.marks
+            .extend((from..from + count).map(|row| (row, tag.clone())));
+    }
+
+    /// Request `id` waiting on the person, in the order they were asked,
+    /// unless it was answered.
+    fn open_secret(&mut self, id: &str) {
+        if !self.secrets_settled.contains_key(id)
+            && !self.secrets_open.iter().any(|open| open == id)
+        {
+            let turn = |id: &str| secrets::named(id).map(|(turn, _)| turn);
+            let at = (self.secrets_open.iter())
+                .position(|open| turn(open) > turn(id))
+                .unwrap_or(self.secrets_open.len());
+            self.secrets_open.insert(at, id.to_owned());
+        }
+    }
+
+    /// The requests still waiting however far back they were asked
+    /// ([`secrets::waiting`]): the composer is the field of the oldest,
+    /// and each card is drawn where the conversation reaches it.
+    fn secrets_waiting(&mut self, waiting: Vec<secrets::Request>) {
+        for request in waiting {
+            let id = request.id.clone();
+            if !self.secret_cards.contains_key(&id) {
+                self.secret_cards
+                    .insert(id.clone(), (self.card_count, request));
+                self.card_count += 1;
+            }
+            self.open_secret(&id);
+        }
+    }
+
+    /// The rows of request `id`'s card as it stands, with the lead each
+    /// goes on with when drawn narrower.
+    fn secret_rows(&self, id: &str) -> (Vec<Line<'static>>, Vec<(usize, screen::Mark)>) {
+        let Some((_, request)) = self.secret_cards.get(id) else {
+            return Default::default();
+        };
+        let given = match self.secret_typing.id == id {
+            true => self.secret_typing.counts(),
+            false => Vec::new(),
+        };
+        let stands = self.secret_stands(id);
+        let scope = match self.secret_typing.id == id {
+            true => self.secret_typing.scope,
+            false => secrets::Scope::Agent,
+        };
+        let (name, project) = self.secret_asker();
+        let asker = secrets::Asker {
+            name: &name,
+            project: &project,
+        };
+        let rows = secrets::card(request, stands, &asker, &given, scope, self.width);
+        let hang = match stands {
+            secrets::Stands::Open => Line::from(Span::raw(asks::BAR).dim()),
+            _ => Line::from("  "),
+        };
+        let marks = (0..rows.len())
+            .map(|row| (row, screen::Mark::Hangs(hang.clone())))
+            .collect();
+        (rows, marks)
+    }
+
+    /// Request `id`'s card drawn again where it is, as it stands now.
+    fn draw_secret(&mut self, id: &str) {
+        let Some((tag, _)) = self.secret_cards.get(id) else {
+            return;
+        };
+        let tag = *tag;
+        let (lines, marks) = self.secret_rows(id);
+        self.flush();
+        self.screen
+            .replace_tagged(screen::Tag::Secret(tag), lines, marks);
+    }
+
+    /// Where request `id` stands: as it settled, else gone while this
+    /// agent is closed, else open.
+    fn secret_stands(&self, id: &str) -> secrets::Stands {
+        match self.secrets_settled.get(id) {
+            Some(stands) => *stands,
+            None if self.own_closed => secrets::Stands::Gone,
+            None => secrets::Stands::Open,
+        }
+    }
+
+    /// The asking agent as its secret cards name it, plain in its own
+    /// window: a lead as the composer names it, a task without its
+    /// project. And its project.
+    fn secret_asker(&self) -> (String, String) {
+        let name = match self.bot.split_once('.') {
+            _ if project::is_lead(&self.bot) => self.named(),
+            Some((_, short)) => short.to_owned(),
+            None => self.bot.clone(),
+        };
+        (name, served::project_of(&self.bot))
+    }
+
+    /// Who the person has chosen to read the secret the composer is the
+    /// field of.
+    fn secret_scope(&self) -> secrets::Scope {
+        match self.secret_field() {
+            Some(request) if request.id == self.secret_typing.id => self.secret_typing.scope,
+            _ => secrets::Scope::Agent,
+        }
+    }
+
+    /// Request `id` settled as `stands`: no longer waiting, what was
+    /// typed for it gone, and its card, if drawn, drawn again to say so.
+    fn settle_secret(&mut self, id: &str, stands: secrets::Stands) {
+        self.secrets_settled.insert(id.to_owned(), stands);
+        self.secrets_open.retain(|open| open != id);
+        if self.secret_typing.id == id {
+            self.secret_typing = Default::default();
+        }
+        self.draw_secret(id);
+    }
+
+    /// What the relations on `item`, of `turn`, say of this agent's secret
+    /// requests: each answer settles its card.
+    fn read_secrets(&mut self, turn: Option<i64>, item: &Value) {
+        let Some(turn) = turn else {
+            return;
+        };
+        for relation in item["relations"].as_array().into_iter().flatten() {
+            if let (Some(outcome), Some(call)) =
+                (secrets::outcome(relation), relation["call_id"].as_str())
+            {
+                self.settle_secret(&secrets::id(turn, call), outcome.into());
+            }
+        }
+    }
+
+    /// The open cards drawn again once this agent is closed, their
+    /// requests gone, or opened again: whether any was.
+    fn secrets_went_away(&mut self) -> bool {
+        if self.secrets_gone == self.own_closed {
+            return false;
+        }
+        self.secrets_gone = self.own_closed;
+        self.secret_typing = Default::default();
+        for id in self.secrets_open.clone() {
+            self.draw_secret(&id);
+        }
+        !self.secrets_open.is_empty()
+    }
+
+    /// The request the composer is the field of: the oldest open one,
+    /// while this agent is not closed.
+    fn secret_field(&self) -> Option<&secrets::Request> {
+        let id = self.secrets_open.first().filter(|_| !self.own_closed)?;
+        self.secret_cards.get(id).map(|(_, request)| request)
+    }
+
+    /// The request the composer is the field of now: none while the pane
+    /// has the keys, an approval waits on them, or something else is
+    /// open over the composer, all of which were there first.
+    fn secret_composing(&self) -> Option<&secrets::Request> {
+        let over = self.pane_keys
+            || self.waiting().is_some()
+            || self.listing_open()
+            || self.config.is_some()
+            || self.finding.is_some()
+            || self.choosing.is_some()
+            || self.confirming.is_some()
+            || self.approving.is_some()
+            || self.reacting.is_some();
+        self.secret_field().filter(|_| !over)
+    }
+
+    /// The field being typed, from 0, of the request the composer is the
+    /// field of.
+    fn secret_at(&self) -> usize {
+        match self.secret_field() {
+            Some(request) if request.id == self.secret_typing.id => self.secret_typing.given.len(),
+            _ => 0,
+        }
+    }
+
+    /// What is typed in the field of the request the composer is the
+    /// field of.
+    fn secret_typed(&self) -> &str {
+        match self.secret_field() {
+            Some(request) if request.id == self.secret_typing.id => &self.secret_typing.typed,
+            _ => "",
+        }
+    }
+
+    /// A key or a paste while the composer is a secret's field: what it
+    /// types goes to that field alone, `enter` takes the field and saves
+    /// on the last, `esc` clears what is typed, else goes back a field,
+    /// else declines. Whether the event was the field's: the keys a
+    /// window has anywhere (`ctrl+c`, scrolling, function keys) pass.
+    fn secret_key(&mut self, event: &Event) -> bool {
+        let Some(request) = self.secret_field().cloned() else {
+            return false;
+        };
+        if self.secret_typing.id != request.id {
+            self.secret_typing = secrets::Typing {
+                id: request.id.clone(),
+                ..Default::default()
+            };
+        }
+        let key = match event {
+            Event::Paste(text) => {
+                self.secret_typing.typed.push_str(&secrets::pasted(text));
+                return true;
+            }
+            Event::Key(key) if key.kind != KeyEventKind::Release => key,
+            _ => return false,
+        };
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let typing = &mut self.secret_typing;
+        match key.code {
+            KeyCode::Char('u') if control => typing.typed.clear(),
+            _ if control || alt => return false,
+            KeyCode::Tab => {
+                typing.scope = typing.scope.other();
+                self.draw_secret(&request.id);
+            }
+            KeyCode::Char(c) => typing.typed.push(c),
+            KeyCode::Backspace => {
+                typing.typed.pop();
+            }
+            KeyCode::Esc if !typing.typed.is_empty() => typing.typed.clear(),
+            KeyCode::Esc if !typing.given.is_empty() => {
+                typing.given.pop();
+                self.draw_secret(&request.id);
+            }
+            KeyCode::Esc => self.answer_secret(&request, None),
+            KeyCode::Enter if typing.typed.is_empty() => {}
+            KeyCode::Enter => {
+                let value = std::mem::take(&mut typing.typed);
+                typing.given.push(value);
+                match typing.given.len() >= request.fields.len().max(1) {
+                    true => {
+                        let values = std::mem::take(&mut typing.given);
+                        self.answer_secret(&request, Some(values));
+                    }
+                    false => self.draw_secret(&request.id),
+                }
+            }
+            // Scrolling, paging and the function keys stay the window's.
+            KeyCode::PageUp | KeyCode::PageDown | KeyCode::Home | KeyCode::End | KeyCode::F(_) => {
+                return false;
+            }
+            _ => {}
+        }
+        true
+    }
+
+    /// The person's answer to `request`: `values` saved and told to the
+    /// agent, or with none, declined. It waits no more meanwhile, beside
+    /// the window, which never waits on the daemon. One that fails waits
+    /// again, and the notice says why.
+    fn answer_secret(&mut self, request: &secrets::Request, values: Option<Vec<String>>) {
+        let scope = std::mem::take(&mut self.secret_typing).scope;
+        self.secrets_open.retain(|open| *open != request.id);
+        let Some(root) = self.secrets_root.clone() else {
+            let why = "no folder to save it in".to_owned();
+            self.secret_answered(request.id.clone(), Err(why));
+            return;
+        };
+        let (client, bot, request) = (self.client.clone(), self.bot.clone(), request.clone());
+        self.write(async move {
+            let said = secrets::give(&client, &bot, &request, root, scope, values).await;
+            Wrote::Secret(request.id.clone(), said)
+        });
+    }
+
+    /// What came of the person's answer to request `id`: settled, or
+    /// waiting again, first, with why not in the notice.
+    fn secret_answered(&mut self, id: String, said: Result<secrets::Outcome, String>) {
+        match said {
+            Ok(outcome) => self.settle_secret(&id, outcome.into()),
+            Err(error) => {
+                self.notice = Some(error);
+                if !self.secrets_settled.contains_key(&id) && !self.secrets_open.contains(&id) {
+                    self.secrets_open.insert(0, id);
+                }
+            }
         }
     }
 
@@ -27017,7 +27874,7 @@ impl App {
         // A list of the replies goes with them: its rows are of a view
         // no longer drawn.
         self.reacting = None;
-        self.quoting = false;
+        self.replies_for = RepliesFor::React;
         self.repaint = true;
     }
 
@@ -27521,7 +28378,7 @@ impl App {
             if !self
                 .asks_seen
                 .get(name)
-                .is_some_and(|(at, seen)| *at == turn && seen.asks.is_empty())
+                .is_some_and(|(at, seen)| *at == turn && seen.is_empty())
             {
                 unread.insert(name.to_owned(), turn);
             }
@@ -27547,7 +28404,7 @@ impl App {
             };
             for (name, turn) in unread {
                 if let Some(read) = reads.take(&name)
-                    && !read.asks.is_empty()
+                    && !read.is_empty()
                     && tell.send((name, turn, Some(read))).is_err()
                 {
                     break;
@@ -27569,7 +28426,7 @@ impl App {
         let done = loop {
             match told.try_recv() {
                 Ok((name, turn, Some(seen))) => {
-                    if !seen.open(false, false).is_empty() {
+                    if !seen.secrets.is_empty() || !seen.open(false, false).is_empty() {
                         open.push((name, turn));
                     }
                 }
@@ -27633,7 +28490,8 @@ impl App {
             && watch.commons.is_none()
             && watch.memory.is_none()
             && watch.sky.is_none()
-            && watch.problems.is_none();
+            && watch.problems.is_none()
+            && watch.secrets.is_none();
         let picks = card_picks(watch, self.width.max(40));
         (open && listing)
             .then(|| watch.pick.and_then(|at| picks.get(at).cloned()))
@@ -28280,6 +29138,7 @@ impl App {
         // A question open here holds this window's place in its lead's
         // multiplexer, as the person still has it to answer.
         used::asking(&self.bot, !self.asks.is_empty());
+        self.screen.lit = self.listen.read();
         self.tell_status();
         self.fold_written();
         self.show_asked();
@@ -28334,6 +29193,17 @@ impl App {
             open_rows.clear();
         }
         let reply_rows = open_rows.len();
+        // A pause's rows are pinned over the status row, in every view,
+        // a blank row parting them from what is above: what else is open
+        // gives way to them.
+        let pause_rows: Vec<Line<'static>> = (self.paused.as_ref())
+            .map(|pause| {
+                let rows = self.pause_rows(pause, width.min(measure()));
+                std::iter::once(Line::default()).chain(rows).collect()
+            })
+            .unwrap_or_default();
+        // The composer takes what the pause's rows leave.
+        let typing_room = room.saturating_sub(pause_rows.len()).max(1);
         // What is typed to answer a question has the question over it,
         // as a reply in a chat has what it replies to.
         let heading = width.min(measure());
@@ -28342,9 +29212,9 @@ impl App {
         let answered = answering_row.is_some() && !self.new_brief();
         headings.extend(answering_row);
         // The newest over the words, the room kept for one row of them.
-        let heading_room = room.saturating_sub(1);
+        let heading_room = typing_room.saturating_sub(1);
         headings.drain(..headings.len().saturating_sub(heading_room));
-        let text_room = room - headings.len();
+        let text_room = typing_room - headings.len();
         let (mut composer_rows, (mut cursor_row, cursor_col)) =
             self.composer(width.min(measure()), text_room.max(1));
         // The first of the text's rows shown, for the mouse to find its spot.
@@ -28381,8 +29251,10 @@ impl App {
             open_rows.clear();
         }
         let spare = room.saturating_sub(composer_rows.len()) + 1;
-        let hidden = open_rows.len().saturating_sub(spare.max(1));
-        open_rows.drain(..hidden);
+        let hidden = (open_rows.len() + pause_rows.len()).saturating_sub(spare.max(1));
+        open_rows.drain(..hidden.min(open_rows.len()));
+        let pause_at = open_rows.len() as u16 + 1;
+        open_rows.extend(pause_rows);
         let live_rows = open_rows.len().max(1) as u16;
         self.flush();
         // Set never to open by itself, it is beside only once opened.
@@ -28603,6 +29475,27 @@ impl App {
                         }
                     }
                 }
+            } else if let Some(view) = &mut watch.secrets {
+                pane.find = view.field();
+                let now = std::time::SystemTime::now();
+                if view.fresh(width, now) {
+                    let card = view.card(width, now);
+                    let lines: Vec<Line<'static>> = (card.lines.into_iter())
+                        .map(|line| {
+                            let mut spans = vec![Span::raw(" ")];
+                            spans.extend(line.spans);
+                            Line::from(spans).style(line.style)
+                        })
+                        .collect();
+                    let marks = row_marks(&lines, &card.starts);
+                    pane.set_card_marked(lines, marks, &view.keys());
+                    pane.foot = view.footer();
+                    // A new pick is scrolled to, with the two rows under it.
+                    if watch.picked != Some(card.at) {
+                        watch.picked = Some(card.at);
+                        pane.screen.keep_in_view(card.at, 2);
+                    }
+                }
             } else if let Some(view) = &mut watch.audit {
                 pane.find = view.field();
                 if view.fresh(width) {
@@ -28617,6 +29510,7 @@ impl App {
                         .collect();
                     let mut marks = row_marks(&lines, &view.starts());
                     marks.extend(agent_marks(view.agents()));
+                    fold_marks(&mut marks, view.folds());
                     pane.set_card_marked(lines, marks, &view.keys());
                     pane.foot = None;
                     // A new pick is scrolled to, with the two rows under it.
@@ -29027,6 +29921,21 @@ impl App {
             }
             let [live, status, gap, composer, pad, footer] = areas(view, live_rows);
             frame.render_widget(Paragraph::new(open_rows.clone()), live);
+            // Who paused opens it, as its name does anywhere.
+            let pauser: Vec<(String, String)> = (self.paused.as_ref())
+                .and_then(|pause| pause["by"].as_str())
+                .map(|bot| (self.hint_name(bot), bot.to_owned()))
+                .into_iter()
+                .collect();
+            let pinned = open_rows.get(pause_at as usize..).unwrap_or_default();
+            for (y, from, to, bot) in links::agents_on(pinned, &pauser) {
+                let columns = (live.x + from)..(live.x + to).min(live.right());
+                opens_at.push((
+                    live.y + pause_at + y as u16,
+                    columns,
+                    format!("{}{bot}", links::AGENT),
+                ));
+            }
             // The conversation's column and no wider, as the composer and
             // the footer are.
             let status = Rect {
@@ -29121,16 +30030,12 @@ impl App {
                     list::lines(&items, list.at(), width, composer.y as usize),
                     composer,
                 );
-                let (asked, keys) = match self.quoting {
-                    true => (
-                        "which reply to answer? type to narrow",
-                        hint::Keys::new().pick().enter(hint::Enter::Choose),
-                    ),
-                    false => (
-                        "which reply to react to? type to narrow",
-                        hint::Keys::new().pick().enter(hint::Enter::Choose),
-                    ),
+                let asked = match self.replies_for {
+                    RepliesFor::Reply => "which reply to answer? type to narrow",
+                    RepliesFor::React => "which reply to react to? type to narrow",
+                    RepliesFor::Listen => "which reply to hear? type to narrow",
                 };
+                let keys = hint::Keys::new().pick().enter(hint::Enter::Choose);
                 let (line, cursor) = list.line(asked);
                 frame.render_widget(Paragraph::new(line), composer);
                 frame.set_cursor_position((composer.x + cursor, composer.y));
@@ -29245,22 +30150,14 @@ impl App {
                 frame.render_widget(Paragraph::new(view.keys(footer.width.into())), footer);
                 return;
             }
-            if let Some(search) = &self.searching {
+            if let Some(search) = &mut self.searching {
                 // Over the composer's band, as the slash menu is, the
                 // draft left in it as it was: what is typed to find goes
                 // under it, where the keys are, as a shell's
                 // reverse-i-search and Codex's are.
-                let found = &search.found;
-                let items: Vec<list::Item> = (found.iter())
-                    .map(|(at, found)| {
-                        let text = &search.prompts[*at].1;
-                        list::Item::new(transcript::cut(text, width.saturating_sub(6)), "")
-                            .found(found)
-                    })
-                    .collect();
                 let room = gap.y as usize;
-                let mut rows = list::lines(&items, search.pick, width, room);
-                if items.is_empty() && room > 1 {
+                let mut rows = search.rows(width, room);
+                if search.found.is_empty() && room > 1 {
                     rows.push(
                         Line::from(format!(
                             "{}{}",
@@ -29599,6 +30496,24 @@ impl App {
     /// The row over what is typed while it picks an option of a
     /// question: which, and which of those open.
     fn answering_over(&self, width: usize) -> Option<Line<'static>> {
+        // A secret's field says over what is typed what it is for and
+        // its keys; with nothing typed the hint says it.
+        if let Some(request) = self.secret_composing() {
+            let (name, project) = self.secret_asker();
+            let asker = secrets::Asker {
+                name: &name,
+                project: &project,
+            };
+            return (!self.secret_typed().is_empty()).then(|| {
+                secrets::keys_row(
+                    request,
+                    self.secret_at(),
+                    &asker,
+                    self.secret_scope(),
+                    width,
+                )
+            });
+        }
         // `/new`'s first message has what it starts over it.
         if self.new_brief()
             && let Some(making) = &self.making
@@ -29632,6 +30547,26 @@ impl App {
         // once sent; the cursor at a full row's end goes in the band's
         // column past it ([`typed`]).
         let typed = typed(width);
+        // While a secret waits, the composer is its field: its hint, or a
+        // dot for each character typed and the count, and nothing else.
+        if let Some(request) = self.secret_composing() {
+            let lead = Span::raw("? ").bold().fg(Color::Yellow);
+            let typed = self.secret_typed();
+            let mut spans = vec![lead];
+            match typed.is_empty() {
+                true => spans.extend(secrets::hint(
+                    request,
+                    self.secret_at(),
+                    width.saturating_sub(prompt::LEAD),
+                )),
+                false => spans.extend(secrets::field(typed)),
+            }
+            let col = match typed.is_empty() {
+                true => prompt::LEAD,
+                false => prompt::LEAD + "••••••••".width(),
+            };
+            return (vec![Line::from(spans)], (0, col));
+        }
         // What is sent answers the open question in focus.
         let answering = self.asking();
         // The guess at the next message, for Tab to take.
@@ -29835,6 +30770,129 @@ impl App {
         self.status_row(usize::MAX)
     }
 
+    /// While every agent is paused, the rows over the status row, pinned
+    /// above the composer in every view: who paused, then why, whole,
+    /// wrapped at a word and hung under the words, six rows at most.
+    fn pause_rows(&self, pause: &Value, width: usize) -> Vec<Line<'static>> {
+        // An agent by its name, short in this project and a link; the
+        // person is `you`.
+        let by = match pause["by"].as_str() {
+            Some(bot) if bot != self.bot => Span::raw(self.hint_name(bot)).fg(Color::Blue),
+            Some(bot) => Span::raw(self.hint_name(bot)),
+            None => Span::raw("you"),
+        };
+        let mut head = vec![
+            Span::raw("■ ").fg(Color::Yellow),
+            Span::raw("Every agent is paused").bold(),
+            Span::raw(" by ").dim(),
+            by,
+        ];
+        // Who paused keeps its room before the words do.
+        if Line::from(head.clone()).width() > width {
+            head[1] = Span::raw("Paused").bold();
+        }
+        let mut rows = vec![fit_row(Line::from(head), width)];
+        let hung = || Span::raw(PAUSE_HANG);
+        let mut reason: Vec<Line<'static>> = (pause["reason"].as_str().unwrap_or_default())
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .flat_map(|line| {
+                let line = Line::from(line.trim_end().to_owned());
+                transcript::wrap(line, width, hung(), hung())
+            })
+            .map(|mut row| {
+                // No space left where a row broke at a word.
+                if let Some(last) = row.spans.last_mut() {
+                    let kept = last.content.trim_end().len();
+                    last.content.to_mut().truncate(kept);
+                }
+                row
+            })
+            .collect();
+        // A longer one is cut at a word on its last row, with `…`; the
+        // pauser's name is the door to the rest.
+        if reason.len() > PAUSE_REASON_ROWS {
+            reason.truncate(PAUSE_REASON_ROWS);
+            let last = reason.pop().unwrap_or_default().to_string();
+            let words = last[PAUSE_HANG.len()..].to_owned();
+            let room = width.saturating_sub(PAUSE_HANG.len());
+            // Never whole: what follows was left out.
+            let cut = match words.width() < room {
+                true => format!("{words}…"),
+                false => cut_at_word(&format!("{words} …"), room),
+            };
+            reason.push(Line::from(vec![hung(), Span::raw(cut)]));
+        }
+        rows.extend(reason);
+        rows
+    }
+
+    /// The pause's own row, under its reason: whose turns it parked, Esc
+    /// in the window of one, `/resume`, and an approval waiting. Each
+    /// gives way in its turn: the parked names one at a time into `+N`,
+    /// then the approval, then the last name into a count. `/resume` and
+    /// `esc ends this one` never do.
+    fn pause_row(&self, pause: &Value, width: usize) -> Line<'static> {
+        let parked: Vec<&str> = (pause["parked"]["bots"].as_array())
+            .map(|bots| bots.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        let total = (pause["parked"]["total"].as_u64()).unwrap_or(parked.len() as u64);
+        // Whose turns it parked, so the one doing harm can be stopped
+        // before the line goes on: Esc in its window ends its turn.
+        let ends = self.running.is_some() && parked.contains(&self.bot.as_str());
+        let approval = self.calls_waiting().0 > 0;
+        let row = |names: usize, approval: bool| {
+            let mut line = vec![Span::raw(PAUSE_HANG)];
+            let part = |line: &mut Vec<Span<'static>>, spans: Vec<Span<'static>>| {
+                if line.len() > 1 {
+                    line.push(Span::raw(" · ").dim());
+                }
+                line.extend(spans);
+            };
+            if total > 0 {
+                let mut said = vec![Span::raw("parked ").dim()];
+                // Each by its name, short in this project and a link;
+                // this window's own is plain words.
+                for (at, bot) in parked.iter().take(names).enumerate() {
+                    if at > 0 {
+                        said.push(Span::raw(", ").dim());
+                    }
+                    let name = Span::raw(self.hint_name(bot));
+                    said.push(match *bot == self.bot {
+                        true => name,
+                        false => name.fg(Color::Blue),
+                    });
+                }
+                let named = names.min(parked.len());
+                let more = total.saturating_sub(named as u64);
+                match named {
+                    0 => said.push(Span::raw(background::thousands(total)).dim()),
+                    _ if more > 0 => {
+                        said.push(Span::raw(format!(" +{}", background::thousands(more))).dim());
+                    }
+                    _ => {}
+                }
+                part(&mut line, said);
+            }
+            if ends {
+                part(
+                    &mut line,
+                    vec![Span::raw("esc"), Span::raw(" ends this one").dim()],
+                );
+            }
+            part(&mut line, vec![Span::raw("/resume")]);
+            if approval {
+                part(&mut line, vec![Span::raw("an approval waits").dim()]);
+            }
+            Line::from(line)
+        };
+        [(3, true), (2, true), (1, true), (1, false), (0, false)]
+            .into_iter()
+            .map(|(names, shown)| row(names, approval && shown))
+            .find(|line| line.width() <= width)
+            .unwrap_or_else(|| row(0, false))
+    }
+
     /// The status row, `width` wide: what happens now, the first that
     /// applies of a pause, an approval, the agent's turn or its phase
     /// without one, and a notice. Never wider than `width`: each kind
@@ -29863,56 +30921,10 @@ impl App {
             return self.running_row(phase, Vec::new(), width);
         }
         // A pause holds every approved call too, so it is shown first, and
-        // the approval keys wait for the resume.
+        // the approval keys wait for the resume. Who paused and why stand
+        // in the rows above it ([`App::pause_rows`]).
         if let Some(pause) = &self.paused {
-            let by = pause["by"].as_str().unwrap_or("you");
-            // `■` and its words, as an interrupted turn: `⏸` is an approval.
-            let mut line = vec![
-                Span::raw("■ ").dim(),
-                Span::raw("Every agent is paused").bold(),
-                Span::raw(format!(" by {by}: ")).dim(),
-            ];
-            let reason = first_line(pause["reason"].as_str().unwrap_or_default());
-            // Whose turns it parked, so the one doing harm can be stopped
-            // before the line goes on: Esc in its window ends its turn.
-            let parked: Vec<&str> = (pause["parked"]["bots"].as_array())
-                .map(|bots| bots.iter().filter_map(Value::as_str).collect())
-                .unwrap_or_default();
-            if !parked.is_empty() {
-                let total = pause["parked"]["total"]
-                    .as_u64()
-                    .unwrap_or(parked.len() as u64);
-                let more = total.saturating_sub(parked.len().min(3) as u64);
-                line.push(Span::raw(" · parked ").dim());
-                // Each by its name, short in this project and a link;
-                // this window's own is plain words.
-                for (at, bot) in parked.iter().take(3).enumerate() {
-                    if at > 0 {
-                        line.push(Span::raw(", "));
-                    }
-                    let name = Span::raw(self.hint_name(bot));
-                    line.push(match *bot == self.bot {
-                        true => name,
-                        false => name.fg(Color::Blue),
-                    });
-                }
-                if more > 0 {
-                    line.push(Span::raw(format!(" +{more}")).dim());
-                }
-                if self.running.is_some() && parked.contains(&self.bot.as_str()) {
-                    line.push(Span::raw(" · Esc ends this one").dim());
-                }
-            }
-            line.push(Span::raw(" · /resume").dim());
-            if self.calls_waiting().0 > 0 {
-                line.push(Span::raw(" · an approval waits").dim());
-            }
-            // The reason gives way first, at a word: who paused, whose
-            // turns it parked and the keys stay.
-            let rest: usize = line.iter().map(Span::width).sum();
-            let reason = cut_at_word(&reason, width.saturating_sub(rest));
-            line.insert(3, Span::raw(reason));
-            return Line::from(line);
+            return self.pause_row(pause, width);
         }
         if let Some(call) = self.waiting() {
             // Only the keys: the call is written out whole right above,
@@ -29986,7 +30998,7 @@ impl App {
             return Line::from(aside);
         }
         match &self.notice {
-            Some(notice) => Line::from(notice_spans(notice)),
+            Some(notice) => Line::from(notice_spans(&keep_door(notice, width))),
             None => Line::default(),
         }
     }
@@ -30181,6 +31193,11 @@ impl App {
         if let Some(voice) = &self.voice {
             items.push(Item::new(Slot::Voice, vec![voice.footer()]).opens("voice"));
         }
+        // Listen in voice's place while voice is off, while a reply is
+        // read or auto is on: a click stops what reads and what waits.
+        if let Some(forms) = self.listen.footer(self.voice.is_some()) {
+            items.push(Item::new(Slot::Listen, forms).opens("listen"));
+        }
         // The mode it runs in, unless it is Auto:
         // full access's mark in the text's own weight, as nothing holds
         // it back; no hue, as yellow is for what needs the person.
@@ -30367,6 +31384,10 @@ impl App {
             let bot = (ask.task.as_ref()).map_or(self.bot.as_str(), |task| task.bot.as_str());
             *cards.entry(bot).or_default() += 1;
         }
+        // And this agent's secret cards, which only its window draws.
+        if self.secret_field().is_some() {
+            *cards.entry(self.bot.as_str()).or_default() += self.secrets_open.len();
+        }
         let known = |bot: &str| {
             let shown = cards.get(bot).copied().unwrap_or(0);
             followed(bot).max(shown)
@@ -30435,7 +31456,7 @@ impl App {
                 line.push('…');
             }
             let focus = format!("zen · {}", transcript::cut(&line, room));
-            items.retain(|item| matches!(item.slot, Slot::Needs | Slot::Voice));
+            items.retain(|item| matches!(item.slot, Slot::Needs | Slot::Voice | Slot::Listen));
             let mut place = vec![Span::raw(focus).dim()];
             place.extend(boost.map(Span::raw));
             items.push(Item::new(Slot::Place, vec![place]));
@@ -31025,6 +32046,23 @@ fn agent_marks(links: links::Agents) -> Vec<(usize, screen::Mark)> {
         .collect()
 }
 
+/// `/audit`'s `▸` and `▾`: a button on the mark's cell of each call that
+/// has hosts, beside its agent's, which opens or closes it as `→` and `←`
+/// do. The card's rows sit a cell in.
+fn fold_marks(marks: &mut Vec<(usize, screen::Mark)>, folds: Vec<(usize, i64)>) {
+    for (row, id) in folds {
+        let button = (1, 2, format!("{}audit-fold/{id}", screen::BUTTON));
+        let buttons = marks.iter_mut().find_map(|(at, mark)| match mark {
+            screen::Mark::Buttons(buttons) if *at == row => Some(buttons),
+            _ => None,
+        });
+        match buttons {
+            Some(buttons) => buttons.insert(0, button),
+            None => marks.push((row, screen::Mark::Buttons(vec![button]))),
+        }
+    }
+}
+
 /// The marks that make each row of a list in the pane a button: a click
 /// on any line of the row at `starts[at]`, up to the next row or a blank
 /// line, picks it and presses `enter`, as the keys would.
@@ -31233,6 +32271,12 @@ fn fit_row(line: Line<'static>, width: usize) -> Line<'static> {
     Line::from(spans).style(line.style)
 }
 
+/// How far a pause's reason and its row hang: under the words, past `■ `.
+const PAUSE_HANG: &str = "  ";
+
+/// The most rows a pause's reason takes over the status row.
+const PAUSE_REASON_ROWS: usize = 6;
+
 fn cut_at_word(text: &str, room: usize) -> String {
     if text.width() <= room {
         return text.to_owned();
@@ -31427,7 +32471,7 @@ async fn read_since(client: &Client, bot: &str, after: i64, every: bool) -> Opti
     let mut asked = json!({"bot": bot, "limit": HISTORY_ITEMS});
     if every {
         asked["min_node"] = json!(after + 1);
-        asked["limit"] = json!(EVERY_PAGE_NODES);
+        asked["limit"] = json!(WALKED_ITEMS);
     }
     loop {
         let page = client.request("history_nodes", asked.clone()).await.ok()?;
@@ -31556,6 +32600,8 @@ struct Reattaching {
     in_line: Vec<i64>,
     /// The model the approver serving `auto` reviews with, when it serves.
     reviews: Option<String>,
+    /// The secret requests it shows waiting.
+    secrets: Vec<String>,
 }
 
 /// A window's new connection and what happened while it was away
@@ -31584,6 +32630,9 @@ struct Reattached {
     approvals: Option<Value>,
     /// What went wrong starting Sonny's companions or the approver.
     notices: Vec<String>,
+    /// The secret requests another window answered while it was away,
+    /// and how.
+    secrets: Vec<(String, secrets::Outcome)>,
 }
 
 /// Connect again, starting the daemon if it stopped, follow the bot, and
@@ -31630,6 +32679,12 @@ async fn read_reattached(asked: Reattaching) -> Result<Reattached, String> {
         None => None,
     };
     let approvals = read_approvals(client.clone(), asked.bot.clone(), now).await;
+    let mut answered = Vec::new();
+    for id in asked.secrets {
+        if let Some(outcome) = secrets::answered_now(&client, &asked.bot, &id).await {
+            answered.push((id, outcome));
+        }
+    }
     // A daemon that restarted brings back its companions; one started
     // anew, as by another store's Sonny, gets them now.
     let mut notices = Vec::new();
@@ -31655,6 +32710,7 @@ async fn read_reattached(asked: Reattaching) -> Result<Reattached, String> {
         began,
         approvals,
         notices,
+        secrets: answered,
     })
 }
 
@@ -31880,6 +32936,11 @@ enum Wrote {
     Compacted(agent_client::Result<Value>),
     /// An answer to a task's question, and what the daemon said of it.
     TaskAnswered(Box<TaskAnswering>, Result<Value, String>),
+    /// The person's answer to a secret request, by its id: the answer
+    /// that stands, or why none was saved and told.
+    Secret(String, Result<secrets::Outcome, String>),
+    /// The requests still waiting, however far back ([`secrets::waiting`]).
+    SecretsWaiting(Vec<secrets::Request>),
 }
 
 /// An answer to a call that waits on the person ([`App::answer`]).
@@ -32102,6 +33163,28 @@ fn clicked(link: &str, right: bool) -> Option<String> {
         (false, _) => Some(link.to_owned()),
         (true, Some(bot)) => Some(format!("{}other/{bot}", screen::BUTTON)),
         (true, None) => None,
+    }
+}
+
+/// What a count of what runs in the background read beside the loop: the
+/// triggers' turns as they ended, and the items.
+type Behind = (HashMap<String, Value>, Vec<background::Item>);
+
+/// What runs for the agents `scope` covers in the background, as its
+/// files say: a trigger that ended goes once its last turn did well, also
+/// one that ended after its turn did, and a one-off its `--if` said no to,
+/// and what is left is read again.
+fn read_behind(
+    store: &Path,
+    store_id: Option<&str>,
+    turns: &HashMap<String, Value>,
+    scope: &background::Scope,
+) -> Vec<background::Item> {
+    let read = || background::read_around(store, store_id, turns, scope);
+    let items = read();
+    match store_id {
+        Some(id) if background::forget_done(id, turns) > 0 => read(),
+        _ => items,
     }
 }
 
@@ -34261,6 +35344,7 @@ mod tests {
             "turn": 2, "arguments": arguments.to_string()});
         let question = needs::Seen {
             asks: asks::opens(&[call]),
+            ..Default::default()
         };
         assert!(!question.asks.is_empty());
         app.asks_seen.insert("notes".into(), (2, question));
@@ -34292,6 +35376,338 @@ mod tests {
         std::fs::remove_dir_all(home).unwrap();
     }
 
+    /// A pause as a window draws it, `width` wide: its rows over the
+    /// status row, then the status row.
+    fn pause_shown(app: &App, width: usize) -> Vec<String> {
+        let pause = app.paused.as_ref().expect("a pause");
+        let mut rows: Vec<String> = (app.pause_rows(pause, width).iter())
+            .map(Line::to_string)
+            .collect();
+        rows.push(app.status_row(width).to_string());
+        rows
+    }
+
+    /// The brief's own reason, and one of three paragraphs.
+    const PAUSED_WHY: &str = "tests on main fail since #2031 and three tasks are pushing fixes on top; stopping before they stack more";
+    const PAUSED_PARAGRAPHS: &str = "The mailer sends the beta welcome to every customer.\n\nIt reads segments.audience(\"beta\"), which returns everyone when the tag is missing.\n\nRestore the tag on the 40 beta accounts before you resume.";
+
+    #[tokio::test]
+    async fn a_pause_says_who_paused_then_why_whole_then_whom_it_parked() {
+        let mut app = app(daemon_answering(|_| json!({})).await);
+        let parked =
+            json!({"bots": ["tally.fix", "tally.halves", "tally.readme", "tally.x"], "total": 9});
+        app.paused =
+            Some(json!({"reason": PAUSED_WHY, "by": "tally.lead", "at_ms": 1, "parked": parked}));
+        // An agent paused: its name, then why, every word of it, hung
+        // under the words and wrapped at a word to the width; then whom it
+        // parked, the names giving way one at a time into +N.
+        assert_eq!(
+            pause_shown(&app, 100),
+            [
+                "■ Every agent is paused by tally.lead",
+                "  tests on main fail since #2031 and three tasks are pushing fixes on top; stopping before they",
+                "  stack more",
+                "  parked tally.fix, tally.halves, tally.readme +6 · /resume",
+            ]
+        );
+        assert_eq!(
+            pause_shown(&app, 60),
+            [
+                "■ Every agent is paused by tally.lead",
+                "  tests on main fail since #2031 and three tasks are pushing",
+                "  fixes on top; stopping before they stack more",
+                "  parked tally.fix, tally.halves, tally.readme +6 · /resume",
+            ]
+        );
+        assert_eq!(
+            pause_shown(&app, 44),
+            [
+                "■ Every agent is paused by tally.lead",
+                "  tests on main fail since #2031 and three",
+                "  tasks are pushing fixes on top; stopping",
+                "  before they stack more",
+                "  parked tally.fix +8 · /resume",
+            ]
+        );
+        // Who paused is `■` in the needs-you hue, the words bold, `by`
+        // muted, and the agent a link; the reason in the text's own weight;
+        // the last row muted but for its command.
+        let rows = app.pause_rows(app.paused.as_ref().unwrap(), 100);
+        let head = &rows[0].spans;
+        assert_eq!(head[0].style.fg, Some(Color::Yellow));
+        assert!(head[1].style.add_modifier.contains(Modifier::BOLD));
+        assert!(head[2].style.add_modifier.contains(Modifier::DIM));
+        assert_eq!(head[3].style.fg, Some(Color::Blue));
+        let links = links::agents_on(&rows, &[("tally.lead".into(), "tally.lead".into())]);
+        assert_eq!(links, [(0, 27, 37, "tally.lead".to_owned())]);
+        assert!(
+            (rows[1..].iter().flat_map(|row| &row.spans))
+                .filter(|span| !span.content.is_empty())
+                .all(|span| span.style.fg.is_none() && span.style.add_modifier.is_empty()),
+            "{rows:?}"
+        );
+        let last = app.status_row(100);
+        let resume = last
+            .spans
+            .iter()
+            .find(|span| span.content == "/resume")
+            .unwrap();
+        assert!(!resume.style.add_modifier.contains(Modifier::DIM));
+        assert!(last.spans.iter().any(
+            |span| span.content == "parked " && span.style.add_modifier.contains(Modifier::DIM)
+        ));
+        // An agent of this project by its short name: a project's lead
+        // reads `lead`.
+        app.project = Some("tally".into());
+        assert_eq!(pause_shown(&app, 44)[0], "■ Every agent is paused by lead");
+        assert_eq!(
+            pause_shown(&app, 44).last().unwrap(),
+            "  parked fix, halves, readme +6 · /resume"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_pause_by_the_person_in_a_parked_window_keeps_esc_and_resume() {
+        let mut app = app(daemon_answering(|_| json!({})).await);
+        let bot = app.bot.clone();
+        let parked = json!({"bots": [bot, "shop.b", "shop.c"], "total": 2140});
+        app.paused =
+            Some(json!({"reason": PAUSED_PARAGRAPHS, "by": null, "at_ms": 1, "parked": parked}));
+        app.approvals = vec![json!({"name": "shell", "arguments": {"command": "rm -rf rows"}})];
+        app.running = Some(Running {
+            turn: 1,
+            started: Instant::now(),
+            phase: "Paused".into(),
+            note: false,
+            effort: None,
+            acted: false,
+            paced: None,
+        });
+        // The person is `you`, plain; every paragraph is said, each on rows
+        // of its own; 2,140 parked take a comma. Names give way one at a
+        // time, then the approval, then the last name into a count, and
+        // `esc ends this one` and `/resume` stay at every width.
+        assert_eq!(
+            pause_shown(&app, 100),
+            [
+                "■ Every agent is paused by you",
+                "  The mailer sends the beta welcome to every customer.",
+                "  It reads segments.audience(\"beta\"), which returns everyone when the tag is missing.",
+                "  Restore the tag on the 40 beta accounts before you resume.",
+                "  parked b, shop.b, shop.c +2,137 · esc ends this one · /resume · an approval waits",
+            ]
+        );
+        assert_eq!(
+            pause_shown(&app, 60),
+            [
+                "■ Every agent is paused by you",
+                "  The mailer sends the beta welcome to every customer.",
+                "  It reads segments.audience(\"beta\"), which returns everyone",
+                "  when the tag is missing.",
+                "  Restore the tag on the 40 beta accounts before you resume.",
+                "  parked b +2,139 · esc ends this one · /resume",
+            ]
+        );
+        assert_eq!(
+            pause_shown(&app, 44),
+            [
+                "■ Every agent is paused by you",
+                "  The mailer sends the beta welcome to every",
+                "  customer.",
+                "  It reads segments.audience(\"beta\"), which",
+                "  returns everyone when the tag is missing.",
+                "  Restore the tag on the 40 beta accounts",
+                "  before you resume.",
+                "  parked 2,140 · esc ends this one · /resume",
+            ]
+        );
+        let head = app.pause_rows(app.paused.as_ref().unwrap(), 44);
+        assert_eq!(head[0].spans[3].style, Style::default());
+        // In a window it did not park, no Esc: the room goes to the names
+        // and the approval.
+        app.running = None;
+        assert_eq!(
+            pause_shown(&app, 60).last().unwrap(),
+            "  parked b, shop.b +2,138 · /resume · an approval waits"
+        );
+        assert_eq!(
+            pause_shown(&app, 44).last().unwrap(),
+            "  parked b +2,139 · /resume"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reason_past_six_rows_is_cut_at_a_word_and_a_long_pauser_shortens_the_words() {
+        let mut app = app(daemon_answering(|_| json!({})).await);
+        // The longest reason the daemon takes, 4,096 bytes.
+        let long = "words ".repeat(682) + "last";
+        assert_eq!(long.len(), 4096);
+        app.paused = Some(json!({"reason": long, "by": "tally.lead", "at_ms": 1}));
+        for width in [100, 60, 44] {
+            let rows = pause_shown(&app, width);
+            // Who paused, six rows of why, the last cut at a word, and the
+            // row of keys.
+            assert_eq!(rows.len(), 8, "{width}: {rows:?}");
+            assert!(
+                rows.iter().all(|row| row.width() <= width),
+                "{width}: {rows:?}"
+            );
+            assert!(rows[6].ends_with("words…"), "{width}: {:?}", rows[6]);
+            assert!(
+                rows[1..6]
+                    .iter()
+                    .all(|row| row.starts_with("  words") && row.ends_with("words"))
+            );
+            assert_eq!(rows[7], "  /resume");
+        }
+        // Only where who paused needs the room do the words shorten.
+        let name = "shop-catalog.price-checker-two";
+        app.paused = Some(json!({"reason": "why", "by": name, "at_ms": 1}));
+        assert_eq!(
+            pause_shown(&app, 100)[0],
+            format!("■ Every agent is paused by {name}")
+        );
+        assert_eq!(
+            pause_shown(&app, 60)[0],
+            format!("■ Every agent is paused by {name}")
+        );
+        assert_eq!(pause_shown(&app, 44)[0], format!("■ Paused by {name}"));
+    }
+
+    #[tokio::test]
+    async fn a_reason_cut_on_a_full_sixth_row_still_says_so() {
+        let mut app = app(daemon_answering(|_| json!({})).await);
+        // Each row of 44 columns holds exactly one pair, its 42 columns.
+        let pair = format!("{} {}", "a".repeat(20), "b".repeat(21));
+        let long = [pair.as_str(); 8].join(" ");
+        app.paused = Some(json!({"reason": long, "by": null, "at_ms": 1}));
+        let rows = pause_shown(&app, 44);
+        assert_eq!(rows[5], format!("  {pair}"));
+        assert_eq!(rows[6], format!("  {}…", "a".repeat(20)));
+    }
+
+    #[tokio::test]
+    async fn a_draft_typed_during_a_pause_keeps_its_cursor_in_view() {
+        let mut app = app(daemon_answering(|_| json!({})).await);
+        let long = "words ".repeat(682) + "last";
+        app.paused = Some(json!({"reason": long, "by": null, "at_ms": 1}));
+        app.input.set(
+            &(1..=8)
+                .map(|n| format!("line {n}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+        let mut terminal = Terminal::new(Shot(ratatui::backend::TestBackend::new(60, 20))).unwrap();
+        app.draw(&mut terminal).unwrap();
+        let area = terminal.backend().0.buffer().area;
+        let rows: Vec<String> = (0..area.height)
+            .map(|y| drawn_row(&mut terminal, area, y).0)
+            .collect();
+        let (_, (_, cursor)) = drawn_row(&mut terminal, area, 0);
+        // The whole reason's six rows still stand, and the cursor is on the
+        // draft's last row, which is in view.
+        assert!(
+            rows.iter().any(|row| row.contains("Every agent is paused")),
+            "{rows:#?}"
+        );
+        assert!(
+            rows[cursor as usize].contains("line 8"),
+            "{cursor}: {rows:#?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_pauses_rows_stand_above_the_composer_and_leave_on_resume() {
+        let mut app = app(daemon_answering(|_| json!({})).await);
+        app.commit(vec![Line::from("Both totals match.")]);
+        let said = drawn(&mut app);
+        let pause = json!({"reason": PAUSED_WHY, "by": "tally.lead", "at_ms": 1,
+            "parked": {"bots": ["tally.fix"], "total": 1}});
+        app.daemon(json!({"event": "paused", "pause": pause, "durable": false}))
+            .await;
+        // Nothing is written into the conversation, at the pause or the
+        // resume.
+        assert_eq!(drawn(&mut app), said);
+        for width in [100u16, 60, 44] {
+            let mut terminal =
+                Terminal::new(Shot(ratatui::backend::TestBackend::new(width, 20))).unwrap();
+            app.draw(&mut terminal).unwrap();
+            let area = terminal.backend().0.buffer().area;
+            let rows: Vec<String> = (0..area.height)
+                .map(|y| drawn_row(&mut terminal, area, y).0.trim_end().to_owned())
+                .collect();
+            let head = rows.iter().position(|row| {
+                row.trim_start()
+                    .starts_with("■ Every agent is paused by tally.lead")
+            });
+            let head = head.unwrap_or_else(|| panic!("{width}: {rows:#?}"));
+            // At the conversation's column and width, as the status row.
+            let margin = rows[head].find('■').unwrap();
+            let shown: Vec<String> = (pause_shown(&app, app.width.min(measure())).iter())
+                .map(|row| format!("{}{row}", " ".repeat(margin)))
+                .collect();
+            assert_eq!(rows[head..head + shown.len()], shown[..], "{width}");
+            // Pinned over the composer: the status row, a blank, its band.
+            assert_eq!(rows[head + shown.len()], "", "{width}");
+            // The pauser opens it.
+            assert!(
+                app.opens_at.iter().any(|(y, _, link)| *y == head as u16
+                    && *link == format!("{}tally.lead", links::AGENT)),
+                "{width}: {:?}",
+                app.opens_at
+            );
+        }
+        // With Projects open too.
+        app.projects = Some(Box::new(ProjectsOpen {
+            view: projects::View::new("tally.lead"),
+            job: None,
+            read_at: Some(Instant::now()),
+            state: ProjectsState::default(),
+            whole: true,
+            waiting: Default::default(),
+            version: None,
+            base: Vec::new(),
+            told: None,
+            pins: Vec::new(),
+            page: Rect::default(),
+            side: Rect::default(),
+        }));
+        let mut terminal =
+            Terminal::new(Shot(ratatui::backend::TestBackend::new(100, 24))).unwrap();
+        app.draw(&mut terminal).unwrap();
+        let area = terminal.backend().0.buffer().area;
+        let rows: Vec<String> = (0..area.height)
+            .map(|y| drawn_row(&mut terminal, area, y).0)
+            .collect();
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("■ Every agent is paused by tally.lead")),
+            "{rows:#?}"
+        );
+        assert!(
+            rows.iter().any(|row| row.contains("stack more")),
+            "{rows:#?}"
+        );
+        app.projects = None;
+        // Gone on resume, and the conversation as it was.
+        app.daemon(json!({"event": "resumed", "pause": pause, "durable": false}))
+            .await;
+        let mut terminal =
+            Terminal::new(Shot(ratatui::backend::TestBackend::new(100, 20))).unwrap();
+        app.draw(&mut terminal).unwrap();
+        let area = terminal.backend().0.buffer().area;
+        let rows: Vec<String> = (0..area.height)
+            .map(|y| drawn_row(&mut terminal, area, y).0)
+            .collect();
+        assert!(
+            !rows
+                .iter()
+                .any(|row| row.contains("paused") || row.contains("stack more")),
+            "{rows:#?}"
+        );
+        assert_eq!(drawn(&mut app), said);
+    }
+
     #[tokio::test]
     async fn a_pause_shows_who_pulled_it_until_resume() {
         let client = daemon_answering(|asked| match asked["op"].as_str() {
@@ -34302,11 +35718,7 @@ mod tests {
         })
         .await;
         let mut app = app(client);
-        let shown = |app: &App| -> String {
-            (app.status_line().spans.iter())
-                .map(|s| s.content.as_ref())
-                .collect()
-        };
+        let shown = |app: &App| pause_shown(app, 100).join("\n");
         app.input.set("/pause");
         app.submit().await;
         app.beside_done().await;
@@ -34327,7 +35739,7 @@ mod tests {
             .await;
         assert_eq!(
             shown(&app),
-            "■ Every agent is paused by calc.a: the migration deletes rows · /resume"
+            "■ Every agent is paused by calc.a\n  the migration deletes rows\n  /resume"
         );
         // It names whose turns it parked, so one can be stopped first.
         let parked = json!({"reason": "the migration deletes rows", "by": "calc.a", "at_ms": 1,
@@ -34336,7 +35748,7 @@ mod tests {
             .await;
         assert_eq!(
             shown(&app),
-            "■ Every agent is paused by calc.a: the migration deletes rows · parked calc.a, shop.b, web.c +3 · /resume"
+            "■ Every agent is paused by calc.a\n  the migration deletes rows\n  parked calc.a, shop.b, web.c +3 · /resume"
         );
         // In the window of one it parked, Esc ends that one's turn.
         let bot = app.bot.clone();
@@ -34356,7 +35768,7 @@ mod tests {
         assert_eq!(
             shown(&app),
             format!(
-                "■ Every agent is paused by calc.a: rows · parked {bot} · Esc ends this one · /resume"
+                "■ Every agent is paused by calc.a\n  rows\n  parked {bot} · esc ends this one · /resume"
             )
         );
         app.running = None;
@@ -34371,12 +35783,15 @@ mod tests {
             .push(json!({"name": "shell", "arguments": {"command": "rm -rf rows"}}));
         assert_eq!(
             shown(&app),
-            "■ Every agent is paused by calc.a: the migration deletes rows · /resume · an approval waits"
+            "■ Every agent is paused by calc.a\n  the migration deletes rows\n  /resume · an approval waits"
         );
         app.daemon(json!({"event": "resumed", "pause": pause, "durable": false}))
             .await;
         assert!(app.paused.is_none());
-        assert_eq!(shown(&app), "⏸ y allow once · n deny · esc set aside");
+        assert_eq!(
+            app.status_line().to_string(),
+            "⏸ y allow once · n deny · esc set aside"
+        );
     }
 
     #[tokio::test]
@@ -34539,6 +35954,7 @@ mod tests {
         };
         let seen = Seen {
             asks: vec![ask(3, "Ship it?"), ask(4, "Tag it?")],
+            ..Default::default()
         };
         let mut latest =
             HashMap::from([("shop.fix".to_owned(), (json!([2, 9]), Latest::default()))]);
@@ -34628,6 +36044,7 @@ mod tests {
             if !running {
                 let seen = Seen {
                     asks: Vec::from_iter(latest.ask.clone()),
+                    ..Default::default()
                 };
                 asks.insert("shop.fix".to_owned(), (4, seen));
             }
@@ -35726,6 +37143,7 @@ mod tests {
         // that follow, not what it read, says nothing waits.
         let seen = needs::Seen {
             asks: vec![ask("old")],
+            ..Default::default()
         };
         app.asks_seen.insert("calc.lead".into(), (1, seen));
         async fn counted(app: &mut App) -> usize {
@@ -36983,12 +38401,18 @@ mod tests {
         assert_eq!(app.asking().map(|a| a.id.as_str()), Some("ask:1/c2"));
         assert!(app.unpinned.is_empty());
         app.input.clear();
+        // A picked answer stops every reading, as a typed one does.
+        let (helper, mut hears, _says) = mock_voice();
+        app.listen.helper = Some(helper);
+        app.listen.queued(9);
         app.press("answer/0/ask:1/c2").await;
         app.beside_done().await;
         assert_eq!(
             sent.lock().unwrap().last().unwrap(),
             "You asked (ask:1/c2): Tag it?\n\nKeep it"
         );
+        assert_eq!(told(&mut hears).await, json!({"type": "stop_reading"}));
+        assert!(!app.listen.busy() && app.listen.helper.is_none());
         assert_eq!(app.asks, [ask("ask:1/c3", "Keep the old API?")]);
         // The agent's close closes it.
         app.related(&asks::closed_relation("c3", 10, "moot"));
@@ -39675,9 +41099,15 @@ mod tests {
             app.notice.as_deref(),
             Some("/zen FOCUS: say the one thing to talk about")
         );
+        // Its focus goes as a message, which stops every reading.
+        let (helper, mut hears, _says) = mock_voice();
+        app.listen.helper = Some(helper);
+        app.listen.queued(9);
         app.input.set("/zen the receipts' currency");
         app.submit().await;
         app.beside_done().await;
+        assert_eq!(told(&mut hears).await, json!({"type": "stop_reading"}));
+        assert!(!app.listen.busy());
         assert_eq!(app.zen.as_deref(), Some("the receipts' currency"));
         assert_eq!(
             zen::focus(Some("0000-9")).as_deref(),
@@ -39748,6 +41178,18 @@ mod tests {
         app.needs_pulse.set(pulse);
         assert_eq!(mark(&app), Some(false));
         assert_eq!(app.footer(60).0.width(), 60);
+    }
+
+    #[tokio::test]
+    async fn in_zen_listen_s_part_stays_before_the_focus_as_voice_s_does() {
+        let mut app = app_in_zen(zen_daemon().await);
+        app.history().await;
+        app.listen.auto = true;
+        let footer = app.footer(60).0.to_string();
+        assert!(
+            footer.starts_with("listen auto · zen · the rounding"),
+            "{footer}"
+        );
     }
 
     #[tokio::test]
@@ -40800,6 +42242,7 @@ mod tests {
                 began: None,
                 approvals: None,
                 notices: Vec::new(),
+                secrets: Vec::new(),
             };
             let job = tokio::spawn(async move { Ok(back) });
             while !job.is_finished() {
@@ -42082,6 +43525,7 @@ mod tests {
             memory: None,
             sky: None,
             problems: None,
+            secrets: None,
             picked: None,
             pick: None,
             helpers: Vec::new(),
@@ -42808,14 +44252,11 @@ mod tests {
             assert_eq!(fits(&app, width), "⏸ y allow once · n deny · esc set aside");
         }
         app.approvals.clear();
-        // A pause: its reason gives way at a word.
+        // A pause: its reason is in the rows above; its own row names
+        // whom it parked.
         app.paused = Some(json!({"by": "tally.lead", "reason": long,
             "parked": {"bots": ["fix", "halves", "readme"], "total": 9}}));
-        let row = fits(&app, 100);
-        assert!(
-            row.ends_with("· parked fix, halves, readme +6 · /resume"),
-            "{row}"
-        );
+        assert_eq!(fits(&app, 100), "  parked fix, halves, readme +6 · /resume");
         for width in [60, 44] {
             fits(&app, width);
         }
@@ -43138,6 +44579,30 @@ mod tests {
         // The next fire failing too is news.
         app.count_failures(vec!["Trigger/nightly/calc.lead/9/bot_busy".into()]);
         assert_eq!(app.failed, 1);
+    }
+
+    /// The ten-second count of what runs in the background reads beside
+    /// the loop, so a key never waits behind it: the loop only starts the
+    /// read, and counts it once it is in.
+    #[tokio::test]
+    async fn what_runs_in_the_background_is_read_beside_the_loop() {
+        let client = daemon_with(json!([])).await;
+        let mut app = app(client);
+        app.count_failures(vec!["Trigger/nightly/calc.lead/4/bot_busy".into()]);
+        app.count_behind().await;
+        assert!(app.behind.is_some(), "the read is beside the loop");
+        assert_eq!(app.failed, 1, "not counted before the read is in");
+        while !app.behind.as_ref().is_some_and(|job| job.is_finished()) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        app.count_behind().await;
+        assert!(app.behind.is_none(), "not read again before ten seconds");
+        assert!(
+            !app.failures
+                .0
+                .contains(&"Trigger/nightly/calc.lead/4/bot_busy".to_owned()),
+            "counted from the read"
+        );
     }
 
     #[tokio::test]
@@ -46303,30 +47768,6 @@ mod tests {
             written.last().unwrap(),
             "• The pay step is the regression at p95."
         );
-    }
-
-    #[test]
-    fn an_idle_window_looks_round_once_a_frame_and_a_lively_one_ten_times_as_often() {
-        // Quiet past LIVELY_FOR with nothing moving: once a second.
-        assert_eq!(tick_every(false, LIVELY_FOR), IDLE_FRAME);
-        assert_eq!(tick_every(false, Duration::from_secs(600)), IDLE_FRAME);
-        // A key, a daemon event, or a fleet line just now: lively again.
-        assert_eq!(tick_every(false, Duration::ZERO), LIVELY_TICK);
-        assert_eq!(
-            tick_every(false, LIVELY_FOR - Duration::from_millis(1)),
-            LIVELY_TICK
-        );
-        // Something moving on it (a running turn, a shell, a pulse) keeps
-        // it lively however long it has been quiet.
-        assert_eq!(tick_every(true, Duration::from_secs(600)), LIVELY_TICK);
-        // An idle tick is the window's frame: it always redraws, so its
-        // clocks move on; a lively one redraws only for what moves or once
-        // a frame has passed.
-        assert!(tick_draws(false, false, Some(Duration::ZERO)));
-        assert!(!tick_draws(false, true, Some(Duration::from_millis(100))));
-        assert!(tick_draws(false, true, Some(IDLE_FRAME)));
-        assert!(tick_draws(false, true, None));
-        assert!(tick_draws(true, true, Some(Duration::ZERO)));
     }
 
     #[tokio::test]
@@ -49710,7 +51151,10 @@ mod tests {
             "data": {"kind": "answer", "node": 7, "call_id": "q1", "at": 9,
                 "body": {"words": "No"}}}));
         assert!(fleet.needs.open_of("calc.ask").is_empty());
-        let stale = needs::Read::from(needs::Seen { asks: open });
+        let stale = needs::Read::from(needs::Seen {
+            asks: open,
+            ..Default::default()
+        });
         fleet.rescanned(Rescanned {
             followed: None,
             scanned: vec![("calc.ask".into(), Some(2), stale, stirred)],
@@ -49782,7 +51226,10 @@ mod tests {
         };
         app.take_asks(
             needs::Read {
-                seen: Seen { asks: vec![ask] },
+                seen: Seen {
+                    asks: vec![ask],
+                    ..Default::default()
+                },
                 in_line: Some(vec![answer]),
             },
             Vec::new(),
@@ -49804,7 +51251,10 @@ mod tests {
         let mut app = app(client);
         let mut ask = asks::call("ask:4/c1", &ship_it()).unwrap();
         ask.node = Some(16);
-        let old = needs::Read::from(Seen { asks: vec![ask] });
+        let old = needs::Read::from(Seen {
+            asks: vec![ask],
+            ..Default::default()
+        });
         let job = tokio::spawn(async move { Some((old, Vec::new())) });
         app.asks_reading = Some(AsksReading { job, again: false });
         app.related(&related_at(16, asks::answer_relation("c1", 18, "Now")));
@@ -49839,7 +51289,10 @@ mod tests {
             .await;
             let mut ask = asks::call(&asks::id(4, "q1"), &json!({"question": "Ship it?"})).unwrap();
             ask.node = Some(8);
-            let kept = Seen { asks: vec![ask] };
+            let kept = Seen {
+                asks: vec![ask],
+                ..Default::default()
+            };
             let asked = TasksAsked {
                 client,
                 all: true,
@@ -51854,6 +53307,7 @@ mod tests {
             memory: None,
             sky: None,
             problems: None,
+            secrets: None,
             picked: None,
             pick: None,
             helpers: Vec::new(),
@@ -52362,6 +53816,7 @@ mod tests {
             memory: None,
             sky: None,
             problems: None,
+            secrets: None,
             picked: None,
             pick: None,
             helpers: Vec::new(),
@@ -52447,6 +53902,7 @@ mod tests {
             memory: None,
             sky: None,
             problems: None,
+            secrets: None,
             picked: None,
             pick: Some(1),
             helpers: Vec::new(),
@@ -52594,6 +54050,7 @@ mod tests {
             memory: None,
             sky: None,
             problems: None,
+            secrets: None,
             picked: None,
             pick: None,
             helpers: Vec::new(),
@@ -52718,6 +54175,7 @@ mod tests {
             memory: None,
             sky: None,
             problems: None,
+            secrets: None,
             picked: None,
             pick: Some(0),
             helpers: Vec::new(),
@@ -52801,6 +54259,7 @@ mod tests {
             memory: None,
             sky: None,
             problems: None,
+            secrets: None,
             picked: None,
             pick: None,
             helpers: Vec::new(),
@@ -52846,6 +54305,7 @@ mod tests {
             memory: None,
             sky: None,
             problems: None,
+            secrets: None,
             picked: None,
             pick: None,
             // The task folded with `←`.
@@ -52963,6 +54423,7 @@ mod tests {
             memory: None,
             sky: None,
             problems: None,
+            secrets: None,
             picked: None,
             pick: None,
             helpers: Vec::new(),
@@ -53066,6 +54527,55 @@ mod tests {
             .position(|len| len > at)?;
             Some((x as u16, y))
         })
+    }
+
+    /// Time a folder click, the next key and the finished status separately.
+    /// See the folder preview screen in docs/BENCHMARKS.md for the fixture.
+    #[tokio::test]
+    #[ignore = "needs the folder preview fixture"]
+    async fn folder_preview_latency() {
+        let dir = std::env::var("SONNY_BENCH_FOLDER").unwrap();
+        let mut app = app(daemon_answering(|_| json!({})).await);
+        drawing::wake(&app.woken);
+        let mut terminal =
+            Terminal::new(Shot(ratatui::backend::TestBackend::new(180, 24))).unwrap();
+        app.draw(&mut terminal).unwrap();
+        for _ in 0..10 {
+            app.input.set("");
+            let start = Instant::now();
+            app.follow(&format!("file://{dir}"));
+            app.key(Event::Key(event::KeyEvent::new(
+                KeyCode::Char('\\'),
+                KeyModifiers::CONTROL,
+            )))
+            .await;
+            app.key(pressed(KeyCode::Char('q'))).await;
+            app.draw(&mut terminal).unwrap();
+            let echo = start.elapsed();
+            assert_eq!(&*app.input, "q");
+            assert!(drawn_at(&terminal, "q").is_some());
+            let mut listed = None;
+            loop {
+                if let Some((_, y)) = drawn_at(&terminal, "probe.txt") {
+                    listed.get_or_insert_with(|| start.elapsed());
+                    let buffer = terminal.backend().0.buffer();
+                    if (90..180).any(|x| buffer[(x, y)].symbol().starts_with('M')) {
+                        break;
+                    }
+                }
+                tokio::time::timeout(Duration::from_secs(10), app.woken.notified())
+                    .await
+                    .expect("waiting for the modified file badge");
+                app.draw(&mut terminal).unwrap();
+            }
+            eprintln!(
+                "folder_us {} {} {}",
+                echo.as_micros(),
+                listed.unwrap().as_micros(),
+                start.elapsed().as_micros()
+            );
+            app.close_pane(false);
+        }
     }
 
     fn alt_n() -> Event {
@@ -53276,9 +54786,54 @@ mod tests {
         (app, terminal, reads, tell)
     }
 
+    /// Time the reference walk before a reconnect reads its first bodies.
+    /// See the Sonny reconnect screen in docs/BENCHMARKS.md.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "reconnect benchmark"]
+    async fn reconnect_history_latency() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        for (gap, delay) in [(50, 0), (10_000, 0), (10_000, 2)] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let count = calls.clone();
+            let client = daemon_answering_as_asked(move |asked| {
+                assert_eq!(asked["min_node"], 2);
+                count.fetch_add(1, Ordering::Relaxed);
+                if delay > 0 {
+                    std::thread::sleep(Duration::from_millis(delay));
+                }
+                let from = asked["from"].as_i64().unwrap_or(gap + 1);
+                let limit = asked["limit"].as_i64().unwrap();
+                let first = (from - limit + 1).max(2);
+                let nodes: Vec<Value> = (first..=from)
+                    .rev()
+                    .map(|node| json!({"node":node, "turn":node / 5 + 1, "written_ms":node * 1000}))
+                    .collect();
+                json!({"nodes":nodes, "next_from":(first > 2).then_some(first - 1)})
+            })
+            .await;
+            let start = Instant::now();
+            let history = read_since(&client, "b", 1, true).await.unwrap();
+            let elapsed = start.elapsed();
+            assert!(history.nodes.iter().copied().eq(2..=gap + 1));
+            assert_eq!(history.turns.len(), gap as usize);
+            assert!(
+                history
+                    .nodes
+                    .iter()
+                    .all(|node| history.turns[node] == node / 5 + 1)
+            );
+            eprintln!(
+                "reconnect_us {gap} {delay} {} {}",
+                calls.load(Ordering::Relaxed),
+                elapsed.as_micros()
+            );
+        }
+    }
+
     /// Opening reads one page of [`HISTORY_ITEMS`] nodes; a reconnect
     /// walks every page back to the last node drawn in pages of
-    /// [`EVERY_PAGE_NODES`], newest first, each from where the one before
+    /// [`WALKED_ITEMS`], newest first, each from where the one before
     /// ended.
     #[tokio::test]
     async fn opening_reads_a_screenful_and_a_reconnect_walks_in_large_pages() {
@@ -53307,14 +54862,31 @@ mod tests {
             .collect();
         assert_eq!(
             pages,
-            [
-                (50, None),
-                (200, None),
-                (200, Some(800)),
-                (200, Some(600)),
-                (200, Some(400)),
-                (200, Some(200))
-            ]
+            [(50, None), (400, None), (400, Some(600)), (400, Some(200))]
+        );
+    }
+
+    /// A page can hit the daemon's byte limit before its node limit.
+    /// Node ids need not be consecutive, either.
+    #[tokio::test]
+    async fn a_reconnect_keeps_walking_after_a_short_page_of_references() {
+        let client = daemon_answering_as_asked(|asked| {
+            assert_eq!(asked["min_node"], 12);
+            assert_eq!(asked["limit"], 400);
+            match asked["from"].as_i64() {
+                None => json!({"nodes":[{"node":93,"turn":7},{"node":66,"turn":5}],"next_from":37}),
+                Some(37) => {
+                    json!({"nodes":[{"node":37,"turn":5},{"node":12,"turn":4}],"next_from":null})
+                }
+                other => panic!("unexpected cursor {other:?}"),
+            }
+        })
+        .await;
+        let walked = read_since(&client, "b", 11, true).await.unwrap();
+        assert_eq!(walked.nodes, [12, 37, 66, 93]);
+        assert_eq!(
+            walked.turns,
+            HashMap::from([(12, 4), (37, 5), (66, 5), (93, 7)])
         );
     }
 
@@ -53974,6 +55546,490 @@ mod tests {
 
     /// `/problems` put aside with Esc reads again as a report comes, so
     /// Ctrl+] brings it back with that report in it.
+    /// How a secret card's request ends in [`a_secret_typed_is_in_no_drawn_cell_message_draft_or_history`].
+    #[derive(Clone, Copy, Debug)]
+    enum SecretEnds {
+        Saved,
+        Declined,
+        WentAway,
+    }
+
+    /// The value typed for a secret is in no drawn cell, no message sent
+    /// to the daemon, no history, no draft and no notice after each of
+    /// save, decline and went away; esc with text typed clears it and does
+    /// not decline; a paste with the card open goes to the field alone.
+    #[tokio::test]
+    async fn a_secret_typed_is_in_no_drawn_cell_message_draft_or_history() {
+        let value = "made-up value, thirty-two chars!";
+        for ends in [
+            SecretEnds::Saved,
+            SecretEnds::Declined,
+            SecretEnds::WentAway,
+        ] {
+            let asked = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+            let heard = asked.clone();
+            let client = daemon_answering(move |request| {
+                heard.lock().unwrap().push(request.clone());
+                match request["op"].as_str().unwrap_or_default() {
+                    "messages" => json!({"messages": [{"message": 4, "node": 7}]}),
+                    "history_nodes" => json!({"nodes": [{"turn": 4, "node": 8}]}),
+                    "history_items" => json!({"items": [{"node": 8,
+                        "item": {"type": "function_call", "call_id": "c1"}}]}),
+                    "submit" => json!({"message": 5}),
+                    "inspect" => json!({"name": "tally.halves", "bot_id": 3}),
+                    _ => json!({}),
+                }
+            })
+            .await;
+            let mut app = app(client);
+            app.bot = "tally.halves".into();
+            let root = std::env::temp_dir().join(unique("secret-leak"));
+            app.secrets_root = Some(root.clone());
+            // Asked as the agent asks, in the words-only view.
+            app.words_only = true;
+            let call = json!({"label": "Stripe test key", "reason": "To charge in test mode."});
+            app.commit_call("c1", Some(4), secrets::TOOL, &call, "{}", false);
+            let (first, rest) = value.split_at(10);
+            app.key(Event::Paste(first.into())).await;
+            for c in rest.chars() {
+                app.key(Event::Key(KeyCode::Char(c).into())).await;
+            }
+            assert_eq!(app.secret_typed(), value);
+            let mut terminal =
+                Terminal::new(Shot(ratatui::backend::TestBackend::new(100, 30))).unwrap();
+            let shown = |app: &mut App, terminal: &mut Terminal<Shot>| {
+                app.draw(terminal).unwrap();
+                let area = terminal.backend().0.buffer().area;
+                let mut rows: Vec<String> = (0..area.height)
+                    .map(|y| drawn_row(terminal, area, y).0)
+                    .collect();
+                rows.extend(drawn(app));
+                rows.join("\n")
+            };
+            let now = shown(&mut app, &mut terminal);
+            assert!(
+                now.contains("••••••••") && now.contains("32 characters"),
+                "{now}"
+            );
+            assert!(!now.contains(value) && !now.contains(first) && !now.contains(rest));
+            // esc with text typed clears it; the card still waits.
+            app.key(Event::Key(KeyCode::Esc.into())).await;
+            assert_eq!(app.secret_typed(), "");
+            assert!(
+                app.secret_field().is_some(),
+                "esc with text does not decline"
+            );
+            app.key(Event::Paste(value.into())).await;
+            match ends {
+                SecretEnds::Saved => app.key(Event::Key(KeyCode::Enter.into())).await,
+                SecretEnds::Declined => {
+                    app.key(Event::Key(KeyCode::Esc.into())).await;
+                    app.key(Event::Key(KeyCode::Esc.into())).await;
+                }
+                SecretEnds::WentAway => {
+                    app.own_closed = true;
+                    assert!(app.secrets_went_away());
+                }
+            }
+            app.beside_done().await;
+            let now = shown(&mut app, &mut terminal);
+            let said = match ends {
+                SecretEnds::Saved => "✓ Stripe test key saved for halves",
+                SecretEnds::Declined => "✗ You declined Stripe test key",
+                SecretEnds::WentAway => "– The request for Stripe test key went away",
+            };
+            assert!(now.contains(said), "{ends:?}: {now}");
+            let sent = serde_json::to_string(&*asked.lock().unwrap()).unwrap();
+            for place in [
+                now,
+                sent,
+                app.input.to_string(),
+                drafted(&app.input, &app.pictures, &app.quotes),
+                app.notice.clone().unwrap_or_default(),
+                format!("{:?}", app.recall.all()),
+                app.secret_typed().to_owned(),
+            ] {
+                assert!(
+                    !place.contains(value) && !place.contains(first),
+                    "{ends:?}: {place}"
+                );
+            }
+            let saved = std::fs::read_to_string(root.join("agents/tally.halves/stripe-test-key"));
+            match ends {
+                SecretEnds::Saved => assert_eq!(saved.unwrap(), value),
+                _ => assert!(saved.is_err(), "{ends:?} saved nothing"),
+            }
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    /// Pictures of the secret card and `/secrets` for a pull request, as
+    /// Sonny draws them, on made-up data: each scene's cells as JSON
+    /// under `SHOT_OUT`, at 60, 100 and 150 columns, in the theme
+    /// `SHOT_THEME` says (dark or light; `NO_COLOR` set for none).
+    #[tokio::test]
+    #[ignore = "makes pictures for a pull request"]
+    async fn secret_pictures() {
+        let out = PathBuf::from(std::env::var("SHOT_OUT").expect("SHOT_OUT"));
+        std::fs::create_dir_all(&out).unwrap();
+        match std::env::var("SHOT_THEME").as_deref() {
+            Ok("light") => {
+                term::heard("\x1b]11;rgb:fafa/fafa/fafa\x07");
+                term::heard("\x1b]10;rgb:1f1f/1f1f/2121\x07");
+            }
+            _ => {
+                term::heard("\x1b]11;rgb:1f1f/1f1f/2121\x07");
+                term::heard("\x1b]10;rgb:e4e4/e4e4/e4e4\x07");
+            }
+        }
+        let stripe = || secrets::Request {
+            id: secrets::id(4, "c1"),
+            label: "Stripe test key".into(),
+            reason: "To charge test cards while I build the checkout.".into(),
+            url: Some("https://dashboard.example.com/test/apikeys".into()),
+            fields: Vec::new(),
+        };
+        let registry = || secrets::Request {
+            id: secrets::id(6, "c2"),
+            label: "Registry sign-in".into(),
+            reason: "To publish the package.".into(),
+            url: None,
+            fields: ["Username", "Password"]
+                .iter()
+                .map(|label| secrets::Field {
+                    name: label.to_lowercase(),
+                    label: (*label).into(),
+                })
+                .collect(),
+        };
+        let root = std::env::temp_dir().join(unique("secret-pictures"));
+        for (bot, label, scope, fields, hours) in [
+            (
+                "tally.halves",
+                "Stripe test key",
+                secrets::Scope::Agent,
+                0,
+                72,
+            ),
+            (
+                "tally.halves",
+                "Registry sign-in",
+                secrets::Scope::Project,
+                2,
+                5,
+            ),
+            (
+                "tally.ledger",
+                "Bank feed token",
+                secrets::Scope::Agent,
+                0,
+                30,
+            ),
+            ("atlas.tiles", "Maps key", secrets::Scope::Agent, 0, 200),
+            (
+                "birch.mail",
+                "Mail relay password",
+                secrets::Scope::Project,
+                0,
+                1,
+            ),
+            ("cedar.ci", "Deploy token", secrets::Scope::Agent, 0, 50),
+            ("dune.sync", "Calendar key", secrets::Scope::Agent, 0, 90),
+            ("dune.sync", "Storage key", secrets::Scope::Project, 0, 9),
+        ] {
+            let request = secrets::Request {
+                label: label.into(),
+                fields: (0..fields)
+                    .map(|n| secrets::Field {
+                        name: format!("f{n}"),
+                        label: format!("Field {n}"),
+                    })
+                    .collect(),
+                ..stripe()
+            };
+            let values = vec!["made-up value".to_owned(); fields.max(1)];
+            let dir = secrets::place(&root, bot, scope).unwrap();
+            secrets::save(&dir, &request, &values).unwrap();
+            let at = dir.join(secrets::name(label));
+            let when = std::time::SystemTime::now() - Duration::from_secs(hours * 3600);
+            std::fs::File::open(&at)
+                .unwrap()
+                .set_modified(when)
+                .unwrap();
+        }
+        let typed = "made-up value, thirty-two chars!";
+        for width in [60u16, 100, 150] {
+            let scenes: [&str; 8] = [
+                "open", "typed", "project", "fields", "settled", "list", "confirm", "pasted",
+            ];
+            for scene in scenes {
+                let mut app = app(daemon_answering(|_| json!({})).await);
+                app.bot = "tally.halves".into();
+                app.width = usize::from(width);
+                app.secrets_root = Some(root.clone());
+                app.commit(vec![
+                    Line::from("Before I can charge a test card I need your Stripe test key."),
+                    Line::default(),
+                ]);
+                match scene {
+                    "fields" => app.commit_secret(registry()),
+                    "settled" => {
+                        for (n, stands) in [
+                            secrets::Stands::Saved(secrets::Scope::Agent),
+                            secrets::Stands::Saved(secrets::Scope::Project),
+                            secrets::Stands::Declined,
+                            secrets::Stands::Gone,
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        {
+                            let request = secrets::Request {
+                                id: secrets::id(4 + n as i64, "c1"),
+                                ..stripe()
+                            };
+                            app.commit_secret(request.clone());
+                            app.settle_secret(&request.id, stands);
+                        }
+                    }
+                    "list" | "confirm" => {}
+                    _ => app.commit_secret(stripe()),
+                }
+                match scene {
+                    "typed" | "project" => {
+                        app.key(Event::Paste(typed.into())).await;
+                        if scene == "project" {
+                            app.key(Event::Key(KeyCode::Tab.into())).await;
+                        }
+                    }
+                    "pasted" => {
+                        let lines = "x".repeat(60) + &"\nx".repeat(27);
+                        app.key(Event::Paste(lines)).await;
+                    }
+                    "fields" => {
+                        app.key(Event::Paste("octo42".into())).await;
+                        app.key(Event::Key(KeyCode::Enter.into())).await;
+                        app.key(Event::Paste(typed.into())).await;
+                    }
+                    "list" | "confirm" => {
+                        app.secrets();
+                        if scene == "confirm" {
+                            app.key(Event::Key(KeyCode::Down.into())).await;
+                            app.key(Event::Key(KeyCode::Down.into())).await;
+                            app.key(Event::Key(KeyCode::Char('x').into())).await;
+                        }
+                    }
+                    _ => {}
+                }
+                let mut terminal =
+                    Terminal::new(Shot(ratatui::backend::TestBackend::new(width, 24))).unwrap();
+                app.draw(&mut terminal).unwrap();
+                app.draw(&mut terminal).unwrap();
+                let buffer = terminal.backend().0.buffer();
+                let rows: Vec<Vec<Value>> = (0..buffer.area.height)
+                    .map(|y| {
+                        (0..buffer.area.width)
+                            .map(|x| {
+                                let cell = &buffer[(x, y)];
+                                let m = cell.modifier;
+                                json!([
+                                    cell.symbol(),
+                                    format!("{:?}", cell.fg),
+                                    format!("{:?}", cell.bg),
+                                    m.contains(Modifier::BOLD),
+                                    m.contains(Modifier::DIM),
+                                    m.contains(Modifier::REVERSED)
+                                ])
+                            })
+                            .collect()
+                    })
+                    .collect();
+                let all: String = rows
+                    .iter()
+                    .flatten()
+                    .map(|cell| cell[0].as_str().unwrap())
+                    .collect();
+                assert!(!all.contains(typed), "{scene} at {width} drew the value");
+                std::fs::write(
+                    out.join(format!("{scene}-{width}.json")),
+                    serde_json::to_string(&rows).unwrap(),
+                )
+                .unwrap();
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A paste over a pane that hands the keys back to the composer goes
+    /// to the secret's field, not the composer.
+    #[tokio::test]
+    async fn a_paste_over_a_pane_goes_to_the_secret_field() {
+        let mut app = app(daemon_answering(|_| json!({})).await);
+        app.bot = "tally.halves".into();
+        app.commit_secret(secrets::Request {
+            id: secrets::id(4, "c1"),
+            label: "Stripe test key".into(),
+            reason: String::new(),
+            url: None,
+            fields: Vec::new(),
+        });
+        app.open_pane(pane::Pane::card("note", "esc close"));
+        app.pane_keys = true;
+        app.key(Event::Paste("made-up value".into())).await;
+        assert!(!app.pane_keys);
+        assert_eq!(app.secret_typed(), "made-up value");
+        assert!(app.input.is_empty());
+    }
+
+    /// A secret request another window answered first keeps that answer:
+    /// what is typed here is saved nowhere and sends nothing, and the card
+    /// settles as the other window answered it.
+    #[tokio::test]
+    async fn a_secret_another_window_answered_first_keeps_its_answer() {
+        let asked = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let heard = asked.clone();
+        let client = daemon_answering(move |request| {
+            heard.lock().unwrap().push(request.clone());
+            match request["op"].as_str().unwrap_or_default() {
+                "messages" => json!({"messages": [{"message": 4, "node": 7}]}),
+                "history_nodes" => json!({"nodes": [{"turn": 4, "node": 8}]}),
+                "history_items" => json!({"items": [{"node": 8,
+                    "item": {"type": "function_call", "call_id": "c1"},
+                    "relations": [{"id": 1, "kind": secrets::ANSWERED, "node": 8,
+                        "call_id": "c1", "at": 9,
+                        "body": {"outcome": "declined"}}]}]}),
+                _ => json!({}),
+            }
+        })
+        .await;
+        let mut app = app(client);
+        app.bot = "tally.halves".into();
+        let root = std::env::temp_dir().join(unique("secret-answered"));
+        app.secrets_root = Some(root.clone());
+        let call = json!({"label": "Stripe test key", "reason": "To charge in test mode."});
+        app.commit_call("c1", Some(4), secrets::TOOL, &call, "{}", false);
+        app.key(Event::Paste("made-up value".into())).await;
+        app.key(Event::Key(KeyCode::Enter.into())).await;
+        app.beside_done().await;
+        assert!(app.secret_field().is_none(), "the composer is let go");
+        assert!(
+            drawn(&mut app)
+                .iter()
+                .any(|row| row.contains("✗ You declined Stripe test key"))
+        );
+        assert!(!root.exists(), "nothing saved");
+        assert!(
+            !asked
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|request| request["op"] == "submit")
+        );
+    }
+
+    /// An answer heard live settles the request of its call still open,
+    /// not an earlier one a provider gave the same call id.
+    #[tokio::test]
+    async fn a_live_answer_settles_the_open_request_of_its_call() {
+        let mut app = app(daemon_answering(|_| json!({})).await);
+        app.bot = "tally.halves".into();
+        let call = json!({"label": "Stripe test key", "reason": "To charge in test mode."});
+        for turn in 1..=5 {
+            app.commit_call("c1", Some(turn), secrets::TOOL, &call, "{}", false);
+            app.settle_secret(&secrets::id(turn, "c1"), secrets::Stands::Declined);
+        }
+        app.commit_call("c1", Some(6), secrets::TOOL, &call, "{}", false);
+        app.related(
+            &json!({"id": 2, "kind": secrets::ANSWERED, "node": 9, "call_id": "c1",
+            "at": 10, "body": {"outcome": "saved", "for": "agent"}}),
+        );
+        assert_eq!(app.secret_stands("secret:4/c1"), secrets::Stands::Declined);
+        assert_eq!(
+            app.secret_stands("secret:6/c1"),
+            secrets::Stands::Saved(secrets::Scope::Agent)
+        );
+        assert!(app.secret_field().is_none());
+    }
+
+    /// A request still waiting, asked further back than the first page
+    /// read, is found as the window opens: the composer is its field.
+    #[tokio::test]
+    async fn a_secret_request_asked_further_back_waits_in_a_new_window() {
+        let call = json!({"type": "function_call", "call_id": "c1", "name": secrets::TOOL,
+            "arguments": json!({"label": "Stripe test key", "reason": "To charge."}).to_string()});
+        let client = daemon_answering(move |request| match request["op"].as_str() {
+            Some("flagged") if request["flag"] == secrets::FLAG => json!({"flagged": [{"node": 8,
+                "call_id": "c1", "relation": {"by": {"from": {"turn": 4}}}}]}),
+            Some("history_items") if request["nodes"] == json!([8]) => {
+                json!({"items": [{"node": 8, "item": call}]})
+            }
+            _ => json!({}),
+        })
+        .await;
+        let mut app = app(client);
+        app.bot = "tally.halves".into();
+        let history = History {
+            after: 0,
+            every: false,
+            nodes: Vec::new(),
+            turns: HashMap::new(),
+            older: None,
+            page: None,
+        };
+        app.draw_since(history).await;
+        app.beside_done().await;
+        let field = app.secret_field().expect("the composer is its field");
+        assert_eq!(
+            (field.id.as_str(), field.label.as_str()),
+            ("secret:4/c1", "Stripe test key")
+        );
+    }
+
+    /// `/secrets` lists what was given, grouped by project, and never a
+    /// value.
+    #[tokio::test]
+    async fn slash_secrets_lists_what_was_given_and_never_a_value() {
+        let mut app = app(daemon_answering(|_| json!({})).await);
+        app.bot = "tally.halves".into();
+        let root = std::env::temp_dir().join(unique("secrets-view"));
+        app.secrets_root = Some(root.clone());
+        let request = secrets::Request {
+            id: secrets::id(4, "c1"),
+            label: "Stripe test key".into(),
+            reason: String::new(),
+            url: None,
+            fields: Vec::new(),
+        };
+        let dir = secrets::place(&root, "tally.halves", secrets::Scope::Agent).unwrap();
+        secrets::save(&dir, &request, &["made-up value".into()]).unwrap();
+        app.input.set("/secrets");
+        app.submit().await;
+        let watch = app.watch.as_ref().expect("the pane");
+        let view = watch.secrets.as_ref().expect("/secrets open");
+        let rows: Vec<String> = (view.card(100, std::time::SystemTime::now()).lines.iter())
+            .map(|line| line.to_string())
+            .collect();
+        assert_eq!(rows[0], "tally");
+        assert!(rows[1].contains("Stripe test key · halves"), "{rows:?}");
+        assert!(!rows.join("\n").contains("made-up value"));
+        // A removal asked for and left with Tab is given up, not kept for
+        // an `enter` when the keys come back.
+        app.key(Event::Key(KeyCode::Char('x').into())).await;
+        let view = app.watch.as_ref().and_then(|watch| watch.secrets.as_ref());
+        assert!(
+            view.unwrap()
+                .footer()
+                .unwrap()
+                .to_string()
+                .starts_with("Remove")
+        );
+        app.key(Event::Key(KeyCode::Tab.into())).await;
+        app.key(Event::Key(KeyCode::Char('a').into())).await;
+        let view = app.watch.as_ref().and_then(|watch| watch.secrets.as_ref());
+        assert_eq!(view.unwrap().footer().unwrap().to_string(), "not removed");
+        assert_eq!(secrets::saved(&root).len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[tokio::test]
     async fn problems_put_aside_read_again_as_a_report_comes() {
         let client = daemon_answering(|_| json!({})).await;
@@ -54564,6 +56620,86 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_audit_calls_mark_opens_its_hosts_and_left_closes_them_before_it_goes_back() {
+        let mut app = app(daemon_answering(|_| json!({})).await);
+        let mut watch = watch_of("calc");
+        let mut audit = audit::View::new(background::Scope {
+            project: "calc".into(),
+            lead: "calc.lead".into(),
+            glob: "calc.*".into(),
+        });
+        audit.loaded(Ok(json!({"rows": [
+            {"id": 7, "bot": "calc.lead", "tool": "shell", "kind": "shell", "place": "sandbox",
+                "approved": "nobody", "outcome": "completed", "at_ms": 0, "preview": "pnpm install",
+                "hosts": [{"host": "registry.npmjs.org", "port": 443, "protocol": "https_connect",
+                    "decision": "allow", "reason": "allow", "first_ms": 0, "last_ms": 0, "count": 3}]},
+        ]})));
+        watch.audit = Some(audit);
+        app.open_pane(pane::Pane::card("audit", PICK_KEYS));
+        app.pane_keys = true;
+        app.watch = Some(watch);
+        let mut terminal =
+            Terminal::new(Shot(ratatui::backend::TestBackend::new(100, 12))).unwrap();
+        app.draw(&mut terminal).unwrap();
+        let drawn = |app: &mut App, terminal: &mut Terminal<Shot>| {
+            app.draw(terminal).unwrap();
+            let buffer = terminal.backend().0.buffer().clone();
+            (0..buffer.area.height)
+                .map(|y| {
+                    (0..buffer.area.width)
+                        .map(|x| buffer[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+        };
+        let opened = |rows: &[String]| {
+            rows.iter()
+                .any(|row| row.contains("registry.npmjs.org:443"))
+        };
+        assert!(!opened(&drawn(&mut app, &mut terminal)));
+        // A click on `▸`: open, picked.
+        app.press("audit-fold/7").await;
+        assert!(opened(&drawn(&mut app, &mut terminal)));
+        // `←` closes it and leaves the keys in the pane.
+        let left = Event::Key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        assert!(app.full_screen(&left));
+        assert!(!opened(&drawn(&mut app, &mut terminal)));
+        assert!(app.pane_keys && app.pane.is_some());
+        // `→` opens it again, and the next two `←` close it, then go back.
+        let right = Event::Key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        app.full_screen(&right);
+        assert!(opened(&drawn(&mut app, &mut terminal)));
+        app.full_screen(&left);
+        app.full_screen(&left);
+        assert!(
+            !app.pane_keys,
+            "with nothing to close ← gives the keys back"
+        );
+    }
+
+    #[test]
+    fn an_audit_calls_fold_button_sits_on_its_mark_beside_its_agents_link() {
+        let mut marks = agent_marks(vec![(2, 10, 14, "calc.lead".into())]);
+        fold_marks(&mut marks, vec![(2, 7), (5, 8)]);
+        let buttons: Vec<(usize, screen::Buttons)> = (marks.into_iter())
+            .filter_map(|(row, mark)| match mark {
+                screen::Mark::Buttons(buttons) => Some((row, buttons)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(buttons.len(), 2);
+        assert_eq!(
+            buttons[0].1[0],
+            (1, 2, format!("{}audit-fold/7", screen::BUTTON))
+        );
+        assert_eq!(buttons[0].1[1].0, 11);
+        assert_eq!(
+            buttons[1],
+            (5, vec![(1, 2, format!("{}audit-fold/8", screen::BUTTON))])
+        );
+    }
+
+    #[tokio::test]
     async fn the_find_field_is_the_row_under_the_title_in_every_view() {
         let ctrl_f = Event::Key(event::KeyEvent::new(
             KeyCode::Char('f'),
@@ -54918,6 +57054,7 @@ mod tests {
             memory: None,
             sky: None,
             problems: None,
+            secrets: None,
             picked: None,
             pick: None,
             helpers: Vec::new(),
@@ -54968,6 +57105,7 @@ mod tests {
             memory: None,
             sky: None,
             problems: None,
+            secrets: None,
             // Reading a thread: the page as it was scrolled.
             picked: Some(usize::MAX),
             pick: None,
@@ -55019,6 +57157,7 @@ mod tests {
             memory: None,
             sky: None,
             problems: None,
+            secrets: None,
             picked: None,
             pick: Some(0),
             helpers: Vec::new(),
@@ -55314,6 +57453,81 @@ mod tests {
             modifiers: KeyModifiers::NONE,
         };
         assert!(!app.composer_mouse(&over));
+    }
+
+    /// Drive the terminal's Ctrl+R search with an in-memory history. Keep
+    /// file reads and the cost of constructing the fixture out of the clock.
+    #[tokio::test]
+    #[ignore = "see terminal picker benchmarks in docs/BENCHMARKS.md"]
+    async fn prompt_search_latency() {
+        let mut app = app(daemon_answering(|_| json!({})).await);
+        let mut terminal =
+            Terminal::new(Shot(ratatui::backend::TestBackend::new(100, 24))).unwrap();
+        app.draw(&mut terminal).unwrap();
+        for size in [50, 5_000] {
+            let prompts = (1..=size).map(|i| {
+                let action = if i % 5 == 0 { "review" } else { "check" };
+                (i, format!("{action} the changes in package {i} and explain the implications for the next deployment, including the tests and release notes"))
+            }).collect();
+            app.searching = Some(Search::new(prompts));
+            app.draw(&mut terminal).unwrap();
+            let key = |code| Event::Key(event::KeyEvent::new(code, KeyModifiers::NONE));
+            for (step, code) in [
+                ("down", KeyCode::Down),
+                ("first", KeyCode::Char('r')),
+                ("more", KeyCode::Char('e')),
+                ("back", KeyCode::Backspace),
+            ] {
+                let start = Instant::now();
+                app.key(key(code)).await;
+                let ranked = start.elapsed();
+                app.draw(&mut terminal).unwrap();
+                let elapsed = start.elapsed();
+                let search = app.searching.as_ref().unwrap();
+                let wanted = if step == "down" { 2 } else { 5 };
+                assert_eq!(search.prompts[search.found[search.pick].0].0, wanted);
+                assert!(drawn_at(&terminal, &format!("package {wanted} ")).is_some());
+                eprintln!(
+                    "prompt_us {size} {step} {} {} {}",
+                    search.found.len(),
+                    ranked.as_micros(),
+                    elapsed.as_micros()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ctrl_r_draws_the_same_window_as_laying_out_every_match() {
+        let mut prompts: Vec<_> = (0..24).map(|i| (i + 1, format!("日 {i}"))).collect();
+        prompts[18].1 = "a much longer prompt than the rest".repeat(4);
+        let mut search = Search::new(prompts);
+        for typed in ["", "日", "much", "absent", ""] {
+            search.typed = typed.into();
+            search.narrow();
+            for width in [100usize, 15, 6, 44, 100] {
+                let all: Vec<_> = search
+                    .found
+                    .iter()
+                    .map(|(at, found)| {
+                        list::Item::new(
+                            transcript::cut(&search.prompts[*at].1, width.saturating_sub(6)),
+                            "",
+                        )
+                        .found(found)
+                    })
+                    .collect();
+                for pick in 0..all.len().max(1) {
+                    search.pick = pick;
+                    for room in [0, 1, 4, 9, 30] {
+                        assert_eq!(
+                            search.rows(width, room),
+                            list::lines(&all, pick, width, room)
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[tokio::test]
@@ -58130,6 +60344,11 @@ mod tests {
         use std::os::unix::net::UnixStream;
         let (window_reads, helper_says) = UnixStream::pair().unwrap();
         let (helper_hears, window_writes) = UnixStream::pair().unwrap();
+        // Set while the window's end is open: macOS refuses it once that
+        // end is gone, as it is after a test lets the helper go.
+        helper_hears
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
         (
             voice::Voice::over(window_reads, window_writes),
             helper_hears,
@@ -58156,9 +60375,6 @@ mod tests {
 
     /// What the window told the helper next.
     async fn told(hears: &mut std::os::unix::net::UnixStream) -> Value {
-        hears
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
         voice::read_frame(hears).expect("the window told the helper something")
     }
 
@@ -58868,6 +61084,278 @@ mod tests {
         );
     }
 
+    /// What the helper reading aloud says, taken in as the loop does.
+    async fn reader_says(
+        app: &mut App,
+        says: &mut std::os::unix::net::UnixStream,
+        frames: &[Value],
+    ) {
+        use std::io::Write;
+        for frame in frames {
+            says.write_all(&voice::frame(frame)).unwrap();
+        }
+        for _ in frames {
+            let came = app.listen.came().await;
+            app.listen_came(came);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_listen_failure_is_one_row_that_keeps_what_to_do_when_short() {
+        let mut app = app(replying("unused").await);
+        app.notice = Some(listen::error_notice("polly_denied", "box"));
+        assert_eq!(
+            app.status_row(100).to_string(),
+            "✗ listen stopped: this AWS account can't use Polly · add polly:StartSpeechSynthesisStream"
+        );
+        // A 60-column window's row is 56 cells, and `stopped`'s colon goes
+        // with the cut.
+        let short = app.status_row(56);
+        assert_eq!(
+            short.to_string(),
+            "✗ listen stopped… · add polly:StartSpeechSynthesisStream"
+        );
+        assert_eq!(app.status_row(60).to_string(), short.to_string());
+        assert_eq!(short.spans[0], Span::raw("✗ ").fg(Color::Red));
+        // A little more room, more of the why, cut at a word.
+        assert_eq!(
+            keep_door(&listen::error_notice("polly_denied", "box"), 80),
+            "✗ listen stopped: this AWS account can't… · add polly:StartSpeechSynthesisStream"
+        );
+    }
+
+    #[tokio::test]
+    async fn listen_says_how_to_set_it_up_until_it_is_and_draws_no_mark_till_then() {
+        let mut app = app(replying("unused").await);
+        for command in ["/listen", "/listen auto"] {
+            app.input.set(command);
+            app.submit().await;
+            assert_eq!(app.notice.as_deref(), Some(listen::NOT_SET_UP), "{command}");
+        }
+        assert!(!app.listen.auto && app.reacting.is_none());
+        // Set up, /listen lists the replies as /react does.
+        app.screen.listen = true;
+        app.saw_reply(4, "Merged it.");
+        app.input.set("/listen");
+        app.submit().await;
+        assert_eq!(app.replies_for, RepliesFor::Listen);
+        assert!(app.reacting.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_click_on_another_reply_reads_it_in_place_of_the_first_and_sending_stops_it() {
+        let mut app = app(replying("I **merged** [it](https://example.com/pr/1).").await);
+        app.width = 80;
+        app.screen.listen = true;
+        let (helper, mut hears, mut says) = mock_voice();
+        app.listen.helper = Some(helper);
+        // Two clicks before the first reply's words came: the second wins.
+        app.press("listen/2").await;
+        app.press("listen/4").await;
+        app.beside_done().await;
+        // Read as Sonny draws its words; its mark lit from the click.
+        assert_eq!(
+            told(&mut hears).await,
+            json!({"type": "read", "id": "4/1", "text": "I merged it."})
+        );
+        assert_eq!(app.listen.read(), Some(4));
+        reader_says(
+            &mut app,
+            &mut says,
+            &[
+                json!({"type": "reading", "id": "4/1", "state": "started"}),
+                json!({"type": "levels", "mic": 0, "voice": 5}),
+            ],
+        )
+        .await;
+        let footer = app.footer_line(80).to_string();
+        assert!(footer.starts_with("listen ▁▁▁▁▁▆ · "), "{footer}");
+        // Another reply's mark while one is read: the first stops, and
+        // the second is read on the same helper.
+        app.press("listen/7").await;
+        app.beside_done().await;
+        assert_eq!(told(&mut hears).await, json!({"type": "stop_reading"}));
+        assert_eq!(told(&mut hears).await["id"], "7/2");
+        assert_eq!(app.listen.read(), Some(7));
+        // The first's late `stopped` leaves the second read.
+        reader_says(
+            &mut app,
+            &mut says,
+            &[json!({"type": "reading", "id": "4/1", "state": "stopped"})],
+        )
+        .await;
+        assert_eq!(app.listen.read(), Some(7));
+        // Sending a message stops what reads and lets the helper go, as
+        // auto is off.
+        app.input.set("Thanks.");
+        app.submit().await;
+        assert_eq!(told(&mut hears).await, json!({"type": "stop_reading"}));
+        assert!(!app.listen.busy() && app.listen.helper.is_none());
+    }
+
+    #[tokio::test]
+    async fn the_lit_mark_and_the_footer_s_part_stop_what_reads_and_what_waits() {
+        let mut app = app(replying("Merged.").await);
+        app.width = 80;
+        app.screen.listen = true;
+        let (helper, mut hears, mut says) = mock_voice();
+        app.listen.helper = Some(helper);
+        app.listen.auto = true;
+        // A click on the lit mark stops it; auto keeps the helper.
+        app.press("listen/4").await;
+        app.beside_done().await;
+        assert_eq!(told(&mut hears).await["type"], "read");
+        app.press("listen/4").await;
+        assert_eq!(told(&mut hears).await, json!({"type": "stop_reading"}));
+        assert!(!app.listen.busy() && app.listen.helper.is_some());
+        // Read again before the first reading's late `stopped` came: that
+        // word ends the first reading, not the new one.
+        app.press("listen/4").await;
+        app.beside_done().await;
+        assert_eq!(told(&mut hears).await["id"], "4/2");
+        reader_says(
+            &mut app,
+            &mut says,
+            &[json!({"type": "reading", "id": "4/1", "state": "stopped"})],
+        )
+        .await;
+        assert_eq!(app.listen.read(), Some(4));
+        app.press("listen/4").await;
+        assert_eq!(told(&mut hears).await, json!({"type": "stop_reading"}));
+        assert!(
+            app.footer_line(80)
+                .to_string()
+                .starts_with("listen auto · ")
+        );
+        // While nothing is read a click on the part does nothing.
+        app.press("listen").await;
+        assert!(app.listen.auto && app.notice.is_none());
+        // Auto reads with two answers waiting: `+2`, which goes first
+        // when the row is short.
+        for node in [4, 6, 9] {
+            app.listen.queued(node);
+        }
+        assert!(
+            app.footer_line(80)
+                .to_string()
+                .starts_with("listen ▁▁▁▁▁▁ +2 · ")
+        );
+        let narrow = app.footer_line(24).to_string();
+        assert!(
+            narrow.starts_with("listen ▁▁▁▁▁▁") && !narrow.contains("+2"),
+            "{narrow}"
+        );
+        // A click on the part stops the reading and drops what waits;
+        // auto stays on.
+        app.press("listen").await;
+        assert_eq!(told(&mut hears).await, json!({"type": "stop_reading"}));
+        assert!(!app.listen.busy() && app.listen.auto && app.listen.helper.is_some());
+    }
+
+    #[tokio::test]
+    async fn listen_auto_reads_each_turn_s_final_answer_whole_as_it_ends() {
+        let long = "word ".repeat(2_000);
+        let long: &'static str = Box::leak(long.trim_end().to_owned().into_boxed_str());
+        let mut app = app(replying(long).await);
+        app.width = 80;
+        app.screen.listen = true;
+        let (helper, mut hears, _says) = mock_voice();
+        app.listen.helper = Some(helper);
+        app.input.set("/listen auto");
+        app.submit().await;
+        assert_eq!(app.notice.as_deref(), Some("listen auto on"));
+        reply_and_end(&mut app, 1, 4).await;
+        // Past voice's 990 tokens, read whole all the same.
+        assert_eq!(
+            told(&mut hears).await,
+            json!({"type": "read", "id": "4/1", "text": long})
+        );
+        // A reply a steer keeps from ending its turn is read as the steer
+        // joins, as voice tells it.
+        app.daemon(turn_event("accepted", 2, json!({}))).await;
+        app.daemon(turn_event("message", 2, json!({"node": 6})))
+            .await;
+        app.daemon(turn_event("steered", 2, json!({"message": 7})))
+            .await;
+        assert_eq!(told(&mut hears).await["id"], "6/2");
+        // A reply a call came after is a step, not the answer, though the
+        // turn ends there, stopped.
+        app.listen.cleared();
+        app.daemon(turn_event("message", 2, json!({"node": 8})))
+            .await;
+        app.daemon(turn_event("tool_started", 2, json!({"name": "shell"})))
+            .await;
+        app.daemon(turn_event(
+            "turn_finished",
+            2,
+            json!({"status": "interrupted"}),
+        ))
+        .await;
+        assert!(!app.listen.busy());
+        // Listen turned off in /config: auto goes off with it, and what
+        // reads stops.
+        app.press("listen/4").await;
+        app.beside_done().await;
+        assert_eq!(told(&mut hears).await["id"], "4/3");
+        app.listen_turned(false);
+        assert_eq!(told(&mut hears).await, json!({"type": "stop_reading"}));
+        assert!(!app.listen.auto && !app.listen.busy() && app.listen.helper.is_none());
+        app.listen_turned(true);
+        app.listen.auto = true;
+        // Voice on turns it off: voice speaks each answer itself.
+        app.listen.cleared();
+        app.voice = Some(mock_voice().0);
+        app.input.set("/listen auto");
+        app.submit().await;
+        assert_eq!(app.notice.as_deref(), Some(listen::AUTO_WITH_VOICE));
+    }
+
+    #[tokio::test]
+    async fn with_voice_on_a_reading_goes_to_voice_s_helper_and_polly_failures_name_what_to_add() {
+        let mut app = app(replying("Merged.").await);
+        app.screen.listen = true;
+        let (mut voice, mut hears, mut says) = mock_voice();
+        // Voice started before listen was on has no voice to read with.
+        app.voice = Some(voice);
+        app.press("listen/4").await;
+        app.beside_done().await;
+        assert_eq!(
+            app.notice.as_deref(),
+            Some("✗ listen stopped: voice started before listen was on · turn /voice off and on")
+        );
+        assert!(!app.listen.busy());
+        voice = app.voice.take().unwrap();
+        voice.reads = true;
+        app.voice = Some(voice);
+        app.press("listen/4").await;
+        app.beside_done().await;
+        assert_eq!(
+            told(&mut hears).await,
+            json!({"type": "read", "id": "4/1", "text": "Merged."})
+        );
+        assert!(app.listen.helper.is_none() && app.listen.read() == Some(4));
+        // Voice's part alone: its own meter has the reading.
+        assert!(app.footer_line(80).to_string().starts_with("voice "));
+        assert!(!app.footer_line(80).to_string().contains("listen"));
+        helper_says(
+            &mut app,
+            &mut says,
+            &[
+                json!({"type": "error", "code": "polly_denied", "detail": "AccessDeniedException"}),
+                json!({"type": "reading", "id": "4/1", "state": "failed"}),
+            ],
+        )
+        .await;
+        assert_eq!(
+            app.notice.as_deref(),
+            Some(
+                "✗ listen stopped: this AWS account can't use Polly · add polly:StartSpeechSynthesisStream"
+            )
+        );
+        // Voice goes on; only the reading stopped.
+        assert!(app.voice.is_some() && !app.listen.busy());
+    }
+
     #[tokio::test]
     async fn typing_stops_the_voice_and_shares_the_exchange_without_telling_it() {
         let client =
@@ -59250,6 +61738,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn listen_turned_off_meanwhile_stops_what_voice_reads_once_it_comes() {
+        let _left = VOICE_LEFT.lock().await;
+        let client = daemon_answering(|_| json!({})).await;
+        // A reply read through voice as the window goes to another agent.
+        let (voice, mut hears, _says) = mock_voice();
+        let mut left = app(client.clone());
+        left.voice = Some(voice);
+        left.listen.queued(4);
+        left.voice_leaves();
+        left.listen_leaves();
+        // Listen was turned off meanwhile: the next window stops it once
+        // voice, which reads it, has come.
+        let mut next = app(client);
+        next.listen = listen::Listen::left();
+        next.first_page().await;
+        assert!(next.voice.is_some() && !next.listen.busy());
+        assert_eq!(told(&mut hears).await, json!({"type": "stop_reading"}));
+    }
+
+    #[tokio::test]
     async fn voice_stays_on_across_a_switch_and_talks_to_the_next_agent() {
         let _left = VOICE_LEFT.lock().await;
         let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -59373,7 +61881,14 @@ mod tests {
         // answers: its question is told anew, and what is said here
         // answers it, as words typed here would, with nothing said to the
         // agent before.
-        next.take_asks(Seen { asks: vec![ask] }.into(), Vec::new());
+        next.take_asks(
+            Seen {
+                asks: vec![ask],
+                ..Default::default()
+            }
+            .into(),
+            Vec::new(),
+        );
         next.voice_tell();
         assert!(
             told(&mut hears).await["text"]

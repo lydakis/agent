@@ -153,6 +153,13 @@ pub const MIGRATIONS: &[Migration] = &[
         id: crate::tool_host::MAKERS_FOLLOW,
         retire: "0.14.0",
     },
+    // Every open agent reads its own secrets and its project's by its
+    // `readable` setting once a store, by the tool host, as each agent
+    // made since does as it is made.
+    Migration {
+        id: crate::secrets::READABLE,
+        retire: "0.14.0",
+    },
     // What each agent's history did to its margin (each `margin` call
     // taken, each note the person took away) is written as relations
     // once a store, by the tool host, ending with `margin::READY` on each

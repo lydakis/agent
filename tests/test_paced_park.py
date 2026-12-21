@@ -82,6 +82,7 @@ class PacedParkTests(ModelFixture):
         healthy = client.request('submit', bot='Healthy', request_id='h', prompt='hello', delivery='queue')['result']['message']
         ended = client.receive(lambda m: m.get('event') == 'turn_finished' and m.get('turn') == healthy, timeout=2)
         self.assertEqual(ended['data']['status'], 'completed')
+        client.receive(lambda m: m.get('event') == 'turn_paced' and m.get('turn') == blocked, timeout=2)
         self.assertEqual(client.request('inspect', bot='Blocked')['result']['status'], 'paced')
         # Admission waiting did not send a call or spend a retry.
         self.assertEqual(self.model.requests.qsize(), 2)

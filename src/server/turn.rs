@@ -147,8 +147,8 @@ fn fingerprint(prefix: &[u8], tools: &[u8], first: i64, url: &str, model: &str) 
 }
 
 /// What goes ahead of a window's prompts on the turn's model: its changes of
-/// effort, where the model takes them as marks, and persistent mode's steps,
-/// where it serves that mode.
+/// effort, where the model takes them as marks, persistent mode's steps,
+/// where it serves that mode, and its bot's permissions on any model.
 pub struct Marking {
     own: Option<Box<str>>,
     levels: &'static [&'static str],
@@ -243,6 +243,38 @@ fn window_marks(
         }
     }
     Ok(marks
+        .into_iter()
+        .map(|(index, mark, count)| (index, mark.into(), count))
+        .collect())
+}
+
+/// `marks` with what the window says of its bot's permissions ahead of each
+/// prompt that carries any, before the marks already there
+/// ([`agent_runtime::permissions`]). They go on every model.
+fn with_permissions(
+    window: &agent_runtime::store::Window,
+    marks: Vec<(usize, Bytes, usize)>,
+) -> agent_runtime::Result<Vec<(usize, Bytes, usize)>> {
+    if window.permissions.is_empty() {
+        return Ok(marks);
+    }
+    let mut merged: Vec<(usize, Vec<u8>, usize)> = marks
+        .into_iter()
+        .map(|(at, mark, count)| (at, mark.to_vec(), count))
+        .collect();
+    for (index, text) in &window.permissions {
+        let mut item = agent_runtime::permissions::item(window.family, text)?;
+        match merged.binary_search_by_key(index, |(at, ..)| *at) {
+            Ok(at) => {
+                item.push(b',');
+                item.append(&mut merged[at].1);
+                merged[at].1 = item;
+                merged[at].2 += 1;
+            }
+            Err(at) => merged.insert(at, (*index, item, 1)),
+        }
+    }
+    Ok(merged
         .into_iter()
         .map(|(index, mark, count)| (index, mark.into(), count))
         .collect())
@@ -370,6 +402,9 @@ pub struct Turn {
     /// Rules a `configure` gave the bot while this turn runs, which its
     /// next round takes.
     pub given_rules: Arc<std::sync::Mutex<Option<Arc<agent_runtime::rules::Rules>>>>,
+    /// Folders read again a `configure` gave the bot while this turn runs,
+    /// which its next round takes.
+    pub given_readable: Arc<std::sync::Mutex<Option<Vec<String>>>>,
     /// While a resumed park's calls run, what the rules made of them as
     /// their round was announced; otherwise the turn's own `rules`.
     pub ruled: std::sync::Mutex<Option<Arc<agent_runtime::rules::Rules>>>,
@@ -381,10 +416,10 @@ pub struct Turn {
     /// the model's window in view bytes ([`Turn::input_limit`]). `None`
     /// before a first call.
     pub estimate: std::sync::Mutex<Option<(u64, u64, usize, usize)>>,
-    /// The bot's own effort and the levels its model's family takes, when
-    /// the turn's model takes a change of effort inside the conversation:
-    /// what its windows keep room for ([`Turn::marks_room`]).
-    pub marking: std::sync::OnceLock<Option<Marking>>,
+    /// The bot's own effort and the levels its model's family takes, and
+    /// whether the turn's model takes a change of effort inside the
+    /// conversation: what its windows keep room for ([`Turn::marks_room`]).
+    pub marking: std::sync::OnceLock<Marking>,
     /// The park this task continues, already claimed by the service: record
     /// its wait results, then keep going.
     pub resumed: Option<Waiting>,
@@ -1287,7 +1322,7 @@ impl Turn {
     /// The bytes and items of each of the window's marks on the turn's
     /// model, by index, an effort mark at the longest one's size.
     fn mark_sizes(&self, window: &agent_runtime::store::Window) -> Vec<(usize, usize, usize)> {
-        let Some(Some(marking)) = self.marking.get() else {
+        let Some(marking) = self.marking.get() else {
             return Vec::new();
         };
         let most: &MarkFn<'_> = &|_| Ok(Bytes::from(vec![b' '; Provider::EFFORT_MARK_MOST]));
@@ -1298,6 +1333,7 @@ impl Turn {
             marking.efforts.then_some(most),
             marking.persistent,
         ))
+        .and_then(|marks| with_permissions(window, marks))
         .map(|marks| {
             marks
                 .into_iter()
@@ -1316,7 +1352,7 @@ impl Turn {
             bytes: sizes.iter().map(|(_, bytes, _)| bytes).sum(),
             items: sizes.iter().map(|(.., count)| count).sum(),
         };
-        if let Some(Some(marking)) = self.marking.get()
+        if let Some(marking) = self.marking.get()
             && marking.persistent
             && persistent_turn(window, marking.own.as_deref(), marking.levels).is_some()
         {
@@ -1422,17 +1458,23 @@ impl Turn {
             agent_runtime::codec::Family::Anthropic => None,
             agent_runtime::codec::Family::Responses => Some(self.no_tools(family)?),
         };
-        // A summarizer not bound is refused when the summary is asked for.
+        let window = self.summarizer_window(summarizer)?;
+        Ok(self.limit_beside(window, |_, tools| instructions.len() + own.unwrap_or(tools)))
+    }
+
+    /// The context window of `summarizer` (provider/model), or the bot's
+    /// model's while its provider is not bound: such a summarizer is
+    /// refused when the summary is asked for.
+    fn summarizer_window(&self, summarizer: &str) -> Result<Option<u64>> {
         let (name, model) = split_model(summarizer)?;
-        let window = match self.providers.get(name) {
+        Ok(match self.providers.get(name) {
             Some(provider) => Some(agent_runtime::provider::context_window(
                 provider,
                 &self.settings().context_windows,
                 model,
             )),
             None => self.window.get().copied(),
-        };
-        Ok(self.limit_beside(window, |_, tools| instructions.len() + own.unwrap_or(tools)))
+        })
     }
 
     /// The configured envelope, or less once `window`'s usable share comes
@@ -2051,8 +2093,10 @@ impl Turn {
         // Nor is one the summarizer refused on the summary the bot has now,
         // and the fallback it has now, while the view fits: each would be
         // billed and refused again. A client's request, a view that no
-        // longer fits, a new summary, summarizer or fallback tries again.
-        if fits && !requested && self.refused_before(record).await? {
+        // longer fits, a new summary, summarizer or fallback tries again;
+        // a view that no longer fits does not after a refusal as too long,
+        // which would only be the same again.
+        if !requested && self.refused_before(record, fits).await? {
             return Ok(Compaction::Skipped);
         }
         let _held = Held::from_now(&self.side.summary_ms);
@@ -2339,7 +2383,7 @@ impl Turn {
         let Some(last) = LastCall::of(sent, true) else {
             return Ok(());
         };
-        if self.refused_before(record).await? {
+        if self.refused_before(record, true).await? {
             return Ok(());
         }
         let Some(share) = self
@@ -3082,23 +3126,10 @@ impl Turn {
             mut choice,
         } = planned;
         let (name, model) = split_model(&reference)?;
-        // Tool results too large for the request whole go as the digests
-        // the summarizer writes of them first.
-        let digests = match self
-            .digests(
-                &mut plan,
-                (&summarizer, model),
-                record,
-                model_rounds,
-                turn,
-                accounting,
-                tools,
-            )
-            .await?
-        {
-            Ok(digests) => digests,
-            Err(ended) => return Ok(ended),
-        };
+        // What the request sends in place of the tool results it digests
+        // once the provider refused it whole, and the room they were made
+        // to fit.
+        let (mut digests, mut digested): (Arc<[(i64, Bytes)]>, _) = (Arc::from([]), None);
         // The most a summary may take, whatever a retry asks for, and the
         // shortest one refused as longer.
         let (limit, mut shortest) = (plan.summary_bytes, usize::MAX);
@@ -3199,16 +3230,82 @@ impl Turn {
                         false => Err(error),
                     };
                 }
+                // Too long for the summarizer, the provider says: a copy
+                // goes again as a request of its own, and that with its
+                // largest tool results as digests, each a smaller request.
+                // Refused as past the window as well, it is not asked for
+                // again until the summary it extends, the summarizer or its
+                // window changes ([`Turn::refused_before`]). An untyped 400
+                // is asked for again, as it may not be about length.
+                Err(error) if too_long(&error.code) && copied && record.exhausted().is_none() => {
+                    accounting.copied = None;
+                    let error = noting(error, json!({"fallback":true}));
+                    self.compaction_failed(turn, &error).await?;
+                    continue;
+                }
+                Err(error) if too_long(&error.code) && !copied => {
+                    accounting.copied = None;
+                    // The refused request counts as filling the window, as
+                    // a turn's own refused view does: the items have the
+                    // usable share of it, less instructions and tools, or
+                    // less still by the estimate.
+                    let fixed = self.own_fixed(family, &instructions, tools)?;
+                    let sent = choice.own_cost.unwrap_or(fixed);
+                    let percent = self.settings().usable_window_percent() as usize;
+                    let estimate = self.summary_limit(family, &instructions, &reference)?.bytes;
+                    let room = estimate.min((sent * percent / 100).saturating_sub(fixed));
+                    let ids = plan.ids.clone();
+                    let kinds = self.store.read("kinds", move |db| db.kinds(&ids)).await?;
+                    if digested.is_none()
+                        && record.exhausted().is_none()
+                        && plan.digest(&kinds, (sent - fixed).saturating_sub(room))
+                    {
+                        let error = noting(error, json!({"fallback":true}));
+                        self.compaction_failed(turn, &error).await?;
+                        digests = match self
+                            .digests(
+                                &mut plan,
+                                room,
+                                (&summarizer, model),
+                                record,
+                                model_rounds,
+                                turn,
+                                accounting,
+                                tools,
+                            )
+                            .await?
+                        {
+                            Ok(digests) => digests,
+                            Err(ended) => return Ok(ended),
+                        };
+                        digested = Some((room, sent - fixed));
+                        choice.own_cost = None;
+                        continue;
+                    }
+                    let largest = (0..kinds.len()).max_by_key(|&i| plan.sizes[i]);
+                    let (room, step) = digested.unwrap_or((room, sent - fixed));
+                    let mut error = noting(
+                        error,
+                        json!({
+                            "step_bytes": step,
+                            "sent_bytes": sent - fixed,
+                            "estimate_bytes": estimate,
+                            "rate": record.sent,
+                            "previous_summary_bytes": plan.previous_summary.as_ref().map_or(0, String::len),
+                            "largest": largest.map(|i| json!({"kind":kinds[i],"bytes":plan.sizes[i]})),
+                            "digests": plan.digests.len(),
+                        }),
+                    );
+                    if error.code == agent_runtime::provider::CONTEXT_FULL {
+                        self.refused(&mut error, record, Some(room))?;
+                    }
+                    self.compaction_failed(turn, &error).await?;
+                    return Ok(Summary::Skipped);
+                }
                 Err(mut error) => {
                     accounting.copied = None;
-                    // A refusal names the summary it would have extended, the
-                    // summarizer's setup and the fallback it went to, if any,
-                    // so the next summary is asked for only once one changes.
                     if error.code == "provider_refusal" {
-                        let facts = error.facts.get_or_insert_default();
-                        facts.insert("base".into(), json!(record.compaction));
-                        facts.insert("setup".into(), json!(record.summary_setup()));
-                        facts.insert("fallback_model".into(), json!(record.fallback));
+                        self.refused(&mut error, record, None)?;
                     }
                     self.compaction_failed(turn, &error).await?;
                     return Ok(Summary::Skipped);
@@ -3278,8 +3375,8 @@ impl Turn {
 
     /// Write the digests `plan` sends that the summarizer has not written
     /// already ([`agent_runtime::store::CompactionPlan::digests`]): a
-    /// request for each piece of each result, as large as a request of the
-    /// summarizer's may be, which each digest's share is split between.
+    /// request for each piece of each result, its items no larger than
+    /// `room`, which each digest's share is split between.
     /// Gives the results as the summary request sends them, `plan` sized
     /// to them, or how the summary ended when a digest was not written,
     /// reported live as a summary's failure is.
@@ -3287,6 +3384,7 @@ impl Turn {
     async fn digests(
         &self,
         plan: &mut agent_runtime::store::CompactionPlan,
+        room: usize,
         (provider, model): (&Provider, &str),
         record: &mut agent_runtime::store::Bot,
         model_rounds: &mut usize,
@@ -3294,14 +3392,8 @@ impl Turn {
         accounting: &mut Accounting,
         tools: &serde_json::value::RawValue,
     ) -> Result<std::result::Result<Arc<[(i64, Bytes)]>, Summary>> {
-        if plan.digests.is_empty() {
-            return Ok(Ok(Arc::from([])));
-        }
         let family = provider.family();
         let instructions = record.compaction_instructions.clone().unwrap_or_default();
-        let room = self
-            .summary_limit(family, &instructions, &summarizer(record))?
-            .bytes;
         let empty = self
             .registry
             .encoded(family, false, &[], &Default::default(), &[], false)?;
@@ -3388,11 +3480,11 @@ impl Turn {
                         };
                     }
                     Err(mut error) => {
-                        if error.code == "provider_refusal" {
-                            let facts = error.facts.get_or_insert_default();
-                            facts.insert("base".into(), json!(record.compaction));
-                            facts.insert("setup".into(), json!(setup));
-                            facts.insert("fallback_model".into(), json!(record.fallback));
+                        // A piece past the window in a request of `room`
+                        // is past it in the next one made so.
+                        let full = error.code == agent_runtime::provider::CONTEXT_FULL;
+                        if error.code == "provider_refusal" || full {
+                            self.refused(&mut error, record, full.then_some(room))?;
                         }
                         self.compaction_failed(turn, &error).await?;
                         return Ok(Err(Summary::Skipped));
@@ -3608,16 +3700,11 @@ impl Turn {
         accounting: &mut Accounting,
     ) -> Result<(Choice, Option<(&'a Window, usize, Strip, Bytes)>)> {
         let family = summarizer.family();
-        // A copy sends results whole, not the digests a plan sends.
-        let span = view
-            .window
-            .as_ref()
-            .filter(|_| plan.digests.is_empty())
-            .and_then(|window| {
-                let at = window.ids.binary_search(plan.ids.first()?).ok()?;
-                let span = at..at + plan.ids.len();
-                (window.ids.get(span.end - 1) == plan.ids.last()).then_some((window, span))
-            });
+        let span = view.window.as_ref().and_then(|window| {
+            let at = window.ids.binary_search(plan.ids.first()?).ok()?;
+            let span = at..at + plan.ids.len();
+            (window.ids.get(span.end - 1) == plan.ids.last()).then_some((window, span))
+        });
         let Some((window, span)) = span else {
             return Ok((Choice::default(), None));
         };
@@ -3777,9 +3864,14 @@ impl Turn {
 
     /// Whether the bot's newest failed summary was refused on the summary
     /// it has now, by the summarizer it has now (model and instructions)
-    /// and with the fallback it has now: a summary is then not asked for
-    /// unless it must be.
-    async fn refused_before(&self, record: &agent_runtime::store::Bot) -> Result<bool> {
+    /// and with the fallback it has now, and, refused as past the window,
+    /// with the summarizer's window it has now: a summary is then not
+    /// asked for unless it must be. A refusal of what the summary says
+    /// counts only while the view `fits`; one as past the window, whatever
+    /// the view, as the same request is as long. The estimate's room is
+    /// not among them: it moves with every call, and a little less of it
+    /// would only make the same digests again, each a call.
+    async fn refused_before(&self, record: &agent_runtime::store::Bot, fits: bool) -> Result<bool> {
         let bot = self.bot.clone();
         let Some(failed) = self
             .store
@@ -3788,9 +3880,40 @@ impl Turn {
         else {
             return Ok(false);
         };
-        Ok(failed["base"] == json!(record.compaction)
+        let same = failed["base"] == json!(record.compaction)
             && failed["setup"] == json!(record.summary_setup())
-            && failed["fallback_model"] == json!(record.fallback))
+            && failed["fallback_model"] == json!(record.fallback);
+        Ok(same
+            && match failed.get("room") {
+                None => fits,
+                Some(_) => failed["window"] == json!(self.summarizer_window(&summarizer(record))?),
+            })
+    }
+
+    /// Name on a refused summary what it was asked for under, so the next
+    /// is asked for only once one changes ([`Turn::refused_before`]): the
+    /// summary it would have extended, the summarizer's setup, the
+    /// fallback it went to, if any, and, refused as past the window, the
+    /// summarizer's window and the `room` the request was made to fit.
+    fn refused(
+        &self,
+        error: &mut Error,
+        record: &agent_runtime::store::Bot,
+        room: Option<usize>,
+    ) -> Result<()> {
+        let window = match room {
+            Some(_) => self.summarizer_window(&summarizer(record))?,
+            None => None,
+        };
+        let facts = error.facts.get_or_insert_default();
+        facts.insert("base".into(), json!(record.compaction));
+        facts.insert("setup".into(), json!(record.summary_setup()));
+        facts.insert("fallback_model".into(), json!(record.fallback));
+        if let Some(room) = room {
+            facts.insert("room".into(), json!(room));
+            facts.insert("window".into(), json!(window));
+        }
+        Ok(())
     }
 
     /// A summary that did not apply, kept as `turn`'s event, with the
@@ -3870,16 +3993,11 @@ impl Turn {
         digests: &Arc<[(i64, Bytes)]>,
     ) -> Result<Items> {
         let bot = self.bot.clone();
-        let (family, refused, instructions, reference) = self
+        let (family, refused) = self
             .store
             .op("inspect", move |db| {
                 let record = db.inspect(&bot)?;
-                Ok((
-                    record.family()?,
-                    record.thinking,
-                    record.compaction_instructions.clone().unwrap_or_default(),
-                    summarizer(&record),
-                ))
+                Ok((record.family()?, record.thinking))
             })
             .await?;
         // A Responses bot's reasoning a provider refused stays out of its
@@ -3902,10 +4020,10 @@ impl Turn {
             plan.previous_summary.as_deref(),
             plan.summary_bytes,
         )?;
+        // Its bytes are the provider's to judge; its items are bounded.
         let total = own_items(family, plan)?.saturating_sub(stripped);
-        let limit = self.summary_limit(family, &instructions, &reference)?;
-        if total > limit.bytes
-            || plan.ids.len() + 1 + usize::from(plan.previous_summary.is_some()) > limit.items
+        if plan.ids.len() + 1 + usize::from(plan.previous_summary.is_some())
+            > self.settings().context_items()
         {
             return fail("compaction_input_limit");
         }
@@ -4343,13 +4461,11 @@ impl Turn {
         // effort inside the conversation: then every call keeps the bot's.
         let marked = record.own_effort.is_some() && provider.takes_effort_marks(model);
         let persistent = provider.takes_persistent(model);
-        self.marking.get_or_init(|| {
-            (marked || persistent).then(|| Marking {
-                own: record.own_effort.as_deref().map(Box::from),
-                levels: provider.efforts(model),
-                efforts: marked,
-                persistent,
-            })
+        self.marking.get_or_init(|| Marking {
+            own: record.own_effort.as_deref().map(Box::from),
+            levels: provider.efforts(model),
+            efforts: marked,
+            persistent,
         });
         let mut inherited = context.view_sent.unwrap_or_else(|| {
             context
@@ -4389,8 +4505,17 @@ impl Turn {
             if self.stopping.load(Relaxed) {
                 return Ok(Round::Drained);
             }
-            // Rules given while the turn runs rule this round's calls on.
+            // Rules given while the turn runs rule this round's calls on,
+            // and the folders given are read again from it.
             self.take_given_rules();
+            let given = self
+                .given_readable
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(readable) = given {
+                record.settings.readable = readable;
+            }
             // One planned at a boundary that started over has not run.
             beside = None;
             // The budget is checked before each call. One the turn has
@@ -5431,7 +5556,7 @@ impl Turn {
             };
             // Only where the window kept room for them: on the turn's own
             // model, and on a fallback when the turn's model takes them too.
-            let marking = self.marking.get().and_then(Option::as_ref);
+            let marking = self.marking.get();
             let (marked, persistent) = marking.map_or((false, false), |marking| {
                 (
                     marking.efforts && provider.takes_effort_marks(model),
@@ -5456,14 +5581,19 @@ impl Turn {
                 marked && (record.own_effort.as_deref()).is_some_and(|own| levels.contains(&own));
             let own = (record.own_effort.as_deref()).filter(|_| marked && window.is_some());
             let mark = |level: &str| provider.effort_mark(level);
+            // Whether the items hold marks of effort or persistent mode,
+            // which a Claude request opts into; permissions need no opt-in.
+            let mut effort_marked = false;
             let marks = match (window, marking) {
                 (Some(window), Some(marking)) => {
                     let own = marking.own.as_deref();
-                    let mut marks: Vec<(i64, Bytes)> =
-                        window_marks(window, own, levels, marked.then_some(&mark), persistent)?
-                            .into_iter()
-                            .map(|(index, mark, _)| (window.ids[index], mark))
-                            .collect();
+                    let marks =
+                        window_marks(window, own, levels, marked.then_some(&mark), persistent)?;
+                    effort_marked = !marks.is_empty();
+                    let mut marks: Vec<(i64, Bytes)> = with_permissions(window, marks)?
+                        .into_iter()
+                        .map(|(index, mark, _)| (window.ids[index], mark))
+                        .collect();
                     marks.sort_unstable_by_key(|(id, _)| *id);
                     marks
                 }
@@ -5550,7 +5680,7 @@ impl Turn {
                         // the cache the bot's calls write.
                         web_search: searches(record),
                         fallback_credit: fallback.as_ref().and_then(|to| to.credit.as_deref()),
-                        effort_marks: own.is_some() && !marks.is_empty(),
+                        effort_marks: own.is_some() && effort_marked,
                         // The turn's own call parks it on a full ramp, to
                         // be woken when a place frees; one beside it waits.
                         asker: match accounting.beside {
@@ -6272,17 +6402,24 @@ impl Turn {
                 Ok(
                     Prepared::Shell { .. } | Prepared::Detach { .. } | Prepared::Terminal { .. },
                 ) if plan.escapes() => Err(agent_runtime::tools::escalation_refused()),
-                Ok(prepared) if confined => self.sandbox(record, workspace).await.map(|policy| {
-                    sandbox = policy;
-                    prepared
-                }),
+                Ok(prepared) if confined => (self.sandbox(record, workspace).await)
+                    .and_then(|policy| {
+                        let daemon = self.registry.daemon();
+                        Policy::for_call(policy, daemon, self.turn, &call.call_id)
+                    })
+                    .map(|policy| {
+                        sandbox = policy;
+                        prepared
+                    }),
                 // A sandboxed bot's read, which the daemon does outside any
                 // sandbox, keeps out of the folders no sandboxed bot reads.
                 Ok(prepared @ Prepared::Read { .. }) if record.sandboxed() => {
-                    read_sandbox(self.registry.daemon()).await.map(|policy| {
-                        sandbox = Some(policy);
-                        prepared
-                    })
+                    read_sandbox(self.registry.daemon(), &record.settings.readable)
+                        .await
+                        .map(|policy| {
+                            sandbox = Some(policy);
+                            prepared
+                        })
                 }
                 Ok(prepared @ Prepared::WebFetch(_)) => {
                     sandbox = fetch_sandbox(&record.settings, self.registry.daemon());
@@ -6760,7 +6897,7 @@ impl Turn {
             .iter()
             .any(|(_, prepared)| matches!(prepared, Prepared::Read { .. }));
         let reads = match read && record.sandboxed() {
-            true => Some(read_sandbox(self.registry.daemon()).await),
+            true => Some(read_sandbox(self.registry.daemon(), &record.settings.readable).await),
             false => None,
         };
         let runs = batch.into_iter().map(|(call, prepared)| {
@@ -6845,7 +6982,8 @@ impl Turn {
             );
             return (call_id, Ok(failure(stopped)));
         }
-        let sandbox = match sandbox {
+        let daemon = self.registry.daemon();
+        let sandbox = match sandbox.and_then(|s| Policy::for_call(s, daemon, self.turn, &call_id)) {
             Ok(sandbox) => sandbox,
             Err(error) => return (call_id, Ok(failure(error))),
         };
@@ -7746,7 +7884,6 @@ impl AgentCall<'_> {
                 name,
                 message,
                 instructions,
-                agents,
                 profile,
                 model,
                 effort,
@@ -7810,7 +7947,7 @@ impl AgentCall<'_> {
                             &me,
                             &folder,
                             &name,
-                            (instructions, agents, profile),
+                            (instructions, profile),
                             model,
                             effort,
                             settings.as_ref().is_some_and(|s| s.contains_key("sandbox")),
@@ -7979,9 +8116,8 @@ impl AgentCall<'_> {
     /// What `create` makes a fresh agent with, made by this one (`me`, its
     /// record) in `workspace`, the folder this turn works in: its settings
     /// and compaction; the model and effort asked for, the profile's model,
-    /// or its own; instructions as `run --new` gives them (the text given,
-    /// the preamble, or with `agents` or a profile, those a client composes
-    /// for the folder, in the profile's role); the role's tools or its own,
+    /// or its own; instructions as given, or else those a client composes
+    /// for the folder, in the profile's role; the role's tools or its own,
     /// search kept to a model that has it; its settings, in the role's
     /// sandbox unless the call names one (`sandbox_asked`), with why the
     /// daemon will refuse a new agent in it when it is looser; and the
@@ -7992,7 +8128,7 @@ impl AgentCall<'_> {
         me: &Value,
         workspace: &std::path::Path,
         name: &str,
-        (given, agents, profile): (Option<String>, bool, Option<String>),
+        (given, profile): (Option<String>, Option<String>),
         model: Option<String>,
         effort: Option<String>,
         sandbox_asked: bool,
@@ -8004,13 +8140,12 @@ impl AgentCall<'_> {
                 "this agent's folder is not a name the daemon can pass on",
             ));
         };
-        // As `run --new`: the text given, the preamble alone, or, asked
-        // for, the folder's composed in a role or none. Composing reads
-        // the folder's files: off the runtime thread.
-        let (role, instructions) = match (given, agents || profile.is_some()) {
-            (Some(text), _) => (None, text),
-            (None, false) => (None, agent_client::policy::PREAMBLE.to_owned()),
-            (None, true) => {
+        // The text given, else the folder's, composed in a role or none, as
+        // Codex's sub-agents are told their folder's AGENTS.md. Composing
+        // reads the folder's files: off the runtime thread.
+        let (role, instructions) = match given {
+            Some(text) => (None, text),
+            None => {
                 let folder = workspace.clone();
                 // None of the folders kept from its sandbox is read for it,
                 // through a link its folder holds.
@@ -8926,10 +9061,12 @@ impl Lifts {
         let mut reads = None;
         let prepared = match prepared {
             Ok(prepared @ Prepared::Read { .. }) if bot.sandboxed() => {
-                read_sandbox(self.registry.daemon()).await.map(|policy| {
-                    reads = Some(policy);
-                    prepared
-                })
+                read_sandbox(self.registry.daemon(), &bot.settings.readable)
+                    .await
+                    .map(|policy| {
+                        reads = Some(policy);
+                        prepared
+                    })
             }
             prepared => prepared,
         };
@@ -8949,8 +9086,11 @@ impl Lifts {
                 .await
                 .map_err(|_| Error::new("sandbox_unavailable"))
                 .flatten()
-                {
-                    Ok(policy) => policy.map(Arc::new),
+                .and_then(|policy| {
+                    let daemon = self.registry.daemon();
+                    Policy::for_call(policy.map(Arc::new), daemon, turn, &call.call_id)
+                }) {
+                    Ok(policy) => policy,
                     Err(error) => {
                         self.collect(
                             &bot.name,
@@ -10041,6 +10181,7 @@ pub(super) fn bot_sandbox(
                 capability,
                 listening,
                 ..policy
+                    .with_readable(&settings.readable)
                     .with_sockets(&settings.unix_sockets)
                     .with_domains(&settings.domains)
             }
@@ -10613,6 +10754,24 @@ fn digest_pieces(output: &str, room: usize) -> Vec<(usize, usize)> {
     pieces
 }
 
+/// Whether a summary's request may have been refused as too long for the
+/// summarizer: past its window, typed so (`provider_context_full`), or an
+/// untyped 400, which a turn's own call takes so too
+/// ([`Accounting::unaccepted`]), since Anthropic and Bedrock refuse a
+/// prompt too long in words alone. Either is asked for again smaller.
+fn too_long(code: &str) -> bool {
+    code == agent_runtime::provider::CONTEXT_FULL || code == "provider_http_400"
+}
+
+/// `error` with `facts` beside those it has, such as the provider's
+/// request id.
+fn noting(mut error: Error, facts: Value) -> Error {
+    if let Value::Object(facts) = facts {
+        error.facts.get_or_insert_default().extend(facts);
+    }
+    error
+}
+
 /// The items of a request of its own for the span, framed, with its
 /// thinking still in.
 fn own_items(
@@ -10943,13 +11102,16 @@ fn priced_at(
 
 /// What a sandboxed bot's reads, which the daemon does outside any
 /// sandbox, keep out of: the folders no sandboxed bot reads, this daemon's
-/// and every other listed one's. Built off the runtime thread, as it reads
-/// the daemons' list.
-pub(super) async fn read_sandbox(daemon: &agent_runtime::sandbox::Daemon) -> Result<Arc<Policy>> {
-    let daemon = daemon.clone();
+/// and every other listed one's, less the bot's `readable` inside them.
+/// Built off the runtime thread, as it reads the daemons' list.
+pub(super) async fn read_sandbox(
+    daemon: &agent_runtime::sandbox::Daemon,
+    readable: &[String],
+) -> Result<Arc<Policy>> {
+    let (daemon, readable) = (daemon.clone(), readable.to_vec());
     tokio::task::spawn_blocking(move || {
         let (daemon, _) = daemon.with_others()?;
-        Ok(Arc::new(Policy::reads(&daemon)))
+        Ok(Arc::new(Policy::reads(&daemon).with_readable(&readable)))
     })
     .await
     .map_err(|_| Error::new("sandbox_unavailable"))
@@ -11074,6 +11236,7 @@ mod tests {
             efforts: (turns.iter().enumerate())
                 .map(|(index, (effort, at))| (index, effort.map(Box::from), Some(*at)))
                 .collect(),
+            permissions: Vec::new(),
             item_bytes: 10 * turns.len() as i64,
             unsummarized: Default::default(),
             omitted_items: 0,
@@ -11176,6 +11339,42 @@ mod tests {
         let efforts = window_marks(&window, own, levels, Some(&mark), false).unwrap();
         assert_eq!(efforts.len(), 3);
         assert_eq!(&efforts[1].1[..], b"<high>");
+    }
+
+    /// A window's permissions go ahead of their prompts as developer items
+    /// on Responses and user items on Claude, before any other mark there.
+    #[test]
+    fn permissions_go_ahead_of_their_prompts_before_other_marks() {
+        use super::with_permissions;
+        use agent_runtime::codec::Family;
+        let mut window = turns(&[(None, 1), (None, 2), (None, 3)]);
+        window.permissions = vec![(0, "block".into()), (2, "saved".into())];
+        let other = vec![
+            (1, bytes::Bytes::from_static(b"<e1>"), 1),
+            (2, bytes::Bytes::from_static(b"<e2>"), 1),
+        ];
+        let marks = with_permissions(&window, other).unwrap();
+        let developer = |text: &str| {
+            format!(r#"{{"content":[{{"text":"{text}","type":"input_text"}}],"role":"developer"}}"#)
+        };
+        assert_eq!(
+            (marks.iter())
+                .map(|(at, mark, count)| (*at, String::from_utf8(mark.to_vec()).unwrap(), *count))
+                .collect::<Vec<_>>(),
+            [
+                (0, developer("block"), 1),
+                (1, "<e1>".into(), 1),
+                (2, format!("{},<e2>", developer("saved")), 2),
+            ]
+        );
+        window.family = Family::Anthropic;
+        let marks = with_permissions(&window, Vec::new()).unwrap();
+        let user: serde_json::Value = serde_json::from_slice(&marks[0].1).unwrap();
+        assert_eq!(user["role"], "user");
+        assert!(user.to_string().contains("block"), "{user}");
+        // A window with none keeps its marks as they are.
+        window.permissions.clear();
+        assert!(with_permissions(&window, Vec::new()).unwrap().is_empty());
     }
 
     #[test]
@@ -11553,6 +11752,7 @@ mod tests {
             settings: Default::default(),
             rules: Default::default(),
             given_rules: Default::default(),
+            given_readable: Default::default(),
             ruled: Default::default(),
             window: Default::default(),
             marking: Default::default(),
@@ -11749,6 +11949,7 @@ mod tests {
             settings: Default::default(),
             rules: Default::default(),
             given_rules: Default::default(),
+            given_readable: Default::default(),
             ruled: Default::default(),
             window: Default::default(),
             marking: Default::default(),
@@ -11914,6 +12115,7 @@ mod tests {
                 settings: Default::default(),
                 rules: Default::default(),
                 given_rules: Default::default(),
+                given_readable: Default::default(),
                 ruled: Default::default(),
                 window: Default::default(),
                 marking: Default::default(),
@@ -12086,6 +12288,7 @@ mod tests {
             settings: Default::default(),
             rules: Default::default(),
             given_rules: Default::default(),
+            given_readable: Default::default(),
             ruled: Default::default(),
             window: Default::default(),
             marking: Default::default(),
@@ -12312,6 +12515,7 @@ mod tests {
             settings: Default::default(),
             rules: Default::default(),
             given_rules: Default::default(),
+            given_readable: Default::default(),
             ruled: Default::default(),
             window: Default::default(),
             marking: Default::default(),

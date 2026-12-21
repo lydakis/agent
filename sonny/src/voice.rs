@@ -28,9 +28,9 @@ use tokio::sync::mpsc;
 /// The helper's program, found beside Sonny's own, else on `PATH`.
 pub const HELPER: &str = "sonny-voice";
 
-/// The interface's version, which the helper checks: 4 since a call to
-/// send carries the talk that led to it.
-pub const PROTOCOL: u64 = 4;
+/// The interface's version, which the helper checks: 5 since the helper
+/// can read replies aloud.
+pub const PROTOCOL: u64 = 5;
 
 /// The largest frame either side sends.
 const MOST: usize = 1 << 20;
@@ -291,6 +291,10 @@ impl State {
 pub const CELLS: usize = 6;
 pub const SLICE: std::time::Duration = std::time::Duration::from_millis(100);
 
+/// The hue of the voice that reads to the person, in the meter and on
+/// the listen mark of the reply being read.
+pub const AGENTS: Color = Color::Blue;
+
 /// The bars, by height.
 const BARS: [&str; 8] = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
 
@@ -339,7 +343,7 @@ impl Cell {
         let bar = Span::raw(BARS[usize::from(self.height.min(7))]);
         match self.yours {
             true => bar.fg(Color::Magenta),
-            false => bar.fg(Color::Blue),
+            false => bar.fg(AGENTS),
         }
     }
 }
@@ -438,6 +442,12 @@ pub enum Came {
         input: Value,
         talk: String,
     },
+    /// A reading of `/listen`'s, by its id: `started`,
+    /// `ended`, `stopped` or `failed`.
+    Reading {
+        id: String,
+        state: String,
+    },
     /// Nova Sonic's next connection is opening to continue the talk: it
     /// wants the agent's conversation as it stands.
     Background,
@@ -473,6 +483,10 @@ fn came(frame: &Value) -> Option<Came> {
             name: field("name"),
             input: frame["input"].clone(),
             talk: field("talk"),
+        },
+        "reading" => Came::Reading {
+            id: field("id"),
+            state: field("state"),
         },
         "background" => Came::Background,
         "named" => Came::Named,
@@ -664,26 +678,50 @@ fn cut_middle(text: &str, tokens: usize) -> String {
 /// What `/voice` starts with, from `[sonny.voice]`: the voice model told
 /// `instructions`, in a window that shows the agent `name`, hearing and
 /// speaking through `audio` ([`crate::link::voice::audio`]).
+/// With listen set up, it also takes `/listen`'s readings.
 pub fn start_frame(
-    config: &crate::config_file::Voice,
+    config: &crate::config_file::Sonny,
     instructions: &str,
     audio: &Value,
     name: &str,
 ) -> Value {
+    let voice = &config.voice;
+    let mut start = json!({
+        "type": "start",
+        "protocol": PROTOCOL,
+        "model": voice.model,
+        "region": voice.region,
+        "voice": voice.voice(),
+        "silence": voice.silence,
+        "name": name,
+        "microphone": voice.microphone,
+        "speaker": voice.speaker,
+        "instructions": instructions,
+        "tools": tools(voice),
+        "audio": audio,
+    });
+    if config.listen.on {
+        start["listen"] = listen(&config.listen);
+    }
+    start
+}
+
+/// What `/listen` starts the helper with while voice is off: no voice
+/// model, so no microphone is opened; only the speaker `[sonny.voice]`
+/// names, through `audio`.
+pub fn listen_frame(config: &crate::config_file::Sonny, audio: &Value) -> Value {
     json!({
         "type": "start",
         "protocol": PROTOCOL,
-        "model": config.model,
-        "region": config.region,
-        "voice": config.voice(),
-        "silence": config.silence,
-        "name": name,
-        "microphone": config.microphone,
-        "speaker": config.speaker,
-        "instructions": instructions,
-        "tools": tools(config),
+        "model": "",
+        "speaker": config.voice.speaker,
         "audio": audio,
+        "listen": listen(&config.listen),
     })
+}
+
+fn listen(config: &crate::config_file::Listen) -> Value {
+    json!({"voice": config.voice, "region": config.region})
 }
 
 /// Voice on in one window: the helper, and what the window told it.
@@ -739,6 +777,8 @@ pub struct Voice {
     /// this one's name: what it tells meanwhile was said to the agent
     /// before, so it is sent to neither (George, 12-15).
     pub arriving: bool,
+    /// Whether its start set listen up, so it takes `/listen`'s readings.
+    pub reads: bool,
     /// The `start` frame, until the window's conversation is read for it
     /// ([`Voice::begin`]), and the frames written meanwhile, which go
     /// after it.
@@ -777,15 +817,9 @@ const STOPPING: std::time::Duration = std::time::Duration::from_secs(2);
 impl Voice {
     /// The helper started, told how to start: refused when it can't be
     /// found or run.
-    pub fn start(
-        config: &crate::config_file::Voice,
-        instructions: &str,
-        audio: &Value,
-        name: &str,
-    ) -> Result<Voice, String> {
-        let program = helper().ok_or_else(|| {
-            format!("✗ voice needs {HELPER}, which isn't beside sonny or on PATH")
-        })?;
+    pub fn start(start: Value) -> Result<Voice, String> {
+        let program =
+            helper().ok_or_else(|| format!("✗ {HELPER} isn't beside sonny or on PATH"))?;
         let mut child = agent_client::process::spawn(
             std::process::Command::new(&program)
                 .arg("session")
@@ -802,8 +836,11 @@ impl Voice {
         };
         let mut voice = Voice::over(from, to);
         voice.child = Some(child);
-        voice.live = config.live();
-        voice.starting = Some((start_frame(config, instructions, audio, name), Vec::new()));
+        voice.live = start["model"]
+            .as_str()
+            .is_some_and(|model| model.starts_with("openai/"));
+        voice.reads = start.get("listen").is_some();
+        voice.starting = Some((start, Vec::new()));
         Ok(voice)
     }
 
@@ -825,6 +862,7 @@ impl Voice {
     /// the background.
     #[cfg(test)]
     pub fn starting_with(mut self, start: Value) -> Self {
+        self.reads = start.get("listen").is_some();
         self.starting = Some((start, Vec::new()));
         self
     }
@@ -880,6 +918,7 @@ impl Voice {
             spoken: None,
             renewing: false,
             arriving: false,
+            reads: false,
             starting: None,
         }
     }
@@ -959,6 +998,18 @@ impl Voice {
         if let Some(reply) = self.reply.take() {
             self.screen("agent", &reply);
         }
+    }
+
+    /// `/listen`'s reading `id`: `text`, read aloud after any reading
+    /// before it.
+    pub fn read(&mut self, id: &str, text: String) {
+        self.write(json!({"type": "read", "id": id, "text": text}));
+    }
+
+    /// Every reading of `/listen`'s stopped: the one playing and those
+    /// waiting.
+    pub fn stop_reading(&mut self) {
+        self.write(json!({"type": "stop_reading"}));
     }
 
     /// The answer to the voice model's call `id`.
@@ -1404,8 +1455,8 @@ mod tests {
 
     #[test]
     fn the_start_frame_carries_the_config_the_profile_and_the_tools() {
-        let config = crate::config_file::Voice::default();
-        let lines = instructions_in(&temp("start"), None, config.profile()).unwrap();
+        let config = crate::config_file::Sonny::default();
+        let lines = instructions_in(&temp("start"), None, config.voice.profile()).unwrap();
         let start = start_frame(&config, &lines, &json!("local"), "shop.lead");
         assert_eq!(start["type"], "start");
         assert_eq!(start["protocol"], PROTOCOL);
@@ -1415,6 +1466,8 @@ mod tests {
         assert_eq!(start["silence"], "medium");
         assert_eq!(start["name"], "shop.lead");
         assert_eq!(start["audio"], "local");
+        // Listen not set up: the session takes no readings.
+        assert_eq!(start.get("listen"), None);
         let profile = start["instructions"].as_str().unwrap();
         assert_eq!(profile.lines().count(), 72);
         assert!(profile.contains("already on screen"));
@@ -1427,24 +1480,37 @@ mod tests {
             (&start["microphone"], &start["speaker"]),
             (&Value::Null, &Value::Null)
         );
-        let named = crate::config_file::Voice {
-            microphone: Some("USB Mic".into()),
-            speaker: Some("Desk Speakers".into()),
-            ..config
-        };
+        let mut named = config.clone();
+        named.voice.microphone = Some("USB Mic".into());
+        named.voice.speaker = Some("Desk Speakers".into());
+        named.listen.on = true;
         let start = start_frame(&named, &lines, &json!("local"), "shop.lead");
         assert_eq!(
             (&start["microphone"], &start["speaker"]),
             (&json!("USB Mic"), &json!("Desk Speakers"))
         );
+        // Listen set up: the voice's session takes readings too.
+        assert_eq!(start["listen"], json!({"voice": "Matthew", "region": null}));
+        // Voice off, listen starts the helper with no voice model, only
+        // the speaker named.
+        named.listen.region = Some("us-west-2".into());
+        assert_eq!(
+            listen_frame(&named, &json!("local")),
+            json!({
+                "type": "start",
+                "protocol": PROTOCOL,
+                "model": "",
+                "speaker": "Desk Speakers",
+                "audio": "local",
+                "listen": {"voice": "Matthew", "region": "us-west-2"},
+            })
+        );
         // GPT-Live takes no tools and speaks in its own voice; its own
         // profile says the same as Nova Sonic's, as Codex tells both its
         // voice models the same.
-        let live = crate::config_file::Voice {
-            model: "openai/gpt-live-1.1".into(),
-            ..crate::config_file::Voice::default()
-        };
-        let lines = instructions_in(&temp("live"), None, live.profile()).unwrap();
+        let mut live = crate::config_file::Sonny::default();
+        live.voice.model = "openai/gpt-live-1.1".into();
+        let lines = instructions_in(&temp("live"), None, live.voice.profile()).unwrap();
         let start = start_frame(&live, &lines, &json!("local"), "shop.lead");
         assert_eq!(start["model"], "openai/gpt-live-1.1");
         assert_eq!(start["voice"], "marin");

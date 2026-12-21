@@ -10,6 +10,7 @@ import time
 import unittest
 
 from bench.runtime_client import Client
+from tests.test_runtime import UNTOLD
 
 
 class AllowanceModel(http.server.BaseHTTPRequestHandler):
@@ -94,7 +95,7 @@ class ProviderPacingTests(unittest.TestCase):
     def client(self, suffix='', extra=(), settings=None):
         client = Client(self.binary, self.path/f'store{suffix}.sqlite',
                         f'http://127.0.0.1:{self.server.server_port}/v1',
-                        extra=extra, settings={'max_output_tokens': 800, **(settings or {})})
+                        extra=extra, settings={**UNTOLD, 'max_output_tokens': 800, **(settings or {})})
         self.addCleanup(client.close, kill=True)
         return client
 

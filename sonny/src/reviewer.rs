@@ -80,6 +80,9 @@ const DELEGATING: usize = 64;
 /// this the rest is left out, and the judge is told.
 const HISTORY_NODES: usize = 2_000;
 const HISTORY_PAGE: usize = 50;
+/// The most entries one `history_nodes`, `history_items` or `relations`
+/// read names: the daemon's own bound.
+const NODES_PAGE: usize = 400;
 /// A reviewer's fork is its base, `.reviewer.TAG`, and the fork's suffix,
 /// and every bot name fits 128 bytes.
 const JUDGE_NAME_ROOM: usize = 128 - ".reviewer.".len() - judge::FORK_SUFFIX;
@@ -1468,7 +1471,6 @@ async fn intent(
         .iter()
         .filter_map(|call| call["call_id"].as_str())
         .collect();
-    let (transcript, mut decisions) = transcript(client, bot, &judged).await?;
     let inspected = client.request("inspect", json!({"bot":bot})).await?;
     let line = made_by_line(client, &inspected).await?;
     // The asks of the agents above it count for it, as Codex's reviewer of
@@ -1477,7 +1479,22 @@ async fn intent(
     let above: Vec<String> = (line.iter().take(CHAIN))
         .filter_map(|agent| agent["name"].as_str().map(str::to_owned))
         .collect();
-    decisions.extend(answered_above(client, &above, &mut persons).await?);
+    // Read beside one another, as none waits on another: its history, its
+    // own answered asks as deep as those of the agents above, past what
+    // the transcript shows, and theirs.
+    let ((transcript, mut decisions), (own, answers), from_above) = tokio::try_join!(
+        transcript(client, bot, &judged),
+        answered(client, bot),
+        answered_above(client, &above, &mut persons),
+    )?;
+    // The person's words since, as for the agents above: what the earlier
+    // prompts showed of them may not reach back that far.
+    later_words(client, bot, None, &answers, &mut persons).await?;
+    for decision in own.into_iter().chain(from_above) {
+        if !decisions.iter().any(|shown| shown.id == decision.id) {
+            decisions.push(decision);
+        }
+    }
     // Newest first across the bots: a turn's number is the store's own,
     // one count for every bot.
     decisions.sort_by_key(|decision| std::cmp::Reverse(crate::asks::turn_of(&decision.id)));
@@ -1649,7 +1666,7 @@ async fn transcript(
         let page = client
             .request(
                 "history_nodes",
-                json!({"bot":bot,"from":from,"limit":(HISTORY_NODES - read).min(400)}),
+                json!({"bot":bot,"from":from,"limit":(HISTORY_NODES - read).min(NODES_PAGE)}),
             )
             .await?;
         let nodes: Vec<i64> = page["nodes"]
@@ -1949,13 +1966,10 @@ fn depth(agent: &Value) -> u64 {
 }
 
 /// The asks the bots on `chain` put to the person that the person
-/// answered and whose yes `covers` one action: their answer counts for
-/// the work handed down, as Codex's reviewer of a delegated agent reads
-/// its root thread. Each bot's newest answers are read by their relations,
-/// so a long history costs no more than its asks. With them, the person's
-/// words to that bot since the first, which may take a yes back: newer
-/// than most words read before, they are kept over those when the judge's
-/// share runs out, as it keeps the newest.
+/// answered and whose yes `covers` one action ([`answered`]): their answer
+/// counts for the work handed down, as Codex's reviewer of a delegated
+/// agent reads its root thread. With them, the person's words to that bot
+/// since the first ([`later_words`]).
 async fn answered_above(
     client: &Client,
     chain: &[String],
@@ -1963,176 +1977,245 @@ async fn answered_above(
 ) -> std::result::Result<Vec<policy::Decision>, Unjudged> {
     let mut decisions = Vec::new();
     for bot in chain {
-        let read = match client
-            .request(
-                "relations",
-                json!({"bot":bot,"kinds":[crate::asks::ANSWERED],"limit":policy::DECISIONS}),
-            )
-            .await
-        {
-            Ok(read) => read,
-            Err(error) if error.code == "bot_not_found" => continue,
-            Err(error) => return Err(error.into()),
-        };
-        // Answers past the page may hold an ask's first.
-        let more = !read["next_before"].is_null();
-        // In the order the answers came, so an ask's first answer is the
-        // one kept: node IDs grow along a history, while relation IDs were
-        // written in another order by the backfill.
-        let mut relations: Vec<&Value> =
-            read["relations"].as_array().into_iter().flatten().collect();
-        relations.sort_by_key(|relation| relation["at"].as_i64());
-        let mut nodes: Vec<i64> = Vec::new();
-        for relation in &relations {
-            for key in ["node", "at"] {
-                if let Some(node) = relation[key].as_i64()
-                    && !nodes.contains(&node)
-                {
-                    nodes.push(node);
-                }
-            }
-        }
-        let entries = entries(client, bot, nodes).await?;
-        let mut answers = Vec::new();
-        // Asks an answer can't be read for: a later answer isn't their first.
-        let mut unread = Vec::new();
-        for relation in relations {
-            let (Some(node), Some(call), Some(at)) = (
-                relation["node"].as_i64(),
-                relation["call_id"].as_str(),
-                relation["at"].as_i64(),
-            ) else {
-                continue;
-            };
-            if unread.contains(&(node, call)) {
-                continue;
-            }
-            let (Some(answer), Some(asking)) = (entries.get(&at), entries.get(&node)) else {
-                unread.push((node, call));
-                continue;
-            };
-            // Only the person answers, by the rule every reader of asks
-            // goes by, and the answer names this very call.
-            let text = crate::text(&answer["item"]);
-            let from = crate::transcript::sender(
-                answer["from"]["bot"].as_str(),
-                answer["origin"].as_str(),
-                answer["person"].as_str(),
-            );
-            let Some(id) = crate::asks::answer_of(&text, from.as_deref())
-                .filter(|id| crate::asks::named(id).is_some_and(|(_, named)| named == call))
-            else {
-                continue;
-            };
-            if decisions.iter().any(|d: &policy::Decision| d.id == id) {
-                continue;
-            }
-            let Some((_, pick)) = crate::asks::split(&text) else {
-                continue;
-            };
-            // The person's later words to this agent are read after the
-            // answer, so it counts only as an answer this agent took in: not
-            // one a fork holds from its source, or whose message is gone.
-            let (Some(number), Some(to)) = (
-                answer["message"].as_i64(),
-                answer["handle"]
-                    .as_str()
-                    .and_then(|handle| handle.rsplit_once('/')),
-            ) else {
-                unread.push((node, call));
-                continue;
-            };
-            if to.0 != bot {
-                unread.push((node, call));
-                continue;
-            }
-            let Some(ask) = (crate::responses(&asking["item"]).iter())
-                .find(|item| {
-                    item["type"] == "function_call"
-                        && item["name"] == crate::asks::TOOL
-                        && item["call_id"] == call
-                })
-                .and_then(|item| serde_json::from_str::<Value>(item["arguments"].as_str()?).ok())
-                .and_then(|arguments| crate::asks::call(id, &arguments))
-            else {
-                continue;
-            };
-            let Some(covers) = ask.covers else {
-                continue;
-            };
-            // The answer names its ask by turn and call: the call is that
-            // turn's, as a call ID may come again in another turn.
-            if turn_at(client, bot, node).await? != crate::asks::turn_of(id) {
-                continue;
-            }
-            let Some(turn) = turn_at(client, bot, at).await? else {
-                continue;
-            };
-            if more && !first_answer(client, bot, node, call, at).await? {
-                unread.push((node, call));
-                continue;
-            }
-            answers.push(number);
-            decisions.push(policy::Decision {
-                id: id.to_owned(),
-                question: ask.question,
-                covers: Some(covers.into()),
-                answered: Some((turn, pick.trim().to_owned())),
-            });
-        }
-        let Some(&first) = answers.iter().min() else {
-            continue;
-        };
-        let read = client
-            .request(
-                "messages",
-                json!({"bot":bot,"after":first,"from":["person"],"newest":true,"words":true,
-                    "limit":256}),
-            )
-            .await?;
-        let mut later = Vec::new();
-        let mut more = !read["next_before"].is_null();
-        for message in read["messages"].as_array().into_iter().flatten() {
-            let (Some(number), Some(text)) =
-                (message["message"].as_i64(), message["text"].as_str())
-            else {
-                continue;
-            };
-            // A person the client named is not the person.
-            if message.get("person").is_some() || answers.contains(&number) {
-                continue;
-            }
-            // Whole or not at all: a cut could leave a grant without the
-            // limit that follows it.
-            if message["text_cut"] == true || text.len() > PERSON_BYTES {
-                more = true;
-                continue;
-            }
-            later.push(json!({"message":number,"text":text}));
-        }
-        persons.add(Some(bot), &json!({"persons":later,"persons_more":more}));
+        let (found, answers) = answered(client, bot).await?;
+        decisions.extend(found);
+        later_words(client, bot, Some(bot), &answers, persons).await?;
     }
     Ok(decisions)
 }
 
-/// Whether the answer at `at` is the first `bot` holds to call `call` at
-/// `node`: no earlier answer, and all of them read.
-async fn first_answer(
+/// The person's words to `bot` since the first of its `answers`, which
+/// may take a yes back, shown as theirs to `agent`: newer than most words
+/// read before, they are kept over those when the judge's share runs out,
+/// as it keeps the newest.
+async fn later_words(
     client: &Client,
     bot: &str,
-    node: i64,
-    call: &str,
-    at: i64,
-) -> std::result::Result<bool, Unjudged> {
+    agent: Option<&str>,
+    answers: &[i64],
+    persons: &mut Persons,
+) -> std::result::Result<(), Unjudged> {
+    let Some(&first) = answers.iter().min() else {
+        return Ok(());
+    };
     let read = client
         .request(
-            "relations",
-            json!({"bot":bot,"kinds":[crate::asks::ANSWERED],"nodes":[node],"limit":256}),
+            "messages",
+            json!({"bot":bot,"after":first,"from":["person"],"newest":true,"words":true,
+                "limit":256}),
         )
         .await?;
-    Ok(read["next_before"].is_null()
-        && !(read["relations"].as_array().into_iter().flatten())
-            .any(|relation| relation["call_id"] == call && relation["at"].as_i64() < Some(at)))
+    let mut later = Vec::new();
+    let mut more = !read["next_before"].is_null();
+    for message in read["messages"].as_array().into_iter().flatten() {
+        let (Some(number), Some(text)) = (message["message"].as_i64(), message["text"].as_str())
+        else {
+            continue;
+        };
+        // A person the client named is not the person.
+        if message.get("person").is_some() || answers.contains(&number) {
+            continue;
+        }
+        // Whole or not at all: a cut could leave a grant without the
+        // limit that follows it.
+        if message["text_cut"] == true || text.len() > PERSON_BYTES {
+            more = true;
+            continue;
+        }
+        later.push(json!({"message":number,"text":text}));
+    }
+    persons.add(agent, &json!({"persons":later,"persons_more":more}));
+    Ok(())
+}
+
+/// The asks `bot` put to the person that the person answered and whose
+/// yes `covers` one action, read as deep as the transcript may read
+/// ([`answers_within`]), so a standing yes behind many newer answers or
+/// past what the transcript shows still counts; with the messages that
+/// answered them.
+async fn answered(
+    client: &Client,
+    bot: &str,
+) -> std::result::Result<(Vec<policy::Decision>, Vec<i64>), Unjudged> {
+    let mut decisions = Vec::new();
+    let mut answers = Vec::new();
+    let Some((turns, mut relations)) = answers_within(client, bot).await? else {
+        return Ok((decisions, answers));
+    };
+    // In the order the answers came, so an ask's first answer is the
+    // one kept: node IDs grow along a history, while relation IDs were
+    // written in another order by the backfill.
+    relations.sort_by_key(|relation| relation["at"].as_i64());
+    // The asks first: only the answers to those whose yes covers an
+    // action are read.
+    let mut asks: Vec<i64> = (relations.iter())
+        .filter_map(|relation| relation["node"].as_i64())
+        .collect();
+    asks.sort_unstable();
+    asks.dedup();
+    let mut entries = entries(client, bot, asks).await?;
+    relations.retain(|relation| {
+        (relation["node"].as_i64())
+            .and_then(|node| entries.get(&node))
+            .is_some_and(|asking| {
+                crate::responses(&asking["item"]).iter().any(|item| {
+                    item["type"] == "function_call"
+                        && item["name"] == crate::asks::TOOL
+                        && item["call_id"] == relation["call_id"]
+                        && (item["arguments"].as_str())
+                            .and_then(|a| serde_json::from_str::<Value>(a).ok())
+                            .is_some_and(|arguments| arguments["covers"].is_object())
+                })
+            })
+    });
+    let mut answers_at: Vec<i64> = (relations.iter())
+        .filter_map(|relation| relation["at"].as_i64())
+        .filter(|at| !entries.contains_key(at))
+        .collect();
+    answers_at.sort_unstable();
+    answers_at.dedup();
+    entries.extend(self::entries(client, bot, answers_at).await?);
+    // Asks an answer can't be read for: a later answer isn't their first.
+    let mut unread = Vec::new();
+    for relation in &relations {
+        let (Some(node), Some(call), Some(at)) = (
+            relation["node"].as_i64(),
+            relation["call_id"].as_str(),
+            relation["at"].as_i64(),
+        ) else {
+            continue;
+        };
+        if unread.contains(&(node, call)) {
+            continue;
+        }
+        let (Some(answer), Some(asking)) = (entries.get(&at), entries.get(&node)) else {
+            unread.push((node, call));
+            continue;
+        };
+        // Only the person answers, by the rule every reader of asks
+        // goes by, and the answer names this very call.
+        let text = crate::text(&answer["item"]);
+        let from = crate::transcript::sender(
+            answer["from"]["bot"].as_str(),
+            answer["origin"].as_str(),
+            answer["person"].as_str(),
+        );
+        let Some(id) = crate::asks::answer_of(&text, from.as_deref())
+            .filter(|id| crate::asks::named(id).is_some_and(|(_, named)| named == call))
+        else {
+            continue;
+        };
+        if decisions.iter().any(|d: &policy::Decision| d.id == id) {
+            continue;
+        }
+        let Some((_, pick)) = crate::asks::split(&text) else {
+            continue;
+        };
+        // The person's later words to this agent are read after the
+        // answer, so it counts only as an answer this agent took in: not
+        // one a fork holds from its source, or whose message is gone.
+        let (Some(number), Some(to)) = (
+            answer["message"].as_i64(),
+            answer["handle"]
+                .as_str()
+                .and_then(|handle| handle.rsplit_once('/')),
+        ) else {
+            unread.push((node, call));
+            continue;
+        };
+        if to.0 != bot {
+            unread.push((node, call));
+            continue;
+        }
+        let Some(ask) = (crate::responses(&asking["item"]).iter())
+            .find(|item| {
+                item["type"] == "function_call"
+                    && item["name"] == crate::asks::TOOL
+                    && item["call_id"] == call
+            })
+            .and_then(|item| serde_json::from_str::<Value>(item["arguments"].as_str()?).ok())
+            .and_then(|arguments| crate::asks::call(id, &arguments))
+        else {
+            continue;
+        };
+        let Some(covers) = ask.covers else {
+            continue;
+        };
+        // The answer names its ask by turn and call: the call is that
+        // turn's, as a call ID may come again in another turn.
+        if turns.get(&node).copied() != crate::asks::turn_of(id) {
+            continue;
+        }
+        let Some(&turn) = turns.get(&at) else {
+            continue;
+        };
+        answers.push(number);
+        decisions.push(policy::Decision {
+            id: id.to_owned(),
+            question: ask.question,
+            covers: Some(covers.into()),
+            answered: Some((turn, pick.trim().to_owned())),
+        });
+    }
+    Ok((decisions, answers))
+}
+
+/// The answers to the asks among `bot`'s newest `HISTORY_NODES` history
+/// entries, every answer to each of them, with the turn that wrote each
+/// entry read; none when `bot` is gone. An answer is newer than its ask,
+/// so its entry is read too.
+async fn answers_within(
+    client: &Client,
+    bot: &str,
+) -> std::result::Result<Option<(HashMap<i64, i64>, Vec<Value>)>, Unjudged> {
+    let mut turns = HashMap::new();
+    let mut relations = Vec::new();
+    let mut from = Value::Null;
+    let mut read = 0;
+    while read < HISTORY_NODES {
+        let page = match client
+            .request(
+                "history_nodes",
+                json!({"bot":bot,"from":from,"limit":(HISTORY_NODES - read).min(NODES_PAGE)}),
+            )
+            .await
+        {
+            Ok(page) => page,
+            Err(error) if error.code == "bot_not_found" => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let nodes: Vec<i64> = (page["nodes"].as_array().into_iter().flatten())
+            .filter_map(|node| {
+                let id = node["node"].as_i64()?;
+                turns.insert(id, node["turn"].as_i64()?);
+                Some(id)
+            })
+            .collect();
+        if nodes.is_empty() {
+            break;
+        }
+        read += nodes.len();
+        let mut before = Value::Null;
+        loop {
+            let page = client
+                .request(
+                    "relations",
+                    json!({"bot":bot,"kinds":[crate::asks::ANSWERED],"nodes":nodes,
+                        "before":before,"limit":256}),
+                )
+                .await?;
+            relations.extend(page["relations"].as_array().into_iter().flatten().cloned());
+            before = page["next_before"].clone();
+            if before.is_null() {
+                break;
+            }
+        }
+        from = page["next_from"].clone();
+        if from.is_null() {
+            break;
+        }
+    }
+    Ok(Some((turns, relations)))
 }
 
 /// `bot`'s history entries at `nodes`, by node. An entry its history no
@@ -2146,7 +2229,11 @@ async fn entries(
     let mut entries = HashMap::new();
     let mut one_by_one = false;
     while !nodes.is_empty() {
-        let asked = if one_by_one { 1 } else { nodes.len() };
+        let asked = if one_by_one {
+            1
+        } else {
+            nodes.len().min(NODES_PAGE)
+        };
         let items = match client
             .request("history_items", json!({"bot":bot,"nodes":nodes[..asked]}))
             .await
@@ -2171,18 +2258,6 @@ async fn entries(
             .extend((items.into_iter()).filter_map(|entry| Some((entry["node"].as_i64()?, entry))));
     }
     Ok(entries)
-}
-
-/// The turn that wrote `bot`'s history entry at `node`.
-async fn turn_at(
-    client: &Client,
-    bot: &str,
-    node: i64,
-) -> std::result::Result<Option<i64>, Unjudged> {
-    let page = client
-        .request("history_nodes", json!({"bot":bot,"from":node,"limit":1}))
-        .await?;
-    Ok(page["nodes"][0]["turn"].as_i64())
 }
 
 /// Whether `a` and `b`, bots as `inspect` gives them, are one bot: by its
@@ -2808,7 +2883,6 @@ mod tests {
             json!({"action": "delete", "target": "prod"}),
         );
         let switched = asking("a4", "Tag it?", json!({"action": "tag", "target": "v1"}));
-        let older = asking("a6", "Ship it?", json!({"action": "ship", "target": "app"}));
         let gone = asking(
             "a5",
             "Send it?",
@@ -2854,38 +2928,67 @@ mod tests {
             // An answer whose message went with a deleted fork source.
             (111, json!({"node": 111, "item": gone.clone()})),
             (112, json!({"node": 112, "item": answered(10, "a5", &gone)})),
-            // An ask whose first answer is older than the page of answers.
-            (113, json!({"node": 113, "item": older.clone()})),
-            (
-                114,
-                json!({"node": 114, "message": 19, "item": answered(10, "a6", &older)}),
-            ),
         ]);
         let relation = |node: i64, call: &str, at: i64| json!({"kind": "answer", "node": node, "call_id": call, "at": at});
         let client = crate::tests::daemon_answering(move |asked| {
             let bot = asked["bot"].as_str().unwrap_or_default();
             match (asked["op"].as_str(), bot) {
-                (Some("relations"), "shop.lead") if asked["nodes"].is_null() => {
+                (Some("history_nodes"), _) => {
+                    // The lead's history in two pages, newest first; the
+                    // fork's is the lead's up to its first answer.
+                    let turns = [
+                        (101, 10),
+                        (102, 11),
+                        (103, 10),
+                        (104, 11),
+                        (105, 10),
+                        (106, 11),
+                        (107, 20),
+                        (108, 15),
+                        (109, 10),
+                        (110, 12),
+                        (111, 10),
+                        (112, 13),
+                    ];
+                    let held = if bot == "shop.fork" {
+                        &turns[..2]
+                    } else {
+                        &turns[..]
+                    };
+                    let below = asked["from"].as_i64().unwrap_or(i64::MAX);
+                    let page: Vec<Value> = (held.iter().rev())
+                        .filter(|(node, _)| *node <= below)
+                        .take(7)
+                        .map(|(node, turn)| json!({"node": node, "turn": turn}))
+                        .collect();
+                    let next = (page.len() == 7).then(|| page[6]["node"].as_i64().unwrap() - 1);
+                    json!({"nodes": page, "next_from": next})
+                }
+                (Some("relations"), _) => {
                     assert_eq!(asked["kinds"], json!(["answer"]));
                     // Newest relation first, and not in the order the
                     // answers came: a backfill writes the newest answer first.
-                    json!({"relations": [relation(105, "a3", 106), relation(103, "a2", 104),
-                        relation(101, "a1", 102), relation(107, "a1", 102),
-                        relation(109, "a4", 110), relation(109, "a4", 50),
-                        relation(111, "a5", 112), relation(113, "a6", 114),
-                        relation(101, "a1", 108)], "next_before": 1})
+                    // The answer at node 50 is on the branch a switch of
+                    // provider left.
+                    let all = [
+                        relation(105, "a3", 106),
+                        relation(103, "a2", 104),
+                        relation(101, "a1", 102),
+                        relation(107, "a1", 102),
+                        relation(109, "a4", 110),
+                        relation(109, "a4", 50),
+                        relation(111, "a5", 112),
+                        relation(101, "a1", 108),
+                    ];
+                    let nodes = asked["nodes"].as_array().unwrap();
+                    let about: Vec<&Value> =
+                        all.iter().filter(|r| nodes.contains(&r["node"])).collect();
+                    // Two at a time, so pages go on.
+                    let skip = asked["before"].as_u64().unwrap_or(0) as usize;
+                    let page: Vec<&Value> = about.iter().skip(skip).take(2).copied().collect();
+                    let next = (skip + 2 < about.len()).then_some(skip + 2);
+                    json!({"relations": page, "next_before": next})
                 }
-                (Some("relations"), "shop.fork") if asked["nodes"].is_null() => {
-                    json!({"relations": [relation(101, "a1", 102)], "next_before": null})
-                }
-                // One ask's answers, past the page too.
-                (Some("relations"), "shop.lead") => match asked["nodes"][0].as_i64() {
-                    Some(101) => json!({"relations": [relation(101, "a1", 108),
-                        relation(101, "a1", 102)], "next_before": null}),
-                    Some(113) => json!({"relations": [relation(113, "a6", 114),
-                        relation(113, "a6", 60)], "next_before": null}),
-                    node => panic!("unexpected {node:?}"),
-                },
                 (Some("history_items"), _) => {
                     // Every answer here went to the lead, the fork's too.
                     let items: Option<Vec<Value>> = (asked["nodes"].as_array().unwrap().iter())
@@ -2903,21 +3006,6 @@ mod tests {
                             json!({"error": "item_not_in_bot_history", "detail": "no"})
                         }
                     }
-                }
-                (Some("history_nodes"), _) => {
-                    let node = asked["from"].as_i64().unwrap();
-                    let turn = HashMap::from([
-                        (101, 10),
-                        (102, 11),
-                        (107, 20),
-                        (109, 10),
-                        (110, 12),
-                        (111, 10),
-                        (112, 13),
-                        (113, 10),
-                        (114, 14),
-                    ])[&node];
-                    json!({"nodes": [{"node": node, "turn": turn}], "next_from": 99})
                 }
                 (Some("messages"), "shop.lead") => {
                     assert_eq!(
@@ -2949,8 +3037,7 @@ mod tests {
         // Only the person's first answer to an ask whose yes covers one
         // action, with exactly what that covers: the answer to turn 10's
         // call is not lent to turn 20's call with the same ID, and an ask
-        // whose first answer can't be read, followed, or found within the
-        // ask's answers counts for none.
+        // whose first answer can't be read or followed counts for none.
         assert_eq!(
             decisions,
             [policy::Decision {
@@ -2975,5 +3062,110 @@ mod tests {
                 text: "Hold off on the notes.".into(),
             }]
         );
+    }
+
+    #[tokio::test]
+    async fn a_standing_yes_counts_behind_many_newer_answers_as_deep_as_the_agent_s_own_history() {
+        let options = json!([{"label": "Yes, as a standing rule", "explanation": "e"},
+            {"label": "No", "explanation": "e"}]);
+        let asking = |call: &str, covers: Value| {
+            json!({"type": "function_call", "name": crate::asks::TOOL, "call_id": call,
+                "arguments": json!({"question": format!("{call}?"), "why": "w", "one_way": true,
+                    "options": options, "covers": covers}).to_string()})
+        };
+        // A lead of 3,000 entries, one turn each: its standing yes at 2,100,
+        // then 250 answered asks after it, more entries than one read
+        // names, and an older yes past the depth.
+        let mut asks: Vec<(i64, Value)> = vec![
+            (
+                2_100,
+                asking("deploy", json!({"action": "deploy", "target": "site"})),
+            ),
+            (
+                500,
+                asking("old", json!({"action": "drop", "target": "db"})),
+            ),
+        ];
+        asks.extend((0..250).map(|n| (2_200 + 3 * n, asking(&format!("q{n}"), Value::Null))));
+        let relations: Vec<Value> = (asks.iter())
+            .map(|(node, item)| {
+                json!({"kind": "answer", "node": node,
+                "call_id": item["call_id"], "at": node + 1})
+            })
+            .collect();
+        let entry = move |node: i64| -> Option<Value> {
+            if let Some((_, item)) = asks.iter().find(|(at, _)| *at == node) {
+                return Some(json!({"node": node, "item": item}));
+            }
+            let (_, item) = asks.iter().find(|(at, _)| *at + 1 == node)?;
+            let arguments = serde_json::from_str(item["arguments"].as_str().unwrap()).unwrap();
+            let id = crate::asks::id(node - 1, item["call_id"].as_str().unwrap());
+            let words = crate::asks::answer(&crate::asks::call(&id, &arguments).unwrap(), "1");
+            Some(
+                json!({"node": node, "message": node, "handle": format!("shop.lead/{node}"),
+                "item": {"role": "user", "content": [{"type": "input_text", "text": words}]}}),
+            )
+        };
+        let read = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let nodes_read = read.clone();
+        let client = crate::tests::daemon_answering(move |asked| match asked["op"].as_str() {
+            Some("history_nodes") => {
+                let from = asked["from"].as_i64().unwrap_or(3_000);
+                let limit = asked["limit"].as_i64().unwrap();
+                let page: Vec<Value> = (0..limit)
+                    .map(|n| from - n)
+                    .take_while(|node| *node >= 1)
+                    .map(|node| json!({"node": node, "turn": node}))
+                    .collect();
+                nodes_read
+                    .lock()
+                    .unwrap()
+                    .extend(page.iter().map(|n| n["node"].clone()));
+                json!({"nodes": page, "next_from": from - limit})
+            }
+            Some("relations") => {
+                let nodes = asked["nodes"].as_array().unwrap();
+                let page: Vec<&Value> = relations
+                    .iter()
+                    .filter(|r| nodes.contains(&r["node"]))
+                    .collect();
+                json!({"relations": page, "next_before": null})
+            }
+            Some("history_items") => {
+                let nodes = asked["nodes"].as_array().unwrap();
+                if nodes.len() > NODES_PAGE {
+                    return json!({"error": "invalid_history_limit", "detail": "1 to 400"});
+                }
+                let items: Vec<Value> = (nodes.iter())
+                    .filter_map(|node| entry(node.as_i64().unwrap()))
+                    .collect();
+                json!({"items": items})
+            }
+            Some("messages") => json!({"messages": [], "next_before": null}),
+            op => panic!("unexpected {op:?}"),
+        })
+        .await;
+        let mut persons = Persons::default();
+        let Ok(decisions) = answered_above(&client, &["shop.lead".to_owned()], &mut persons).await
+        else {
+            panic!("the read failed")
+        };
+        assert_eq!(
+            decisions,
+            [policy::Decision {
+                id: "ask:2100/deploy".into(),
+                question: "deploy?".into(),
+                covers: Some(policy::Covers {
+                    action: "deploy".into(),
+                    target: "site".into(),
+                    revision: None,
+                }),
+                answered: Some((2_101, "Yes, as a standing rule".into())),
+            }]
+        );
+        // As deep as the agent's own history is read, and no deeper.
+        let read = read.lock().unwrap();
+        assert_eq!(read.len(), HISTORY_NODES);
+        assert_eq!(read.last(), Some(&json!(3_000 - HISTORY_NODES as i64 + 1)));
     }
 }

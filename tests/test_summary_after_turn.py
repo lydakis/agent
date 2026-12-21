@@ -9,11 +9,11 @@ import sqlite3
 import threading
 import time
 from unittest import skipUnless
-from tests.test_runtime import ModelFixture, is_summary
+from tests.test_runtime import ModelFixture, is_summary, UNTOLD
 from tests.test_elision import drain
 from bench.runtime_client import Client
 
-SETTINGS = {'context_bytes': 4096, 'compact_at': 50}
+SETTINGS = {**UNTOLD, 'context_bytes': 4096, 'compact_at': 50}
 
 
 def opens_with_summary(request):

@@ -126,11 +126,21 @@ pub struct Policy {
     /// rename, and the `read` tool doesn't read for it
     /// ([`Daemon::unreadable`]).
     pub unreadable: Vec<PathBuf>,
+    /// Folders inside those it may not read that its commands read all
+    /// the same, read-only, and the `read` tool reads for it, each by its
+    /// real path: its bot's `readable` ([`Policy::with_readable`]), as
+    /// Codex lets a narrower read entry win over a broader deny.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub readable: Vec<PathBuf>,
     /// With the network off, the hosts its commands still reach, by
     /// pattern, through the daemon's proxy ([`proxy`]): its bot's
     /// `domains`, as Codex's network proxy takes them.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub domains: BTreeMap<String, proxy::Access>,
+    /// For the commands of one call, what the proxy tells of each host it
+    /// lets through or refuses for them ([`Policy::for_call`]).
+    #[serde(skip)]
+    pub recorder: Option<proxy::Recorder>,
     /// What builds it again from the folders as they are now
     /// ([`Policy::rebuilt`]); none for one `lend` sent or one made by hand.
     #[serde(skip)]
@@ -171,24 +181,39 @@ pub const PROXY_FD: &str = "AGENT_PROXY_FD";
 /// domains name any, over any variable its bot's environment set: on
 /// macOS nothing runs between the sandbox and the command to set them
 /// last, and Seatbelt lets it reach the proxy alone, so an inherited
-/// `NO_PROXY` would leave a client no way out. On Linux the bridge sets
-/// them as the command starts.
+/// `NO_PROXY` would leave a client no way out. Git over ssh goes through it
+/// too, as Codex sends it on macOS: unless the command already names its
+/// own ssh, `GIT_SSH_COMMAND` has ssh reach its host by the proxy's SOCKS5.
+/// On Linux the bridge sets the proxy's variables as the command starts.
 pub fn through_proxy(policy: &Policy, command: &mut tokio::process::Command) -> Result<()> {
     #[cfg(target_os = "macos")]
     if !policy.domains.is_empty() {
-        let port = loopback_proxy(&policy.domains)?.port;
-        command.envs(proxy_env(&format!("http://127.0.0.1:{port}")));
+        let port = loopback_proxy(&policy.domains, policy.recorder.as_ref())?.port;
+        let proxy = format!("127.0.0.1:{port}");
+        command.envs(proxy_env(&proxy));
         command.env_remove("NO_PROXY").env_remove("no_proxy");
+        let named = |name: &str| match command.as_std().get_envs().find(|(n, _)| *n == name) {
+            Some((_, value)) => value.is_some(),
+            None => std::env::var_os(name).is_some(),
+        };
+        if !named("GIT_SSH_COMMAND") {
+            command.env(
+                "GIT_SSH_COMMAND",
+                format!("ssh -o ProxyCommand='nc -X 5 -x {proxy} %h %p'"),
+            );
+        }
     }
     #[cfg(not(target_os = "macos"))]
     let _ = (policy, command);
     Ok(())
 }
 
-/// The variables that point a command's HTTP clients at `proxy`, as Codex
-/// sets them.
+/// The variables that point a command's clients at the proxy at `proxy`,
+/// `HOST:PORT`, as Codex sets them: HTTP's at it as an HTTP proxy, and
+/// `ALL_PROXY` and `FTP_PROXY` at it as SOCKS5, which the same port
+/// answers.
 pub fn proxy_env(proxy: &str) -> Vec<(&'static str, String)> {
-    [
+    let http = [
         "HTTP_PROXY",
         "HTTPS_PROXY",
         "WS_PROXY",
@@ -199,8 +224,11 @@ pub fn proxy_env(proxy: &str) -> Vec<(&'static str, String)> {
         "wss_proxy",
     ]
     .into_iter()
-    .map(|name| (name, proxy.to_owned()))
-    .collect()
+    .map(|name| (name, format!("http://{proxy}")));
+    let socks = ["ALL_PROXY", "FTP_PROXY", "all_proxy", "ftp_proxy"]
+        .into_iter()
+        .map(|name| (name, format!("socks5h://{proxy}")));
+    http.chain(socks).collect()
 }
 
 impl Policy {
@@ -314,7 +342,9 @@ impl Policy {
                     }
                     kept
                 }),
+            readable: Vec::new(),
             domains: BTreeMap::new(),
+            recorder: None,
             rebuild: Some(rebuild),
         }))
     }
@@ -358,9 +388,35 @@ impl Policy {
             daemons: Vec::new(),
             owned: Vec::new(),
             unreadable: daemon.unreadable.clone(),
+            readable: Vec::new(),
             domains: BTreeMap::new(),
+            recorder: None,
             rebuild: None,
         }
+    }
+
+    /// This policy, its commands and its `read` reading again, read-only,
+    /// each of `paths`, real paths, that is inside a folder it keeps
+    /// unreadable: its bot's `readable`. Another is read already.
+    pub fn with_readable(mut self, paths: &[String]) -> Policy {
+        for path in paths.iter().map(PathBuf::from) {
+            let inside = self
+                .unreadable
+                .iter()
+                .any(|hidden| path.starts_with(hidden));
+            if inside && !self.readable.contains(&path) {
+                self.readable.push(path);
+            }
+        }
+        self.readable
+            .sort_by_key(|path| (depth(path), path.clone()));
+        self
+    }
+
+    /// What its `read` keeps from: the folders it may not read, and those
+    /// inside them it reads all the same.
+    pub fn kept(&self) -> (&[PathBuf], &[PathBuf]) {
+        (&self.unreadable, &self.readable)
     }
 
     pub fn with_sockets(mut self, paths: &[String]) -> Policy {
@@ -386,7 +442,7 @@ impl Policy {
     pub fn served(self) -> Result<Policy> {
         #[cfg(target_os = "macos")]
         if !self.domains.is_empty() {
-            let proxy = loopback_proxy(&self.domains)?;
+            let proxy = loopback_proxy(&self.domains, self.recorder.as_ref())?;
             let held = std::sync::Arc::new((self.listening.clone(), proxy));
             return Ok(Policy {
                 listening: Some(Listening(held)),
@@ -411,8 +467,15 @@ impl Policy {
         real(path).is_some_and(|path| !self.hides(&path))
     }
 
-    /// Whether `path`, a real path, is kept unreadable, or is under what is.
+    /// Whether `path`, a real path, is kept unreadable, or is under what is,
+    /// and not read again ([`Policy::readable`]).
     fn hides(&self, path: &Path) -> bool {
+        self.kept_away(path) && !self.readable.iter().any(|open| path.starts_with(open))
+    }
+
+    /// Whether `path`, a real path, is in a folder kept unreadable, read
+    /// again or not: none of it is written.
+    fn kept_away(&self, path: &Path) -> bool {
         self.unreadable
             .iter()
             .any(|hidden| path.starts_with(hidden))
@@ -432,7 +495,7 @@ impl Policy {
     /// Whether `path`, a real path, is not kept unreadable and the deepest
     /// root that holds it lets it be written.
     fn writes(&self, path: &Path) -> bool {
-        !self.hides(path)
+        !self.kept_away(path)
             && self
                 .roots
                 .iter()
@@ -461,7 +524,7 @@ impl Policy {
 /// workspace-write, its folder, the folders its client named, and the
 /// temporary directories, as Codex adds them, each by its real path, which
 /// is what the sandbox sees.
-fn writable_paths(mode: Mode, workspace: Option<&Path>, writable: &[String]) -> Vec<PathBuf> {
+pub fn writable_paths(mode: Mode, workspace: Option<&Path>, writable: &[String]) -> Vec<PathBuf> {
     match mode {
         Mode::ReadOnly | Mode::DangerFullAccess => Vec::new(),
         Mode::WorkspaceWrite => workspace
@@ -680,7 +743,7 @@ pub fn bridge(args: &[String]) -> Result<i32> {
                 });
             }
         })?;
-    let proxy = format!("http://127.0.0.1:{port}");
+    let proxy = format!("127.0.0.1:{port}");
     let status = std::process::Command::new(program)
         .args(rest)
         .env_remove(PROXY_FD)
@@ -1078,6 +1141,9 @@ pub struct Daemon {
     /// Where each sandboxed bot's own socket is opened, when the daemon
     /// listens on one.
     pub capabilities: Option<Capabilities>,
+    /// What keeps each host the proxy lets through or refuses with the
+    /// call whose command asked for it, socket or none.
+    pub recording: Option<Recording>,
     /// Names at the top of every writable root that stay read-only and,
     /// when missing, may not be made (`--protect`), as Codex keeps its own
     /// metadata. The client starting the daemon names them.
@@ -1335,6 +1401,48 @@ impl Policy {
             }
             (policy, _) => (policy, None),
         }
+    }
+}
+
+impl Policy {
+    /// This policy for the commands of `call` of `turn`, the hosts its
+    /// proxy lets through or refuses for them kept with that call; as it
+    /// is when it names no domains or the daemon keeps none. On macOS it
+    /// holds a proxy of the call's own, as a command's port says whose it
+    /// is. On the runtime that answers the proxy.
+    pub fn for_call(
+        policy: Option<std::sync::Arc<Policy>>,
+        daemon: &Daemon,
+        turn: i64,
+        call: &str,
+    ) -> Result<Option<std::sync::Arc<Policy>>> {
+        let reached = daemon.recording.as_ref().map(|r| r.0.clone());
+        match (policy, reached) {
+            (Some(policy), Some(reached)) if !policy.domains.is_empty() => {
+                let call = call.to_owned();
+                let recorder = proxy::Recorder(std::sync::Arc::new(move |heard| {
+                    reached(turn, &call, heard)
+                }));
+                let bound = Policy {
+                    recorder: Some(recorder),
+                    ..Policy::clone(&policy)
+                };
+                Ok(Some(std::sync::Arc::new(bound.served()?)))
+            }
+            (policy, _) => Ok(policy),
+        }
+    }
+}
+
+/// What keeps each host the proxy lets through or refuses with the call,
+/// of its turn, whose command asked for it. It returns at once.
+#[derive(Clone)]
+#[allow(clippy::type_complexity)]
+pub struct Recording(pub std::sync::Arc<dyn Fn(i64, &str, proxy::Reached) + Send + Sync>);
+
+impl std::fmt::Debug for Recording {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Recording")
     }
 }
 
@@ -1973,14 +2081,38 @@ mod linux {
                 .iter()
                 .any(|walled| hidden.starts_with(walled))
         }) {
+            // What of it is read all the same is bound back, read-only, as
+            // Codex reopens a narrower folder inside a denied one: the mask
+            // then lets a command pass through, though not list it, to
+            // the folders on the way, made in the mask.
+            let open: Vec<&PathBuf> = (policy.readable.iter())
+                .filter(|open| open.starts_with(hidden))
+                .collect();
+            let perms = match open.is_empty() {
+                true => "000",
+                false => "111",
+            };
             args.extend([
                 "--perms".into(),
-                "000".into(),
+                perms.into(),
                 "--tmpfs".into(),
                 path(hidden),
-                "--remount-ro".into(),
-                path(hidden),
             ]);
+            let mut ways: Vec<&Path> = (open.iter())
+                .flat_map(|open| open.ancestors().skip(1))
+                .filter(|way| way.starts_with(hidden) && way != hidden)
+                .collect();
+            ways.sort_by_key(|way| (depth(way), way.to_path_buf()));
+            ways.dedup();
+            for way in ways {
+                args.extend(["--perms".into(), "111".into(), "--dir".into(), path(way)]);
+            }
+            // One gone since the policy was built is skipped rather than
+            // stopping the command.
+            for open in open {
+                args.extend(["--ro-bind-try".into(), path(open), path(open)]);
+            }
+            args.extend(["--remount-ro".into(), path(hidden)]);
         }
         args.extend(["--unshare-user", "--unshare-pid", "--unshare-ipc"].map(String::from));
         if !policy.network {
@@ -2052,13 +2184,14 @@ mod linux {
                 )
             })?;
             let domains = std::sync::Arc::new(policy.domains.clone());
+            let recorder = policy.recorder.clone();
             let proxied = move || {
-                let domains = domains.clone();
+                let (domains, recorder) = (domains.clone(), recorder.clone());
                 async move {
                     let (ours, theirs) = std::os::unix::net::UnixStream::pair().ok()?;
                     ours.set_nonblocking(true).ok()?;
                     let ours = tokio::net::UnixStream::from_std(ours).ok()?;
-                    tokio::spawn(super::proxy::serve(ours, domains));
+                    tokio::spawn(super::proxy::serve(ours, domains, recorder));
                     Some(theirs)
                 }
             };
@@ -3096,7 +3229,7 @@ mod macos {
         let (mut profile, params) = super::seatbelt(policy);
         let mut command = tokio::process::Command::new(SANDBOX_EXEC);
         if !policy.domains.is_empty() {
-            let port = super::loopback_proxy(&policy.domains)?.port;
+            let port = super::loopback_proxy(&policy.domains, policy.recorder.as_ref())?.port;
             profile = super::proxied(profile, port);
             super::through_proxy(policy, &mut command)?;
         }
@@ -3154,17 +3287,25 @@ impl Drop for Loopback {
 /// lets a command reach its port and nothing else, and for the daemon's
 /// own `web_fetch`. One for each list while anything holds it: a policy,
 /// a command's [`Hold`], a fetch. Others that reach loopback reach it too,
-/// and with it no more than the list lets through.
+/// and with it no more than the list lets through. A call's commands
+/// whose hosts `recorder` keeps have one of their own, so each connection
+/// is known to be theirs.
 pub fn loopback_proxy(
     domains: &BTreeMap<String, proxy::Access>,
+    recorder: Option<&proxy::Recorder>,
 ) -> Result<std::sync::Arc<Loopback>> {
-    type Listeners =
-        std::sync::Mutex<BTreeMap<BTreeMap<String, proxy::Access>, std::sync::Weak<Loopback>>>;
+    // A list, and whose hosts it tells, by its recorder's address.
+    type Key = (BTreeMap<String, proxy::Access>, usize);
+    type Listeners = std::sync::Mutex<BTreeMap<Key, std::sync::Weak<Loopback>>>;
     static LISTENING: std::sync::LazyLock<Listeners> = std::sync::LazyLock::new(Default::default);
+    let whose = recorder.map_or(0, |recorder| {
+        std::sync::Arc::as_ptr(&recorder.0).cast::<()>() as usize
+    });
+    let key = (domains.clone(), whose);
     let mut listening = LISTENING
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(live) = listening.get(domains).and_then(std::sync::Weak::upgrade) {
+    if let Some(live) = listening.get(&key).and_then(std::sync::Weak::upgrade) {
         return Ok(live);
     }
     // The lists nothing holds any more are let go.
@@ -3179,6 +3320,7 @@ pub fn loopback_proxy(
     listener.set_nonblocking(true)?;
     let port = listener.local_addr()?.port();
     let given = std::sync::Arc::new(domains.clone());
+    let recorder = recorder.cloned();
     let accepting = runtime
         .spawn(async move {
             let Ok(listener) = tokio::net::TcpListener::from_std(listener) else {
@@ -3186,7 +3328,7 @@ pub fn loopback_proxy(
             };
             loop {
                 if let Ok((client, _)) = listener.accept().await {
-                    tokio::spawn(proxy::serve(client, given.clone()));
+                    tokio::spawn(proxy::serve(client, given.clone(), recorder.clone()));
                 }
             }
         })
@@ -3196,7 +3338,7 @@ pub fn loopback_proxy(
         client: std::sync::OnceLock::new(),
         accepting,
     });
-    listening.insert(domains.clone(), std::sync::Arc::downgrade(&loopback));
+    listening.insert(key, std::sync::Arc::downgrade(&loopback));
     Ok(loopback)
 }
 
@@ -3397,6 +3539,12 @@ pub fn seatbelt(policy: &Policy) -> (String, Vec<(String, PathBuf)>) {
              (deny file-link (subpath (param \"{key}\")))"
         ));
     }
+    // What of that it reads all the same, read only: after the denies, so
+    // the narrower read wins, as Codex's narrower entry does.
+    for open in &policy.readable {
+        let key = param(open);
+        sections.push(format!("(allow file-read* (subpath (param \"{key}\")))"));
+    }
     sections.push(SEATBELT_PREFERENCES.to_owned());
     sections.push("(deny mach-lookup (xpc-service-name-prefix \"\"))".to_owned());
     // These fcntls change a file through a read-only descriptor, past
@@ -3435,9 +3583,11 @@ mod tests {
         let profile = super::proxied(profile, 4321);
         assert!(profile.contains("(allow network-outbound (remote ip \"localhost:4321\"))"));
         assert!(!profile.contains("(allow network-outbound)\n"));
-        let set = proxy_env("http://127.0.0.1:4321");
+        let set = proxy_env("127.0.0.1:4321");
         assert!(set.contains(&("HTTPS_PROXY", "http://127.0.0.1:4321".to_owned())));
         assert!(set.contains(&("https_proxy", "http://127.0.0.1:4321".to_owned())));
+        assert!(set.contains(&("ALL_PROXY", "socks5h://127.0.0.1:4321".to_owned())));
+        assert!(set.contains(&("ftp_proxy", "socks5h://127.0.0.1:4321".to_owned())));
     }
 
     /// On macOS a command's bot can't point it past its proxy: the proxy's
@@ -3461,10 +3611,26 @@ mod tests {
         through_proxy(&policy, &mut command).unwrap();
         let envs: BTreeMap<_, _> = command.as_std().get_envs().collect();
         assert_eq!(envs[std::ffi::OsStr::new("NO_PROXY")], None);
-        let port = loopback_proxy(&domains).unwrap().port;
+        let port = loopback_proxy(&domains, None).unwrap().port;
         assert_eq!(
             envs[std::ffi::OsStr::new("HTTPS_PROXY")],
             Some(std::ffi::OsStr::new(&format!("http://127.0.0.1:{port}")))
+        );
+        // Git over ssh goes by the proxy's SOCKS5, as Codex sends it on
+        // macOS, unless the command names its own ssh.
+        assert_eq!(
+            envs[std::ffi::OsStr::new("GIT_SSH_COMMAND")],
+            Some(std::ffi::OsStr::new(&format!(
+                "ssh -o ProxyCommand='nc -X 5 -x 127.0.0.1:{port} %h %p'"
+            )))
+        );
+        let mut own = tokio::process::Command::new("true");
+        own.env("GIT_SSH_COMMAND", "ssh -i synthetic-key");
+        through_proxy(&policy, &mut own).unwrap();
+        let envs: BTreeMap<_, _> = own.as_std().get_envs().collect();
+        assert_eq!(
+            envs[std::ffi::OsStr::new("GIT_SSH_COMMAND")],
+            Some(std::ffi::OsStr::new("ssh -i synthetic-key"))
         );
     }
 
@@ -3476,12 +3642,12 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let domains: BTreeMap<String, proxy::Access> =
             [("only.example".to_owned(), proxy::Access::Allow)].into();
-        let held = loopback_proxy(&domains).unwrap();
+        let held = loopback_proxy(&domains, None).unwrap();
         let port = held.port;
-        assert_eq!(loopback_proxy(&domains).unwrap().port, port);
+        assert_eq!(loopback_proxy(&domains, None).unwrap().port, port);
         let other: BTreeMap<String, proxy::Access> =
             [("other.example".to_owned(), proxy::Access::Allow)].into();
-        let gone = loopback_proxy(&other).unwrap().port;
+        let gone = loopback_proxy(&other, None).unwrap().port;
         // Let go, its listener stops: nothing answers on its port.
         for _ in 0..100 {
             if tokio::net::TcpStream::connect(("127.0.0.1", gone))
@@ -3858,6 +4024,173 @@ mod tests {
             }
         }
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// A bot's `readable` reads again, read-only, what of a folder kept
+    /// unreadable it names, as Codex's narrower read entry wins over a
+    /// broader deny; the rest of that folder stays closed, to it and to
+    /// every bot that names none.
+    #[test]
+    fn a_readable_folder_inside_an_unreadable_one_is_read_and_never_written() {
+        let base = std::env::temp_dir().join(format!("agent-sandbox-open-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        for folder in ["work", "kept/agents/a", "kept/agents/b", "kept/projects/p"] {
+            std::fs::create_dir_all(base.join(folder)).unwrap();
+        }
+        let base = std::fs::canonicalize(&base).unwrap();
+        let (work, kept) = (base.join("work"), base.join("kept"));
+        let (own, other, shared) = (
+            kept.join("agents/a"),
+            kept.join("agents/b"),
+            kept.join("projects/p"),
+        );
+        let daemon = Daemon {
+            unreadable: vec![kept.clone()],
+            ..protecting()
+        };
+        let plain = Policy::new(Some(Mode::WorkspaceWrite), Some(&work), &[], true, &daemon)
+            .unwrap()
+            .unwrap();
+        let named = [own.clone(), shared.clone(), work.join("x")]
+            .map(|path| path.to_string_lossy().into_owned());
+        let policy = plain.clone().with_readable(&named);
+        // One outside what is kept unreadable is read already.
+        assert_eq!(policy.readable, [own.clone(), shared.clone()]);
+        assert_eq!(
+            policy.kept(),
+            (&[kept.clone()][..], &[own.clone(), shared.clone()][..])
+        );
+        for open in [&own, &own.join("key"), &shared.join("key")] {
+            assert!(policy.can_read(open), "{}", open.display());
+            assert!(!policy.can_write(open), "{}", open.display());
+            assert!(!plain.can_read(open), "{}", open.display());
+        }
+        for closed in [&kept, &kept.join("agents"), &other, &other.join("key")] {
+            assert!(!policy.can_read(closed), "{}", closed.display());
+        }
+        assert!(!policy.can_remove(&own.join("key")));
+        let (profile, params) = seatbelt(&policy);
+        let deny = profile.rfind("(deny file-read*").unwrap();
+        for open in [&own, &shared] {
+            let (key, _) = params.iter().find(|(_, path)| path == open).unwrap();
+            let rule = format!("(allow file-read* (subpath (param \"{key}\")))");
+            assert!(profile.find(&rule).unwrap() > deny, "{rule}");
+            assert!(!profile.contains(&format!("(allow file-write* (subpath (param \"{key}\")))")));
+        }
+        let (plain_profile, _) = seatbelt(&plain);
+        assert!(!plain_profile.contains("(allow file-read* (subpath"));
+        #[cfg(target_os = "linux")]
+        {
+            let args = linux::args(&policy, false);
+            let at = |wanted: &[&str]| {
+                args.windows(wanted.len())
+                    .position(|w| w.iter().zip(wanted).all(|(a, b)| a == b))
+                    .unwrap_or_else(|| panic!("{wanted:?} in {args:?}"))
+            };
+            let path = |path: &Path| path.to_string_lossy().into_owned();
+            let mask = at(&["111", "--tmpfs", &path(&kept)]);
+            let way = at(&["111", "--dir", &path(&kept.join("agents"))]);
+            let bound = at(&["--ro-bind-try", &path(&own), &path(&own)]);
+            let closed = at(&["--remount-ro", &path(&kept)]);
+            assert!(mask < way && way < bound && bound < closed);
+            at(&["--ro-bind-try", &path(&shared), &path(&shared)]);
+            assert!(!args.iter().any(|arg| *arg == path(&other)));
+            let plain = linux::args(&plain, false);
+            assert!(
+                plain
+                    .windows(3)
+                    .any(|w| w[0] == "000" && w[1] == "--tmpfs" && w[2] == path(&kept))
+            );
+        }
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// What a bot's `readable` opens its commands read, and nothing else
+    /// of the folder kept unreadable: run in bubblewrap.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_command_reads_its_own_readable_folder_and_not_another_s() {
+        if available().is_err() {
+            return;
+        }
+        let base = std::env::temp_dir().join(format!("agent-sandbox-reads-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        for folder in ["work", "kept/agents/a", "kept/agents/b", "kept/projects/p"] {
+            std::fs::create_dir_all(base.join(folder)).unwrap();
+        }
+        let base = std::fs::canonicalize(&base).unwrap();
+        let (work, kept) = (base.join("work"), base.join("kept"));
+        std::fs::write(kept.join("agents/a/key"), "own").unwrap();
+        std::fs::write(kept.join("agents/b/key"), "other").unwrap();
+        std::fs::write(kept.join("projects/p/key"), "shared").unwrap();
+        let daemon = Daemon {
+            unreadable: vec![kept.clone()],
+            ..protecting()
+        };
+        let policy = |readable: &[&str]| {
+            let named: Vec<String> = (readable.iter())
+                .map(|path| kept.join(path).to_string_lossy().into_owned())
+                .collect();
+            Policy::new(Some(Mode::WorkspaceWrite), Some(&work), &[], false, &daemon)
+                .unwrap()
+                .unwrap()
+                .with_readable(&named)
+        };
+        async fn run(policy: &Policy, work: &Path, script: &str) -> (bool, String) {
+            let (mut command, ended, handed) =
+                command(policy, "sh", &["-c", script], false).unwrap();
+            let mut held = hold(policy).await;
+            let output = handed
+                .spawn(
+                    command
+                        .current_dir(work)
+                        .stdout(std::process::Stdio::piped())
+                        .stderr(std::process::Stdio::piped()),
+                )
+                .unwrap()
+                .wait_with_output()
+                .await
+                .unwrap();
+            drop(command);
+            held.waits_for(ended);
+            held.release();
+            let said = String::from_utf8_lossy(&output.stdout).into_owned();
+            (output.status.success(), said)
+        }
+        let cat = |path: &str| format!("cat {}", kept.join(path).display());
+        let a = policy(&["agents/a", "projects/p"]);
+        assert_eq!(
+            run(&a, &work, &cat("agents/a/key")).await,
+            (true, "own".into())
+        );
+        assert_eq!(
+            run(&a, &work, &cat("projects/p/key")).await,
+            (true, "shared".into())
+        );
+        assert!(!run(&a, &work, &cat("agents/b/key")).await.0);
+        assert!(!run(&a, &work, &format!("ls {}", kept.display())).await.0);
+        assert!(
+            !run(&a, &work, &format!("ls {}", kept.join("agents").display()))
+                .await
+                .0
+        );
+        let write = format!("echo x > {}", kept.join("agents/a/key").display());
+        assert!(!run(&a, &work, &write).await.0);
+        assert_eq!(
+            std::fs::read_to_string(kept.join("agents/a/key")).unwrap(),
+            "own"
+        );
+        // A second bot of the project reads the project's, not the first's.
+        let b = policy(&["agents/b", "projects/p"]);
+        assert_eq!(
+            run(&b, &work, &cat("projects/p/key")).await,
+            (true, "shared".into())
+        );
+        assert!(!run(&b, &work, &cat("agents/a/key")).await.0);
+        // A bot that names none reads none of it.
+        let none = policy(&[]);
+        assert!(!run(&none, &work, &cat("projects/p/key")).await.0);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -4737,7 +5070,9 @@ mod tests {
             owned: Vec::new(),
             daemons: Vec::new(),
             unreadable: Vec::new(),
+            readable: Vec::new(),
             domains: BTreeMap::new(),
+            recorder: None,
             rebuild: None,
         };
         let (profile, params) = seatbelt(&policy);
@@ -5148,8 +5483,12 @@ mod tests {
                  os.close(fds[0])\n\
                  time.sleep(3)\n"
             );
-            let (mut sandboxed, _ended, handed) =
+            let (mut sandboxed, ended, handed) =
                 command(&launched, python, &["-I", "-c", &script], false).unwrap();
+            // Its placeholders held first, as the daemon holds them, so no
+            // other test's sandbox, letting the same ones go, holds their
+            // lock to remove them while bubblewrap's init takes its own.
+            let mut held = hold(&launched).await;
             let said = base.join("stderr");
             let mut child = handed
                 .spawn((sandboxed.current_dir(&base)).stderr(std::fs::File::create(&said).unwrap()))
@@ -5180,6 +5519,9 @@ mod tests {
             .await;
             assert_eq!(matches!(read, Ok(Ok(0))), ended_while_running, "{read:?}");
             assert!(child.wait().await.unwrap().success());
+            drop(sandboxed);
+            held.waits_for(ended);
+            held.release();
         }
         let _ = std::fs::remove_dir_all(&base);
     }

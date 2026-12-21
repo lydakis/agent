@@ -1249,7 +1249,7 @@ section, no `m`) and a task's agents are each their own row.
 `/pause REASON` pulls a fleet-wide **andon cord** across every project on the daemon:
 
 - Running turns stop immediately and park (`Paused`), running commands terminate without auto-retry, and incoming messages, automations, and lookout notes wait durably in the store (across restarts too).
-- Every Sonny window displays who paused, why, and which turns were parked—press `Esc` inside any parked agent's window to cancel that turn before resuming.
+- Every Sonny window displays who paused, why (every line of it, in rows pinned above the composer), and which turns were parked—press `esc` inside any parked agent's window to cancel that turn before resuming.
 - `/resume` resumes all paused turns from where they stopped.
 - Agents can pull the cord themselves via `pause_agents` when they spot runaway or harmful behavior; only a human client can resume. `/sky` animates pauses and resumes live.
 
@@ -1287,8 +1287,9 @@ the agents listed with each one's status, the calls awaiting approval.
 
 ![The steps view: messages sent with send_message folded into one row, list_agents with each agent's status, and a check of approvals](sonny/agent-tools-verbose.png)
 
-They make and close agents with the daemon too: `spawn_agent` starts a
-plain agent in the caller's folder and project, with its first message,
+They make and close agents with the daemon too: `spawn_agent` starts an
+agent in the caller's folder and project, told that folder's `AGENTS.md`
+files, skills and memory, with its first message,
 for a look, a review or a question asked in parallel, and `close_agent`
 closes one it made once its work is done, its history kept. Sonny draws
 `Started` with the agent's name and its first message under it, and
@@ -1884,14 +1885,26 @@ are on `tools` as well, `tools.send_message`, `tools.list_agents`,
 `/config`) keeps all of those but `ask` and `end_turn` for scripts too. The daemon runs each such call as a step of the `exec` call, decided
 as the same call from the model would be: the agent's rules, sandbox and
 approvals, its audit row and its stop. A command runs in the foreground,
-and one of them runs at a time. The tools Sonny answers for the agent are
+and one of them runs at a time. As in Codex's code mode, such a call
+resolves to what the tool returns, declared in `exec`'s description:
+`tools.shell` to how its command ended (`stdout`, `stderr`, `exit_code`
+and the rest, read directly), `tools.read`, `tools.write`, `tools.edit`
+and `tools.apply_patch` to their text, the others to the object they
+answer, and an answer with pictures to a `CallToolResult` holding them,
+as `image()` takes them. One that fails, refused at its gate or with an
+error of the tool's, rejects with an `Error` saying why, so an uncaught
+failure ends the script and the model reads it after what the script
+printed; how a command ended is no failure, whatever its exit code. An
+MCP server's tools keep their `CallToolResult`, its own `isError` reply
+too, as in Codex. The tools Sonny answers for the agent are
 on `tools` too, those it declared ([served.rs](../sonny/src/served.rs)):
 `tools.start_task`, `tools.memory`, `tools.follows`, `tools.automations`
 and the rest, whatever its role has. Each is a step of the `exec` call its
 daemon decides and records as the same call from the model, a gate that
 names the tool waiting for its verdict, then Sonny runs it as it runs that
-call, for the agent, its result a `CallToolResult` (an error is the
-`{"error", "detail"}` a direct call's model reads, with `isError`). Only
+call, for the agent, its result what it answers, the object a JSON
+answer holds or else its text (an error, the `{"error", "detail"}` a
+direct call's model reads, rejects with `tools.NAME: ERROR: DETAIL`). Only
 `exec` stays out of scripts (a script runs no script inside it): calling
 it says it runs only as a direct call. The daemon's `wait` and `history`
 are steps too. The daemon keeps each step in the agent's history beside
@@ -2018,7 +2031,9 @@ writable = ["~/code/shop"]     # folders the host's agents' shell and file tools
 network = false                # whether their commands here reach the network, with writable folders (default: false)
 ```
 
-Error codes: `not_connected` (asleep/offline, with why its link is down when the host knows), `tool_outcome_unknown` (link dropped mid-call), `link_busy` (at `calls` cap), `voice_refused` (no voice helper there). Both ends must speak the same link protocol (2); a machine on another is never connected, and its refusal says so, for example `mac is not connected: it runs an older Sonny (link protocol 1, here 2): run the same Sonny on both`.
+While it runs a call of the host's agents, a linked Mac is kept from idle sleep: its tool host holds IOKit's `PreventUserIdleSystemSleep` assertion, as Codex's "Prevent sleep while running" does for a turn, from the first lent call's start to the last one's end ([awake.rs](../sonny/src/awake.rs)). Closing the lid still sleeps it. `[sonny] prevent_idle_sleep = false` (or `/config`, This machine) turns it off; a Linux machine holds nothing.
+
+Error codes: `not_connected` (asleep/offline, with why its link is down when the host knows), `tool_outcome_unknown` (link dropped mid-call, saying when the link was last heard, for example `(last heard from at 03:12, 47 s before it closed)`), `link_busy` (at `calls` cap), `voice_refused` (no voice helper there). Both ends must speak the same link protocol (2); a machine on another is never connected, and its refusal says so, for example `mac is not connected: it runs an older Sonny (link protocol 1, here 2): run the same Sonny on both`.
 
 ### Upgrading linked machines
 

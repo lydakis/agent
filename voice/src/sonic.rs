@@ -203,7 +203,7 @@ async fn refused(response: reqwest::Response) -> Failure {
 }
 
 /// The `message` an AWS error's JSON body or exception carries.
-fn message(body: &[u8]) -> Option<String> {
+pub(crate) fn message(body: &[u8]) -> Option<String> {
     let body: Value = serde_json::from_slice(body).ok()?;
     let message = (body.get("message").or_else(|| body.get("Message")))?.as_str()?;
     Some(message.trim().to_owned()).filter(|message| !message.is_empty())

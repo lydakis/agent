@@ -7,7 +7,7 @@ import threading
 import time
 from contextlib import closing
 from unittest import skipUnless
-from tests.test_runtime import AnthropicModel, ModelFixture, is_summary, lift_instructions, unmarked
+from tests.test_runtime import AnthropicModel, ModelFixture, is_summary, lift_instructions, unmarked, UNTOLD
 from bench.runtime_client import Client
 from bench.targets import clean_env
 
@@ -394,7 +394,7 @@ class AnthropicCompactionTests(ModelFixture):
 class CompactionTests(ModelFixture):
     def test_optional_previews_do_not_block_compaction_of_large_turns(self):
         self.model.compaction_text = 'A brief summary.'
-        client = self.client(settings={'context_bytes': 4096, 'compact_at': 50})
+        client = self.client(settings={**UNTOLD, 'context_bytes': 4096, 'compact_at': 50})
         self.create(client)
         after = []
         for n in range(15):
@@ -500,7 +500,7 @@ class CompactionTests(ModelFixture):
                             for m in client.saved))
 
     def test_small_items_trigger_compaction_below_the_byte_threshold(self):
-        client = self.client(settings={'context_bytes': 65536, 'context_items': 16})
+        client = self.client(settings={**UNTOLD, 'context_bytes': 65536, 'context_items': 16})
         self.create(client)
         for n in range(10):
             self.assertEqual(self.run_turn(client, 'Bob', n, 'small')['data']['status'], 'completed')
@@ -509,7 +509,7 @@ class CompactionTests(ModelFixture):
         self.assertTrue(all(len(r['input']) <= 15 for r in requests))
 
     def test_history_result_takes_precedence_over_optional_previews(self):
-        client = self.client(tools='history', settings={'context_bytes': 4096})
+        client = self.client(tools='history', settings={**UNTOLD, 'context_bytes': 4096})
         client.request('create', bot='Bob', workspace=str(self.path))
         for n in range(30):
             self.assertEqual(self.run_turn(client, 'Bob', n, f'{n}: ' + 'x' * 150)['data']['status'], 'completed')
@@ -537,7 +537,7 @@ class CompactionTests(ModelFixture):
         self.assertTrue(later.startswith(tail) or tail.startswith(later), (tail, later))
 
     def test_optional_previews_leave_room_for_the_current_prompt(self):
-        client = self.client(settings={'context_bytes': 4096})
+        client = self.client(settings={**UNTOLD, 'context_bytes': 4096})
         client.request('create', bot='Bob', workspace=str(self.path))
         for n in range(30):
             self.assertEqual(self.run_turn(client, 'Bob', n, f'{n}: ' + 'x' * 150)['data']['status'], 'completed')
@@ -959,7 +959,7 @@ class AnthropicThinkingBindingTests(ModelFixture):
         self.assertTrue(all(self.thinking(m) for m in alice['messages'] if m['role'] == 'assistant'))
 
     def test_an_answer_of_only_thinking_is_left_out_once_its_context_changes(self):
-        client = self.anthropic(settings={'context_bytes': 4096})
+        client = self.anthropic(settings={**UNTOLD, 'context_bytes': 4096})
         client.request('create', bot='Bob', workspace=str(self.path), effort='low')
         text = lambda m: m['content'][0].get('text')
         self.turn(client, 'Bob', 0, 'x' * 1500)

@@ -19876,93 +19876,6 @@ went away once both binaries were copied afresh, so it came from how the
 freshly linked file sat in the page cache, not from the change. A Claude call
 parses one item more (the one it marks) as it streams.
 
-## Rehoming the store
-
-2026-12-17, Linux container (4 cores, 15 GiB RAM), release build on main
-228ec97. Objective: how long a client's move of its agents' home keeps the
-daemon down, since `agent store rehome` runs with none. Guardrails: memory
-stays flat however large the store, nothing is written to temporary
-storage, and history is never read.
-
-A synthetic store at schema 134, grown with SQL straight into its tables:
-5,000 bots, half working in folders under the moved one; 2,000,000 messages
-and turns (prompts of 1 KB, one in ten of 8 KB); 4,000,000 tool outputs
-(2 KB, one in ten of 16 KB; those of the moved bots' first call kept in a
-file under the moved folder, with no stored copy, as the daemon keeps
-them); 1,000,000 history items of 20 KB. 46.6 GB in all: tool outputs
-21.3 GB, history 20.5 GB, messages 4.1 GB, turns 0.2 GB. The page cache
-was dropped before each cold run.
-
-| Run | Rows moved per table | Wall | Peak RSS |
-| --- | --- | --- | --- |
-| Cold, forward and back, four runs | 1,000,000 turns, messages and outputs; 5,000 bots | 83.2 to 87.7 s | 25 MB |
-| Second run, nothing to move | 0 | 35.4 s | 12 MB |
-| First build, one `UPDATE` per table, the moved outputs still holding a stored copy | as above | 84.6 s | 4,025 MB |
-
-Probing the tables apart (Python's SQLite 3.53.1, same store, cold):
-reading the outputs' 21 GB takes 13 to 14 s of the 45 s they cost, messages
-2.5 s and turns 0.3 s; the rest is writing the moved rows through the WAL
-and the checkpoint at the end. History is never read, so a store's time
-follows its turns, messages and outputs, about 3.4 s per GB of them here.
-
-The first build moved each table with one `UPDATE`. Inside a transaction,
-SQLite keeps the old copy of every page a statement changes until the
-statement ends (its statement journal), in memory as the store sets
-`temp_store`: 2.4 GB for the messages alone. With `temp_store=FILE` the
-same pass took as long and wrote that much to the temporary folder instead.
-Each row now goes in a statement of its own, read in one pass over the
-table: no journal, as fast, 25 MB.
-
-Several folders move in the same pass. On a 5.7 GB synthetic store (1,000,000
-messages and turns, 2,000,000 tool outputs, three quarters of each under
-`/h/.agent`, `/h/.agent/sonny` or `/h/.agent/sonny/links`), warm, the same
-release build: one pair moved 750,000 messages and turns and 500,000 outputs
-in 17.1 to 21.4 s over four runs, and the three nested pairs together moved
-the same rows in 20.8 s, both at 20 MB. Three runs of one pair each would
-read the tables three times.
-
-## One daemon list per user, outside any home, 2026-12-17
-
-Every daemon lists itself in one folder per person, and each entry now
-carries that daemon's unreadable, walled and protected folders, which every
-other daemon applies to its sandboxes and to the reads it does for
-sandboxed bots. A command's sandbox still reads the list with one `stat`
-while no daemon starts. A sandboxed bot's daemon-side read now builds its
-policy in a blocking task, since that reads the list too. A batch builds it
-only when it holds a read.
-
-Policy builds, release build, 20,000 each, one other daemon listed, Linux
-x86_64 container:
-
-| Measure | Main | Change |
-| --- | ---: | ---: |
-| `Policy::new`, a command's sandbox | 39.4 µs | 44.9 µs |
-| read policy, inline on the runtime thread | 0.05 µs | (not built there) |
-| read policy, in a blocking task, awaited on a current-thread runtime | (none) | 28 to 32 µs |
-
-The extra 5 µs per command is the other daemon's keys, wall and home
-checked in each root, against a bubblewrap or Seatbelt start measured in
-milliseconds. The read policy's 30 µs is mostly the hop to the blocking pool
-and back, the same kind of hop the read already takes to open its file and
-again to page it. The runtime thread itself does no file work for it.
-
-Matched screen from the Perf workflow on this change (head 52e9255 against
-base 6e66a7b). The screen runs no sandboxed bots, so it takes none of the
-changed paths. The batch fix came after this screen, and it only removes
-work.
-
-| Bench | Measure | Base | Head |
-| --- | --- | ---: | ---: |
-| admission | lone submit CPU, ms | 30.1 | 29.5 |
-| admission | burst submit p99, ms | 3.44 | 3.20 |
-| completion | release to terminal p99, ms | 6.83 | 7.03 |
-| footprint | idle RSS, MiB | 21.9 | 21.9 |
-| footprint | RSS after a turn each, MiB | 46.1 | 43.0 |
-| footprint | CPU per turn, ms | 0.665 | 0.660 |
-| lifecycle | CPU, s | 0.430 | 0.425 |
-| lifecycle | p95 turn, ms | 574 | 573 |
-| lifecycle | peak RSS, MiB | 32.7 | 33.0 |
-
 ## A sandboxed detached command's stop ends its whole pid namespace, 2026-12-17
 
 A stop on a sandboxed detached command now kills its pid namespace's init, so what left the command's group (`setsid`, `timeout`) ends too, and the command holds its lasting slot until the namespace is empty. The watcher learns the init's end from the sandbox's sync pipe (one epoll registration, no polling); a daemon that found the command after a restart looks at the init once a second, as it does the leader.
@@ -20025,3 +19938,605 @@ request, which look up the digests only when a plan has any. Per idle bot
 and disk written per turn moved with the runner: two more footprint rounds
 gave main 1.44 to 1.64 KiB and 44.7 to 57.7 KiB, the change 1.51 to 1.82 KiB
 and 39.8 to 46.4 KiB.
+
+## Release 0.12.17 against 0.12.16
+
+0.12.17 is a patch release, cut on 12-17. It holds every pull request merged since 0.12.16 up to #2018, the release commit e7dad631. The protocol moves from 142 to 143 (#2019), and the schema from 134 to 136 (#2008, #2014).
+
+The full set measures v0.12.16 (48241e6) against the release commit e7dad63. Ends, conversation opens and lead switches at 50 and 5,000 agents were also run earlier in the night against 2aa45d3 (main after #2008, before #2004, #2012, #2014, #2018, #2019, #2021 and #2029), and busy conversation opens once more against d9a9eea. The setup is the same as "Release 0.12.16 against 0.12.15", on a 4-CPU Linux cloud container.
+
+### Low end
+
+`bench.ends --end low`, twelve rounds a side:
+
+| Measure | 0.12.16 median | 0.12.17 median | 0.12.16 range | 0.12.17 range |
+| --- | ---: | ---: | ---: | ---: |
+| window start, s | 0.04 | 0.04 | 0.04 to 0.05 | 0.04 to 0.05 |
+| key p99, ms | 1.31 | 1.38 | 1.13 to 2.48 | 1.06 to 2.84 |
+| turn p50, ms | 3.15 | 2.95 | 2.75 to 4.1 | 2.35 to 3.93 |
+| turn p99, ms | 14.42 | 14.32 | 11.53 to 15.99 | 10.66 to 21.36 |
+| idle daemon PSS, MiB | 22.45 | 22.2 | 21.9 to 23.2 | 21.6 to 23.6 |
+| idle window PSS, MiB | 16.65 | 16.8 | 16.3 to 17 | 16.5 to 17 |
+| idle window wakeups, /s | 5.6 | 5.6 | 5.5 to 5.7 | 5.5 to 5.7 |
+
+- Even. On 2aa45d3, four rounds: turn p50 2.33 against 2.43 ms, idle window 16.55 against 16.45 MiB.
+
+### High end
+
+`bench.ends --end high --windows 32 --layout spread`, four rounds a side:
+
+| Measure | 0.12.16 median | 0.12.17 median | 0.12.16 range | 0.12.17 range |
+| --- | ---: | ---: | ---: | ---: |
+| turns finished | 8688.5 | 8708.5 | 8254 to 9024 | 8367 to 9137 |
+| scripts finished | 1773.5 | 1711 | 1575 to 1901 | 1560 to 1918 |
+| windows CPU, % | 5.47 | 5.75 | 5.15 to 6.09 | 4.89 to 6.07 |
+| windows PSS, MiB | 148.35 | 148.85 | 148.2 to 148.7 | 148.8 to 149.8 |
+| daemon CPU, % | 173.95 | 173.77 | 171.8 to 176.78 | 171.05 to 174.84 |
+| daemon PSS, MiB | 43.3 | 43.55 | 43.1 to 43.3 | 43.3 to 43.8 |
+| key p50, ms | 3.09 | 3.42 | 2.9 to 3.5 | 2.63 to 4.34 |
+| key p99, ms | 23.11 | 19.05 | 17.91 to 23.21 | 17.93 to 26.38 |
+| window start p50, ms | 15.95 | 13.16 | 10.94 to 19.96 | 10.51 to 15.12 |
+| window start p99, ms | 50.36 | 50.89 | 49.61 to 51.28 | 49.36 to 60.96 |
+
+- Even on work done, CPU and latency. The 32 windows use about 0.5 MiB more in all (148.85 against 148.35, ranges apart) and the daemon about 0.25 MiB more: under 0.6% each. On 2aa45d3 (two rounds) the windows were 148.65 against 148.4 MiB and the daemon 43.9 against 44.1.
+
+### Opening a busy lead's conversation
+
+`bench.conversation_open`, milliseconds to the conversation's first frame (warm, then cold after setup). Idle ran six rounds a side, busy four, late two:
+
+| Load | 0.12.16 | 0.12.17 | 0.12.16 (earlier) | 2aa45d3 |
+| --- | ---: | ---: | ---: | ---: |
+| idle, warm | 26.3 | 24.6 | 21.95 | 21.9 |
+| idle, cold | 32.0 | 33.0 | 32.45 | 31.1 |
+| `--busy 4 --busy-people 4`, warm | 56.1 | 57.5 | 42.8 | 47.55 |
+| `--busy 4 --busy-people 4`, cold | 66.8 | 74.0 | 76.2 | 55.85 |
+| `--delay-ms 20`, warm | 107.6 | 107.7 | 103.6 | 105.3 |
+| `--delay-ms 20`, cold | 118.7 | 113.0 | 116.55 | 111.85 |
+
+The busy runs' history readers served 1,410 to 1,550 a second on 0.12.17 against 1,360 to 1,660 on 0.12.16 (p99 8.2 to 8.8 against 7.9 to 9.2 ms).
+
+- Even. The busy warm open was 4.8 ms later on 2aa45d3 over two rounds; four rounds on d9a9eea gave 52 against 46 ms with single laps from 32 to 68 ms on both sides (rank test z = 1.47, not a difference), and the release commit 57.5 against 56.1. The idle warm open is even this time (six rounds, z = -0.54), so the 3 ms seen in 0.12.16's run did not come back.
+
+### Lead switch
+
+`bench.lead_switch`, two rounds at 50, 5,000 and 10,000 agents on the release commit. The median, in milliseconds, of every step until the conversation shows:
+
+| Agents | 0.12.16 | 0.12.17 |
+| ---: | ---: | ---: |
+| 50 | 17.4 | 15.4 |
+| 5,000 | 21.75 | 22.1 |
+| 10,000 | 27.95 | 25.65 |
+
+- Even at every size.
+
+## Chunk bot deletion of events, turns, and messages (no schema change), 2026-12-17
+
+`delete_bot_piece_for()` previously ran `DELETE FROM events WHERE bot=?`,
+`DELETE FROM turns WHERE bot=?`, and `DELETE FROM messages WHERE bot=?`
+unbounded in a single writer transaction, holding the SQLite writer for
+hundreds of milliseconds when deleting a bot with a long pruned history.
+
+It now chunks all three stages with no schema or index change:
+- Remaining bot-level `events` run first in chunks of `piece * 256`
+  (`1,024` at `RETENTION_PIECE = 4`) via `DELETE ... RETURNING`, releasing
+  only texts held by deleted rows and never touching `turns` or
+  `step_calls` during event chunks.
+- `turns`, their unstepped `step_calls`, and their opening `messages` run
+  together in `upto`-bounded chunks of `piece * 128` (`512`) turns using
+  `SELECT id FROM turns WHERE bot=?1 ORDER BY id LIMIT 1 OFFSET ?2` on the
+  covering `turns_bot_id` index. Scoping `step_calls` (`piece * 64`),
+  `turns`, and co-deleted `messages` (`LIMIT piece * 128`) to `id <= upto`
+  eliminates repeated scans of remaining turns across chunks (linear O(N) on
+  pruned turn histories and uniform orphan `step_calls`: 2.00× VM steps on
+  doubling at 151.2 VM steps/turn vs 140.0 unchunked) while preserving
+  `turns.id -> messages.id`, `messages.node -> nodes.id`, and surviving-fork
+  `stepped_calls` invariants across restarts. Known inherited limitation
+  (shared with `main`): within a single `upto` window, if an earlier turn
+  holds many fork-protected `stepped_calls` rows while a later turn in the
+  same window holds many orphan `step_calls`, each 256-step `LIMIT` batch
+  re-scans the protected prefix because `LIMIT` counts only deleted rows.
+
+Matched ABBA daemon screen (`76aeb79` base vs head, Linux 6.18.65 x86_64,
+2 CPUs, matched release `--bin agent` builds, 4 alternating rounds/side).
+Identical schema-136 seed stores copied fresh before each run; `delete`
+runs on `Victim` while a second socket client sends `configure` metadata
+writes to an idle `Probe` bot every 2 ms. Medians and min..max ranges:
+
+| Scenario | Measure | Base (`76aeb79`) | Head | Change |
+| --- | --- | ---: | ---: | ---: |
+| 2 turns, 4 events (small-bot fast path) | pieces | 1 | 1 | unchanged |
+| 2 turns, 4 events (small-bot fast path) | total writer time (`ran_ms`) | 1.0 (1..1) | 1.0 (1..1) | 0.0% |
+| 2 turns, 4 events (small-bot fast path) | max single-piece hold (`slowest_ms`) | 1.0 (1..1) | 1.0 (1..1) | 0.0% |
+| 16,384 pruned turns + 16,384 msgs | pieces | 2 | 33 | bounded |
+| 16,384 pruned turns + 16,384 msgs | total writer time (`ran_ms`) | 166.5 (152..233) | 176.0 (165..247) | +5.7% (overlapping) |
+| 16,384 pruned turns + 16,384 msgs | max single-piece hold (`slowest_ms`) | 166.0 (151..232) | 15.0 (13..20) | -91.0% (11.1× lower) |
+| 16,384 pruned turns + 16,384 msgs | end-to-end `delete` wall, ms | 196.3 (174.9..266.1) | 461.1 (438.0..563.3) | +134.9% |
+| 16,384 pruned turns + 16,384 msgs | concurrent `Probe` write max, ms | 189.4 (168.0..249.3) | 27.7 (22.4..45.9) | -85.3% (6.8× lower) |
+| 32,768 pruned turns + 32,768 msgs | pieces | 2 | 65 | bounded |
+| 32,768 pruned turns + 32,768 msgs | total writer time (`ran_ms`) | 351.0 (328..407) | 374.5 (362..386) | +6.7% (overlapping; 2.13× vs 16k) |
+| 32,768 pruned turns + 32,768 msgs | max single-piece hold (`slowest_ms`) | 351.0 (327..407) | 23.0 (19..34) | -93.4% (15.3× lower) |
+| 32,768 pruned turns + 32,768 msgs | end-to-end `delete` wall, ms | 404.2 (373.1..466.1) | 1,000.4 (919.1..1,197.8) | +147.5% |
+| 32,768 pruned turns + 32,768 msgs | concurrent `Probe` write max, ms | 376.2 (351.3..438.2) | 66.1 (29.2..94.4) | -82.4% (5.7× lower) |
+| 24,576 turns + 24,576 msgs + 168,000 events | pieces | 2 | 213 | bounded |
+| 24,576 turns + 24,576 msgs + 168,000 events | total writer time (`ran_ms`) | 866.5 (813..937) | 884.0 (847..901) | +2.0% (overlapping) |
+| 24,576 turns + 24,576 msgs + 168,000 events | max single-piece hold (`slowest_ms`) | 865.5 (813..936) | 15.0 (13..18) | -98.3% (57.7× lower) |
+| 24,576 turns + 24,576 msgs + 168,000 events | end-to-end `delete` wall, ms | 989.6 (929.2..1,064.3) | 2,512.2 (2,407.9..2,626.0) | +153.9% |
+| 24,576 turns + 24,576 msgs + 168,000 events | concurrent `Probe` write max, ms | 968.0 (917.6..1,047.0) | 49.7 (37.2..62.5) | -94.9% (19.5× lower) |
+| 4,096 turns + 4,096 msgs + 20,480 `step_calls` | pieces | 82 | 89 | bounded |
+| 4,096 turns + 4,096 msgs + 20,480 `step_calls` | total writer time (`ran_ms`) | 101.5 (99..104) | 84.0 (80..105) | -17.2% |
+| 4,096 turns + 4,096 msgs + 20,480 `step_calls` | max single-piece hold (`slowest_ms`) | 33.0 (33..35) | 6.5 (5..10) | -80.3% (5.1× lower) |
+| 4,096 turns + 4,096 msgs + 20,480 `step_calls` | concurrent `Probe` write max, ms | 52.7 (49.8..64.2) | 37.4 (20.4..50.4) | -29.1% |
+
+Tradeoff: chunking adds ~2.4–2.5× end-to-end wall time on large deletions
+(waiting for group-commit WAL fsyncs across bounded pieces) while keeping
+total SQLite writer time (`ran_ms`) level with `main` (+2.0–6.7%,
+overlapping ranges; -17.2% on the `step_calls` seed because drained turns
+leave `turns` immediately instead of being re-scanned by later
+`step_calls` chunks), cutting peak writer hold by 80–98% and concurrent
+write stalls by 29–95%.
+
+## The domains proxy records every host a call reaches, and answers SOCKS5, 2026-12-18
+
+The proxy now tells each call's recorder of every host it lets through or refuses (one small message a connection, kept by a daemon task in one store job per batch), sniffs the first byte of a connection for SOCKS5, and takes a lone `*` as an allow. The turn path gains one policy clone per sandboxed call that names domains; no work is added per byte.
+
+A one-off screen on Linux (bubblewrap), four alternating rounds a side, main d3f7780 against this change, both release binaries copied. A 256 MiB file and a 2-byte file served on the machine's loopback, reached through the proxy by its literal. Medians:
+
+| Measure | main | This change | Change |
+| --- | ---: | ---: | ---: |
+| `agent tool` sandboxed `true` with `--domain`, ms (n=40) | 16.49 | 15.96 | -3.2% |
+| Plain HTTP forwarded, MB/s (n=12) | 1508 | 1532 | +1.6% |
+| HTTP `CONNECT` tunnel, MB/s (n=12) | 1570 | 1631 | +3.9% |
+| 200 connections in one `agent tool` command, s (n=4) | 1.39 | 1.37 | -1.3% |
+| 200 connections in one daemon call (each recorded on the change), s (n=4) | 1.40 | 1.36 | -2.7% |
+
+- Even: start and throughput within noise, and recording 200 connections in a daemon call costs nothing measurable.
+## History and omitted-turn walks on narrow lineage, 2026-12-17
+
+`omitted_turns`, `history_turns`, `history_number`, `history_read`, `lineage_from`,
+and `node_depth` in `src/store/db.rs` now walk the narrow `lineage` table
+(31 B/row vs `nodes`'s 3,195 B/row in `bench/load_profile.json`) instead of
+recursively scanning `nodes` node-by-node (`previous_turn_seq` stays on `nodes`
+because its only caller is the schema 6->7 migration before schema 73 creates
+`lineage`).
+
+Matched release builds (`cargo build --release --locked --bin agent` in one
+shared target dir, base `origin/main` `e7dad63`, binary SHA-256 `3d1b2189...`,
+vs this change, `ba37b15c...`), Linux x86_64, both binaries copied afresh into
+the run directory.
+
+### Targeted workload (200 turns × 50 nodes = 10,000 nodes, 61.15 MiB store) and tiny counter-workload (1 turn × 2 nodes)
+
+Four alternating ABBA rounds per side (`base, head, head, base, ...`), 16 calls
+per operation through the daemon socket protocol and a synthetic provider
+(`TCP_NODELAY`), with no `rustc` running (shared host had background load during
+the final rounds, reflected in the tiny-store ranges below). Medians and
+min–max ranges:
+
+| Measure | Base median (min–max) | Head median (min–max) | Change |
+| --- | ---: | ---: | ---: |
+| `deep` `omitted_turns` store sum (ms, 16 calls) | 379.5 (287–683) | 4.0 (4–23) | -98.9% (94.9×) |
+| `deep` `omitted_turns` wall (ms, 16 rounds) | 1,086.9 (943.0–1,759.4) | 737.6 (657.3–904.3) | -32.1% (1.47×) |
+| `deep` `history_turns` store sum (ms, 16 calls) | 168.5 (80–258) | 5.5 (5–10) | -96.7% (30.6×) |
+| `deep` `history_turns` wall (ms, 16 calls) | 610.6 (437.9–805.9) | 509.1 (495.1–542.8) | -16.6% |
+| `deep` `history_read(1)` store sum (ms, 16 calls) | 1,765.0 (785–2,427) | 218.5 (171–260) | -87.6% (8.1×) |
+| `deep` `history_read(1)` wall (ms, 16 calls) | 2,226.0 (1,079.3–2,924.0) | 689.8 (590.1–727.6) | -69.0% (3.23×) |
+| `deep` `history_number(1)` store sum (ms, 16 calls) | 916.0 (523–1,839) | 3.0 (2–3) | -99.7% (305×) |
+| `deep` `history_number(1)+read` wall (ms, 16 calls) | 2,202.3 (1,433.0–4,182.0) | 640.0 (582.3–772.5) | -70.9% (3.44×) |
+| `tiny` `history_turns` store sum (ms, 16 calls) | 1.0 (1–1) | 1.5 (1–4) | overlapping |
+| `tiny` `history_read(1)` store sum (ms, 16 calls) | 21.5 (13–37) | 27.0 (14–36) | overlapping |
+| `tiny` `history_number(1)` store sum (ms, 16 calls) | 1.0 (1–3) | 1.0 (1–1) | 0.0% |
+
+Deterministic SQLite VM steps (`set_progress_handler(1)`):
+- Turn-width scaling (`limit = 20`, 25 turns, width 16 / 32 / 64 nodes/turn):
+  `omitted_turns` base `8,513 / 16,577 / 32,705` vs head `986 / 986 / 986` (O(1) in turn width);
+  `history_turns` base `11,182 / 21,742 / 42,862` vs head `1,206 / 1,206 / 1,206` (O(1) in turn width).
+- Depth scaling (`D = 1,000 / 2,000 / 4,000` nodes, reading turn 1):
+  `history_number` base `27,013 / 54,013 / 108,013` vs head `94 / 94 / 104` (O(log D));
+  `history_read(1)` boundary base `31,508 / 63,008 / 126,008` vs head `2,790 / 3,622 / 4,544` (O(log² D), O(1) for latest two turns).
+- Switched-fork scaling (1-turn, 2-node source forked `N = 32 / 128 / 512` times
+  and switched to Anthropic, `history_number` with `LIMIT 1` `nodes_turn` probe +
+  branch-local ordinal verification): source hit `55 / 55 / 55`, newest switched
+  fork hit `86 / 86 / 86` (vs `89` on base `e7dad63` and `1,390 / 5,326 / 21,070`
+  before the `LIMIT 1` fix), unrelated-bot miss for the copied turn `86 / 86 / 86`,
+  switched-fork miss for an unrelated turn at the same ordinal `86 / 86 / 86`,
+  switched-fork miss for an absent turn `38 / 38 / 38` (strictly O(1) in `N`).
+- Tiny counter-workload (1 turn, 2 nodes): `omitted_turns(1)` `29 -> 9`,
+  `history_turns` `120 -> 87`, `history_number(1)` `67 -> 55`,
+  `history_read(1)` boundary `71 -> 33` VM steps.
+
+### Daemon `perf_gate` screen and `bench.long_history`
+
+Three alternating rounds per side (`base/head`, `head/base`, `base/head`;
+`bench.perf_gate`, daemon benches only; quiet host with no `rustc` running;
+matched release builds in one shared target dir, base `origin/main` `cc05524`,
+binary SHA-256 `1d6b39b9...`, vs head `2135c0fc...`; zero warnings, zero
+failures, and identical store job counts per turn):
+
+| Bench | Measure | Base median (min–max) | Head median (min–max) | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 94.543 (72.882–148.587) | 84.082 (77.122–127.239) | -11.1% |
+| admission | burst submit p99, ms | 25.333 (16.130–36.440) | 26.379 (16.643–35.932) | +4.1% |
+| completion | release to terminal p99, ms | 41.722 (33.632–46.928) | 41.955 (34.298–49.622) | +0.6% |
+| footprint | idle RSS, MiB | 20.812 (20.504–21.391) | 20.842 (20.594–21.273) | +0.1% |
+| footprint | per idle bot, KiB | 2.036 (1.968–2.232) | 2.108 (1.856–2.176) | +3.5% |
+| footprint | RSS after a turn each, MiB | 32.055 (31.637–35.258) | 32.180 (31.031–34.027) | +0.4% |
+| footprint | CPU per turn, ms | 1.399 (1.359–1.586) | 1.386 (1.351–1.457) | -0.9% |
+| footprint | written to disk per turn, KiB | 31.168 (30.448–32.852) | 31.222 (29.896–32.348) | +0.2% |
+| lifecycle (32 bots, socket echo) | CPU, s | 1.300 (1.280–1.380) | 1.380 (1.310–1.400) | +6.2% |
+| lifecycle (32 bots, socket echo) | p95 turn, ms | 661.779 (651.415–686.380) | 662.860 (662.828–663.536) | +0.2% |
+| lifecycle (32 bots, socket echo) | peak RSS, MiB | 30.652 (30.402–30.660) | 30.809 (30.328–30.961) | +0.5% |
+
+Every measure overlaps cleanly (0 failures, 0 warnings); the `+11.4%` completion
+p99 and `+10.7%` CPU/turn seen during the earlier build-contended screen drop to
+`+0.6%` and `-0.9%` on an idle host.
+
+`bench.long_history --items 4000` (2 ABBA rounds per side, 6.8–8.5 MiB store):
+`history_read_turn_ms` median moved from `146.42 ms (144.25–148.59)` to
+`131.06 ms (114.87–147.24)` (-10.5%, overlapping under turn commit/fsync
+dominance on the small 200-byte-item fixture).
+
+## The window's ten-second background count reads beside its loop, 2026-12-18
+
+Sonny only. Every ten seconds a window counts what runs in the background
+for its project (automations, follows, the nightly cleanup) for the
+footer's failure count. It read those files on its event loop: with many
+automations whose rows change between counts (each fire rewrites its row),
+it parsed every definition and row again, copied the rows twice and freed
+them, all between two keys. A key typed then waited for it.
+
+Profile: an idle window on p0.lead with 1,000 automations (one firing every
+3 s) and 300 ended rows, its threads' CPU read every 50 ms for 30 s, then
+stacks of the loop thread taken at the beat: the loop thread alone spent
+40 to 80 ms each ten seconds, in `trigger::on_store_until` (a `stat` and a
+parse per automation), the clones `background::triggers` hands out (once
+for the list, once for `forget_done`) and their drops in `behind_counted`.
+
+Now the count's reads (and `forget_done`) run on the blocking pool, the
+daemon asked how fired turns ended beside them as before, and the loop only
+counts the items once they are in.
+
+### Typing on a long tab (`bench.long_tab`, new)
+
+p0.lead's conversation holds 2,500 turns (5,000 messages, every fifth reply
+Markdown with a table), 1,000 automations of its project in HOME, one
+firing every 3 s. 400 keys with the composer empty, 400 at the end of a
+200-line pasted draft, the window made 100 columns wide and back three
+times, then 60 s idle. Two alternating rounds per size, medians of the
+rounds.
+
+| Agents | Measure | main | this change |
+| --- | --- | ---: | ---: |
+| 50 | typing p50 / p99 / max, ms | 1.25 / 4.7 / 68.1 | 1.2 / 3.8 / 6.7 |
+| 50 | draft p50 / p99 / max, ms | 1.25 / 3.9 / 55.8 | 1.25 / 3.0 / 7.5 |
+| 50 | window CPU per key, ms (typing / draft) | 1.57 / 1.56 | 1.49 / 1.51 |
+| 5,000 | typing p50 / p99 / max, ms | 0.95 / 2.3 / 65.4 | 1.0 / 3.0 / 6.8 |
+| 5,000 | draft p50 / p99 / max, ms | 1.25 / 3.4 / 63.5 | 1.2 / 3.5 / 7.2 |
+| 5,000 | window CPU per key, ms (typing / draft) | 2.15 / 1.63 | 2.11 / 1.63 |
+| 10,000 | typing p50 / p99 / max, ms | 0.7 / 2.3 / 58.8 | 0.7 / 2.3 / 4.8 |
+| 10,000 | draft p50 / p99 / max, ms | 1.2 / 3.2 / 57.8 | 1.15 / 2.9 / 5.9 |
+| 10,000 | window CPU per key, ms (typing / draft) | 2.62 / 1.74 | 2.6 / 1.7 |
+| all | width change, to the last frame, ms | 76.6 to 77.5 | 76.6 to 77.4 |
+| all | idle window CPU, % | 0.74 to 0.82 | 0.76 to 0.77 |
+| all | idle, busiest second, % | 11 to 11.5 | 9.5 to 10.5 |
+
+The slowest key on main is the one that lands on the count; the change
+takes it off every size. The count's work is not less, only beside the
+loop, so idle CPU is even. The width change (#2015's laying again) is
+77 ms at every size, and keys on the long tab and in the long draft stay
+near a millisecond: nothing else here is slow. (A width round that reads
+about 1,040 ms caught the window's once-a-second frame after its last one;
+the medians are the change itself.)
+
+### Low and high end (`bench.ends`)
+
+Low: one window on 10 agents. High: 10,000 stored agents, 32 windows spread
+over their own folders, 30 agents busy and 8 running scripts, 20 s. Two
+alternating rounds.
+
+| End | Measure | main | this change |
+| --- | --- | ---: | ---: |
+| low | key p99, ms | 4.12 / 2.26 | 1.94 / 2.97 |
+| low | idle window CPU, % | 0.10 / 0.15 | 0.05 / 0.10 |
+| low | turn p50, ms | 4.30 / 4.56 | 4.04 / 4.10 |
+| high | key p50 / p99, ms | 3.50 / 18.21, 3.64 / 22.88 | 3.22 / 18.59, 3.66 / 20.49 |
+| high | windows CPU, % | 5.78 / 5.76 | 5.18 / 5.51 |
+| high | windows PSS, MiB | 154.3 / 149.8 | 150.9 / 156.4 |
+| high | daemon CPU, % | 171.4 / 170.5 | 170.9 / 170.5 |
+
+## Permissions block on each turn (schema 138), 2026-12-18
+
+Each turn start renders the bot's permissions block and finds it by text (one
+indexed read, an insert only when the block is new); each window read loads
+each distinct block in it once, usually one row, and the request carries it
+as a mark. No new store jobs.
+
+Matched ABBA daemon screen, as the Perf workflow runs it (`d3f7780` base vs
+head, Linux 6.18 x86_64, 4 CPUs, both built `--release --locked --bin agent`,
+2 rounds per side alternating, `bench.perf_gate` medians):
+
+| Bench | Measure | Base (`d3f7780`) | Head | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 35.849 | 32.331 | -9.8% |
+| admission | burst submit p99, ms | 3.685 | 3.886 | +5.5% |
+| completion | release to terminal p99, ms | 9.579 | 8.009 | -16.4% |
+| footprint | idle RSS, MiB | 23.148 | 25.430 | +9.9% (noise, below) |
+| footprint | per idle bot, KiB | 2.012 | 1.590 | -21.0% |
+| footprint | RSS after a turn each, MiB | 41.408 | 43.232 | +4.4% |
+| footprint | CPU per turn, ms | 0.788 | 0.737 | -6.4% |
+| footprint | written to disk per turn, KiB | 48.660 | 44.162 | -9.2% |
+| lifecycle | CPU, s | 0.520 | 0.490 | -5.8% |
+| lifecycle | p95 turn, ms | 581.361 | 573.585 | -1.3% |
+| lifecycle | peak RSS, MiB | 33.992 | 35.031 | +3.1% |
+
+Store work per turn is unchanged (the gate counts no rise), and no measure
+warns. Idle RSS is before any turn runs, where nothing here allocates; two
+more alternating footprint rounds each (head, base, head, base) read
+24.98 to 25.60 MiB on head and 25.36 to 25.83 MiB on base, so the gap above
+is the machine, not the change.
+
+## Indexed `history_search_bots` and tightened `history_search` lineage walks
+
+Observed 2026-12-18 on Linux x86_64 (`perf/daemon-history-search`, based on
+`16f09fd` against `cc05524`, release `--locked` builds). Anchored to
+`bench/load_profile.json` where `store_ops.history_search` was the #3 store
+operation (290.4 s across 91 calls, 3,191 ms mean, 60,159 ms max).
+
+Five changes in `src/store/db.rs` (zero schema changes, zero `unsafe`):
+- `history_search_bots` now uses `history_index.trigrams` when matching bots
+  exceed one `SEARCH_PIECE` (256 total nodes across matching bots via
+  `bots JOIN lineage`): walks only the unindexed tail (`head > indexed_to`),
+  hands off `<= indexed_to` in one snapshot, and resolves each candidate's
+  oldest matching owner in O(1) via `lineage.start` -> `messages(node)` ->
+  `bots` (avoiding `nodes` reads on unrelated bots' turns), falling back to
+  `nodes` + `turns` + `forks` for deleted fork sources and switched branches.
+  Unindexed walks also jump past `before` via `lineage` skip pointers and read
+  size + contains in one `nodes` lookup (`SEARCH_NODE_CONTAINS`).
+- `deepest_at_most_opt` walks `lineage` skip pointers directly instead of
+  calling `ancestor` per binary-search probe (~21x fewer `place()` queries at
+  depth 208k).
+- `history_search` skips `own`/`before` up front via `lineage`, hands off
+  immediately when `first_at <= indexed_to` without preparing unindexed walk
+  statements or fetching/discarding a 256-node `nodes` piece, walks narrow
+  `lineage` (31 B/row vs ~3.2 KiB/row) stopping at `indexed_to`, and combines
+  size + contains in one `nodes` PK lookup.
+- `search_indexed` starts FTS5 at `at + 1` with `chain` positioned at `at`,
+  caches `(last_start, last_turn)`, and bounds `looks` even inside a
+  long-running `newest` turn by walking its remaining lineage nodes directly
+  instead of resetting `looked = 0`.
+
+### Matched release ABBA (`cc05524` vs head)
+
+Four alternating ABBA rounds per side on a 337.1 MiB store (81,629 nodes at
+~3.1 KiB/item across 300+ bots, 12,000-node deep lead, shared forks + deleted
+source, and a newest turn spanning 70k unrelated matching nodes; 8.2 MiB
+`history_index`) plus a tiny 1-bot/2-turn store. Exact JSON parity verified on
+every workload (paginating `glob_star_rare`, `glob_star_before`, and
+`single_newest_bounded` to completion):
+
+| Workload | Base median, ms | Head median, ms | Change | Ranges |
+| --- | ---: | ---: | ---: | --- |
+| `glob_star_rare` (`*`, rare token, Page 1) | 406.60 | 1.45 | -99.6% | 398.97–481.95 vs 1.35–1.61 (no overlap) |
+| `glob_star_before` (`*`, rare token, `before=mid`) | 525.32 | 1.22 | -99.8% | 511.87–533.23 vs 1.21–1.30 (no overlap) |
+| `glob_star_common` (`*`, match-every-row 11-trigram) | 3.48 | 6.45 | +85.4% | 3.11–3.72 vs 6.27–6.72 (no overlap) |
+| `glob_ns0_common` (`ns0.*`, 4 nodes amid 70k hits) | 0.78 | 0.62 | -20.0% | 0.66–0.83 vs 0.56–0.69 |
+| `glob_fork_shared` (`f.*`, shared forks + deleted src) | 0.59 | 0.55 | -6.6% | 0.58–0.80 vs 0.48–0.60 |
+| `single_deep_rare` (12k-node lead, rare token) | 2.09 | 1.11 | -46.6% | 2.02–2.40 vs 1.04–1.15 (no overlap) |
+| `single_deep_before_lt3` (12k-node lead, `<3` char, `before=50`) | 48.15 | 5.20 | -89.2% | 47.38–48.47 vs 5.02–5.39 (no overlap) |
+| `single_newest_bounded` (newest turn spans 70k hits) | 57.85 | 56.96 | -1.5% | 56.95–58.70 vs 56.15–57.91 |
+| `glob_short_lt3_before` (`ns0.*`, `<3` char, `before=mid`) | 0.64 | 0.50 | -21.6% | 0.46–0.75 vs 0.48–0.53 |
+| `tiny_single_indexed` (1 bot / 2 turns) | 0.53 | 0.44 | -16.8% | 0.50–0.73 vs 0.42–0.61 |
+| `tiny_glob_indexed` (1 bot / 2 turns, `*`) | 0.36 | 0.35 | -2.0% | 0.31–0.60 vs 0.29–0.48 |
+| `tiny_single_short` (1 bot / 2 turns, `<3` char) | 0.38 | 0.37 | -2.5% | 0.32–0.65 vs 0.31–0.55 |
+
+On `glob_star_rare`, base exhausted the 64 MiB byte budget on Page 1 with zero
+matches and required 4 pages (~1.6 s) to finish, while head returned all
+matches on Page 1 in 1.45 ms (~1,100x end-to-end). On `glob_star_common`
+(where every recent node matches an 11-trigram query), FTS5 cursor setup adds
++3.0 ms absolute over popping 20 newest nodes directly.
+
+### Daemon hot-path screen (`bench.perf_gate`, 2 alternating rounds)
+
+| Bench | Measure | Base | Head | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 83.134 | 80.554 | -3.1% |
+| admission | burst submit p99, ms | 21.344 | 18.159 | -14.9% |
+| completion | release to terminal p99, ms | 37.947 | 38.814 | +2.3% |
+| footprint | idle RSS, MiB | 19.039 | 20.539 | +7.9% |
+| footprint | per idle bot, KiB | 2.44 | 2.292 | -6.1% |
+| footprint | RSS after a turn each, MiB | 31.562 | 34.623 | +9.7% |
+| footprint | CPU per turn, ms | 1.355 | 1.385 | +2.1% |
+| footprint | written to disk per turn, KiB | 30.902 | 31.072 | +0.6% |
+| lifecycle | CPU, s | 1.405 | 1.305 | -7.1% |
+| lifecycle | p95 turn, ms | 652.531 | 652.795 | +0.0% |
+| lifecycle | peak RSS, MiB | 29.758 | 30.707 | +3.2% |
+
+Zero store-work-per-turn increases, zero failures, and zero warnings.
+
+## Chained batch lineage checks in `history_items` and `calls_steps`, 2026-12-17
+
+`history_items` and `calls_steps` previously ran `in_lineage(head, node)` from
+`head` independently for every requested node (`O(K log D)` `lineage` lookups
+per batch). Along any lineage from root to `head`, node IDs strictly grow with
+depth, so `all_in_lineage` sorts unique targets descending and verifies each
+node from the already-verified node above it (checking `cur_place.parent` in
+O(1) for contiguous pages and reusing `cur_place` via `ancestor_from` for gaps).
+Single-node batches dispatch directly to `in_lineage` with zero allocation.
+
+Targeted matched release ABBA over Unix socket on a 10,000-node synthetic store
+(with a 50-node sibling fork off depth 5,000), 4 alternating rounds per side
+(`ABBAABBA`), quiet CPU (no competing `rustc`), Linux x86_64, base `cc05524`
+(SHA-256 `1d6b39b977f22e5ccc4a97ebb443877a43b2edcd10b0585f268827bb39cf2202`)
+against this change
+(SHA-256 `ad07d61a1cc2456ee1e805e23b71093bdca7042f536fd93e0d5cfd6ff1e3467a`),
+both binaries copied afresh before the run. Medians and min–max ranges:
+
+| Workload (depth 10,000) | Base wall ms (range) | Head wall ms (range) | Wall delta | Base CPU ms | Head CPU ms | CPU delta |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `history_items` (400 contiguous, depth 5500..5900) | 21.416 (20.716–21.875) | 10.148 (9.523–11.108) | -52.6% | 18.625 | 7.875 | -57.7% |
+| `history_items` (400 maximally scattered) | 22.099 (21.691–24.739) | 12.470 (11.961–14.072) | -43.6% | 18.750 | 10.125 | -46.0% |
+| `history_items` (1 node, counter-workload) | 0.546 (0.426–0.600) | 0.526 (0.300–0.611) | -3.8% | 0.317 | 0.300 | -5.3% |
+| `history_items` (400, older sibling fork node at index 0, counter-workload) | 0.606 (0.502–0.747) | 1.127 (0.765–1.303) | +85.8% | 0.375 | 0.687 | +83.3% |
+| `calls_steps` (400 contiguous calls) | 14.476 (13.266–15.127) | 4.360 (3.884–4.765) | -69.9% | 12.375 | 2.750 | -77.8% |
+| `calls_steps` (100 contiguous calls) | 3.791 (3.511–3.949) | 1.645 (1.366–2.051) | -56.6% | 3.125 | 1.000 | -68.0% |
+| `calls_steps` (400 calls on 1 node, dedup) | 12.668 (11.531–12.969) | 3.669 (3.461–3.921) | -71.0% | 10.583 | 2.167 | -79.5% |
+| `calls_steps` (1 call, counter-workload) | 0.460 (0.401–0.503) | 0.380 (0.287–0.445) | -17.4% | 0.233 | 0.233 | +0.0% |
+
+All valid batch workloads show large, non-overlapping reductions in both wall
+latency and daemon CPU. The `K = 1` counter-workloads overlap and stay neutral
+(zero allocation on the 1-node fast path). On the error-path counter-workload
+where an older sibling-fork node (`id < valid nodes`) is placed at index 0 of
+a 400-node batch, sorting descending validates the higher valid nodes before
+reaching the bad node (`0.606 -> 1.127 ms`, `+0.52 ms`); out-of-range nodes
+with `id > head` reject before any SQLite lookup.
+
+Matched daemon `bench.perf_gate` screen, 2 alternating rounds per side
+(`base/head`, `head/base`), same binaries, quiet CPU (Sonny screen omitted as
+no Sonny code changed):
+
+| Bench | Measure | Base (`cc05524`) | Head | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 94.681 | 92.016 | -2.8% |
+| admission | burst submit p99, ms | 26.637 | 22.199 | -16.7% |
+| completion | release to terminal p99, ms | 39.344 | 42.215 | +7.3% |
+| footprint | idle RSS, MiB | 20.773 | 20.904 | +0.6% |
+| footprint | per idle bot, KiB | 2.178 | 2.402 | +10.3% |
+| footprint | RSS after a turn each, MiB | 32.418 | 32.229 | -0.6% |
+| footprint | CPU per turn, ms | 1.331 | 1.367 | +2.7% |
+| footprint | written to disk per turn, KiB | 31.222 | 31.546 | +1.0% |
+| lifecycle | CPU, s | 1.280 | 1.305 | +2.0% |
+| lifecycle | p95 turn, ms | 656.601 | 650.032 | -1.0% |
+| lifecycle | peak RSS, MiB | 30.846 | 30.840 | -0.0% |
+
+Zero store-work-count regressions and zero timing warnings (`bench.perf_gate`
+daemon checks: 0 failed, 0 warned).
+
+## Per-bot `readable` folders inside unreadable ones (protocol 146), 2026-12-21
+
+A bot's `readable` setting reopens, read-only, folders inside the
+daemon-wide `unreadable` list: bubblewrap binds each back over the mask, the
+Seatbelt profile allows reading it after the denies, and the `read` tool
+checks it. A bot without it builds the same sandbox as before. A configure
+that sets it while a turn runs reaches the turn's next round, as rules do.
+Sonny's tool host sets it for each agent: once as the agent is made, and
+once for every agent open before this build.
+
+### Hot-path screen (`bench.perf_gate`, Perf workflow on `f9226f5`)
+
+The daemon's code is the same at the PR's later heads; only a sandbox test
+and Sonny changed after it.
+
+| Bench | Measure | Base | Head | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 45.704 | 46.54 | +1.8% |
+| admission | burst submit p99, ms | 5.527 | 5.398 | -2.3% |
+| completion | release to terminal p99, ms | 12.432 | 12.574 | +1.1% |
+| footprint | idle RSS, MiB | 22.004 | 21.982 | -0.1% |
+| footprint | per idle bot, KiB | 2.226 | 2.318 | +4.1% |
+| footprint | RSS after a turn each, MiB | 40.27 | 42.77 | +6.2% |
+| footprint | CPU per turn, ms | 1.122 | 1.134 | +1.1% |
+| footprint | written to disk per turn, KiB | 45.17 | 44.62 | -1.2% |
+| sonny | quiet window CPU, ms/s | 0.585 | 0.99 | +69.2% |
+| sonny | quiet window reads, KiB/s | 0.0 | 1.935 | new |
+| sonny | quiet window requests, /s | 0.0 | 0.0 | +0.0% |
+| lifecycle | CPU, s | 0.705 | 0.69 | -2.1% |
+| lifecycle | p95 turn, ms | 578.464 | 581.638 | +0.5% |
+| lifecycle | peak RSS, MiB | 33.586 | 33.961 | +1.1% |
+
+Zero store-work-per-turn increases and zero failures. The two quiet-window
+warnings come from the tool host's one-time work, by the code rather than a
+separate profile. In the screen the host starts beside the window and goes
+through every fleet agent's creation, setting each one's `readable` once.
+A configure that changes something sends one `configured` event, which the
+window, following the store, reads. The window asks for nothing more
+(requests stay at 0 per second). Once each agent has its folders, a
+configure that changes nothing sends no event.
+
+`bench.store_growth` (N, grown, lead, agents, store) passes locally on the
+later head, with the host giving each agent its folders one at a time.
+
+## One daemon list per user, outside any home, 2026-12-17
+
+Every daemon lists itself in one folder per person, and each entry now
+carries that daemon's unreadable, walled and protected folders, which every
+other daemon applies to its sandboxes and to the reads it does for
+sandboxed bots. A command's sandbox still reads the list with one `stat`
+while no daemon starts. A sandboxed bot's daemon-side read now builds its
+policy in a blocking task, since that reads the list too. A batch builds it
+only when it holds a read.
+
+Policy builds, release build, 20,000 each, one other daemon listed, Linux
+x86_64 container:
+
+| Measure | Main | Change |
+| --- | ---: | ---: |
+| `Policy::new`, a command's sandbox | 39.4 µs | 44.9 µs |
+| read policy, inline on the runtime thread | 0.05 µs | (not built there) |
+| read policy, in a blocking task, awaited on a current-thread runtime | (none) | 28 to 32 µs |
+
+The extra 5 µs per command is the other daemon's keys, wall and home
+checked in each root, against a bubblewrap or Seatbelt start measured in
+milliseconds. The read policy's 30 µs is mostly the hop to the blocking pool
+and back, the same kind of hop the read already takes to open its file and
+again to page it. The runtime thread itself does no file work for it.
+
+Matched screen from the Perf workflow on this change (head 52e9255 against
+base 6e66a7b). The screen runs no sandboxed bots, so it takes none of the
+changed paths. The batch fix came after this screen, and it only removes
+work.
+
+| Bench | Measure | Base | Head |
+| --- | --- | ---: | ---: |
+| admission | lone submit CPU, ms | 30.1 | 29.5 |
+| admission | burst submit p99, ms | 3.44 | 3.20 |
+| completion | release to terminal p99, ms | 6.83 | 7.03 |
+| footprint | idle RSS, MiB | 21.9 | 21.9 |
+| footprint | RSS after a turn each, MiB | 46.1 | 43.0 |
+| footprint | CPU per turn, ms | 0.665 | 0.660 |
+| lifecycle | CPU, s | 0.430 | 0.425 |
+| lifecycle | p95 turn, ms | 574 | 573 |
+| lifecycle | peak RSS, MiB | 32.7 | 33.0 |
+
+## Rehoming the store
+
+2026-12-17, Linux container (4 cores, 15 GiB RAM), release build on main
+228ec97. Objective: how long a client's move of its agents' home keeps the
+daemon down, since `agent store rehome` runs with none. Guardrails: memory
+stays flat however large the store, nothing is written to temporary
+storage, and history is never read.
+
+A synthetic store at schema 134, grown with SQL straight into its tables:
+5,000 bots, half working in folders under the moved one; 2,000,000 messages
+and turns (prompts of 1 KB, one in ten of 8 KB); 4,000,000 tool outputs
+(2 KB, one in ten of 16 KB; those of the moved bots' first call kept in a
+file under the moved folder, with no stored copy, as the daemon keeps
+them); 1,000,000 history items of 20 KB. 46.6 GB in all: tool outputs
+21.3 GB, history 20.5 GB, messages 4.1 GB, turns 0.2 GB. The page cache
+was dropped before each cold run.
+
+| Run | Rows moved per table | Wall | Peak RSS |
+| --- | --- | --- | --- |
+| Cold, forward and back, four runs | 1,000,000 turns, messages and outputs; 5,000 bots | 83.2 to 87.7 s | 25 MB |
+| Second run, nothing to move | 0 | 35.4 s | 12 MB |
+| First build, one `UPDATE` per table, the moved outputs still holding a stored copy | as above | 84.6 s | 4,025 MB |
+
+Probing the tables apart (Python's SQLite 3.53.1, same store, cold):
+reading the outputs' 21 GB takes 13 to 14 s of the 45 s they cost, messages
+2.5 s and turns 0.3 s; the rest is writing the moved rows through the WAL
+and the checkpoint at the end. History is never read, so a store's time
+follows its turns, messages and outputs, about 3.4 s per GB of them here.
+
+The first build moved each table with one `UPDATE`. Inside a transaction,
+SQLite keeps the old copy of every page a statement changes until the
+statement ends (its statement journal), in memory as the store sets
+`temp_store`: 2.4 GB for the messages alone. With `temp_store=FILE` the
+same pass took as long and wrote that much to the temporary folder instead.
+Each row now goes in a statement of its own, read in one pass over the
+table: no journal, as fast, 25 MB.
+
+Several folders move in the same pass. On a 5.7 GB synthetic store (1,000,000
+messages and turns, 2,000,000 tool outputs, three quarters of each under
+`/h/.agent`, `/h/.agent/sonny` or `/h/.agent/sonny/links`), warm, the same
+release build: one pair moved 750,000 messages and turns and 500,000 outputs
+in 17.1 to 21.4 s over four runs, and the three nested pairs together moved
+the same rows in 20.8 s, both at 20 MB. Three runs of one pair each would
+read the tables three times.

@@ -18,11 +18,11 @@ pub struct Rehomed {
 /// For each `(from, to)` of `moves`, point every path the store at `store`
 /// keeps that is `from`, or inside it, at the same place under `to`, for a
 /// client that moved folders its agents use, such as the home it keeps
-/// them in. A path inside more than one `from` follows the innermost. It rewrites where things
-/// are: the folder of each bot, turn and message, the file a tool's output
-/// was kept in, the folders a bot's settings name (`writable`, `outputs`,
-/// `unix_sockets`, in a `configure` still waiting too) and a companion's
-/// folder and program. What history says (prompts, tool calls, their
+/// them in. A path inside more than one `from` follows the innermost. It
+/// rewrites where things are: the folder of each bot, turn and message,
+/// the file a tool's output was kept in, the folders a bot's settings name
+/// (`writable`, `readable`, `outputs`, `unix_sockets`, in a `configure`
+/// still waiting too) and a companion's folder and program. What history says (prompts, tool calls, their
 /// output) stays as it was written.
 ///
 /// Offline, in one transaction, holding the store as a daemon would: a
@@ -148,7 +148,7 @@ pub fn rehome(store: &Path, moves: &[(PathBuf, PathBuf)]) -> Result<Rehomed> {
 }
 
 /// The folder lists of a bot's settings.
-const SETTINGS_LISTS: &[&str] = &["writable", "unix_sockets"];
+const SETTINGS_LISTS: &[&str] = &["writable", "readable", "unix_sockets"];
 
 /// `path` as the store spells a folder: absolute, with no `.`, doubled
 /// or trailing `/`.
@@ -234,6 +234,7 @@ mod tests {
             (3, "/src/c"),
         ] {
             let settings = json!({"writable": [workspace, "/h/.agent"], "outputs": "/h/.agent/outputs",
+                "readable": ["/h/.agent/secrets/agents/a"],
                 "unix_sockets": ["/h/.agent/run/x.sock"], "env": {"KEEP": "/h/.agent"}});
             let pending = json!({"settings": {"writable": ["/h/.agent/w"]}});
             conn.execute(
@@ -311,6 +312,7 @@ mod tests {
         assert_eq!(
             settings,
             json!({"writable": ["/h/.agentx/b", "/h/.sonny"], "outputs": "/h/.sonny/outputs",
+                "readable": ["/h/.sonny/secrets/agents/a"],
                 "unix_sockets": ["/h/.sonny/run/x.sock"], "env": {"KEEP": "/h/.agent"}})
         );
         assert_eq!(

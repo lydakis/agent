@@ -78,7 +78,7 @@ fn another_protocol_is_refused_with_its_code() {
 #[test]
 fn the_model_s_provider_picks_the_voice_model_and_gpt_live_needs_an_openai_key() {
     let with = |model: &str| {
-        let mut start = start(4, json!("us-east-1"));
+        let mut start = start(5, json!("us-east-1"));
         start["model"] = json!(model);
         start
     };
@@ -97,12 +97,12 @@ fn the_model_s_provider_picks_the_voice_model_and_gpt_live_needs_an_openai_key()
 
 #[test]
 fn a_region_sonic_is_not_in_is_refused_by_name_whether_named_or_the_chain_s() {
-    let (said, _) = session(&[start(4, json!("eu-west-1"))], &[]);
+    let (said, _) = session(&[start(5, json!("eu-west-1"))], &[]);
     assert_eq!(
         said[0],
         json!({"type": "error", "code": "region_unsupported", "detail": "eu-west-1"})
     );
-    let (said, _) = session(&[start(4, Value::Null)], &[("AWS_REGION", "ap-south-1")]);
+    let (said, _) = session(&[start(5, Value::Null)], &[("AWS_REGION", "ap-south-1")]);
     assert_eq!(
         said[0],
         json!({"type": "error", "code": "region_unsupported", "detail": "ap-south-1"})
@@ -129,7 +129,7 @@ fn a_first_frame_that_is_not_start_is_refused_and_a_window_gone_ends_it_quietly(
 #[test]
 fn a_session_skips_bad_json_and_ends_on_an_unread_oversize_body() {
     for model in ["bedrock/amazon.nova-2-5-sonic", "openai/gpt-live-1.1"] {
-        let mut start = start(4, json!("us-east-1"));
+        let mut start = start(5, json!("us-east-1"));
         start["model"] = json!(model);
         // An open, silent audio pipe: neither model connects until it hears audio.
         start["audio"] = json!({"command": ["/bin/cat"]});
@@ -155,6 +155,16 @@ fn a_session_skips_bad_json_and_ends_on_an_unread_oversize_body() {
     }
 }
 
+#[test]
+fn a_start_with_no_voice_model_must_ask_to_read_aloud() {
+    let mut start = start(5, json!("us-east-1"));
+    start["model"] = json!("");
+    let (said, code) = session(&[start], &[]);
+    assert_eq!(said[0]["code"], "invalid_frame", "{said:?}");
+    assert_eq!(said[1], json!({"type": "ended", "reason": "error"}));
+    assert_eq!(code, 1);
+}
+
 /// A home whose ALSA default is `pcm`: devices that work with no sound
 /// card (`type null`), or one that is not there.
 #[cfg(target_os = "linux")]
@@ -171,7 +181,7 @@ fn alsa_home(name: &str, pcm: &str) -> std::path::PathBuf {
 
 #[cfg(target_os = "linux")]
 fn audio_start(home: &std::path::Path) -> Value {
-    let mut start = start(4, json!("us-east-1"));
+    let mut start = start(5, json!("us-east-1"));
     start["audio"] = json!({"command": [env!("CARGO_BIN_EXE_sonny-voice"), "audio"]});
     let _ = home;
     start
@@ -335,7 +345,7 @@ fn a_frame_the_helper_can_t_read_is_passed_over_and_each_voice_keeps_a_private_l
     use std::os::unix::fs::PermissionsExt;
     use std::time::Duration;
     let home = alsa_home("log", "type null");
-    let mut start = start(4, json!("us-east-1"));
+    let mut start = start(5, json!("us-east-1"));
     start["context"] = json!("User: the secret plan");
     let mut child = agent_client::process::spawn(
         Command::new(env!("CARGO_BIN_EXE_sonny-voice"))
@@ -389,4 +399,44 @@ fn a_frame_the_helper_can_t_read_is_passed_over_and_each_voice_keeps_a_private_l
     );
     assert!(log.contains("told the window no_credentials: "), "{log}");
     assert!(log.contains("ended: Error"), "{log}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn reading_aloud_with_no_voice_model_opens_the_speaker_alone() {
+    use std::time::Duration;
+    // Devices that open, mic and speaker: a read-only session asks for
+    // the speaker alone, so the mic lock is never taken. This machine
+    // gives Polly no keys, so the reading fails, and the session goes on.
+    let home = alsa_home("listen", "type null");
+    let mut child = agent_client::process::spawn(
+        Command::new(env!("CARGO_BIN_EXE_sonny-voice"))
+            .arg("session")
+            .env_clear()
+            .env("HOME", &home)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null()),
+    )
+    .unwrap();
+    let mut start = audio_start(&home);
+    start["model"] = json!("");
+    start["listen"] = json!({"voice": "Matthew", "region": "us-east-1"});
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(&frame(&start)).unwrap();
+    let read = json!({"type": "read", "id": "7", "text": "Hello there."});
+    stdin.write_all(&frame(&read)).unwrap();
+    std::thread::sleep(Duration::from_millis(1500));
+    drop(stdin);
+    let mut out = Vec::new();
+    child.stdout.take().unwrap().read_to_end(&mut out).unwrap();
+    assert_eq!(child.wait().unwrap().code(), Some(0));
+    let said = frames(&out);
+    assert_eq!(said[0]["code"], "polly_no_credentials", "{said:?}");
+    assert_eq!(
+        said[1],
+        json!({"type": "reading", "id": "7", "state": "failed"})
+    );
+    assert_eq!(said[2], json!({"type": "ended", "reason": "stopped"}));
+    assert!(!home.join(".agent/voice.lock").exists());
 }
