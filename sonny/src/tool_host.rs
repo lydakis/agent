@@ -31,6 +31,7 @@ const GONE_AFTER: Duration = Duration::from_secs(30);
 /// The events that tell the host a call waits, that a turn whose calls
 /// it runs ended, that a script it runs is asked to yield, that a turn
 /// started, whose task's worktree it makes again if it was removed, that
+/// an agent was made, which it has read its own secrets, that
 /// an agent was closed, whose open questions it withdraws and whose own
 /// secrets it removes, or that an
 /// agent made another, whose maker it has follow it. The calls themselves
@@ -148,6 +149,16 @@ async fn serve(store: PathBuf, socket: PathBuf) -> Result<(), String> {
                                     tokio::spawn(async move {
                                         crate::asks::withdraw_closed(&client, &bot).await;
                                         crate::secrets::forget_closed(&client, &bot).await;
+                                    });
+                                }
+                                // Each agent made reads its own secrets and
+                                // its project's, none of its maker's.
+                                if let ("created" | "forked", Some(bot)) =
+                                    (event["event"].as_str().unwrap_or_default(), event["bot"].as_str())
+                                {
+                                    let (client, bot) = (client.clone(), bot.to_owned());
+                                    tokio::spawn(async move {
+                                        crate::secrets::let_read(&client, &bot).await
                                     });
                                 }
                                 if let Some(maker) = maker(&event) {
@@ -398,6 +409,18 @@ async fn follow_config(client: Arc<Client>, store: PathBuf) {
     tokio::join!(
         histories(&client, &record, home.as_deref(), &store),
         watch(&client, &record, sets, declared),
+        // The agents open before this build read their own secrets and
+        // their project's, once.
+        async {
+            if !crate::upgrade::done(&record, crate::secrets::READABLE)
+                && crate::secrets::let_all_read(&client).await
+                && let Err(error) =
+                    crate::upgrade::record_steps(&record, vec![crate::secrets::READABLE.to_owned()])
+                        .await
+            {
+                say(json!({"event":"migration_unwritten","error":error}));
+            }
+        },
         // The agents that made others before this build follow them, once.
         async {
             if !crate::upgrade::done(&record, MAKERS_FOLLOW)

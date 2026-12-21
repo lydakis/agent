@@ -8,9 +8,11 @@
 //! As they save, the person chooses who reads it ([`Scope`]): the agent
 //! that asked, whose secrets go when it is closed ([`forget`]), or every
 //! agent in its project, whose stay until the person removes them
-//! ([`remove`]). Each is kept in its own folder under [`root`], beside the
-//! agents' state folders and not in one, since agents write those. A new
-//! request with the same label replaces what an earlier one saved there.
+//! ([`remove`]). Each is kept in its own folder under [`root`], which the
+//! daemon keeps from every agent's sandbox; each agent reads its own
+//! folder and its project's again by its `readable` setting
+//! ([`let_read`]). A new request with the same label replaces what an
+//! earlier one saved there.
 use ratatui::{
     style::{Color, Stylize},
     text::{Line, Span},
@@ -200,11 +202,58 @@ pub fn name(label: &str) -> String {
     name.trim_end_matches('-').to_owned()
 }
 
-
-/// Where secrets are kept: `~/.local/state/sonny/secrets`, beside the
-/// agents' state folders ([`crate::state`]).
+/// Where secrets are kept: `~/.agent/sonny/secrets`, kept from agents
+/// ([`agent_client::hidden`]).
 pub fn root() -> Option<PathBuf> {
-    crate::state::base().map(|base| base.join("sonny/secrets"))
+    agent_client::config::secrets()
+}
+
+/// The upgrade step that has every open agent made before this build read
+/// its own secrets and its project's ([`let_all_read`]), once a store.
+pub const READABLE: &str = "secrets-readable";
+
+/// The folders under `root` the agent `bot` reads: its own and its
+/// project's, as its `readable` setting names them.
+pub fn readable(root: &Path, bot: &str) -> Vec<String> {
+    [Scope::Agent, Scope::Project]
+        .into_iter()
+        .filter_map(|scope| place(root, bot, scope))
+        .map(|dir| dir.to_string_lossy().into_owned())
+        .collect()
+}
+
+/// Give `bot` its `readable` setting ([`readable`]), as it is made: one
+/// made by another reads none of its maker's. Whether it came through.
+pub async fn let_read(client: &agent_client::Client, bot: &str) -> bool {
+    let Some(root) = root() else {
+        return true;
+    };
+    let settings = json!({"readable": readable(&root, bot)});
+    match client
+        .request("configure", json!({"bot": bot, "settings": settings}))
+        .await
+    {
+        Ok(_) => true,
+        Err(error) => error.code == "bot_not_found",
+    }
+}
+
+/// [`let_read`] for every open agent, a page of the daemon's listing at a
+/// time. Whether every page came and every agent was given it.
+pub async fn let_all_read(client: &agent_client::Client) -> bool {
+    let mut pages = crate::tool_host::Pages::filtered(json!({"open": true}));
+    let mut whole = true;
+    loop {
+        match pages.next(client, None).await {
+            Ok(Some(rows)) => {
+                for name in rows.iter().filter_map(|row| row["name"].as_str()) {
+                    whole &= let_read(client, name).await;
+                }
+            }
+            Ok(None) => return whole,
+            Err(()) => return false,
+        }
+    }
 }
 
 /// The folder under `root` holding what `scope` lets read, for the agent
@@ -375,7 +424,10 @@ pub fn remove(root: &Path, secret: &Saved) -> std::io::Result<()> {
     };
     let bad = |name: &str| name.is_empty() || name.starts_with('.') || name.contains('/');
     if bad(&secret.owner) || bad(&secret.name) {
-        return Err(std::io::Error::other(format!("no secret is named {}", secret.name)));
+        return Err(std::io::Error::other(format!(
+            "no secret is named {}",
+            secret.name
+        )));
     }
     let dir = root.join(kind).join(&secret.owner);
     let path = dir.join(&secret.name);
@@ -606,7 +658,10 @@ pub struct Asker<'a> {
 /// `Every agent in tally` in the text's weight, how long muted.
 fn readers(asker: &Asker, scope: Scope) -> Line<'static> {
     let (who, rest) = match scope {
-        Scope::Agent => (format!("Only {}", asker.name), " can read it, until it is done."),
+        Scope::Agent => (
+            format!("Only {}", asker.name),
+            " can read it, until it is done.",
+        ),
         Scope::Project => (
             format!("Every agent in {}", asker.project),
             " can read it, until you remove it.",
@@ -659,7 +714,11 @@ pub fn card(
         Line::from(format!("Secret for {}: {label}", asker.name)).bold(),
         Line::from(Span::raw("? ").fg(Color::Yellow).bold()),
     );
-    for line in request.reason.lines().filter(|line| !line.trim().is_empty()) {
+    for line in request
+        .reason
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+    {
         rows.extend(wrapped(Line::from(line.trim().to_owned()), bar()));
     }
     if let Some(url) = &request.url {
@@ -698,11 +757,17 @@ pub fn hint(request: &Request, at: usize, width: usize) -> Vec<Span<'static>> {
     };
     let keys = crate::hint::Keys::new().esc(esc).text();
     let mut which = match request.fields.get(at) {
-        Some(field) => format!(" · {} ({} of {})", field.label, at + 1, request.fields.len()),
+        Some(field) => format!(
+            " · {} ({} of {})",
+            field.label,
+            at + 1,
+            request.fields.len()
+        ),
         None => String::new(),
     };
-    let rest =
-        |which: &str| "Secret".width() + which.width() + ": paste or type · ".width() + keys.width();
+    let rest = |which: &str| {
+        "Secret".width() + which.width() + ": paste or type · ".width() + keys.width()
+    };
     if rest(&which) > width {
         which = String::new();
     }
@@ -792,7 +857,12 @@ mod tests {
 
     fn texts(lines: &[Line]) -> Vec<String> {
         (lines.iter())
-            .map(|line| line.spans.iter().map(|span| span.content.as_ref()).collect())
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect()
+            })
             .collect()
     }
 
@@ -903,6 +973,15 @@ mod tests {
             Some(PathBuf::from("/s/projects/tally"))
         );
         assert_eq!(place(root, "..", Scope::Agent), None);
+        // What each agent reads again of the folder kept from them all.
+        assert_eq!(
+            readable(root, "tally.halves"),
+            ["/s/agents/tally.halves", "/s/projects/tally"]
+        );
+        assert_eq!(
+            readable(root, "tally.lead"),
+            ["/s/agents/tally.lead", "/s/projects/tally"]
+        );
     }
 
     #[test]
@@ -951,7 +1030,10 @@ mod tests {
             (secret.scope, secret.owner.as_str(), secret.name.as_str()),
             (Scope::Project, "tally", "registry-sign-in")
         );
-        assert_eq!((secret.label.as_str(), secret.fields), ("Registry sign-in", 2));
+        assert_eq!(
+            (secret.label.as_str(), secret.fields),
+            ("Registry sign-in", 2)
+        );
         let wrong = Saved {
             name: "../projects".into(),
             ..secret.clone()
@@ -1054,8 +1136,14 @@ mod tests {
         for row in &rows[1..] {
             assert!(dim(span(row, "┃ ")));
         }
-        assert!(!dim(span(&rows[1], "To run the checkout tests in Stripe's test mode.")));
-        assert!(!dim(span(&rows[2], "https://dashboard.stripe.com/test/apikeys")));
+        assert!(!dim(span(
+            &rows[1],
+            "To run the checkout tests in Stripe's test mode."
+        )));
+        assert!(!dim(span(
+            &rows[2],
+            "https://dashboard.stripe.com/test/apikeys"
+        )));
         let last = rows.last().unwrap();
         assert!(!dim(span(last, "Only halves")));
         assert!(dim(span(last, " can read it, until it is done.")));
@@ -1066,7 +1154,14 @@ mod tests {
             "┃ Every agent in tally can read it, until you remove it."
         );
         // 4. The link wraps whole at 30 columns, never cut or shortened.
-        let narrow = texts(&card(&stripe(), Stands::Open, &HALVES, &[], Scope::Agent, 30));
+        let narrow = texts(&card(
+            &stripe(),
+            Stands::Open,
+            &HALVES,
+            &[],
+            Scope::Agent,
+            30,
+        ));
         let link: String = (narrow.iter())
             .map(|row| row.trim_start_matches("┃ ").trim_end())
             .collect::<Vec<_>>()
@@ -1099,7 +1194,14 @@ mod tests {
     #[test]
     fn several_fields_are_one_card_with_a_row_each() {
         let given = vec![count("octo42")];
-        let rows = card(&registry(), Stands::Open, &HALVES, &given, Scope::Agent, 100);
+        let rows = card(
+            &registry(),
+            Stands::Open,
+            &HALVES,
+            &given,
+            Scope::Agent,
+            100,
+        );
         assert_eq!(
             texts(&rows),
             [
@@ -1121,7 +1223,8 @@ mod tests {
     /// 11. The empty field's hint.
     #[test]
     fn the_empty_field_says_what_to_do() {
-        let text = |spans: Vec<Span>| -> String { spans.iter().map(|s| s.content.as_ref()).collect() };
+        let text =
+            |spans: Vec<Span>| -> String { spans.iter().map(|s| s.content.as_ref()).collect() };
         assert_eq!(
             text(hint(&stripe(), 0, 100)),
             "Secret “Stripe test key”: paste or type · esc decline"
@@ -1132,16 +1235,23 @@ mod tests {
         );
         // Short of room the label shortens, then goes, and esc stays.
         assert!(text(hint(&stripe(), 0, 44)).ends_with("esc decline"));
-        assert_eq!(text(hint(&stripe(), 0, 30)), "Secret: paste or type · esc decline");
+        assert_eq!(
+            text(hint(&stripe(), 0, 30)),
+            "Secret: paste or type · esc decline"
+        );
     }
 
     /// 12, 13, 21. Typed: the keys over the field, eight dots whatever
     /// the length, and the count.
     #[test]
     fn typed_the_field_shows_eight_dots_and_a_count_and_the_keys_over_it() {
-        let text = |line: Line| -> String { line.spans.iter().map(|s| s.content.as_ref()).collect() };
+        let text =
+            |line: Line| -> String { line.spans.iter().map(|s| s.content.as_ref()).collect() };
         let row = keys_row(&stripe(), 0, &HALVES, Scope::Agent, 100);
-        assert_eq!(text(row.clone()), "  tab all of tally · enter save · esc clear");
+        assert_eq!(
+            text(row.clone()),
+            "  tab all of tally · enter save · esc clear"
+        );
         assert!(!dim(span(&row, "tab")));
         assert!(dim(span(&row, " all of tally")));
         assert_eq!(

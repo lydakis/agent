@@ -2366,6 +2366,17 @@ fn confine(settings: &mut Settings, resolve: bool) -> Result<()> {
     }
     settings.unix_sockets.sort();
     settings.unix_sockets.dedup();
+    // By its real path, as the read tool and the sandbox see what they
+    // open: what of it is there, and the rest as written.
+    for path in &mut settings.readable {
+        if let Some(real) = agent_client::files::real(std::path::Path::new(&*path))
+            .and_then(|real| real.to_str().map(str::to_owned))
+        {
+            *path = real;
+        }
+    }
+    settings.readable.sort();
+    settings.readable.dedup();
     Ok(())
 }
 /// Each of `paths` by its real path, as the sandbox sees it: what exists
@@ -7002,7 +7013,7 @@ impl Service {
                 // the filesystem: off the runtime thread, and only
                 // when the sandbox changes, so a folder gone since
                 // fails no other setting.
-                let sandboxed = (agent_runtime::store::SANDBOX.iter())
+                let sandboxed = (agent_runtime::store::SANDBOX.iter().chain(&["readable"]))
                     .any(|key| named.iter().any(|name| name == key));
                 if sandboxed {
                     merged = tokio::task::spawn_blocking(move || {

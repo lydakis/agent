@@ -25773,7 +25773,6 @@ impl App {
         }
     }
 
-
     /// The questions answered and not read yet that this window hears
     /// of, by agent and call: its own agent's, and those below it.
     fn answered_in_line(&self) -> Vec<(String, String)> {
@@ -29895,7 +29894,13 @@ impl App {
                 project: &project,
             };
             return (!self.secret_typed().is_empty()).then(|| {
-                secrets::keys_row(request, self.secret_at(), &asker, self.secret_scope(), width)
+                secrets::keys_row(
+                    request,
+                    self.secret_at(),
+                    &asker,
+                    self.secret_scope(),
+                    width,
+                )
             });
         }
         // `/new`'s first message has what it starts over it.

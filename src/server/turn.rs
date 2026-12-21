@@ -6402,7 +6402,10 @@ impl Turn {
                 // A sandboxed bot's read, which the daemon does outside any
                 // sandbox, keeps out of the folders no sandboxed bot reads.
                 Ok(prepared @ Prepared::Read { .. }) if record.sandboxed() => {
-                    sandbox = Some(Arc::new(Policy::reads(self.registry.daemon())));
+                    sandbox = Some(Arc::new(
+                        Policy::reads(self.registry.daemon())
+                            .with_readable(&record.settings.readable),
+                    ));
                     Ok(prepared)
                 }
                 Ok(prepared @ Prepared::WebFetch(_)) => {
@@ -6877,9 +6880,9 @@ impl Turn {
         };
         // Its reads, done in the daemon, keep out of what no sandboxed bot
         // reads, the batch's command sandbox or none.
-        let reads = record
-            .sandboxed()
-            .then(|| Arc::new(Policy::reads(self.registry.daemon())));
+        let reads = record.sandboxed().then(|| {
+            Arc::new(Policy::reads(self.registry.daemon()).with_readable(&record.settings.readable))
+        });
         let runs = batch.into_iter().map(|(call, prepared)| {
             let sandbox = match (&prepared, &sandbox) {
                 (Prepared::Read { .. }, _) if reads.is_some() => Ok(reads.clone()),
@@ -9039,9 +9042,9 @@ impl Lifts {
         let sandbox = match (&prepared, confined) {
             // A sandboxed bot's read, which the daemon does outside any
             // sandbox, keeps out of the folders no sandboxed bot reads.
-            (Ok(Prepared::Read { .. }), _) if bot.sandboxed() => {
-                Some(Arc::new(Policy::reads(self.registry.daemon())))
-            }
+            (Ok(Prepared::Read { .. }), _) if bot.sandboxed() => Some(Arc::new(
+                Policy::reads(self.registry.daemon()).with_readable(&bot.settings.readable),
+            )),
             (Ok(Prepared::WebFetch(_)), _) => fetch_sandbox(&bot.settings, self.registry.daemon()),
             (Ok(_), true) => {
                 let (settings, daemon, id, root) = (
@@ -10151,6 +10154,7 @@ pub(super) fn bot_sandbox(
                 capability,
                 listening,
                 ..policy
+                    .with_readable(&settings.readable)
                     .with_sockets(&settings.unix_sockets)
                     .with_domains(&settings.domains)
             }
