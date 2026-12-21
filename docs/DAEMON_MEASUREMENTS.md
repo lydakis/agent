@@ -20453,3 +20453,45 @@ configure that changes nothing sends no event.
 
 `bench.store_growth` (N, grown, lead, agents, store) passes locally on the
 later head, with the host giving each agent its folders one at a time.
+
+## One daemon list per user, outside any home, 2026-12-17
+
+Every daemon lists itself in one folder per person, and each entry now
+carries that daemon's unreadable, walled and protected folders, which every
+other daemon applies to its sandboxes and to the reads it does for
+sandboxed bots. A command's sandbox still reads the list with one `stat`
+while no daemon starts. A sandboxed bot's daemon-side read now builds its
+policy in a blocking task, since that reads the list too. A batch builds it
+only when it holds a read.
+
+Policy builds, release build, 20,000 each, one other daemon listed, Linux
+x86_64 container:
+
+| Measure | Main | Change |
+| --- | ---: | ---: |
+| `Policy::new`, a command's sandbox | 39.4 µs | 44.9 µs |
+| read policy, inline on the runtime thread | 0.05 µs | (not built there) |
+| read policy, in a blocking task, awaited on a current-thread runtime | (none) | 28 to 32 µs |
+
+The extra 5 µs per command is the other daemon's keys, wall and home
+checked in each root, against a bubblewrap or Seatbelt start measured in
+milliseconds. The read policy's 30 µs is mostly the hop to the blocking pool
+and back, the same kind of hop the read already takes to open its file and
+again to page it. The runtime thread itself does no file work for it.
+
+Matched screen from the Perf workflow on this change (head 52e9255 against
+base 6e66a7b). The screen runs no sandboxed bots, so it takes none of the
+changed paths. The batch fix came after this screen, and it only removes
+work.
+
+| Bench | Measure | Base | Head |
+| --- | --- | ---: | ---: |
+| admission | lone submit CPU, ms | 30.1 | 29.5 |
+| admission | burst submit p99, ms | 3.44 | 3.20 |
+| completion | release to terminal p99, ms | 6.83 | 7.03 |
+| footprint | idle RSS, MiB | 21.9 | 21.9 |
+| footprint | RSS after a turn each, MiB | 46.1 | 43.0 |
+| footprint | CPU per turn, ms | 0.665 | 0.660 |
+| lifecycle | CPU, s | 0.430 | 0.425 |
+| lifecycle | p95 turn, ms | 574 | 573 |
+| lifecycle | peak RSS, MiB | 32.7 | 33.0 |
