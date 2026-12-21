@@ -43,7 +43,7 @@ use std::sync::{Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 /// sees: the prelude, its globals, how results are handed over. Bump it
 /// when that changes, so a script begun before an upgrade is not replayed
 /// by different code.
-pub const VERSION: u64 = 2;
+pub const VERSION: u64 = 3;
 
 /// The folder of the journals of the daemon of `store`, beside it, as a
 /// workflow's runs are.

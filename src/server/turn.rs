@@ -147,8 +147,8 @@ fn fingerprint(prefix: &[u8], tools: &[u8], first: i64, url: &str, model: &str) 
 }
 
 /// What goes ahead of a window's prompts on the turn's model: its changes of
-/// effort, where the model takes them as marks, and persistent mode's steps,
-/// where it serves that mode.
+/// effort, where the model takes them as marks, persistent mode's steps,
+/// where it serves that mode, and its bot's permissions on any model.
 pub struct Marking {
     own: Option<Box<str>>,
     levels: &'static [&'static str],
@@ -243,6 +243,38 @@ fn window_marks(
         }
     }
     Ok(marks
+        .into_iter()
+        .map(|(index, mark, count)| (index, mark.into(), count))
+        .collect())
+}
+
+/// `marks` with what the window says of its bot's permissions ahead of each
+/// prompt that carries any, before the marks already there
+/// ([`agent_runtime::permissions`]). They go on every model.
+fn with_permissions(
+    window: &agent_runtime::store::Window,
+    marks: Vec<(usize, Bytes, usize)>,
+) -> agent_runtime::Result<Vec<(usize, Bytes, usize)>> {
+    if window.permissions.is_empty() {
+        return Ok(marks);
+    }
+    let mut merged: Vec<(usize, Vec<u8>, usize)> = marks
+        .into_iter()
+        .map(|(at, mark, count)| (at, mark.to_vec(), count))
+        .collect();
+    for (index, text) in &window.permissions {
+        let mut item = agent_runtime::permissions::item(window.family, text)?;
+        match merged.binary_search_by_key(index, |(at, ..)| *at) {
+            Ok(at) => {
+                item.push(b',');
+                item.append(&mut merged[at].1);
+                merged[at].1 = item;
+                merged[at].2 += 1;
+            }
+            Err(at) => merged.insert(at, (*index, item, 1)),
+        }
+    }
+    Ok(merged
         .into_iter()
         .map(|(index, mark, count)| (index, mark.into(), count))
         .collect())
@@ -381,10 +413,10 @@ pub struct Turn {
     /// the model's window in view bytes ([`Turn::input_limit`]). `None`
     /// before a first call.
     pub estimate: std::sync::Mutex<Option<(u64, u64, usize, usize)>>,
-    /// The bot's own effort and the levels its model's family takes, when
-    /// the turn's model takes a change of effort inside the conversation:
-    /// what its windows keep room for ([`Turn::marks_room`]).
-    pub marking: std::sync::OnceLock<Option<Marking>>,
+    /// The bot's own effort and the levels its model's family takes, and
+    /// whether the turn's model takes a change of effort inside the
+    /// conversation: what its windows keep room for ([`Turn::marks_room`]).
+    pub marking: std::sync::OnceLock<Marking>,
     /// The park this task continues, already claimed by the service: record
     /// its wait results, then keep going.
     pub resumed: Option<Waiting>,
@@ -1287,7 +1319,7 @@ impl Turn {
     /// The bytes and items of each of the window's marks on the turn's
     /// model, by index, an effort mark at the longest one's size.
     fn mark_sizes(&self, window: &agent_runtime::store::Window) -> Vec<(usize, usize, usize)> {
-        let Some(Some(marking)) = self.marking.get() else {
+        let Some(marking) = self.marking.get() else {
             return Vec::new();
         };
         let most: &MarkFn<'_> = &|_| Ok(Bytes::from(vec![b' '; Provider::EFFORT_MARK_MOST]));
@@ -1298,6 +1330,7 @@ impl Turn {
             marking.efforts.then_some(most),
             marking.persistent,
         ))
+        .and_then(|marks| with_permissions(window, marks))
         .map(|marks| {
             marks
                 .into_iter()
@@ -1316,7 +1349,7 @@ impl Turn {
             bytes: sizes.iter().map(|(_, bytes, _)| bytes).sum(),
             items: sizes.iter().map(|(.., count)| count).sum(),
         };
-        if let Some(Some(marking)) = self.marking.get()
+        if let Some(marking) = self.marking.get()
             && marking.persistent
             && persistent_turn(window, marking.own.as_deref(), marking.levels).is_some()
         {
@@ -4425,13 +4458,11 @@ impl Turn {
         // effort inside the conversation: then every call keeps the bot's.
         let marked = record.own_effort.is_some() && provider.takes_effort_marks(model);
         let persistent = provider.takes_persistent(model);
-        self.marking.get_or_init(|| {
-            (marked || persistent).then(|| Marking {
-                own: record.own_effort.as_deref().map(Box::from),
-                levels: provider.efforts(model),
-                efforts: marked,
-                persistent,
-            })
+        self.marking.get_or_init(|| Marking {
+            own: record.own_effort.as_deref().map(Box::from),
+            levels: provider.efforts(model),
+            efforts: marked,
+            persistent,
         });
         let mut inherited = context.view_sent.unwrap_or_else(|| {
             context
@@ -5513,7 +5544,7 @@ impl Turn {
             };
             // Only where the window kept room for them: on the turn's own
             // model, and on a fallback when the turn's model takes them too.
-            let marking = self.marking.get().and_then(Option::as_ref);
+            let marking = self.marking.get();
             let (marked, persistent) = marking.map_or((false, false), |marking| {
                 (
                     marking.efforts && provider.takes_effort_marks(model),
@@ -5538,14 +5569,19 @@ impl Turn {
                 marked && (record.own_effort.as_deref()).is_some_and(|own| levels.contains(&own));
             let own = (record.own_effort.as_deref()).filter(|_| marked && window.is_some());
             let mark = |level: &str| provider.effort_mark(level);
+            // Whether the items hold marks of effort or persistent mode,
+            // which a Claude request opts into; permissions need no opt-in.
+            let mut effort_marked = false;
             let marks = match (window, marking) {
                 (Some(window), Some(marking)) => {
                     let own = marking.own.as_deref();
-                    let mut marks: Vec<(i64, Bytes)> =
-                        window_marks(window, own, levels, marked.then_some(&mark), persistent)?
-                            .into_iter()
-                            .map(|(index, mark, _)| (window.ids[index], mark))
-                            .collect();
+                    let marks =
+                        window_marks(window, own, levels, marked.then_some(&mark), persistent)?;
+                    effort_marked = !marks.is_empty();
+                    let mut marks: Vec<(i64, Bytes)> = with_permissions(window, marks)?
+                        .into_iter()
+                        .map(|(index, mark, _)| (window.ids[index], mark))
+                        .collect();
                     marks.sort_unstable_by_key(|(id, _)| *id);
                     marks
                 }
@@ -5632,7 +5668,7 @@ impl Turn {
                         // the cache the bot's calls write.
                         web_search: searches(record),
                         fallback_credit: fallback.as_ref().and_then(|to| to.credit.as_deref()),
-                        effort_marks: own.is_some() && !marks.is_empty(),
+                        effort_marks: own.is_some() && effort_marked,
                         // The turn's own call parks it on a full ramp, to
                         // be woken when a place frees; one beside it waits.
                         asker: match accounting.beside {
@@ -6354,10 +6390,15 @@ impl Turn {
                 Ok(
                     Prepared::Shell { .. } | Prepared::Detach { .. } | Prepared::Terminal { .. },
                 ) if plan.escapes() => Err(agent_runtime::tools::escalation_refused()),
-                Ok(prepared) if confined => self.sandbox(record, workspace).await.map(|policy| {
-                    sandbox = policy;
-                    prepared
-                }),
+                Ok(prepared) if confined => (self.sandbox(record, workspace).await)
+                    .and_then(|policy| {
+                        let daemon = self.registry.daemon();
+                        Policy::for_call(policy, daemon, self.turn, &call.call_id)
+                    })
+                    .map(|policy| {
+                        sandbox = policy;
+                        prepared
+                    }),
                 // A sandboxed bot's read, which the daemon does outside any
                 // sandbox, keeps out of the folders no sandboxed bot reads.
                 Ok(prepared @ Prepared::Read { .. }) if record.sandboxed() => {
@@ -6921,7 +6962,8 @@ impl Turn {
             );
             return (call_id, Ok(failure(stopped)));
         }
-        let sandbox = match sandbox {
+        let daemon = self.registry.daemon();
+        let sandbox = match sandbox.and_then(|s| Policy::for_call(s, daemon, self.turn, &call_id)) {
             Ok(sandbox) => sandbox,
             Err(error) => return (call_id, Ok(failure(error))),
         };
@@ -7822,7 +7864,6 @@ impl AgentCall<'_> {
                 name,
                 message,
                 instructions,
-                agents,
                 profile,
                 model,
                 effort,
@@ -7886,7 +7927,7 @@ impl AgentCall<'_> {
                             &me,
                             &folder,
                             &name,
-                            (instructions, agents, profile),
+                            (instructions, profile),
                             model,
                             effort,
                             settings.as_ref().is_some_and(|s| s.contains_key("sandbox")),
@@ -8055,9 +8096,8 @@ impl AgentCall<'_> {
     /// What `create` makes a fresh agent with, made by this one (`me`, its
     /// record) in `workspace`, the folder this turn works in: its settings
     /// and compaction; the model and effort asked for, the profile's model,
-    /// or its own; instructions as `run --new` gives them (the text given,
-    /// the preamble, or with `agents` or a profile, those a client composes
-    /// for the folder, in the profile's role); the role's tools or its own,
+    /// or its own; instructions as given, or else those a client composes
+    /// for the folder, in the profile's role; the role's tools or its own,
     /// search kept to a model that has it; its settings, in the role's
     /// sandbox unless the call names one (`sandbox_asked`), with why the
     /// daemon will refuse a new agent in it when it is looser; and the
@@ -8068,7 +8108,7 @@ impl AgentCall<'_> {
         me: &Value,
         workspace: &std::path::Path,
         name: &str,
-        (given, agents, profile): (Option<String>, bool, Option<String>),
+        (given, profile): (Option<String>, Option<String>),
         model: Option<String>,
         effort: Option<String>,
         sandbox_asked: bool,
@@ -8080,13 +8120,12 @@ impl AgentCall<'_> {
                 "this agent's folder is not a name the daemon can pass on",
             ));
         };
-        // As `run --new`: the text given, the preamble alone, or, asked
-        // for, the folder's composed in a role or none. Composing reads
-        // the folder's files: off the runtime thread.
-        let (role, instructions) = match (given, agents || profile.is_some()) {
-            (Some(text), _) => (None, text),
-            (None, false) => (None, agent_client::policy::PREAMBLE.to_owned()),
-            (None, true) => {
+        // The text given, else the folder's, composed in a role or none, as
+        // Codex's sub-agents are told their folder's AGENTS.md. Composing
+        // reads the folder's files: off the runtime thread.
+        let (role, instructions) = match given {
+            Some(text) => (None, text),
+            None => {
                 let folder = workspace.clone();
                 // None of the folders kept from its sandbox is read for it,
                 // through a link its folder holds.
@@ -9017,8 +9056,11 @@ impl Lifts {
                 .await
                 .map_err(|_| Error::new("sandbox_unavailable"))
                 .flatten()
-                {
-                    Ok(policy) => policy.map(Arc::new),
+                .and_then(|policy| {
+                    let daemon = self.registry.daemon();
+                    Policy::for_call(policy.map(Arc::new), daemon, turn, &call.call_id)
+                }) {
+                    Ok(policy) => policy,
                     Err(error) => {
                         self.collect(
                             &bot.name,
@@ -11145,6 +11187,7 @@ mod tests {
             efforts: (turns.iter().enumerate())
                 .map(|(index, (effort, at))| (index, effort.map(Box::from), Some(*at)))
                 .collect(),
+            permissions: Vec::new(),
             item_bytes: 10 * turns.len() as i64,
             unsummarized: Default::default(),
             omitted_items: 0,
@@ -11247,6 +11290,42 @@ mod tests {
         let efforts = window_marks(&window, own, levels, Some(&mark), false).unwrap();
         assert_eq!(efforts.len(), 3);
         assert_eq!(&efforts[1].1[..], b"<high>");
+    }
+
+    /// A window's permissions go ahead of their prompts as developer items
+    /// on Responses and user items on Claude, before any other mark there.
+    #[test]
+    fn permissions_go_ahead_of_their_prompts_before_other_marks() {
+        use super::with_permissions;
+        use agent_runtime::codec::Family;
+        let mut window = turns(&[(None, 1), (None, 2), (None, 3)]);
+        window.permissions = vec![(0, "block".into()), (2, "saved".into())];
+        let other = vec![
+            (1, bytes::Bytes::from_static(b"<e1>"), 1),
+            (2, bytes::Bytes::from_static(b"<e2>"), 1),
+        ];
+        let marks = with_permissions(&window, other).unwrap();
+        let developer = |text: &str| {
+            format!(r#"{{"content":[{{"text":"{text}","type":"input_text"}}],"role":"developer"}}"#)
+        };
+        assert_eq!(
+            (marks.iter())
+                .map(|(at, mark, count)| (*at, String::from_utf8(mark.to_vec()).unwrap(), *count))
+                .collect::<Vec<_>>(),
+            [
+                (0, developer("block"), 1),
+                (1, "<e1>".into(), 1),
+                (2, format!("{},<e2>", developer("saved")), 2),
+            ]
+        );
+        window.family = Family::Anthropic;
+        let marks = with_permissions(&window, Vec::new()).unwrap();
+        let user: serde_json::Value = serde_json::from_slice(&marks[0].1).unwrap();
+        assert_eq!(user["role"], "user");
+        assert!(user.to_string().contains("block"), "{user}");
+        // A window with none keeps its marks as they are.
+        window.permissions.clear();
+        assert!(with_permissions(&window, Vec::new()).unwrap().is_empty());
     }
 
     #[test]

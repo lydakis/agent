@@ -6,7 +6,7 @@ import os
 import tempfile
 from pathlib import Path
 from unittest import skipUnless
-from tests.test_runtime import AnthropicModel, ModelFixture, is_summary
+from tests.test_runtime import AnthropicModel, ModelFixture, is_summary, UNTOLD
 from bench.runtime_client import Client, node_item
 from bench.targets import clean_env
 
@@ -201,7 +201,7 @@ class ElisionTests(ModelFixture):
         # paced once. It parks nothing; its pool's block parks the call
         # beside it, and the daemon restarts while the turn waits. A later
         # boundary summarizes again, after the stub.
-        client = self.client(tools='shell,read', settings={'context_bytes': 65536})
+        client = self.client(tools='shell,read', settings={**UNTOLD, 'context_bytes': 65536})
         client.request('create', bot='Bob', workspace=str(self.path), tools=['shell', 'read'],
                        compaction_instructions='Summarize.')
         # The summary's refusal closes the pool for its Retry-After. The turn
@@ -219,7 +219,7 @@ class ElisionTests(ModelFixture):
         client.receive(lambda m: m.get('event') == 'turn_paced' and m.get('turn') == turn, timeout=30)
         client.close(kill=True)
         client = Client(self.binary, self.path / 'state.sqlite', self.url,
-                        settings={'context_bytes': 65536}, tools='shell,read')
+                        settings={**UNTOLD, 'context_bytes': 65536}, tools='shell,read')
         self.addCleanup(client.close)
         # It resumes once the pool opens again.
         ended = client.finished(turn, timeout=30)

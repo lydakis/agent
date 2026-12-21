@@ -2,13 +2,13 @@
 import os
 from unittest import skipUnless
 
-from tests.test_runtime import ModelFixture
+from tests.test_runtime import ModelFixture, UNTOLD
 
 
 @skipUnless(os.environ.get('AGENT_TEST_RUNTIME') == '1', 'requires built Rust runtime')
 class TurnMetadataTests(ModelFixture):
     def test_metadata_job_budget_survives_restart_and_historical_fork(self):
-        client = self.client()
+        client = self.client(settings=UNTOLD)
         client.request('create', bot='Bob', workspace=str(self.path))
 
         def complete(bot, prompt):
@@ -29,7 +29,7 @@ class TurnMetadataTests(ModelFixture):
         self.assertIn('result', client.request('fork', source='Bob', bot='Branch',
                                               checkpoint=checkpoint))
         client.close()
-        client = self.client()
+        client = self.client(settings=UNTOLD)
         _, request = complete('Branch', 'alternative')
         texts = [item['content'][0]['text'] for item in request['input']]
         self.assertEqual(texts, ['first', 'reply:first', 'alternative'])

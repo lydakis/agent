@@ -29,6 +29,8 @@ pub struct Settings {
     pub project_colors: bool,
     /// The color each project pins, by project.
     pub project_color: std::collections::BTreeMap<String, String>,
+    /// Whether listen is set up: the listen mark is drawn only then.
+    pub listen: bool,
     /// The person's own margin notes: name, title and what each shows.
     pub notes: Vec<(String, String, crate::margin::Body)>,
 }
@@ -68,6 +70,7 @@ impl Settings {
             margin_note_lines: sonny.margin_note_lines,
             project_colors: sonny.project_colors,
             project_color: sonny.project_color,
+            listen: sonny.listen.on,
             notes: (sonny.notes.into_iter())
                 .map(|note| {
                     let body = match note.live {

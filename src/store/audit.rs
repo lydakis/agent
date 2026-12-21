@@ -210,6 +210,77 @@ fn end(conn: &Connection, id: i64, now_ms: i64, outcome: &str) -> Result<()> {
     Ok(())
 }
 
+/// Hosts one call's proxy let through or refused alike, folded: the
+/// first heard, when the last of them was, and how many.
+#[derive(Debug, Clone)]
+pub struct Heard {
+    pub turn: i64,
+    /// The call's id, or its step's (`CALL/STEP`).
+    pub call: String,
+    pub reached: crate::sandbox::proxy::Reached,
+    pub last_ms: i64,
+    pub count: i64,
+}
+
+impl Heard {
+    /// One host heard once.
+    pub fn once(turn: i64, call: String, reached: crate::sandbox::proxy::Reached) -> Heard {
+        let last_ms = reached.at_ms;
+        Heard {
+            turn,
+            call,
+            reached,
+            last_ms,
+            count: 1,
+        }
+    }
+}
+
+/// Keep each host a sandboxed call's proxy let through or refused with
+/// the call's row, or its step's: one row for each host, port, protocol
+/// and reason, counting how often and when first and last. A call with
+/// no row, as none of a trimmed trail has, keeps none.
+pub fn hosts(conn: &Connection, heard: &[Heard]) -> Result<()> {
+    // A call's row by its call; a step's by its call and step, as the
+    // step's own row of `steps` goes once its call answers.
+    let mut row = conn.prepare_cached(
+        "SELECT CASE WHEN ?3 IS NULL THEN (SELECT audit FROM tools WHERE turn=?1 AND call_id=?2)
+            ELSE (SELECT id FROM audit WHERE turn=?1 AND call_id=?3 AND step=?4
+                  ORDER BY id DESC LIMIT 1) END",
+    )?;
+    let mut keep = conn.prepare_cached(
+        "INSERT INTO audit_hosts(audit,host,port,protocol,reason,first_ms,last_ms,count)
+         SELECT ?1,?2,?3,?4,?5,?6,?7,?8 WHERE EXISTS(SELECT 1 FROM audit WHERE id=?1)
+         ON CONFLICT DO UPDATE SET first_ms=MIN(first_ms,excluded.first_ms),
+            last_ms=MAX(last_ms,excluded.last_ms),count=count+excluded.count",
+    )?;
+    for Heard {
+        turn,
+        call,
+        reached,
+        last_ms,
+        count,
+    } in heard
+    {
+        let (launcher, step) = call.split_once('/').unzip();
+        let audit: Option<i64> =
+            row.query_row(params![turn, call, launcher, step], |r| r.get(0))?;
+        if let Some(audit) = audit {
+            keep.execute(params![
+                audit,
+                reached.host,
+                reached.port,
+                reached.protocol,
+                reached.reason,
+                reached.at_ms,
+                last_ms,
+                count,
+            ])?;
+        }
+    }
+    Ok(())
+}
+
 /// What a read of the trail asks for: newest first, older than `before`
 /// (an id), within `since_ms`..`until_ms`, and only rows that match every
 /// field given; `bot` may be a pattern of * ? and [...].
@@ -387,6 +458,7 @@ pub fn read(conn: &Connection, query: &Query) -> Result<Value> {
     }
     let more = rows.len() > limit;
     rows.truncate(limit);
+    attach_hosts(conn, &mut rows)?;
     let next_before = match more {
         true => rows.last().map(|row| row["id"].clone()),
         false => None,
@@ -394,14 +466,72 @@ pub fn read(conn: &Connection, query: &Query) -> Result<Value> {
     Ok(json!({"rows": rows, "next_before": next_before}))
 }
 
-/// Delete up to [`TRIM_PIECE`] of the oldest rows below id `before`: how
-/// many went. A trim is a series of these until one deletes none.
-pub fn trim(conn: &Connection, before: i64) -> Result<usize> {
-    Ok(conn
+/// Each row of a page, newest first, with `hosts`: the hosts its
+/// commands' proxy let through or refused, as Codex's audit events name
+/// them, in the order first reached. A row whose commands reached none
+/// has no `hosts`. A page holds at most [`PAGE`] of them in all, so a call
+/// that reached thousands of hosts keeps its page small: a row past that
+/// says how many it left out in `hosts_more`.
+fn attach_hosts(conn: &Connection, rows: &mut [Value]) -> Result<()> {
+    let mut found = conn.prepare_cached(
+        "SELECT host,port,protocol,reason,first_ms,last_ms,count FROM audit_hosts
+         WHERE audit=? ORDER BY first_ms LIMIT ?",
+    )?;
+    let mut counted = conn.prepare_cached("SELECT COUNT(*) FROM audit_hosts WHERE audit=?")?;
+    let mut room = PAGE;
+    for row in rows.iter_mut() {
+        let Some(id) = row["id"].as_i64() else {
+            continue;
+        };
+        let reached = found
+            .query_map(params![id, room as i64], |r| {
+                let reason: String = r.get(3)?;
+                Ok(json!({
+                    "host": r.get::<_, String>(0)?,
+                    "port": r.get::<_, i64>(1)?,
+                    "protocol": r.get::<_, String>(2)?,
+                    "decision": if reason == "allow" { "allow" } else { "deny" },
+                    "reason": reason,
+                    "first_ms": r.get::<_, i64>(4)?,
+                    "last_ms": r.get::<_, i64>(5)?,
+                    "count": r.get::<_, i64>(6)?,
+                }))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if reached.len() == room {
+            let all: i64 = counted.query_row([id], |r| r.get(0))?;
+            if all > room as i64 {
+                row["hosts_more"] = (all - room as i64).into();
+            }
+        }
+        room -= reached.len();
+        if !reached.is_empty() {
+            row["hosts"] = Value::Array(reached);
+        }
+    }
+    Ok(())
+}
+
+/// Delete up to [`TRIM_PIECE`] of the oldest rows below id `before`, the
+/// hosts kept with them first, a piece of those at a time: how many rows
+/// went, and whether any row or host below `before` is left. A trim is a
+/// series of these until none is.
+pub fn trim(conn: &Connection, before: i64) -> Result<(usize, bool)> {
+    let hosts = conn
+        .prepare_cached(
+            "DELETE FROM audit_hosts WHERE (audit,host,port,protocol,reason) IN
+                (SELECT audit,host,port,protocol,reason FROM audit_hosts WHERE audit<? LIMIT ?)",
+        )?
+        .execute(params![before, TRIM_PIECE as i64])?;
+    if hosts == TRIM_PIECE {
+        return Ok((0, true));
+    }
+    let trimmed = conn
         .prepare_cached(
             "DELETE FROM audit WHERE id IN (SELECT id FROM audit WHERE id<? ORDER BY id LIMIT ?)",
         )?
-        .execute(params![before, TRIM_PIECE as i64])?)
+        .execute(params![before, TRIM_PIECE as i64])?;
+    Ok((trimmed, trimmed == TRIM_PIECE))
 }
 
 /// The id below which a trim to `before_ms` deletes: the first row at or

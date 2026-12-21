@@ -5,6 +5,7 @@ import fcntl
 import functools
 import hashlib
 import http.server
+import shlex
 import shutil
 import sys
 import json
@@ -826,7 +827,7 @@ class SocketAndCliTests(ModelFixture):
 
     def test_daemon_limits_match_on_startup_and_attach_and_bots_keep_their_settings(self):
         flags = ['--idle-exit', '0', '--stall-timeout', '30s', '--durability', 'normal']
-        self.agent('run', *self.common, *flags, '--context-bytes', '1024', '--context-items', '2',
+        self.agent('run', *self.common, *flags, '--context-bytes', '1024', '--context-items', '3',
                    '--cache-ttl', '1h', '--new', '--bot', 'Bob', 'hi')
         self.agent('run', *self.again, *flags, '--bot', 'Bob', 'again')
         control = Connection(self.socket)
@@ -834,7 +835,7 @@ class SocketAndCliTests(ModelFixture):
         settings = control.request('inspect', bot='Bob')['result']['settings']
         self.assertEqual((settings['context_bytes'], settings['context_items'], settings['compact_at'],
                           settings['cache_ttl'], settings['max_output_tokens']),
-                         (1024, 2, 75, '1h', None))
+                         (1024, 3, 75, '1h', None))
         # The daemon checks each setting's range and creates nothing it refuses.
         small = self.agent('run', *self.common, '--context-bytes', '512', '--new', '--bot', 'Small', 'hi', check=False)
         self.assertEqual(small.returncode, 1)
@@ -2606,9 +2607,62 @@ class CliTests(ModelFixture):
         bad = subprocess.run([str(self.binary), 'tool', '--writable', str(work), '--domain', 'x.com',
                               'shell', '{"command":"true"}'], env=clean_env(), capture_output=True, text=True)
         self.assertEqual((bad.returncode, json.loads(bad.stderr)['error']), (2, 'usage'))
-        every = subprocess.run([str(self.binary), 'tool', '--writable', str(work), '--network', '--domain', '*',
+        # A lone `*` lets every host through, but a local address only by
+        # its own name, as Codex's allowlist; denied, it is refused.
+        self.assertIn('x-proxy-error: blocked-by-local-network',
+                      shell(f"curl -s -i -m 5 --noproxy '' {url}", '*')['stdout'])
+        self.assertEqual(shell(through, '*', '127.0.0.1')['stdout'], 'through the proxy\n')
+        every = subprocess.run([str(self.binary), 'tool', '--writable', str(work), '--network', '--domain', '*=deny',
                                 'shell', '{"command":"true"}'], env=clean_env(), capture_output=True, text=True)
         self.assertEqual(every.returncode, 2, every.stderr)
+        # Other TCP goes by the same port as SOCKS5, under the same list.
+        self.assertIn('ALL_PROXY=socks5h://127.0.0.1:', shell('env', '127.0.0.1')['stdout'])
+        socks = f"curl -s -m 5 --noproxy '' --proxy \"$ALL_PROXY\" {url}"
+        self.assertEqual(shell(socks, '127.0.0.1')['stdout'], 'through the proxy\n')
+        self.assertNotEqual(shell(socks + '; echo " $?"', '**.example.org')['stdout'].split()[-1], '0')
+
+    @unittest.skipUnless(shutil.which('bwrap') and shutil.which('curl'), 'needs bubblewrap and curl')
+    def test_the_hosts_a_sandboxed_call_reached_are_kept_with_it_in_the_audit_trail(self):
+        # A Python script's curl reaches one host and is refused another:
+        # the trail shows the script's call, and with it both hosts. The
+        # machine's loopback is reached through the proxy, by its literal.
+        served = self.path/'reached-served'
+        served.mkdir()
+        (served/'page').write_text('reached\n')
+        server = http.server.ThreadingHTTPServer(
+            ('127.0.0.1', 0), functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(served)))
+        server.RequestHandlerClass.log_message = lambda *_: None
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        port = server.server_port
+        work = self.path/'reached-work'
+        work.mkdir()
+        store = self.path/'reached.db'
+        env = {**clean_env(), 'AGENT_BIN': str(self.binary)}
+        run = lambda *args: subprocess.run([str(self.binary), *args], env=env, capture_output=True,
+                                           text=True, timeout=60, cwd=work)
+        started = run('start', '--store', str(store), '--provider', f'openai=responses,{self.url}')
+        self.addCleanup(run, 'shutdown', '--store', str(store))
+        self.assertEqual(started.returncode, 0, started.stderr)
+        script = ("import subprocess\n"
+                  f"subprocess.run(['curl', '-s', '-m', '5', '--noproxy', '', 'http://127.0.0.1:{port}/page'])\n"
+                  "subprocess.run(['curl', '-s', '-m', '5', 'https://blocked.example/'])\n")
+        ran = run('run', '--store', str(store), '--new', '--bot', 'r', '--model', 'openai/synthetic-model',
+                  '--tools', 'shell', '--sandbox', 'workspace-write', '--network', '--domain', '127.0.0.1',
+                  'calls:' + json.dumps([['shell', {'command': 'python3 -c ' + shlex.quote(script)}]]))
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+        # Kept by a daemon task after the call: read until it is there.
+        for _ in range(50):
+            rows = json.loads(run('audit', '--store', str(store), '--bot', 'r').stdout)
+            shells = [row for row in rows if row['tool'] == 'shell']
+            if shells and len(shells[0].get('hosts', [])) == 2:
+                break
+            time.sleep(0.1)
+        hosts = [(h['host'], h['port'], h['protocol'], h['decision'], h['reason']) for h in shells[0]['hosts']]
+        self.assertEqual(hosts, [('127.0.0.1', port, 'http', 'allow', 'allow'),
+                                 ('blocked.example', 443, 'https_connect', 'deny', 'not_allowed')])
+        pretty = run('audit', '--store', str(store), '--bot', 'r', '--pretty').stdout
+        self.assertIn(f'reached 127.0.0.1:{port} refused blocked.example:443 (not_allowed)', pretty)
 
     @unittest.skipUnless(shutil.which('bwrap') or sys.platform == 'darwin', 'sandboxes need bubblewrap')
     def test_a_daemon_started_by_a_name_in_sonny_s_programs_still_writes_for_a_sandboxed_bot(self):
