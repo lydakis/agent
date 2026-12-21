@@ -528,6 +528,33 @@ pub const SETTINGS: &[Setting] = &[
         default: "",
     },
     Setting {
+        key: "sonny.listen.on",
+        group: "Voice",
+        name: "listen",
+        label: "read replies aloud with Amazon Polly: the listen mark, /listen",
+        about: "whether `/listen`, `/listen auto` and the listen mark under an agent's reply read replies aloud, word for word, with Amazon Polly's generative voices; it needs AWS credentials allowed to use `polly:StartSpeechSynthesisStream`; off, no mark is drawn and `/listen` says how to turn it on; read as a window opens and as `/config` closes",
+        values: SWITCH,
+        default: "false",
+    },
+    Setting {
+        key: "sonny.listen.voice",
+        group: "Voice",
+        name: "listen voice",
+        label: "the Polly generative voice /listen reads in, by name",
+        about: "the Amazon Polly generative voice `/listen` reads in, by Polly's name for it (`Matthew`, `Ruth`, `Stephen` and others); read as a reading starts its helper",
+        values: &[],
+        default: "Matthew",
+    },
+    Setting {
+        key: "sonny.listen.region",
+        group: "Voice",
+        name: "listen region",
+        label: "the AWS region Polly runs in for /listen; unset, the AWS chain's",
+        about: "the AWS region Amazon Polly runs in for `/listen`, one with its generative voices, such as us-east-1 or us-west-2; unset, the region the AWS chain gives; read as a reading starts its helper",
+        values: &[],
+        default: "",
+    },
+    Setting {
         key: "sonny.sky_haiku_daily",
         group: "",
         name: "sky haiku daily",
@@ -1154,7 +1181,7 @@ mod tests {
                 assert!(!setting.name.contains(['_', '.']), "{}", setting.name);
             }
         }
-        assert_eq!(listed().len(), 50);
+        assert_eq!(listed().len(), 53);
         // What only tunes stays in the file, and in the reference.
         for key in [
             "sonny.sky_haiku_daily",
@@ -1236,7 +1263,10 @@ mod tests {
         // Up from the first wraps to the last.
         let mut view = View::at(PathBuf::from("/nowhere/config.toml"));
         press(&mut view, KeyCode::Up);
-        assert_eq!(view.picked().map(|at| SETTINGS[at].name), Some("speaker"));
+        assert_eq!(
+            view.picked().map(|at| SETTINGS[at].name),
+            Some("listen region")
+        );
         // Typing narrows, best first, without group names.
         let mut view = View::at(PathBuf::from("/nowhere/config.toml"));
         for c in "view".chars() {

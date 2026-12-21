@@ -13,6 +13,7 @@ from pathlib import Path
 from bench.runtime_client import Client, node_item
 from tests import test_runtime
 from tests.test_responses_socket import serve
+from tests.test_runtime import UNTOLD
 
 DONE = {'name': 'done_here', 'description': 'End the turn.', 'result': 'Ended.', 'ends_turn': True,
         'parameters': {'type': 'object', 'properties': {}, 'additionalProperties': False}}
@@ -103,7 +104,7 @@ class ResponsesEndTurnTests(test_runtime.ModelFixture):
     def test_a_steer_with_no_room_to_join_leaves_the_round_s_ending_as_it_was(self):
         # 4 KiB of context keeps 3 KiB for the running turn: a 3.5 KiB steer
         # cannot join it, so the round that ended the turn still ends it.
-        client = self.client('echo', settings={'context_bytes': 4096})
+        client = self.client('echo', settings={**UNTOLD, 'context_bytes': 4096})
         client.request('create', bot='Lead', workspace=str(self.path), declare=[DONE])
         self.model.call_script = [('done_here', {})]
         self.model.hold_script_at = 0

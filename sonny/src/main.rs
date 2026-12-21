@@ -67,6 +67,7 @@ mod key_loop_test;
 mod link;
 mod links;
 mod list;
+mod listen;
 mod live;
 mod login;
 mod look;
@@ -217,11 +218,10 @@ const IDLE_FRAME: Duration = Duration::from_secs(1);
 /// template's blanks read: a margin's file poll's pace.
 const SOURCES_FRESH: Duration = Duration::from_secs(1);
 /// How often a window looks round (its jobs' answers, what it reads now
-/// and then, what moves) while something on it moves or it heard from the
-/// person or the daemon within [`LIVELY_FOR`]; otherwise once a frame, so
-/// an idle window wakes once a second, not ten times.
+/// and then, what moves) while something on it moves ([`App::moving`]);
+/// otherwise once a frame, so a still window wakes once a second, not ten
+/// times. Keys and the daemon's events wake it at once either way.
 const LIVELY_TICK: Duration = Duration::from_millis(100);
-const LIVELY_FOR: Duration = Duration::from_secs(5);
 
 /// The terminal's keys, mouse and answers, sent on as they come until the
 /// window lets go of `keys`. The read blocks until the terminal says
@@ -251,38 +251,19 @@ async fn read_keys(keys: tokio::sync::mpsc::UnboundedSender<Event>) {
     }
 }
 
-/// How long a window waits before it looks round again: [`LIVELY_TICK`]
-/// while something on it moves or it heard from the person or the daemon
-/// within [`LIVELY_FOR`], `quiet` ago; otherwise a frame.
-fn tick_every(moving: bool, quiet: Duration) -> Duration {
-    match moving || quiet < LIVELY_FOR {
-        true => LIVELY_TICK,
-        false => IDLE_FRAME,
-    }
-}
-
-/// Whether looking round redraws the window: while something moves, on an
-/// idle window's tick, which is its frame and moves its clocks on, and
-/// once a frame has passed since the last draw (`drawn` ago).
-fn tick_draws(moving: bool, lively: bool, drawn: Option<Duration>) -> bool {
-    moving || !lively || drawn.is_none_or(|ago| ago >= IDLE_FRAME)
-}
 /// How much history a window reads in its first batch: about a
 /// screenful, drawn at once; the pages above it are read beside the loop
 /// and drawn as they come ([`App::older`]), as on scrolling up.
 const HISTORY_ITEMS: u64 = OLDER_ITEMS;
-/// How many nodes a page of the walk back to the last node drawn reads,
-/// on reconnecting or a repaint: every page is read before any is drawn,
-/// so fewer, larger pages.
-const EVERY_PAGE_NODES: u64 = 200;
 /// The most of a waiting message's words read to stage it: all the
 /// daemon gives one `prompts` read, past what a staged row shows unfolded.
 const PROMPT_READ_BYTES: usize = 256 * 1024;
 /// How much older history is drawn at a time as the view nears its top:
 /// a page drawn while the wheel turns, so small enough not to stall it.
 const OLDER_ITEMS: u64 = 50;
-/// How many nodes the way up to the first turn reads at a time, cut
-/// into pages of [`OLDER_ITEMS`].
+/// A walk through history references, either up to the first turn or
+/// back to the last node drawn on reconnect. Ask for the daemon's full
+/// page. Bodies and the pages drawn on scroll keep their smaller limits.
 const WALKED_ITEMS: u64 = 400;
 /// How long a read that failed, or was cut short, waits before it is
 /// asked again: the pages it would draw wait, and what was drawn of it is
@@ -4775,6 +4756,11 @@ async fn run() -> Result<bool, String> {
     app.pinned = settings.project_color.clone();
     set_measure(settings.text_width);
     app.drag_width = settings.drag_width;
+    // Listening the window before left on is this one's now, unless
+    // listen was turned off meanwhile: stopped once voice, which may be
+    // reading, has come too ([`App::voice_comes`]).
+    app.listen = listen::Listen::left();
+    app.screen.listen = settings.listen;
     margin::set_limits(settings.margin_notes, settings.margin_note_lines);
     app.blanks.store = Some(app.options.store.clone());
     app.set_template_settings(&settings);
@@ -4856,6 +4842,8 @@ async fn run() -> Result<bool, String> {
         if let Some(voice) = voice::Voice::left() {
             voice.leave();
         }
+        // Listening this window took as it opened goes back with it.
+        app.listen_leaves();
         return Ok(true);
     }
     // What the window still reads beside it, no one will see: hung up,
@@ -6493,10 +6481,11 @@ fn unknown_command(prompt: &str) -> Option<String> {
 /// the slash: name and what it does, in the Sonny Rulebook's order (talk,
 /// agents, this agent, work without you, every project, Sonny). Each
 /// has one name.
-const COMMANDS: [(&str, &str); 31] = [
+const COMMANDS: [(&str, &str); 32] = [
     ("/side", "Start a side chat with a copy of this agent"),
     ("/zen", "Talk about one thing and keep the rest for later"),
     ("/voice", "Talk with this agent out loud"),
+    ("/listen", "Hear one of the agent's replies read aloud"),
     ("/reply", "Quote one of the agent's replies to answer it"),
     ("/react", "React to one of the agent's replies"),
     ("/copy", "Copy the last reply as Markdown"),
@@ -6553,6 +6542,9 @@ const ZEN_ENDS: &str = "End zen and hear what was kept";
 
 /// `/voice`'s line while voice is on.
 const VOICE_ENDS: &str = "Stop voice";
+
+/// `/listen`'s line while a reading plays or waits.
+const LISTEN_ENDS: &str = "Stop reading aloud";
 
 /// `/pin`'s line while this window's agent is pinned.
 const UNPIN: &str = "Unpin this agent";
@@ -7114,6 +7106,18 @@ enum Switching {
     },
     /// What the window says instead.
     Failed(String),
+}
+
+/// Whose the list of the bot's replies is, open over the composer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum RepliesFor {
+    /// `/react`'s: the pick answers the emoji sent next.
+    #[default]
+    React,
+    /// `/reply`'s: the pick is quoted.
+    Reply,
+    /// `/listen`'s: the pick is read aloud.
+    Listen,
 }
 
 /// What waits on a reply's first line ([`App::reply_first`]).
@@ -7709,6 +7713,7 @@ struct Search {
     /// among equals: their place in `prompts`, and the chars matched.
     found: Vec<(usize, Vec<usize>)>,
     pick: usize,
+    wide: Option<(usize, usize)>,
 }
 
 impl Search {
@@ -7718,6 +7723,7 @@ impl Search {
             typed: String::new(),
             found: Vec::new(),
             pick: 0,
+            wide: None,
         };
         search.narrow();
         search
@@ -7733,13 +7739,54 @@ impl Search {
         (Line::from(keys), cursor as u16)
     }
 
+    /// Only build the rows on screen. The reverse band still reaches the
+    /// widest match, even when it is off screen. Keep that width until
+    /// the filter or terminal width changes, and stop measuring as soon
+    /// as one row fills the available columns.
+    fn rows(&mut self, width: usize, room: usize) -> Vec<Line<'static>> {
+        let shown = list::window(self.found.len(), self.pick, room);
+        if shown.is_empty() {
+            return vec![Line::default()];
+        }
+        let limit = width.saturating_sub(6);
+        let wide = match self.wide {
+            Some((at, wide)) if at == limit => wide,
+            _ => {
+                let mut wide = 0;
+                for &(at, _) in &self.found {
+                    let text = &self.prompts[at].1;
+                    wide = wide.max(transcript::cut_width(text, limit));
+                    if wide >= limit.max(1) {
+                        break;
+                    }
+                }
+                self.wide = Some((limit, wide));
+                wide
+            }
+        };
+        let first = shown.start;
+        let items: Vec<_> = self.found[shown]
+            .iter()
+            .map(|(at, found)| {
+                let text = &self.prompts[*at].1;
+                list::Item::new(transcript::cut(text, limit), "").found(found)
+            })
+            .collect();
+        list::lines_of(&items, first, self.pick, (wide, false), width)
+    }
+
     /// The matches for what is typed now, the best picked.
     fn narrow(&mut self) {
+        self.wide = None;
+        self.pick = 0;
+        if self.typed.is_empty() {
+            self.found = (0..self.prompts.len()).map(|at| (at, Vec::new())).collect();
+            return;
+        }
         let texts = self.prompts.iter().map(|(_, text)| text.as_str());
         self.found = (fuzzy::rank(texts, &self.typed, |_| 0.0).into_iter())
             .map(|(at, found)| (at, found.at))
             .collect();
-        self.pick = 0;
     }
 }
 
@@ -8157,8 +8204,9 @@ struct App {
     /// replies as they were when it opened: one that comes or goes while
     /// it is open moves no row onto another reply.
     reacting: Option<(Vec<(i64, String)>, list::Picker)>,
-    /// The list is `/reply`'s: the pick is quoted, not reacted to.
-    quoting: bool,
+    /// Whose that list is: `/react`'s, `/reply`'s (the pick quoted) or
+    /// `/listen`'s (the pick read aloud).
+    replies_for: RepliesFor,
     /// The messages quoted over what is being written, in the order
     /// picked: each one row over the composer, sent with the words.
     quotes: Vec<Quote>,
@@ -8514,6 +8562,12 @@ struct App {
     /// The conversation being read for the voice model, beside the
     /// window, as voice starts here or comes here ([`App::voice_seeded`]).
     voice_seed: Option<tokio::task::JoinHandle<Vec<Value>>>,
+    /// `/listen`: replies read aloud, and auto.
+    listen: listen::Listen,
+    /// Replies to read aloud, each read from the daemon beside the
+    /// window, in the order asked ([`App::listen_reads_came`]).
+    listen_reads:
+        std::collections::VecDeque<(i64, tokio::sync::oneshot::Receiver<Result<String, String>>)>,
     /// The running turn, or the newest, was started by something other
     /// than the person: another agent, a task's news, the lookout.
     elsewhere: bool,
@@ -8710,8 +8764,8 @@ struct App {
     /// When what runs for this agent in the background was last read, for
     /// what of it failed.
     behind_read: Option<Instant>,
-    /// How the turns fires sent ended, asked beside the loop.
-    behind: Option<tokio::task::JoinHandle<HashMap<String, Value>>>,
+    /// What runs for this agent in the background, read beside the loop.
+    behind: Option<tokio::task::JoinHandle<Option<Behind>>>,
     /// Keep the last disk and temporary-folder alerts as the next sample
     /// runs, at most one per window even across closing and reopening.
     temp_read: Option<(Instant, Alerts)>,
@@ -9029,6 +9083,26 @@ fn seat_profile(made: Option<&str>, lead: bool, folder: &std::path::Path) -> Opt
             .ok()
             .and_then(|info| project::lead_profile(&info).ok()),
         (None, false) => None,
+    }
+}
+
+/// A notice `width` wide that ends in a door, the words after its last
+/// ` · `: too long, the words before it are cut at a word with `…` and
+/// the door stays, as a way on is what the notice is for. A word's
+/// trailing `:`, `;` or `,` goes with the cut.
+fn keep_door(notice: &str, width: usize) -> String {
+    match notice.rsplit_once(" · ") {
+        Some((why, door)) if notice.width() > width && door.width() + 4 < width => {
+            let room = width - door.width() - 4;
+            let ends = why.match_indices(' ').map(|(at, _)| at);
+            let kept = ends
+                .map(|at| why[..at].trim_end_matches([' ', ':', ';', ',']))
+                .take_while(|kept| kept.width() <= room)
+                .last()
+                .unwrap_or_default();
+            format!("{kept}… · {door}")
+        }
+        _ => notice.to_owned(),
     }
 }
 
@@ -10557,7 +10631,7 @@ impl App {
             quote_reading: None,
             picking: None,
             reading_first: std::collections::VecDeque::new(),
-            quoting: false,
+            replies_for: RepliesFor::React,
             quotes: Vec::new(),
             reacting: None,
             finding: None,
@@ -10692,6 +10766,8 @@ impl App {
             zen: None,
             voice: None,
             voice_seed: None,
+            listen: listen::Listen::default(),
+            listen_reads: std::collections::VecDeque::new(),
             elsewhere: false,
             colors: false,
             pinned: BTreeMap::new(),
@@ -10902,7 +10978,6 @@ impl App {
         mut keys: tokio::sync::mpsc::UnboundedReceiver<Event>,
     ) -> Result<(), String> {
         let mut ticked = Instant::now();
-        let mut heard = Instant::now();
         // A terminal waking with the Mac can be slow to answer the cursor
         // query a resize makes, and a draw then fails; the next tick draws
         // again, and only a terminal that keeps failing ends the client.
@@ -10994,6 +11069,7 @@ impl App {
                 // not taken yet is the next window's.
                 if self.switch_to.is_some() {
                     self.voice_leaves();
+                    self.listen_leaves();
                     let mut left = KEYS_LEFT.lock().unwrap_or_else(|e| e.into_inner());
                     while let Ok(event) = keys.try_recv() {
                         if matches!(event, Event::Key(_) | Event::Paste(_)) {
@@ -11003,14 +11079,15 @@ impl App {
                 }
                 return Ok(());
             }
-            let every = tick_every(self.moving(), heard.elapsed());
-            let lively = every == LIVELY_TICK;
+            let every = match self.moving() {
+                true => LIVELY_TICK,
+                false => IDLE_FRAME,
+            };
             let next_tick = ticked + every;
             // The event the last burst of the wheel's notches stopped at,
             // before any newer.
             if let Some(key) = held.take() {
                 keyed = true;
-                heard = Instant::now();
                 self.key(key).await;
                 continue;
             }
@@ -11018,20 +11095,20 @@ impl App {
             // any key typed after.
             if self.switching_to.is_none() && !self.typed_ahead.is_empty() {
                 keyed = true;
-                heard = Instant::now();
                 self.key_typed_ahead().await;
                 continue;
             }
             if let Some(at) = reading::next_change() {
                 sign_due = Some(sign_due.map_or(at, |due| due.min(at)));
             }
-            let meter_due = (self.voice.as_ref()).and_then(|voice| voice.meter.due());
+            let meter_due = (self.voice.as_ref())
+                .and_then(|voice| voice.meter.due())
+                .or(self.listen.helper.as_ref().and(self.listen.meter.due()));
             tokio::select! {
                 // Keys first: whatever else is ready waits for them.
                 biased;
                 Some(key) = keys.recv() => {
                     keyed = true;
-                    heard = Instant::now();
                     let (wheel, chat) = (is_wheel(&key), self.over_chat(&key));
                     self.key(key).await;
                     if wheel {
@@ -11066,7 +11143,6 @@ impl App {
                         continue;
                     }
                     changed = true;
-                    heard = Instant::now();
                     match event {
                         Some(event) => self.unheard = Some(event),
                         None => self.cut = true,
@@ -11084,7 +11160,6 @@ impl App {
                     }
                 } => {
                     changed = true;
-                    heard = Instant::now();
                     // What the layout's worker said, between the daemon's events.
                     let event = match news {
                         Ok(event) => event,
@@ -11151,13 +11226,21 @@ impl App {
                     changed = true;
                     self.voice_came(came);
                 }
+                // What the helper reading aloud said, while voice is off.
+                came = self.listen.came() => {
+                    changed = true;
+                    self.listen_came(came);
+                }
                 // The meter's next cell, while it moves.
                 _ = tokio::time::sleep_until(meter_due.unwrap_or(next_tick).into()), if meter_due.is_some() => {
                     changed |= (self.voice.as_mut()).is_some_and(|voice| voice.meter.advance(Instant::now()));
+                    changed |= self.listen.helper.is_some() && self.listen.meter.advance(Instant::now());
                 }
                 _ = tokio::time::sleep_until(next_tick.into()) => {
+                    // Each tick is a frame: what moves moves on, and a
+                    // still window's clocks count on.
                     ticked = Instant::now();
-                    changed |= tick_draws(self.moving(), lively, drawn.map(|at| at.elapsed()));
+                    changed = true;
                 }
                 _ = tokio::time::sleep_until(sign_due.unwrap_or(next_tick).into()), if sign_due.is_some() => {
                     sign_due = None;
@@ -11165,7 +11248,6 @@ impl App {
                 }
                 _ = self.woken.notified() => {
                     changed = true;
-                    heard = Instant::now();
                 }
                 Some(error) = self.web.failure() => {
                     self.notice = Some(error);
@@ -11266,6 +11348,7 @@ impl App {
             self.switch_came();
             self.side_came();
             self.first_came().await;
+            self.listen_reads_came();
             changed |= self.repaint_came().await;
             self.reached();
             self.switch_asked();
@@ -11971,6 +12054,7 @@ impl App {
             self.switch_came();
             self.side_came();
             self.first_came().await;
+            self.listen_reads_came();
             self.repaint_came().await;
             // Read every few seconds, it wakes no one: waited on here.
             if let Some(job) = self.raising.take() {
@@ -11988,6 +12072,7 @@ impl App {
                 && self.switch_reading.is_none()
                 && self.siding.is_empty()
                 && self.reading_first.is_empty()
+                && self.listen_reads.is_empty()
             {
                 return;
             }
@@ -14300,6 +14385,13 @@ impl App {
     /// react mark under a reply, picks it for the next emoji, and
     /// `unreact/NODE/EMOJI`, one of the person's reactions, takes it off.
     async fn press_row(&mut self, button: &str) {
+        // The listen mark under a reply: read aloud, or stopped.
+        if let Some(node) = button
+            .strip_prefix("listen/")
+            .and_then(|node| node.parse::<i64>().ok())
+        {
+            self.listen_node(node);
+        }
         // The react mark under a reply: picked, as `/react` picks one, for
         // the emoji sent next.
         if let Some(node) = button
@@ -17526,6 +17618,7 @@ impl App {
                 {
                     self.voice_reply(turn);
                 }
+                self.listen_answer();
                 // A reaction was drawn when it was sent.
                 if let Some(node) = data["node"].as_i64()
                     && let Some(item) = read.items.first()
@@ -17681,6 +17774,12 @@ impl App {
                             voice.keep_reply();
                             voice.reply = Some(reply.clone());
                             voice.called = false;
+                        }
+                        if self.listen.auto
+                            && let Some(node) = data["node"].as_i64()
+                        {
+                            self.listen.answer = Some((node, reply.clone()));
+                            self.listen.called = false;
                         }
                         self.keep_reply(reply);
                     }
@@ -17862,6 +17961,7 @@ impl App {
                 if let Some(voice) = &mut self.voice {
                     voice.called = true;
                 }
+                self.listen.called = true;
                 self.said.clear();
                 self.unseen.clear();
                 self.thought.clear();
@@ -18208,6 +18308,7 @@ impl App {
                     _ => {}
                 }
                 self.voice_reply(turn);
+                self.listen_answer();
             }
             "related" => {
                 if margin::is_related(data) {
@@ -19440,16 +19541,14 @@ impl App {
     }
 
     /// Count what runs for this agent in the background again, every ten
-    /// seconds, and what failed of what `/background` lists: files read
-    /// again only once they changed, and the daemon asked at once how the
-    /// turns fires sent ended.
+    /// seconds, and what failed of what `/background` lists: read beside
+    /// the loop (files read again only once they changed, the daemon asked
+    /// how the turns fires sent ended), counted here once the read is in.
     async fn count_behind(&mut self) {
         if let Some(job) = self.behind.take_if(|job| job.is_finished())
-            && let Ok(ended) = job.await
+            && let Ok(Some((turns, items))) = job.await
         {
-            self.turns.extend(ended);
-            let items = self.read_behind();
-            self.behind_counted(items);
+            self.behind_counted(turns, items);
         }
         if self.behind.is_some()
             || self
@@ -19460,49 +19559,47 @@ impl App {
             return;
         }
         self.behind_read = Some(Instant::now());
-        let items = self.read_behind();
-        // How the turns fires sent ended is asked beside the loop, and
-        // counted again once it is told.
-        let unended = background::unended(&items, &self.turns);
-        if !unended.is_empty() {
-            let (client, woken) = (self.client.clone(), self.woken.clone());
-            self.behind = Some(tokio::spawn(async move {
+        let (client, woken) = (self.client.clone(), self.woken.clone());
+        let (store, scope, mut turns) =
+            (self.options.store.clone(), self.scope(), self.turns.clone());
+        self.behind = Some(tokio::spawn(async move {
+            let read = |turns: HashMap<String, Value>| {
+                let (store, scope, store_id) = (
+                    store.clone(),
+                    scope.clone(),
+                    client.store().map(str::to_owned),
+                );
+                tokio::task::spawn_blocking(move || {
+                    read_behind(&store, store_id.as_deref(), &turns, &scope)
+                })
+            };
+            let mut items = read(turns.clone()).await.ok()?;
+            // How the turns fires sent ended is asked, and what failed read
+            // again once it is told.
+            let unended = background::unended(&items, &turns);
+            if !unended.is_empty() {
                 let ended = trigger::ended(&client, unended).await;
                 if !ended.is_empty() {
+                    turns.extend(ended);
+                    items = read(turns.clone()).await.ok()?;
                     woken.notify_one();
                 }
-                ended
-            }));
-        }
-        self.behind_counted(items);
+            }
+            Some((turns, items))
+        }));
     }
 
-    /// What runs for this agent in the background, as its files say.
-    fn read_behind(&self) -> Vec<background::Item> {
-        let scope = self.scope();
-        background::read_around(
-            &self.options.store,
-            self.client.store(),
-            &self.turns,
-            &scope,
-        )
-    }
-
-    /// What [`App::read_behind`] read, counted: what failed of what
+    /// What [`read_behind`] read, counted: what failed of what
     /// `/background` lists, and the triggers' turns kept.
-    fn behind_counted(&mut self, mut items: Vec<background::Item>) {
-        // A trigger that ended goes once its last turn did well, also one
-        // that ended after its turn did, and a one-off its `--if` said no
-        // to. Found among the
-        // rows as read: only those that go are read again.
-        if let Some(store) = self.client.store()
-            && background::forget_done(store, &self.turns) > 0
-        {
-            items = self.read_behind();
-        }
+    fn behind_counted(
+        &mut self,
+        mut turns: HashMap<String, Value>,
+        mut items: Vec<background::Item>,
+    ) {
         let fired: std::collections::HashSet<&String> =
             items.iter().filter_map(|i| i.handle.as_ref()).collect();
-        self.turns.retain(|handle, _| fired.contains(handle));
+        turns.retain(|handle, _| fired.contains(handle));
+        self.turns = turns;
         let scope = self.scope();
         items.retain(|item| background::shown(&scope, item));
         self.count_failures(background::failures(&items));
@@ -20163,6 +20260,7 @@ impl App {
             .map(|&(name, about)| match name {
                 "/zen" if self.zen.is_some() => (name, ZEN_ENDS),
                 "/voice" if self.voice.is_some() => (name, VOICE_ENDS),
+                "/listen" if self.listen.busy() => (name, LISTEN_ENDS),
                 "/pin" if self.pins.has(&self.bot) => (name, UNPIN),
                 _ => (name, about),
             })
@@ -20914,8 +21012,13 @@ impl App {
                     KeyCode::Char(' ') if !view.finding() => pane.screen.page(false),
                     KeyCode::Home => pane.screen.hold(usize::MAX),
                     KeyCode::End => pane.screen.latest(),
-                    // Nothing in `/audit` opens or closes.
-                    KeyCode::Left if key.modifiers.is_empty() => self.left_ends(),
+                    // `←` closes the picked call's hosts; with none open,
+                    // it goes back as in every view.
+                    KeyCode::Left if key.modifiers.is_empty() => {
+                        if !view.fold(false) {
+                            self.left_ends();
+                        }
+                    }
                     _ => match view.key(*key) {
                         audit::Key::Stay => {}
                         audit::Key::Close => self.close_pane(true),
@@ -21786,6 +21889,10 @@ impl App {
             }
             // The footer's voice: what f9 does.
             "voice" => self.voice_mute(),
+            // The footer's listen: what reads and what waits stopped; auto
+            // stays on, and with nothing read it does nothing. A reply's
+            // listen mark, `listen/NODE`, is a row's.
+            "listen" if id.is_empty() => self.listen_stop(),
             "status" if self.options.side.is_none() => self.status().await,
             "projects" if self.projects_here() => self.open_projects().await,
             "projects" => {}
@@ -21802,6 +21909,16 @@ impl App {
             },
             "background" if self.options.side.is_none() => self.background(),
             "status" | "background" => {}
+            // A call's `▸` or `▾` in `/audit` clicked: picked, and its
+            // hosts opened or closed.
+            "audit-fold" => {
+                if let Ok(id) = id.parse::<i64>()
+                    && let Some(view) = self.watch.as_mut().and_then(|w| w.audit.as_mut())
+                {
+                    view.toggle(id);
+                    self.pane_keys = true;
+                }
+            }
             // A row of a list in the pane clicked: picked, then `enter`.
             "row" => {
                 let Ok(at) = id.parse::<usize>() else {
@@ -22488,13 +22605,18 @@ impl App {
                 list::Act::Take(at) => {
                     let picked = replies.get(at).cloned();
                     self.reacting = None;
-                    match std::mem::take(&mut self.quoting) {
-                        true => {
+                    match std::mem::take(&mut self.replies_for) {
+                        RepliesFor::Reply => {
                             if let Some((node, _)) = picked {
                                 self.pressed.push(format!("reply/{node}"));
                             }
                         }
-                        false => self.react_to = picked,
+                        RepliesFor::Listen => {
+                            if let Some((node, _)) = picked {
+                                self.listen_node(node);
+                            }
+                        }
+                        RepliesFor::React => self.react_to = picked,
                     }
                 }
                 list::Act::Close => self.reacting = None,
@@ -22588,6 +22710,7 @@ impl App {
             self.margin_opens = settings.margin_opens;
             self.agent_opens = settings.agent_opens;
             self.drag_width = settings.drag_width;
+            self.listen_turned(settings.listen);
             margin::set_limits(settings.margin_notes, settings.margin_note_lines);
             self.set_template_settings(&settings);
             if self.view != settings.view {
@@ -23460,22 +23583,21 @@ impl App {
             self.confirming = Some(Confirm::Compact);
             return;
         }
+        if let Some(rest) = prompt
+            .strip_prefix("/listen")
+            .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+        {
+            self.input.clear();
+            self.listen_command(rest.trim());
+            return;
+        }
         if prompt == "/react" || prompt == "/reply" {
             self.input.clear();
-            self.quoting = prompt == "/reply";
-            if self.replies.is_empty() {
-                self.notice = Some(match self.quoting {
-                    true => "no reply to answer yet".into(),
-                    false => "no reply to react to yet".into(),
-                });
-            } else {
-                // Found by what they say; reactions are no part of a reply.
-                let rows = (self.replies.iter())
-                    .map(|(_, said)| (said.clone(), String::new()))
-                    .collect();
-                let list = list::Picker::new(rows, self.replies.len() - 1);
-                self.reacting = Some((self.replies.clone(), list));
-            }
+            self.replies_for = match prompt.as_str() {
+                "/reply" => RepliesFor::Reply,
+                _ => RepliesFor::React,
+            };
+            self.open_replies();
             return;
         }
         if prompt == "/retry" {
@@ -23706,6 +23828,9 @@ impl App {
         pictures: &[attach::Picture],
         then: Then,
     ) -> Sent {
+        // Every message the person sends stops every reading, however it
+        // is sent: typed, picked, a command's or a zen focus.
+        self.listen_stop();
         // A message to a busy bot joins its running turn, on that turn's
         // model, unless explicitly queued.
         let steer = !queue && (join || self.running.is_some());
@@ -24107,6 +24232,8 @@ impl App {
             self.notice = Some("that question is not a task's".into());
             return;
         };
+        // An answer stops every reading, as a message does.
+        self.listen_stop();
         let mut submitted = json!({"bot": task.bot, "prompt": prompt,
             "delivery": "steer", "images": attach::submitted(pictures)});
         // Said, by voice call `call`: spoken, with the talk behind it, as
@@ -24849,11 +24976,13 @@ impl App {
             job.abort();
         }
         if self.voice.take().is_some() {
+            // What it read aloud went with it.
+            self.listen.cleared();
             self.notice = Some("voice off".into());
             return;
         }
         let config = match crate::config_file::load() {
-            Ok(config) => config.sonny.voice,
+            Ok(config) => config.sonny,
             Err(error) => {
                 self.notice = Some(error);
                 return;
@@ -24862,14 +24991,21 @@ impl App {
         let here = std::path::Path::new(&self.workspace);
         // Over SSH, the mic and speaker of the machine typed from, lent
         // over a link; else this machine's.
-        let started = voice::instructions(here, config.profile()).and_then(|lines| {
+        let started = voice::instructions(here, config.voice.profile()).and_then(|lines| {
             let audio = link::voice::audio()?;
-            voice::Voice::start(&config, &lines, &audio, &self.bot)
+            voice::Voice::start(voice::start_frame(&config, &lines, &audio, &self.bot))
         });
         match started {
             Ok(voice) => {
                 self.voice = Some(voice);
                 self.notice = Some("voice on · f9 mute".into());
+                // Voice's helper takes the place of the one reading, and
+                // voice speaks each answer itself.
+                self.listen.helper = None;
+                self.listen.cleared();
+                if std::mem::take(&mut self.listen.auto) {
+                    self.notice = Some("voice on · f9 mute · listen auto off".into());
+                }
                 // It starts from the conversation as history, which it
                 // does not answer, so it waits for the person.
                 self.voice_seed();
@@ -24932,6 +25068,9 @@ impl App {
             None => self.history().await,
         }
         self.voice_comes();
+        if !self.screen.listen {
+            self.listen_turned(false);
+        }
     }
 
     fn voice_comes(&mut self) {
@@ -25061,6 +25200,11 @@ impl App {
                     voice.result(&id, &content);
                 }
             }
+            voice::Came::Reading { id, state } => self.listen.reading(&id, &state),
+            // A reading's failure stops that reading, not voice.
+            voice::Came::Error { code, .. } if listen::reading_error(&code) => {
+                self.notice = Some(listen::error_notice(&code, &link::this_machine()));
+            }
             voice::Came::Error { code, detail } => {
                 let host = link::this_machine();
                 let live = self.voice.as_ref().is_some_and(|voice| voice.live);
@@ -25068,6 +25212,7 @@ impl App {
             }
             voice::Came::Ended(reason, to) => {
                 self.voice = None;
+                self.listen.cleared();
                 match reason.as_str() {
                     "moved" => {
                         let to = to.as_deref().map_or("another window".into(), spoken);
@@ -25137,6 +25282,239 @@ impl App {
             voice.wait(id);
         }
         id.to_owned()
+    }
+
+    /// The list of the bot's latest replies, for `/react`, `/reply` or
+    /// `/listen` as [`App::replies_for`] says.
+    fn open_replies(&mut self) {
+        if self.replies.is_empty() {
+            self.notice = Some(match self.replies_for {
+                RepliesFor::Reply => "no reply to answer yet".into(),
+                RepliesFor::React => "no reply to react to yet".into(),
+                RepliesFor::Listen => "no reply to hear yet".into(),
+            });
+            return;
+        }
+        // Found by what they say; reactions are no part of a reply.
+        let rows = (self.replies.iter())
+            .map(|(_, said)| (said.clone(), String::new()))
+            .collect();
+        let list = list::Picker::new(rows, self.replies.len() - 1);
+        self.reacting = Some((self.replies.clone(), list));
+    }
+
+    /// Whether listen is set up, `[sonny.listen] on` as the window last
+    /// read it: said when it isn't.
+    fn listen_set_up(&mut self) -> bool {
+        if !self.screen.listen {
+            self.notice = Some(listen::NOT_SET_UP.into());
+        }
+        self.screen.listen
+    }
+
+    /// `/listen`: a reply picked to be read aloud, or what reads stopped;
+    /// `/listen auto`: each turn's final answer read as the turn ends, or
+    /// no longer.
+    fn listen_command(&mut self, rest: &str) {
+        if !self.listen_set_up() {
+            return;
+        }
+        match rest {
+            "" if self.listen.busy() || !self.listen_reads.is_empty() => self.listen_stop(),
+            "" => {
+                self.replies_for = RepliesFor::Listen;
+                self.open_replies();
+            }
+            "auto" if self.voice.is_some() => self.notice = Some(listen::AUTO_WITH_VOICE.into()),
+            "auto" => {
+                self.listen.auto = !self.listen.auto;
+                self.listen.answer = None;
+                self.notice = Some(match self.listen.auto {
+                    true => "listen auto on".into(),
+                    false => "listen auto off".into(),
+                });
+                self.listen_release();
+            }
+            _ => self.notice = Some("/listen takes auto, or nothing".into()),
+        }
+    }
+
+    /// The reply at `node` read aloud in place of what reads and waits,
+    /// its words read from the daemon beside the window; stopped, with
+    /// every reading, when it is already reading or waiting to.
+    fn listen_node(&mut self, node: i64) {
+        if self.listen.has(node) || self.listen_reads.iter().any(|(asked, _)| *asked == node) {
+            self.listen_stop();
+            return;
+        }
+        if !self.listen_set_up() {
+            return;
+        }
+        self.listen_halt();
+        let (send, receive) = tokio::sync::oneshot::channel();
+        let (client, woken, bot) = (self.client.clone(), self.woken.clone(), self.bot.clone());
+        tokio::spawn(async move {
+            let read = client
+                .request("history_items", json!({"bot": bot, "nodes": [node]}))
+                .await;
+            let said = read
+                .map(|read| text(&read["items"][0]["item"]))
+                .map_err(|error| error.to_string());
+            let _ = send.send(said);
+            woken.notify_one();
+        });
+        self.listen_reads.push_back((node, receive));
+    }
+
+    /// The replies read for [`App::listen_node`] that came, sent to be
+    /// read in the order they were asked.
+    fn listen_reads_came(&mut self) {
+        while let Some((node, reading)) = self.listen_reads.front_mut() {
+            let node = *node;
+            let said = match reading.try_recv() {
+                Ok(said) => said,
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => return,
+                Err(_) => Err("the read was dropped".into()),
+            };
+            self.listen_reads.pop_front();
+            match said {
+                Ok(said) => self.listen_send(node, &said),
+                Err(_) => {
+                    self.notice =
+                        Some("✗ listen stopped: the reply could not be read · try again".into())
+                }
+            }
+        }
+    }
+
+    /// `reply`, the bot's at `node`, sent to be read aloud: to voice's
+    /// helper while voice is on, else to one started for reading.
+    fn listen_send(&mut self, node: i64, reply: &str) {
+        let words = listen::words(reply);
+        if words.is_empty() {
+            self.notice = Some("nothing in that reply to read aloud".into());
+            return;
+        }
+        if let Some(voice) = &mut self.voice {
+            // Started before listen was on, voice's helper has no voice
+            // to read with.
+            if !voice.reads {
+                self.notice = Some(
+                    "✗ listen stopped: voice started before listen was on · turn /voice off and on"
+                        .into(),
+                );
+                return;
+            }
+            voice.read(&self.listen.queued(node), words);
+            return;
+        }
+        if self.listen.helper.is_none() {
+            let started = crate::config_file::load().and_then(|config| {
+                let audio = link::voice::audio()?;
+                voice::Voice::start(voice::listen_frame(&config.sonny, &audio))
+            });
+            match started {
+                Ok(mut helper) => {
+                    helper.begin(String::new());
+                    self.listen.helper = Some(helper);
+                }
+                Err(error) => {
+                    self.notice = Some(error);
+                    return;
+                }
+            }
+        }
+        let id = self.listen.queued(node);
+        if let Some(helper) = &mut self.listen.helper {
+            helper.read(&id, words);
+        }
+    }
+
+    /// Listen set up or not, as `/config` has it: turned off, nothing more
+    /// is read, auto going off and what reads or waits stopping.
+    fn listen_turned(&mut self, on: bool) {
+        self.screen.listen = on;
+        if !on {
+            self.listen.auto = false;
+            self.listen.answer = None;
+            self.listen_stop();
+        }
+    }
+
+    /// Every reading stopped, the one read and those waiting, the
+    /// replies still being read for one let go, and the helper with them
+    /// unless auto keeps it.
+    fn listen_stop(&mut self) {
+        self.listen_halt();
+        self.listen_release();
+    }
+
+    /// Every reading stopped, the helper kept for one to come.
+    fn listen_halt(&mut self) {
+        self.listen_reads.clear();
+        if !self.listen.busy() {
+            return;
+        }
+        match (&mut self.voice, &mut self.listen.helper) {
+            (Some(voice), _) => voice.stop_reading(),
+            (None, Some(helper)) => helper.stop_reading(),
+            (None, None) => {}
+        }
+        self.listen.cleared();
+    }
+
+    /// The helper started for reading let go once nothing waits on it.
+    fn listen_release(&mut self) {
+        if self.listen.idle() {
+            self.listen.helper = None;
+        }
+    }
+
+    /// What the helper started for reading said: `None` once it can say
+    /// no more.
+    fn listen_came(&mut self, came: Option<voice::Came>) {
+        match came.unwrap_or_else(|| voice::Came::Ended("gone".into(), None)) {
+            voice::Came::Reading { id, state } => {
+                self.listen.reading(&id, &state);
+                self.listen_release();
+            }
+            voice::Came::Levels(levels) => self.listen.meter.told(levels, Instant::now()),
+            voice::Came::Error { code, .. } => {
+                self.notice = Some(listen::error_notice(&code, &link::this_machine()));
+            }
+            voice::Came::Ended(reason, _) => {
+                self.listen.helper = None;
+                self.listen.cleared();
+                if reason == "gone" {
+                    self.notice = Some(listen::error_notice("gone", &link::this_machine()));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The turn's final answer, read aloud while `/listen auto` is on:
+    /// the answer voice would narrate, word for word and whatever its
+    /// length.
+    fn listen_answer(&mut self) {
+        // A reply a call came after was a step, not the turn's answer, even
+        // when the turn ends there, stopped or failed: let go unread.
+        if let Some((node, answer)) = self.listen.answer.take()
+            && !self.listen.called
+            && self.listen.auto
+            && self.voice.is_none()
+        {
+            self.listen_send(node, &answer);
+        }
+    }
+
+    /// Going to another agent: listening goes where typing goes, as
+    /// voice does.
+    fn listen_leaves(&mut self) {
+        self.listen_reads.clear();
+        let mut listen = std::mem::take(&mut self.listen);
+        listen.answer = None;
+        listen.leave();
     }
 
     /// The questions and approvals that come to wait on the person here,
@@ -26956,7 +27334,7 @@ impl App {
         // A list of the replies goes with them: its rows are of a view
         // no longer drawn.
         self.reacting = None;
-        self.quoting = false;
+        self.replies_for = RepliesFor::React;
         self.repaint = true;
     }
 
@@ -28219,6 +28597,7 @@ impl App {
         // A question open here holds this window's place in its lead's
         // multiplexer, as the person still has it to answer.
         used::asking(&self.bot, !self.asks.is_empty());
+        self.screen.lit = self.listen.read();
         self.tell_status();
         self.fold_written();
         self.show_asked();
@@ -28273,6 +28652,17 @@ impl App {
             open_rows.clear();
         }
         let reply_rows = open_rows.len();
+        // A pause's rows are pinned over the status row, in every view,
+        // a blank row parting them from what is above: what else is open
+        // gives way to them.
+        let pause_rows: Vec<Line<'static>> = (self.paused.as_ref())
+            .map(|pause| {
+                let rows = self.pause_rows(pause, width.min(measure()));
+                std::iter::once(Line::default()).chain(rows).collect()
+            })
+            .unwrap_or_default();
+        // The composer takes what the pause's rows leave.
+        let typing_room = room.saturating_sub(pause_rows.len()).max(1);
         // What is typed to answer a question has the question over it,
         // as a reply in a chat has what it replies to.
         let heading = width.min(measure());
@@ -28281,9 +28671,9 @@ impl App {
         let answered = answering_row.is_some() && !self.new_brief();
         headings.extend(answering_row);
         // The newest over the words, the room kept for one row of them.
-        let heading_room = room.saturating_sub(1);
+        let heading_room = typing_room.saturating_sub(1);
         headings.drain(..headings.len().saturating_sub(heading_room));
-        let text_room = room - headings.len();
+        let text_room = typing_room - headings.len();
         let (mut composer_rows, (mut cursor_row, cursor_col)) =
             self.composer(width.min(measure()), text_room.max(1));
         // The first of the text's rows shown, for the mouse to find its spot.
@@ -28320,8 +28710,10 @@ impl App {
             open_rows.clear();
         }
         let spare = room.saturating_sub(composer_rows.len()) + 1;
-        let hidden = open_rows.len().saturating_sub(spare.max(1));
-        open_rows.drain(..hidden);
+        let hidden = (open_rows.len() + pause_rows.len()).saturating_sub(spare.max(1));
+        open_rows.drain(..hidden.min(open_rows.len()));
+        let pause_at = open_rows.len() as u16 + 1;
+        open_rows.extend(pause_rows);
         let live_rows = open_rows.len().max(1) as u16;
         self.flush();
         // Set never to open by itself, it is beside only once opened.
@@ -28556,6 +28948,7 @@ impl App {
                         .collect();
                     let mut marks = row_marks(&lines, &view.starts());
                     marks.extend(agent_marks(view.agents()));
+                    fold_marks(&mut marks, view.folds());
                     pane.set_card_marked(lines, marks, &view.keys());
                     pane.foot = None;
                     // A new pick is scrolled to, with the two rows under it.
@@ -28966,6 +29359,21 @@ impl App {
             }
             let [live, status, gap, composer, pad, footer] = areas(view, live_rows);
             frame.render_widget(Paragraph::new(open_rows.clone()), live);
+            // Who paused opens it, as its name does anywhere.
+            let pauser: Vec<(String, String)> = (self.paused.as_ref())
+                .and_then(|pause| pause["by"].as_str())
+                .map(|bot| (self.hint_name(bot), bot.to_owned()))
+                .into_iter()
+                .collect();
+            let pinned = open_rows.get(pause_at as usize..).unwrap_or_default();
+            for (y, from, to, bot) in links::agents_on(pinned, &pauser) {
+                let columns = (live.x + from)..(live.x + to).min(live.right());
+                opens_at.push((
+                    live.y + pause_at + y as u16,
+                    columns,
+                    format!("{}{bot}", links::AGENT),
+                ));
+            }
             // The conversation's column and no wider, as the composer and
             // the footer are.
             let status = Rect {
@@ -29060,16 +29468,12 @@ impl App {
                     list::lines(&items, list.at(), width, composer.y as usize),
                     composer,
                 );
-                let (asked, keys) = match self.quoting {
-                    true => (
-                        "which reply to answer? type to narrow",
-                        hint::Keys::new().pick().enter(hint::Enter::Choose),
-                    ),
-                    false => (
-                        "which reply to react to? type to narrow",
-                        hint::Keys::new().pick().enter(hint::Enter::Choose),
-                    ),
+                let asked = match self.replies_for {
+                    RepliesFor::Reply => "which reply to answer? type to narrow",
+                    RepliesFor::React => "which reply to react to? type to narrow",
+                    RepliesFor::Listen => "which reply to hear? type to narrow",
                 };
+                let keys = hint::Keys::new().pick().enter(hint::Enter::Choose);
                 let (line, cursor) = list.line(asked);
                 frame.render_widget(Paragraph::new(line), composer);
                 frame.set_cursor_position((composer.x + cursor, composer.y));
@@ -29184,22 +29588,14 @@ impl App {
                 frame.render_widget(Paragraph::new(view.keys(footer.width.into())), footer);
                 return;
             }
-            if let Some(search) = &self.searching {
+            if let Some(search) = &mut self.searching {
                 // Over the composer's band, as the slash menu is, the
                 // draft left in it as it was: what is typed to find goes
                 // under it, where the keys are, as a shell's
                 // reverse-i-search and Codex's are.
-                let found = &search.found;
-                let items: Vec<list::Item> = (found.iter())
-                    .map(|(at, found)| {
-                        let text = &search.prompts[*at].1;
-                        list::Item::new(transcript::cut(text, width.saturating_sub(6)), "")
-                            .found(found)
-                    })
-                    .collect();
                 let room = gap.y as usize;
-                let mut rows = list::lines(&items, search.pick, width, room);
-                if items.is_empty() && room > 1 {
+                let mut rows = search.rows(width, room);
+                if search.found.is_empty() && room > 1 {
                     rows.push(
                         Line::from(format!(
                             "{}{}",
@@ -29774,6 +30170,129 @@ impl App {
         self.status_row(usize::MAX)
     }
 
+    /// While every agent is paused, the rows over the status row, pinned
+    /// above the composer in every view: who paused, then why, whole,
+    /// wrapped at a word and hung under the words, six rows at most.
+    fn pause_rows(&self, pause: &Value, width: usize) -> Vec<Line<'static>> {
+        // An agent by its name, short in this project and a link; the
+        // person is `you`.
+        let by = match pause["by"].as_str() {
+            Some(bot) if bot != self.bot => Span::raw(self.hint_name(bot)).fg(Color::Blue),
+            Some(bot) => Span::raw(self.hint_name(bot)),
+            None => Span::raw("you"),
+        };
+        let mut head = vec![
+            Span::raw("■ ").fg(Color::Yellow),
+            Span::raw("Every agent is paused").bold(),
+            Span::raw(" by ").dim(),
+            by,
+        ];
+        // Who paused keeps its room before the words do.
+        if Line::from(head.clone()).width() > width {
+            head[1] = Span::raw("Paused").bold();
+        }
+        let mut rows = vec![fit_row(Line::from(head), width)];
+        let hung = || Span::raw(PAUSE_HANG);
+        let mut reason: Vec<Line<'static>> = (pause["reason"].as_str().unwrap_or_default())
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .flat_map(|line| {
+                let line = Line::from(line.trim_end().to_owned());
+                transcript::wrap(line, width, hung(), hung())
+            })
+            .map(|mut row| {
+                // No space left where a row broke at a word.
+                if let Some(last) = row.spans.last_mut() {
+                    let kept = last.content.trim_end().len();
+                    last.content.to_mut().truncate(kept);
+                }
+                row
+            })
+            .collect();
+        // A longer one is cut at a word on its last row, with `…`; the
+        // pauser's name is the door to the rest.
+        if reason.len() > PAUSE_REASON_ROWS {
+            reason.truncate(PAUSE_REASON_ROWS);
+            let last = reason.pop().unwrap_or_default().to_string();
+            let words = last[PAUSE_HANG.len()..].to_owned();
+            let room = width.saturating_sub(PAUSE_HANG.len());
+            // Never whole: what follows was left out.
+            let cut = match words.width() < room {
+                true => format!("{words}…"),
+                false => cut_at_word(&format!("{words} …"), room),
+            };
+            reason.push(Line::from(vec![hung(), Span::raw(cut)]));
+        }
+        rows.extend(reason);
+        rows
+    }
+
+    /// The pause's own row, under its reason: whose turns it parked, Esc
+    /// in the window of one, `/resume`, and an approval waiting. Each
+    /// gives way in its turn: the parked names one at a time into `+N`,
+    /// then the approval, then the last name into a count. `/resume` and
+    /// `esc ends this one` never do.
+    fn pause_row(&self, pause: &Value, width: usize) -> Line<'static> {
+        let parked: Vec<&str> = (pause["parked"]["bots"].as_array())
+            .map(|bots| bots.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        let total = (pause["parked"]["total"].as_u64()).unwrap_or(parked.len() as u64);
+        // Whose turns it parked, so the one doing harm can be stopped
+        // before the line goes on: Esc in its window ends its turn.
+        let ends = self.running.is_some() && parked.contains(&self.bot.as_str());
+        let approval = self.calls_waiting().0 > 0;
+        let row = |names: usize, approval: bool| {
+            let mut line = vec![Span::raw(PAUSE_HANG)];
+            let part = |line: &mut Vec<Span<'static>>, spans: Vec<Span<'static>>| {
+                if line.len() > 1 {
+                    line.push(Span::raw(" · ").dim());
+                }
+                line.extend(spans);
+            };
+            if total > 0 {
+                let mut said = vec![Span::raw("parked ").dim()];
+                // Each by its name, short in this project and a link;
+                // this window's own is plain words.
+                for (at, bot) in parked.iter().take(names).enumerate() {
+                    if at > 0 {
+                        said.push(Span::raw(", ").dim());
+                    }
+                    let name = Span::raw(self.hint_name(bot));
+                    said.push(match *bot == self.bot {
+                        true => name,
+                        false => name.fg(Color::Blue),
+                    });
+                }
+                let named = names.min(parked.len());
+                let more = total.saturating_sub(named as u64);
+                match named {
+                    0 => said.push(Span::raw(background::thousands(total)).dim()),
+                    _ if more > 0 => {
+                        said.push(Span::raw(format!(" +{}", background::thousands(more))).dim());
+                    }
+                    _ => {}
+                }
+                part(&mut line, said);
+            }
+            if ends {
+                part(
+                    &mut line,
+                    vec![Span::raw("esc"), Span::raw(" ends this one").dim()],
+                );
+            }
+            part(&mut line, vec![Span::raw("/resume")]);
+            if approval {
+                part(&mut line, vec![Span::raw("an approval waits").dim()]);
+            }
+            Line::from(line)
+        };
+        [(3, true), (2, true), (1, true), (1, false), (0, false)]
+            .into_iter()
+            .map(|(names, shown)| row(names, approval && shown))
+            .find(|line| line.width() <= width)
+            .unwrap_or_else(|| row(0, false))
+    }
+
     /// The status row, `width` wide: what happens now, the first that
     /// applies of a pause, an approval, the agent's turn or its phase
     /// without one, and a notice. Never wider than `width`: each kind
@@ -29802,56 +30321,10 @@ impl App {
             return self.running_row(phase, Vec::new(), width);
         }
         // A pause holds every approved call too, so it is shown first, and
-        // the approval keys wait for the resume.
+        // the approval keys wait for the resume. Who paused and why stand
+        // in the rows above it ([`App::pause_rows`]).
         if let Some(pause) = &self.paused {
-            let by = pause["by"].as_str().unwrap_or("you");
-            // `■` and its words, as an interrupted turn: `⏸` is an approval.
-            let mut line = vec![
-                Span::raw("■ ").dim(),
-                Span::raw("Every agent is paused").bold(),
-                Span::raw(format!(" by {by}: ")).dim(),
-            ];
-            let reason = first_line(pause["reason"].as_str().unwrap_or_default());
-            // Whose turns it parked, so the one doing harm can be stopped
-            // before the line goes on: Esc in its window ends its turn.
-            let parked: Vec<&str> = (pause["parked"]["bots"].as_array())
-                .map(|bots| bots.iter().filter_map(Value::as_str).collect())
-                .unwrap_or_default();
-            if !parked.is_empty() {
-                let total = pause["parked"]["total"]
-                    .as_u64()
-                    .unwrap_or(parked.len() as u64);
-                let more = total.saturating_sub(parked.len().min(3) as u64);
-                line.push(Span::raw(" · parked ").dim());
-                // Each by its name, short in this project and a link;
-                // this window's own is plain words.
-                for (at, bot) in parked.iter().take(3).enumerate() {
-                    if at > 0 {
-                        line.push(Span::raw(", "));
-                    }
-                    let name = Span::raw(self.hint_name(bot));
-                    line.push(match *bot == self.bot {
-                        true => name,
-                        false => name.fg(Color::Blue),
-                    });
-                }
-                if more > 0 {
-                    line.push(Span::raw(format!(" +{more}")).dim());
-                }
-                if self.running.is_some() && parked.contains(&self.bot.as_str()) {
-                    line.push(Span::raw(" · Esc ends this one").dim());
-                }
-            }
-            line.push(Span::raw(" · /resume").dim());
-            if self.calls_waiting().0 > 0 {
-                line.push(Span::raw(" · an approval waits").dim());
-            }
-            // The reason gives way first, at a word: who paused, whose
-            // turns it parked and the keys stay.
-            let rest: usize = line.iter().map(Span::width).sum();
-            let reason = cut_at_word(&reason, width.saturating_sub(rest));
-            line.insert(3, Span::raw(reason));
-            return Line::from(line);
+            return self.pause_row(pause, width);
         }
         if let Some(call) = self.waiting() {
             // Only the keys: the call is written out whole right above,
@@ -29925,7 +30398,7 @@ impl App {
             return Line::from(aside);
         }
         match &self.notice {
-            Some(notice) => Line::from(notice_spans(notice)),
+            Some(notice) => Line::from(notice_spans(&keep_door(notice, width))),
             None => Line::default(),
         }
     }
@@ -30119,6 +30592,11 @@ impl App {
         // never gives way, and a click on it does what f9 does.
         if let Some(voice) = &self.voice {
             items.push(Item::new(Slot::Voice, vec![voice.footer()]).opens("voice"));
+        }
+        // Listen in voice's place while voice is off, while a reply is
+        // read or auto is on: a click stops what reads and what waits.
+        if let Some(forms) = self.listen.footer(self.voice.is_some()) {
+            items.push(Item::new(Slot::Listen, forms).opens("listen"));
         }
         // The mode it runs in, unless it is Auto:
         // full access's mark in the text's own weight, as nothing holds
@@ -30374,7 +30852,7 @@ impl App {
                 line.push('…');
             }
             let focus = format!("zen · {}", transcript::cut(&line, room));
-            items.retain(|item| matches!(item.slot, Slot::Needs | Slot::Voice));
+            items.retain(|item| matches!(item.slot, Slot::Needs | Slot::Voice | Slot::Listen));
             let mut place = vec![Span::raw(focus).dim()];
             place.extend(boost.map(Span::raw));
             items.push(Item::new(Slot::Place, vec![place]));
@@ -30964,6 +31442,23 @@ fn agent_marks(links: links::Agents) -> Vec<(usize, screen::Mark)> {
         .collect()
 }
 
+/// `/audit`'s `▸` and `▾`: a button on the mark's cell of each call that
+/// has hosts, beside its agent's, which opens or closes it as `→` and `←`
+/// do. The card's rows sit a cell in.
+fn fold_marks(marks: &mut Vec<(usize, screen::Mark)>, folds: Vec<(usize, i64)>) {
+    for (row, id) in folds {
+        let button = (1, 2, format!("{}audit-fold/{id}", screen::BUTTON));
+        let buttons = marks.iter_mut().find_map(|(at, mark)| match mark {
+            screen::Mark::Buttons(buttons) if *at == row => Some(buttons),
+            _ => None,
+        });
+        match buttons {
+            Some(buttons) => buttons.insert(0, button),
+            None => marks.push((row, screen::Mark::Buttons(vec![button]))),
+        }
+    }
+}
+
 /// The marks that make each row of a list in the pane a button: a click
 /// on any line of the row at `starts[at]`, up to the next row or a blank
 /// line, picks it and presses `enter`, as the keys would.
@@ -31172,6 +31667,12 @@ fn fit_row(line: Line<'static>, width: usize) -> Line<'static> {
     Line::from(spans).style(line.style)
 }
 
+/// How far a pause's reason and its row hang: under the words, past `■ `.
+const PAUSE_HANG: &str = "  ";
+
+/// The most rows a pause's reason takes over the status row.
+const PAUSE_REASON_ROWS: usize = 6;
+
 fn cut_at_word(text: &str, room: usize) -> String {
     if text.width() <= room {
         return text.to_owned();
@@ -31366,7 +31867,7 @@ async fn read_since(client: &Client, bot: &str, after: i64, every: bool) -> Opti
     let mut asked = json!({"bot": bot, "limit": HISTORY_ITEMS});
     if every {
         asked["min_node"] = json!(after + 1);
-        asked["limit"] = json!(EVERY_PAGE_NODES);
+        asked["limit"] = json!(WALKED_ITEMS);
     }
     loop {
         let page = client.request("history_nodes", asked.clone()).await.ok()?;
@@ -32041,6 +32542,28 @@ fn clicked(link: &str, right: bool) -> Option<String> {
         (false, _) => Some(link.to_owned()),
         (true, Some(bot)) => Some(format!("{}other/{bot}", screen::BUTTON)),
         (true, None) => None,
+    }
+}
+
+/// What a count of what runs in the background read beside the loop: the
+/// triggers' turns as they ended, and the items.
+type Behind = (HashMap<String, Value>, Vec<background::Item>);
+
+/// What runs for the agents `scope` covers in the background, as its
+/// files say: a trigger that ended goes once its last turn did well, also
+/// one that ended after its turn did, and a one-off its `--if` said no to,
+/// and what is left is read again.
+fn read_behind(
+    store: &Path,
+    store_id: Option<&str>,
+    turns: &HashMap<String, Value>,
+    scope: &background::Scope,
+) -> Vec<background::Item> {
+    let read = || background::read_around(store, store_id, turns, scope);
+    let items = read();
+    match store_id {
+        Some(id) if background::forget_done(id, turns) > 0 => read(),
+        _ => items,
     }
 }
 
@@ -34231,6 +34754,338 @@ mod tests {
         std::fs::remove_dir_all(home).unwrap();
     }
 
+    /// A pause as a window draws it, `width` wide: its rows over the
+    /// status row, then the status row.
+    fn pause_shown(app: &App, width: usize) -> Vec<String> {
+        let pause = app.paused.as_ref().expect("a pause");
+        let mut rows: Vec<String> = (app.pause_rows(pause, width).iter())
+            .map(Line::to_string)
+            .collect();
+        rows.push(app.status_row(width).to_string());
+        rows
+    }
+
+    /// The brief's own reason, and one of three paragraphs.
+    const PAUSED_WHY: &str = "tests on main fail since #2031 and three tasks are pushing fixes on top; stopping before they stack more";
+    const PAUSED_PARAGRAPHS: &str = "The mailer sends the beta welcome to every customer.\n\nIt reads segments.audience(\"beta\"), which returns everyone when the tag is missing.\n\nRestore the tag on the 40 beta accounts before you resume.";
+
+    #[tokio::test]
+    async fn a_pause_says_who_paused_then_why_whole_then_whom_it_parked() {
+        let mut app = app(daemon_answering(|_| json!({})).await);
+        let parked =
+            json!({"bots": ["tally.fix", "tally.halves", "tally.readme", "tally.x"], "total": 9});
+        app.paused =
+            Some(json!({"reason": PAUSED_WHY, "by": "tally.lead", "at_ms": 1, "parked": parked}));
+        // An agent paused: its name, then why, every word of it, hung
+        // under the words and wrapped at a word to the width; then whom it
+        // parked, the names giving way one at a time into +N.
+        assert_eq!(
+            pause_shown(&app, 100),
+            [
+                "■ Every agent is paused by tally.lead",
+                "  tests on main fail since #2031 and three tasks are pushing fixes on top; stopping before they",
+                "  stack more",
+                "  parked tally.fix, tally.halves, tally.readme +6 · /resume",
+            ]
+        );
+        assert_eq!(
+            pause_shown(&app, 60),
+            [
+                "■ Every agent is paused by tally.lead",
+                "  tests on main fail since #2031 and three tasks are pushing",
+                "  fixes on top; stopping before they stack more",
+                "  parked tally.fix, tally.halves, tally.readme +6 · /resume",
+            ]
+        );
+        assert_eq!(
+            pause_shown(&app, 44),
+            [
+                "■ Every agent is paused by tally.lead",
+                "  tests on main fail since #2031 and three",
+                "  tasks are pushing fixes on top; stopping",
+                "  before they stack more",
+                "  parked tally.fix +8 · /resume",
+            ]
+        );
+        // Who paused is `■` in the needs-you hue, the words bold, `by`
+        // muted, and the agent a link; the reason in the text's own weight;
+        // the last row muted but for its command.
+        let rows = app.pause_rows(app.paused.as_ref().unwrap(), 100);
+        let head = &rows[0].spans;
+        assert_eq!(head[0].style.fg, Some(Color::Yellow));
+        assert!(head[1].style.add_modifier.contains(Modifier::BOLD));
+        assert!(head[2].style.add_modifier.contains(Modifier::DIM));
+        assert_eq!(head[3].style.fg, Some(Color::Blue));
+        let links = links::agents_on(&rows, &[("tally.lead".into(), "tally.lead".into())]);
+        assert_eq!(links, [(0, 27, 37, "tally.lead".to_owned())]);
+        assert!(
+            (rows[1..].iter().flat_map(|row| &row.spans))
+                .filter(|span| !span.content.is_empty())
+                .all(|span| span.style.fg.is_none() && span.style.add_modifier.is_empty()),
+            "{rows:?}"
+        );
+        let last = app.status_row(100);
+        let resume = last
+            .spans
+            .iter()
+            .find(|span| span.content == "/resume")
+            .unwrap();
+        assert!(!resume.style.add_modifier.contains(Modifier::DIM));
+        assert!(last.spans.iter().any(
+            |span| span.content == "parked " && span.style.add_modifier.contains(Modifier::DIM)
+        ));
+        // An agent of this project by its short name: a project's lead
+        // reads `lead`.
+        app.project = Some("tally".into());
+        assert_eq!(pause_shown(&app, 44)[0], "■ Every agent is paused by lead");
+        assert_eq!(
+            pause_shown(&app, 44).last().unwrap(),
+            "  parked fix, halves, readme +6 · /resume"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_pause_by_the_person_in_a_parked_window_keeps_esc_and_resume() {
+        let mut app = app(daemon_answering(|_| json!({})).await);
+        let bot = app.bot.clone();
+        let parked = json!({"bots": [bot, "shop.b", "shop.c"], "total": 2140});
+        app.paused =
+            Some(json!({"reason": PAUSED_PARAGRAPHS, "by": null, "at_ms": 1, "parked": parked}));
+        app.approvals = vec![json!({"name": "shell", "arguments": {"command": "rm -rf rows"}})];
+        app.running = Some(Running {
+            turn: 1,
+            started: Instant::now(),
+            phase: "Paused".into(),
+            note: false,
+            effort: None,
+            acted: false,
+            paced: None,
+        });
+        // The person is `you`, plain; every paragraph is said, each on rows
+        // of its own; 2,140 parked take a comma. Names give way one at a
+        // time, then the approval, then the last name into a count, and
+        // `esc ends this one` and `/resume` stay at every width.
+        assert_eq!(
+            pause_shown(&app, 100),
+            [
+                "■ Every agent is paused by you",
+                "  The mailer sends the beta welcome to every customer.",
+                "  It reads segments.audience(\"beta\"), which returns everyone when the tag is missing.",
+                "  Restore the tag on the 40 beta accounts before you resume.",
+                "  parked b, shop.b, shop.c +2,137 · esc ends this one · /resume · an approval waits",
+            ]
+        );
+        assert_eq!(
+            pause_shown(&app, 60),
+            [
+                "■ Every agent is paused by you",
+                "  The mailer sends the beta welcome to every customer.",
+                "  It reads segments.audience(\"beta\"), which returns everyone",
+                "  when the tag is missing.",
+                "  Restore the tag on the 40 beta accounts before you resume.",
+                "  parked b +2,139 · esc ends this one · /resume",
+            ]
+        );
+        assert_eq!(
+            pause_shown(&app, 44),
+            [
+                "■ Every agent is paused by you",
+                "  The mailer sends the beta welcome to every",
+                "  customer.",
+                "  It reads segments.audience(\"beta\"), which",
+                "  returns everyone when the tag is missing.",
+                "  Restore the tag on the 40 beta accounts",
+                "  before you resume.",
+                "  parked 2,140 · esc ends this one · /resume",
+            ]
+        );
+        let head = app.pause_rows(app.paused.as_ref().unwrap(), 44);
+        assert_eq!(head[0].spans[3].style, Style::default());
+        // In a window it did not park, no Esc: the room goes to the names
+        // and the approval.
+        app.running = None;
+        assert_eq!(
+            pause_shown(&app, 60).last().unwrap(),
+            "  parked b, shop.b +2,138 · /resume · an approval waits"
+        );
+        assert_eq!(
+            pause_shown(&app, 44).last().unwrap(),
+            "  parked b +2,139 · /resume"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reason_past_six_rows_is_cut_at_a_word_and_a_long_pauser_shortens_the_words() {
+        let mut app = app(daemon_answering(|_| json!({})).await);
+        // The longest reason the daemon takes, 4,096 bytes.
+        let long = "words ".repeat(682) + "last";
+        assert_eq!(long.len(), 4096);
+        app.paused = Some(json!({"reason": long, "by": "tally.lead", "at_ms": 1}));
+        for width in [100, 60, 44] {
+            let rows = pause_shown(&app, width);
+            // Who paused, six rows of why, the last cut at a word, and the
+            // row of keys.
+            assert_eq!(rows.len(), 8, "{width}: {rows:?}");
+            assert!(
+                rows.iter().all(|row| row.width() <= width),
+                "{width}: {rows:?}"
+            );
+            assert!(rows[6].ends_with("words…"), "{width}: {:?}", rows[6]);
+            assert!(
+                rows[1..6]
+                    .iter()
+                    .all(|row| row.starts_with("  words") && row.ends_with("words"))
+            );
+            assert_eq!(rows[7], "  /resume");
+        }
+        // Only where who paused needs the room do the words shorten.
+        let name = "shop-catalog.price-checker-two";
+        app.paused = Some(json!({"reason": "why", "by": name, "at_ms": 1}));
+        assert_eq!(
+            pause_shown(&app, 100)[0],
+            format!("■ Every agent is paused by {name}")
+        );
+        assert_eq!(
+            pause_shown(&app, 60)[0],
+            format!("■ Every agent is paused by {name}")
+        );
+        assert_eq!(pause_shown(&app, 44)[0], format!("■ Paused by {name}"));
+    }
+
+    #[tokio::test]
+    async fn a_reason_cut_on_a_full_sixth_row_still_says_so() {
+        let mut app = app(daemon_answering(|_| json!({})).await);
+        // Each row of 44 columns holds exactly one pair, its 42 columns.
+        let pair = format!("{} {}", "a".repeat(20), "b".repeat(21));
+        let long = [pair.as_str(); 8].join(" ");
+        app.paused = Some(json!({"reason": long, "by": null, "at_ms": 1}));
+        let rows = pause_shown(&app, 44);
+        assert_eq!(rows[5], format!("  {pair}"));
+        assert_eq!(rows[6], format!("  {}…", "a".repeat(20)));
+    }
+
+    #[tokio::test]
+    async fn a_draft_typed_during_a_pause_keeps_its_cursor_in_view() {
+        let mut app = app(daemon_answering(|_| json!({})).await);
+        let long = "words ".repeat(682) + "last";
+        app.paused = Some(json!({"reason": long, "by": null, "at_ms": 1}));
+        app.input.set(
+            &(1..=8)
+                .map(|n| format!("line {n}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+        let mut terminal = Terminal::new(Shot(ratatui::backend::TestBackend::new(60, 20))).unwrap();
+        app.draw(&mut terminal).unwrap();
+        let area = terminal.backend().0.buffer().area;
+        let rows: Vec<String> = (0..area.height)
+            .map(|y| drawn_row(&mut terminal, area, y).0)
+            .collect();
+        let (_, (_, cursor)) = drawn_row(&mut terminal, area, 0);
+        // The whole reason's six rows still stand, and the cursor is on the
+        // draft's last row, which is in view.
+        assert!(
+            rows.iter().any(|row| row.contains("Every agent is paused")),
+            "{rows:#?}"
+        );
+        assert!(
+            rows[cursor as usize].contains("line 8"),
+            "{cursor}: {rows:#?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_pauses_rows_stand_above_the_composer_and_leave_on_resume() {
+        let mut app = app(daemon_answering(|_| json!({})).await);
+        app.commit(vec![Line::from("Both totals match.")]);
+        let said = drawn(&mut app);
+        let pause = json!({"reason": PAUSED_WHY, "by": "tally.lead", "at_ms": 1,
+            "parked": {"bots": ["tally.fix"], "total": 1}});
+        app.daemon(json!({"event": "paused", "pause": pause, "durable": false}))
+            .await;
+        // Nothing is written into the conversation, at the pause or the
+        // resume.
+        assert_eq!(drawn(&mut app), said);
+        for width in [100u16, 60, 44] {
+            let mut terminal =
+                Terminal::new(Shot(ratatui::backend::TestBackend::new(width, 20))).unwrap();
+            app.draw(&mut terminal).unwrap();
+            let area = terminal.backend().0.buffer().area;
+            let rows: Vec<String> = (0..area.height)
+                .map(|y| drawn_row(&mut terminal, area, y).0.trim_end().to_owned())
+                .collect();
+            let head = rows.iter().position(|row| {
+                row.trim_start()
+                    .starts_with("■ Every agent is paused by tally.lead")
+            });
+            let head = head.unwrap_or_else(|| panic!("{width}: {rows:#?}"));
+            // At the conversation's column and width, as the status row.
+            let margin = rows[head].find('■').unwrap();
+            let shown: Vec<String> = (pause_shown(&app, app.width.min(measure())).iter())
+                .map(|row| format!("{}{row}", " ".repeat(margin)))
+                .collect();
+            assert_eq!(rows[head..head + shown.len()], shown[..], "{width}");
+            // Pinned over the composer: the status row, a blank, its band.
+            assert_eq!(rows[head + shown.len()], "", "{width}");
+            // The pauser opens it.
+            assert!(
+                app.opens_at.iter().any(|(y, _, link)| *y == head as u16
+                    && *link == format!("{}tally.lead", links::AGENT)),
+                "{width}: {:?}",
+                app.opens_at
+            );
+        }
+        // With Projects open too.
+        app.projects = Some(Box::new(ProjectsOpen {
+            view: projects::View::new("tally.lead"),
+            job: None,
+            read_at: Some(Instant::now()),
+            state: ProjectsState::default(),
+            whole: true,
+            waiting: Default::default(),
+            version: None,
+            base: Vec::new(),
+            told: None,
+            pins: Vec::new(),
+            page: Rect::default(),
+            side: Rect::default(),
+        }));
+        let mut terminal =
+            Terminal::new(Shot(ratatui::backend::TestBackend::new(100, 24))).unwrap();
+        app.draw(&mut terminal).unwrap();
+        let area = terminal.backend().0.buffer().area;
+        let rows: Vec<String> = (0..area.height)
+            .map(|y| drawn_row(&mut terminal, area, y).0)
+            .collect();
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("■ Every agent is paused by tally.lead")),
+            "{rows:#?}"
+        );
+        assert!(
+            rows.iter().any(|row| row.contains("stack more")),
+            "{rows:#?}"
+        );
+        app.projects = None;
+        // Gone on resume, and the conversation as it was.
+        app.daemon(json!({"event": "resumed", "pause": pause, "durable": false}))
+            .await;
+        let mut terminal =
+            Terminal::new(Shot(ratatui::backend::TestBackend::new(100, 20))).unwrap();
+        app.draw(&mut terminal).unwrap();
+        let area = terminal.backend().0.buffer().area;
+        let rows: Vec<String> = (0..area.height)
+            .map(|y| drawn_row(&mut terminal, area, y).0)
+            .collect();
+        assert!(
+            !rows
+                .iter()
+                .any(|row| row.contains("paused") || row.contains("stack more")),
+            "{rows:#?}"
+        );
+        assert_eq!(drawn(&mut app), said);
+    }
+
     #[tokio::test]
     async fn a_pause_shows_who_pulled_it_until_resume() {
         let client = daemon_answering(|asked| match asked["op"].as_str() {
@@ -34241,11 +35096,7 @@ mod tests {
         })
         .await;
         let mut app = app(client);
-        let shown = |app: &App| -> String {
-            (app.status_line().spans.iter())
-                .map(|s| s.content.as_ref())
-                .collect()
-        };
+        let shown = |app: &App| pause_shown(app, 100).join("\n");
         app.input.set("/pause");
         app.submit().await;
         app.beside_done().await;
@@ -34266,7 +35117,7 @@ mod tests {
             .await;
         assert_eq!(
             shown(&app),
-            "■ Every agent is paused by calc.a: the migration deletes rows · /resume"
+            "■ Every agent is paused by calc.a\n  the migration deletes rows\n  /resume"
         );
         // It names whose turns it parked, so one can be stopped first.
         let parked = json!({"reason": "the migration deletes rows", "by": "calc.a", "at_ms": 1,
@@ -34275,7 +35126,7 @@ mod tests {
             .await;
         assert_eq!(
             shown(&app),
-            "■ Every agent is paused by calc.a: the migration deletes rows · parked calc.a, shop.b, web.c +3 · /resume"
+            "■ Every agent is paused by calc.a\n  the migration deletes rows\n  parked calc.a, shop.b, web.c +3 · /resume"
         );
         // In the window of one it parked, Esc ends that one's turn.
         let bot = app.bot.clone();
@@ -34295,7 +35146,7 @@ mod tests {
         assert_eq!(
             shown(&app),
             format!(
-                "■ Every agent is paused by calc.a: rows · parked {bot} · Esc ends this one · /resume"
+                "■ Every agent is paused by calc.a\n  rows\n  parked {bot} · esc ends this one · /resume"
             )
         );
         app.running = None;
@@ -34310,12 +35161,15 @@ mod tests {
             .push(json!({"name": "shell", "arguments": {"command": "rm -rf rows"}}));
         assert_eq!(
             shown(&app),
-            "■ Every agent is paused by calc.a: the migration deletes rows · /resume · an approval waits"
+            "■ Every agent is paused by calc.a\n  the migration deletes rows\n  /resume · an approval waits"
         );
         app.daemon(json!({"event": "resumed", "pause": pause, "durable": false}))
             .await;
         assert!(app.paused.is_none());
-        assert_eq!(shown(&app), "⏸ y allow once · n deny · esc set aside");
+        assert_eq!(
+            app.status_line().to_string(),
+            "⏸ y allow once · n deny · esc set aside"
+        );
     }
 
     #[tokio::test]
@@ -36922,12 +37776,18 @@ mod tests {
         assert_eq!(app.asking().map(|a| a.id.as_str()), Some("ask:1/c2"));
         assert!(app.unpinned.is_empty());
         app.input.clear();
+        // A picked answer stops every reading, as a typed one does.
+        let (helper, mut hears, _says) = mock_voice();
+        app.listen.helper = Some(helper);
+        app.listen.queued(9);
         app.press("answer/0/ask:1/c2").await;
         app.beside_done().await;
         assert_eq!(
             sent.lock().unwrap().last().unwrap(),
             "You asked (ask:1/c2): Tag it?\n\nKeep it"
         );
+        assert_eq!(told(&mut hears).await, json!({"type": "stop_reading"}));
+        assert!(!app.listen.busy() && app.listen.helper.is_none());
         assert_eq!(app.asks, [ask("ask:1/c3", "Keep the old API?")]);
         // The agent's close closes it.
         app.related(&asks::closed_relation("c3", 10, "moot"));
@@ -39614,9 +40474,15 @@ mod tests {
             app.notice.as_deref(),
             Some("/zen FOCUS: say the one thing to talk about")
         );
+        // Its focus goes as a message, which stops every reading.
+        let (helper, mut hears, _says) = mock_voice();
+        app.listen.helper = Some(helper);
+        app.listen.queued(9);
         app.input.set("/zen the receipts' currency");
         app.submit().await;
         app.beside_done().await;
+        assert_eq!(told(&mut hears).await, json!({"type": "stop_reading"}));
+        assert!(!app.listen.busy());
         assert_eq!(app.zen.as_deref(), Some("the receipts' currency"));
         assert_eq!(
             zen::focus(Some("0000-9")).as_deref(),
@@ -39687,6 +40553,18 @@ mod tests {
         app.needs_pulse.set(pulse);
         assert_eq!(mark(&app), Some(false));
         assert_eq!(app.footer(60).0.width(), 60);
+    }
+
+    #[tokio::test]
+    async fn in_zen_listen_s_part_stays_before_the_focus_as_voice_s_does() {
+        let mut app = app_in_zen(zen_daemon().await);
+        app.history().await;
+        app.listen.auto = true;
+        let footer = app.footer(60).0.to_string();
+        assert!(
+            footer.starts_with("listen auto · zen · the rounding"),
+            "{footer}"
+        );
     }
 
     #[tokio::test]
@@ -42747,14 +43625,11 @@ mod tests {
             assert_eq!(fits(&app, width), "⏸ y allow once · n deny · esc set aside");
         }
         app.approvals.clear();
-        // A pause: its reason gives way at a word.
+        // A pause: its reason is in the rows above; its own row names
+        // whom it parked.
         app.paused = Some(json!({"by": "tally.lead", "reason": long,
             "parked": {"bots": ["fix", "halves", "readme"], "total": 9}}));
-        let row = fits(&app, 100);
-        assert!(
-            row.ends_with("· parked fix, halves, readme +6 · /resume"),
-            "{row}"
-        );
+        assert_eq!(fits(&app, 100), "  parked fix, halves, readme +6 · /resume");
         for width in [60, 44] {
             fits(&app, width);
         }
@@ -43077,6 +43952,30 @@ mod tests {
         // The next fire failing too is news.
         app.count_failures(vec!["Trigger/nightly/calc.lead/9/bot_busy".into()]);
         assert_eq!(app.failed, 1);
+    }
+
+    /// The ten-second count of what runs in the background reads beside
+    /// the loop, so a key never waits behind it: the loop only starts the
+    /// read, and counts it once it is in.
+    #[tokio::test]
+    async fn what_runs_in_the_background_is_read_beside_the_loop() {
+        let client = daemon_with(json!([])).await;
+        let mut app = app(client);
+        app.count_failures(vec!["Trigger/nightly/calc.lead/4/bot_busy".into()]);
+        app.count_behind().await;
+        assert!(app.behind.is_some(), "the read is beside the loop");
+        assert_eq!(app.failed, 1, "not counted before the read is in");
+        while !app.behind.as_ref().is_some_and(|job| job.is_finished()) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        app.count_behind().await;
+        assert!(app.behind.is_none(), "not read again before ten seconds");
+        assert!(
+            !app.failures
+                .0
+                .contains(&"Trigger/nightly/calc.lead/4/bot_busy".to_owned()),
+            "counted from the read"
+        );
     }
 
     #[tokio::test]
@@ -46242,30 +47141,6 @@ mod tests {
             written.last().unwrap(),
             "• The pay step is the regression at p95."
         );
-    }
-
-    #[test]
-    fn an_idle_window_looks_round_once_a_frame_and_a_lively_one_ten_times_as_often() {
-        // Quiet past LIVELY_FOR with nothing moving: once a second.
-        assert_eq!(tick_every(false, LIVELY_FOR), IDLE_FRAME);
-        assert_eq!(tick_every(false, Duration::from_secs(600)), IDLE_FRAME);
-        // A key, a daemon event, or a fleet line just now: lively again.
-        assert_eq!(tick_every(false, Duration::ZERO), LIVELY_TICK);
-        assert_eq!(
-            tick_every(false, LIVELY_FOR - Duration::from_millis(1)),
-            LIVELY_TICK
-        );
-        // Something moving on it (a running turn, a shell, a pulse) keeps
-        // it lively however long it has been quiet.
-        assert_eq!(tick_every(true, Duration::from_secs(600)), LIVELY_TICK);
-        // An idle tick is the window's frame: it always redraws, so its
-        // clocks move on; a lively one redraws only for what moves or once
-        // a frame has passed.
-        assert!(tick_draws(false, false, Some(Duration::ZERO)));
-        assert!(!tick_draws(false, true, Some(Duration::from_millis(100))));
-        assert!(tick_draws(false, true, Some(IDLE_FRAME)));
-        assert!(tick_draws(false, true, None));
-        assert!(tick_draws(true, true, Some(Duration::ZERO)));
     }
 
     #[tokio::test]
@@ -53007,6 +53882,55 @@ mod tests {
         })
     }
 
+    /// Time a folder click, the next key and the finished status separately.
+    /// See the folder preview screen in docs/BENCHMARKS.md for the fixture.
+    #[tokio::test]
+    #[ignore = "needs the folder preview fixture"]
+    async fn folder_preview_latency() {
+        let dir = std::env::var("SONNY_BENCH_FOLDER").unwrap();
+        let mut app = app(daemon_answering(|_| json!({})).await);
+        drawing::wake(&app.woken);
+        let mut terminal =
+            Terminal::new(Shot(ratatui::backend::TestBackend::new(180, 24))).unwrap();
+        app.draw(&mut terminal).unwrap();
+        for _ in 0..10 {
+            app.input.set("");
+            let start = Instant::now();
+            app.follow(&format!("file://{dir}"));
+            app.key(Event::Key(event::KeyEvent::new(
+                KeyCode::Char('\\'),
+                KeyModifiers::CONTROL,
+            )))
+            .await;
+            app.key(pressed(KeyCode::Char('q'))).await;
+            app.draw(&mut terminal).unwrap();
+            let echo = start.elapsed();
+            assert_eq!(&*app.input, "q");
+            assert!(drawn_at(&terminal, "q").is_some());
+            let mut listed = None;
+            loop {
+                if let Some((_, y)) = drawn_at(&terminal, "probe.txt") {
+                    listed.get_or_insert_with(|| start.elapsed());
+                    let buffer = terminal.backend().0.buffer();
+                    if (90..180).any(|x| buffer[(x, y)].symbol().starts_with('M')) {
+                        break;
+                    }
+                }
+                tokio::time::timeout(Duration::from_secs(10), app.woken.notified())
+                    .await
+                    .expect("waiting for the modified file badge");
+                app.draw(&mut terminal).unwrap();
+            }
+            eprintln!(
+                "folder_us {} {} {}",
+                echo.as_micros(),
+                listed.unwrap().as_micros(),
+                start.elapsed().as_micros()
+            );
+            app.close_pane(false);
+        }
+    }
+
     fn alt_n() -> Event {
         Event::Key(event::KeyEvent::new(KeyCode::Char('n'), KeyModifiers::ALT))
     }
@@ -53215,9 +54139,54 @@ mod tests {
         (app, terminal, reads, tell)
     }
 
+    /// Time the reference walk before a reconnect reads its first bodies.
+    /// See the Sonny reconnect screen in docs/BENCHMARKS.md.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "reconnect benchmark"]
+    async fn reconnect_history_latency() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        for (gap, delay) in [(50, 0), (10_000, 0), (10_000, 2)] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let count = calls.clone();
+            let client = daemon_answering_as_asked(move |asked| {
+                assert_eq!(asked["min_node"], 2);
+                count.fetch_add(1, Ordering::Relaxed);
+                if delay > 0 {
+                    std::thread::sleep(Duration::from_millis(delay));
+                }
+                let from = asked["from"].as_i64().unwrap_or(gap + 1);
+                let limit = asked["limit"].as_i64().unwrap();
+                let first = (from - limit + 1).max(2);
+                let nodes: Vec<Value> = (first..=from)
+                    .rev()
+                    .map(|node| json!({"node":node, "turn":node / 5 + 1, "written_ms":node * 1000}))
+                    .collect();
+                json!({"nodes":nodes, "next_from":(first > 2).then_some(first - 1)})
+            })
+            .await;
+            let start = Instant::now();
+            let history = read_since(&client, "b", 1, true).await.unwrap();
+            let elapsed = start.elapsed();
+            assert!(history.nodes.iter().copied().eq(2..=gap + 1));
+            assert_eq!(history.turns.len(), gap as usize);
+            assert!(
+                history
+                    .nodes
+                    .iter()
+                    .all(|node| history.turns[node] == node / 5 + 1)
+            );
+            eprintln!(
+                "reconnect_us {gap} {delay} {} {}",
+                calls.load(Ordering::Relaxed),
+                elapsed.as_micros()
+            );
+        }
+    }
+
     /// Opening reads one page of [`HISTORY_ITEMS`] nodes; a reconnect
     /// walks every page back to the last node drawn in pages of
-    /// [`EVERY_PAGE_NODES`], newest first, each from where the one before
+    /// [`WALKED_ITEMS`], newest first, each from where the one before
     /// ended.
     #[tokio::test]
     async fn opening_reads_a_screenful_and_a_reconnect_walks_in_large_pages() {
@@ -53246,14 +54215,31 @@ mod tests {
             .collect();
         assert_eq!(
             pages,
-            [
-                (50, None),
-                (200, None),
-                (200, Some(800)),
-                (200, Some(600)),
-                (200, Some(400)),
-                (200, Some(200))
-            ]
+            [(50, None), (400, None), (400, Some(600)), (400, Some(200))]
+        );
+    }
+
+    /// A page can hit the daemon's byte limit before its node limit.
+    /// Node ids need not be consecutive, either.
+    #[tokio::test]
+    async fn a_reconnect_keeps_walking_after_a_short_page_of_references() {
+        let client = daemon_answering_as_asked(|asked| {
+            assert_eq!(asked["min_node"], 12);
+            assert_eq!(asked["limit"], 400);
+            match asked["from"].as_i64() {
+                None => json!({"nodes":[{"node":93,"turn":7},{"node":66,"turn":5}],"next_from":37}),
+                Some(37) => {
+                    json!({"nodes":[{"node":37,"turn":5},{"node":12,"turn":4}],"next_from":null})
+                }
+                other => panic!("unexpected cursor {other:?}"),
+            }
+        })
+        .await;
+        let walked = read_since(&client, "b", 11, true).await.unwrap();
+        assert_eq!(walked.nodes, [12, 37, 66, 93]);
+        assert_eq!(
+            walked.turns,
+            HashMap::from([(12, 4), (37, 5), (66, 5), (93, 7)])
         );
     }
 
@@ -54503,6 +55489,86 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_audit_calls_mark_opens_its_hosts_and_left_closes_them_before_it_goes_back() {
+        let mut app = app(daemon_answering(|_| json!({})).await);
+        let mut watch = watch_of("calc");
+        let mut audit = audit::View::new(background::Scope {
+            project: "calc".into(),
+            lead: "calc.lead".into(),
+            glob: "calc.*".into(),
+        });
+        audit.loaded(Ok(json!({"rows": [
+            {"id": 7, "bot": "calc.lead", "tool": "shell", "kind": "shell", "place": "sandbox",
+                "approved": "nobody", "outcome": "completed", "at_ms": 0, "preview": "pnpm install",
+                "hosts": [{"host": "registry.npmjs.org", "port": 443, "protocol": "https_connect",
+                    "decision": "allow", "reason": "allow", "first_ms": 0, "last_ms": 0, "count": 3}]},
+        ]})));
+        watch.audit = Some(audit);
+        app.open_pane(pane::Pane::card("audit", PICK_KEYS));
+        app.pane_keys = true;
+        app.watch = Some(watch);
+        let mut terminal =
+            Terminal::new(Shot(ratatui::backend::TestBackend::new(100, 12))).unwrap();
+        app.draw(&mut terminal).unwrap();
+        let drawn = |app: &mut App, terminal: &mut Terminal<Shot>| {
+            app.draw(terminal).unwrap();
+            let buffer = terminal.backend().0.buffer().clone();
+            (0..buffer.area.height)
+                .map(|y| {
+                    (0..buffer.area.width)
+                        .map(|x| buffer[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+        };
+        let opened = |rows: &[String]| {
+            rows.iter()
+                .any(|row| row.contains("registry.npmjs.org:443"))
+        };
+        assert!(!opened(&drawn(&mut app, &mut terminal)));
+        // A click on `▸`: open, picked.
+        app.press("audit-fold/7").await;
+        assert!(opened(&drawn(&mut app, &mut terminal)));
+        // `←` closes it and leaves the keys in the pane.
+        let left = Event::Key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        assert!(app.full_screen(&left));
+        assert!(!opened(&drawn(&mut app, &mut terminal)));
+        assert!(app.pane_keys && app.pane.is_some());
+        // `→` opens it again, and the next two `←` close it, then go back.
+        let right = Event::Key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        app.full_screen(&right);
+        assert!(opened(&drawn(&mut app, &mut terminal)));
+        app.full_screen(&left);
+        app.full_screen(&left);
+        assert!(
+            !app.pane_keys,
+            "with nothing to close ← gives the keys back"
+        );
+    }
+
+    #[test]
+    fn an_audit_calls_fold_button_sits_on_its_mark_beside_its_agents_link() {
+        let mut marks = agent_marks(vec![(2, 10, 14, "calc.lead".into())]);
+        fold_marks(&mut marks, vec![(2, 7), (5, 8)]);
+        let buttons: Vec<(usize, screen::Buttons)> = (marks.into_iter())
+            .filter_map(|(row, mark)| match mark {
+                screen::Mark::Buttons(buttons) => Some((row, buttons)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(buttons.len(), 2);
+        assert_eq!(
+            buttons[0].1[0],
+            (1, 2, format!("{}audit-fold/7", screen::BUTTON))
+        );
+        assert_eq!(buttons[0].1[1].0, 11);
+        assert_eq!(
+            buttons[1],
+            (5, vec![(1, 2, format!("{}audit-fold/8", screen::BUTTON))])
+        );
+    }
+
+    #[tokio::test]
     async fn the_find_field_is_the_row_under_the_title_in_every_view() {
         let ctrl_f = Event::Key(event::KeyEvent::new(
             KeyCode::Char('f'),
@@ -55253,6 +56319,81 @@ mod tests {
             modifiers: KeyModifiers::NONE,
         };
         assert!(!app.composer_mouse(&over));
+    }
+
+    /// Drive the terminal's Ctrl+R search with an in-memory history. Keep
+    /// file reads and the cost of constructing the fixture out of the clock.
+    #[tokio::test]
+    #[ignore = "see terminal picker benchmarks in docs/BENCHMARKS.md"]
+    async fn prompt_search_latency() {
+        let mut app = app(daemon_answering(|_| json!({})).await);
+        let mut terminal =
+            Terminal::new(Shot(ratatui::backend::TestBackend::new(100, 24))).unwrap();
+        app.draw(&mut terminal).unwrap();
+        for size in [50, 5_000] {
+            let prompts = (1..=size).map(|i| {
+                let action = if i % 5 == 0 { "review" } else { "check" };
+                (i, format!("{action} the changes in package {i} and explain the implications for the next deployment, including the tests and release notes"))
+            }).collect();
+            app.searching = Some(Search::new(prompts));
+            app.draw(&mut terminal).unwrap();
+            let key = |code| Event::Key(event::KeyEvent::new(code, KeyModifiers::NONE));
+            for (step, code) in [
+                ("down", KeyCode::Down),
+                ("first", KeyCode::Char('r')),
+                ("more", KeyCode::Char('e')),
+                ("back", KeyCode::Backspace),
+            ] {
+                let start = Instant::now();
+                app.key(key(code)).await;
+                let ranked = start.elapsed();
+                app.draw(&mut terminal).unwrap();
+                let elapsed = start.elapsed();
+                let search = app.searching.as_ref().unwrap();
+                let wanted = if step == "down" { 2 } else { 5 };
+                assert_eq!(search.prompts[search.found[search.pick].0].0, wanted);
+                assert!(drawn_at(&terminal, &format!("package {wanted} ")).is_some());
+                eprintln!(
+                    "prompt_us {size} {step} {} {} {}",
+                    search.found.len(),
+                    ranked.as_micros(),
+                    elapsed.as_micros()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ctrl_r_draws_the_same_window_as_laying_out_every_match() {
+        let mut prompts: Vec<_> = (0..24).map(|i| (i + 1, format!("日 {i}"))).collect();
+        prompts[18].1 = "a much longer prompt than the rest".repeat(4);
+        let mut search = Search::new(prompts);
+        for typed in ["", "日", "much", "absent", ""] {
+            search.typed = typed.into();
+            search.narrow();
+            for width in [100usize, 15, 6, 44, 100] {
+                let all: Vec<_> = search
+                    .found
+                    .iter()
+                    .map(|(at, found)| {
+                        list::Item::new(
+                            transcript::cut(&search.prompts[*at].1, width.saturating_sub(6)),
+                            "",
+                        )
+                        .found(found)
+                    })
+                    .collect();
+                for pick in 0..all.len().max(1) {
+                    search.pick = pick;
+                    for room in [0, 1, 4, 9, 30] {
+                        assert_eq!(
+                            search.rows(width, room),
+                            list::lines(&all, pick, width, room)
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[tokio::test]
@@ -58069,6 +59210,11 @@ mod tests {
         use std::os::unix::net::UnixStream;
         let (window_reads, helper_says) = UnixStream::pair().unwrap();
         let (helper_hears, window_writes) = UnixStream::pair().unwrap();
+        // Set while the window's end is open: macOS refuses it once that
+        // end is gone, as it is after a test lets the helper go.
+        helper_hears
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
         (
             voice::Voice::over(window_reads, window_writes),
             helper_hears,
@@ -58095,9 +59241,6 @@ mod tests {
 
     /// What the window told the helper next.
     async fn told(hears: &mut std::os::unix::net::UnixStream) -> Value {
-        hears
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
         voice::read_frame(hears).expect("the window told the helper something")
     }
 
@@ -58807,6 +59950,278 @@ mod tests {
         );
     }
 
+    /// What the helper reading aloud says, taken in as the loop does.
+    async fn reader_says(
+        app: &mut App,
+        says: &mut std::os::unix::net::UnixStream,
+        frames: &[Value],
+    ) {
+        use std::io::Write;
+        for frame in frames {
+            says.write_all(&voice::frame(frame)).unwrap();
+        }
+        for _ in frames {
+            let came = app.listen.came().await;
+            app.listen_came(came);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_listen_failure_is_one_row_that_keeps_what_to_do_when_short() {
+        let mut app = app(replying("unused").await);
+        app.notice = Some(listen::error_notice("polly_denied", "box"));
+        assert_eq!(
+            app.status_row(100).to_string(),
+            "✗ listen stopped: this AWS account can't use Polly · add polly:StartSpeechSynthesisStream"
+        );
+        // A 60-column window's row is 56 cells, and `stopped`'s colon goes
+        // with the cut.
+        let short = app.status_row(56);
+        assert_eq!(
+            short.to_string(),
+            "✗ listen stopped… · add polly:StartSpeechSynthesisStream"
+        );
+        assert_eq!(app.status_row(60).to_string(), short.to_string());
+        assert_eq!(short.spans[0], Span::raw("✗ ").fg(Color::Red));
+        // A little more room, more of the why, cut at a word.
+        assert_eq!(
+            keep_door(&listen::error_notice("polly_denied", "box"), 80),
+            "✗ listen stopped: this AWS account can't… · add polly:StartSpeechSynthesisStream"
+        );
+    }
+
+    #[tokio::test]
+    async fn listen_says_how_to_set_it_up_until_it_is_and_draws_no_mark_till_then() {
+        let mut app = app(replying("unused").await);
+        for command in ["/listen", "/listen auto"] {
+            app.input.set(command);
+            app.submit().await;
+            assert_eq!(app.notice.as_deref(), Some(listen::NOT_SET_UP), "{command}");
+        }
+        assert!(!app.listen.auto && app.reacting.is_none());
+        // Set up, /listen lists the replies as /react does.
+        app.screen.listen = true;
+        app.saw_reply(4, "Merged it.");
+        app.input.set("/listen");
+        app.submit().await;
+        assert_eq!(app.replies_for, RepliesFor::Listen);
+        assert!(app.reacting.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_click_on_another_reply_reads_it_in_place_of_the_first_and_sending_stops_it() {
+        let mut app = app(replying("I **merged** [it](https://example.com/pr/1).").await);
+        app.width = 80;
+        app.screen.listen = true;
+        let (helper, mut hears, mut says) = mock_voice();
+        app.listen.helper = Some(helper);
+        // Two clicks before the first reply's words came: the second wins.
+        app.press("listen/2").await;
+        app.press("listen/4").await;
+        app.beside_done().await;
+        // Read as Sonny draws its words; its mark lit from the click.
+        assert_eq!(
+            told(&mut hears).await,
+            json!({"type": "read", "id": "4/1", "text": "I merged it."})
+        );
+        assert_eq!(app.listen.read(), Some(4));
+        reader_says(
+            &mut app,
+            &mut says,
+            &[
+                json!({"type": "reading", "id": "4/1", "state": "started"}),
+                json!({"type": "levels", "mic": 0, "voice": 5}),
+            ],
+        )
+        .await;
+        let footer = app.footer_line(80).to_string();
+        assert!(footer.starts_with("listen ▁▁▁▁▁▆ · "), "{footer}");
+        // Another reply's mark while one is read: the first stops, and
+        // the second is read on the same helper.
+        app.press("listen/7").await;
+        app.beside_done().await;
+        assert_eq!(told(&mut hears).await, json!({"type": "stop_reading"}));
+        assert_eq!(told(&mut hears).await["id"], "7/2");
+        assert_eq!(app.listen.read(), Some(7));
+        // The first's late `stopped` leaves the second read.
+        reader_says(
+            &mut app,
+            &mut says,
+            &[json!({"type": "reading", "id": "4/1", "state": "stopped"})],
+        )
+        .await;
+        assert_eq!(app.listen.read(), Some(7));
+        // Sending a message stops what reads and lets the helper go, as
+        // auto is off.
+        app.input.set("Thanks.");
+        app.submit().await;
+        assert_eq!(told(&mut hears).await, json!({"type": "stop_reading"}));
+        assert!(!app.listen.busy() && app.listen.helper.is_none());
+    }
+
+    #[tokio::test]
+    async fn the_lit_mark_and_the_footer_s_part_stop_what_reads_and_what_waits() {
+        let mut app = app(replying("Merged.").await);
+        app.width = 80;
+        app.screen.listen = true;
+        let (helper, mut hears, mut says) = mock_voice();
+        app.listen.helper = Some(helper);
+        app.listen.auto = true;
+        // A click on the lit mark stops it; auto keeps the helper.
+        app.press("listen/4").await;
+        app.beside_done().await;
+        assert_eq!(told(&mut hears).await["type"], "read");
+        app.press("listen/4").await;
+        assert_eq!(told(&mut hears).await, json!({"type": "stop_reading"}));
+        assert!(!app.listen.busy() && app.listen.helper.is_some());
+        // Read again before the first reading's late `stopped` came: that
+        // word ends the first reading, not the new one.
+        app.press("listen/4").await;
+        app.beside_done().await;
+        assert_eq!(told(&mut hears).await["id"], "4/2");
+        reader_says(
+            &mut app,
+            &mut says,
+            &[json!({"type": "reading", "id": "4/1", "state": "stopped"})],
+        )
+        .await;
+        assert_eq!(app.listen.read(), Some(4));
+        app.press("listen/4").await;
+        assert_eq!(told(&mut hears).await, json!({"type": "stop_reading"}));
+        assert!(
+            app.footer_line(80)
+                .to_string()
+                .starts_with("listen auto · ")
+        );
+        // While nothing is read a click on the part does nothing.
+        app.press("listen").await;
+        assert!(app.listen.auto && app.notice.is_none());
+        // Auto reads with two answers waiting: `+2`, which goes first
+        // when the row is short.
+        for node in [4, 6, 9] {
+            app.listen.queued(node);
+        }
+        assert!(
+            app.footer_line(80)
+                .to_string()
+                .starts_with("listen ▁▁▁▁▁▁ +2 · ")
+        );
+        let narrow = app.footer_line(24).to_string();
+        assert!(
+            narrow.starts_with("listen ▁▁▁▁▁▁") && !narrow.contains("+2"),
+            "{narrow}"
+        );
+        // A click on the part stops the reading and drops what waits;
+        // auto stays on.
+        app.press("listen").await;
+        assert_eq!(told(&mut hears).await, json!({"type": "stop_reading"}));
+        assert!(!app.listen.busy() && app.listen.auto && app.listen.helper.is_some());
+    }
+
+    #[tokio::test]
+    async fn listen_auto_reads_each_turn_s_final_answer_whole_as_it_ends() {
+        let long = "word ".repeat(2_000);
+        let long: &'static str = Box::leak(long.trim_end().to_owned().into_boxed_str());
+        let mut app = app(replying(long).await);
+        app.width = 80;
+        app.screen.listen = true;
+        let (helper, mut hears, _says) = mock_voice();
+        app.listen.helper = Some(helper);
+        app.input.set("/listen auto");
+        app.submit().await;
+        assert_eq!(app.notice.as_deref(), Some("listen auto on"));
+        reply_and_end(&mut app, 1, 4).await;
+        // Past voice's 990 tokens, read whole all the same.
+        assert_eq!(
+            told(&mut hears).await,
+            json!({"type": "read", "id": "4/1", "text": long})
+        );
+        // A reply a steer keeps from ending its turn is read as the steer
+        // joins, as voice tells it.
+        app.daemon(turn_event("accepted", 2, json!({}))).await;
+        app.daemon(turn_event("message", 2, json!({"node": 6})))
+            .await;
+        app.daemon(turn_event("steered", 2, json!({"message": 7})))
+            .await;
+        assert_eq!(told(&mut hears).await["id"], "6/2");
+        // A reply a call came after is a step, not the answer, though the
+        // turn ends there, stopped.
+        app.listen.cleared();
+        app.daemon(turn_event("message", 2, json!({"node": 8})))
+            .await;
+        app.daemon(turn_event("tool_started", 2, json!({"name": "shell"})))
+            .await;
+        app.daemon(turn_event(
+            "turn_finished",
+            2,
+            json!({"status": "interrupted"}),
+        ))
+        .await;
+        assert!(!app.listen.busy());
+        // Listen turned off in /config: auto goes off with it, and what
+        // reads stops.
+        app.press("listen/4").await;
+        app.beside_done().await;
+        assert_eq!(told(&mut hears).await["id"], "4/3");
+        app.listen_turned(false);
+        assert_eq!(told(&mut hears).await, json!({"type": "stop_reading"}));
+        assert!(!app.listen.auto && !app.listen.busy() && app.listen.helper.is_none());
+        app.listen_turned(true);
+        app.listen.auto = true;
+        // Voice on turns it off: voice speaks each answer itself.
+        app.listen.cleared();
+        app.voice = Some(mock_voice().0);
+        app.input.set("/listen auto");
+        app.submit().await;
+        assert_eq!(app.notice.as_deref(), Some(listen::AUTO_WITH_VOICE));
+    }
+
+    #[tokio::test]
+    async fn with_voice_on_a_reading_goes_to_voice_s_helper_and_polly_failures_name_what_to_add() {
+        let mut app = app(replying("Merged.").await);
+        app.screen.listen = true;
+        let (mut voice, mut hears, mut says) = mock_voice();
+        // Voice started before listen was on has no voice to read with.
+        app.voice = Some(voice);
+        app.press("listen/4").await;
+        app.beside_done().await;
+        assert_eq!(
+            app.notice.as_deref(),
+            Some("✗ listen stopped: voice started before listen was on · turn /voice off and on")
+        );
+        assert!(!app.listen.busy());
+        voice = app.voice.take().unwrap();
+        voice.reads = true;
+        app.voice = Some(voice);
+        app.press("listen/4").await;
+        app.beside_done().await;
+        assert_eq!(
+            told(&mut hears).await,
+            json!({"type": "read", "id": "4/1", "text": "Merged."})
+        );
+        assert!(app.listen.helper.is_none() && app.listen.read() == Some(4));
+        // Voice's part alone: its own meter has the reading.
+        assert!(app.footer_line(80).to_string().starts_with("voice "));
+        assert!(!app.footer_line(80).to_string().contains("listen"));
+        helper_says(
+            &mut app,
+            &mut says,
+            &[
+                json!({"type": "error", "code": "polly_denied", "detail": "AccessDeniedException"}),
+                json!({"type": "reading", "id": "4/1", "state": "failed"}),
+            ],
+        )
+        .await;
+        assert_eq!(
+            app.notice.as_deref(),
+            Some(
+                "✗ listen stopped: this AWS account can't use Polly · add polly:StartSpeechSynthesisStream"
+            )
+        );
+        // Voice goes on; only the reading stopped.
+        assert!(app.voice.is_some() && !app.listen.busy());
+    }
+
     #[tokio::test]
     async fn typing_stops_the_voice_and_shares_the_exchange_without_telling_it() {
         let client =
@@ -59186,6 +60601,26 @@ mod tests {
             context.contains("Run the tests") && context.contains("All 40 tests pass."),
             "{context}"
         );
+    }
+
+    #[tokio::test]
+    async fn listen_turned_off_meanwhile_stops_what_voice_reads_once_it_comes() {
+        let _left = VOICE_LEFT.lock().await;
+        let client = daemon_answering(|_| json!({})).await;
+        // A reply read through voice as the window goes to another agent.
+        let (voice, mut hears, _says) = mock_voice();
+        let mut left = app(client.clone());
+        left.voice = Some(voice);
+        left.listen.queued(4);
+        left.voice_leaves();
+        left.listen_leaves();
+        // Listen was turned off meanwhile: the next window stops it once
+        // voice, which reads it, has come.
+        let mut next = app(client);
+        next.listen = listen::Listen::left();
+        next.first_page().await;
+        assert!(next.voice.is_some() && !next.listen.busy());
+        assert_eq!(told(&mut hears).await, json!({"type": "stop_reading"}));
     }
 
     #[tokio::test]

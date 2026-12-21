@@ -1249,7 +1249,7 @@ section, no `m`) and a task's agents are each their own row.
 `/pause REASON` pulls a fleet-wide **andon cord** across every project on the daemon:
 
 - Running turns stop immediately and park (`Paused`), running commands terminate without auto-retry, and incoming messages, automations, and lookout notes wait durably in the store (across restarts too).
-- Every Sonny window displays who paused, why, and which turns were parked—press `Esc` inside any parked agent's window to cancel that turn before resuming.
+- Every Sonny window displays who paused, why (every line of it, in rows pinned above the composer), and which turns were parked—press `esc` inside any parked agent's window to cancel that turn before resuming.
 - `/resume` resumes all paused turns from where they stopped.
 - Agents can pull the cord themselves via `pause_agents` when they spot runaway or harmful behavior; only a human client can resume. `/sky` animates pauses and resumes live.
 
@@ -1883,14 +1883,26 @@ are on `tools` as well, `tools.send_message`, `tools.list_agents`,
 `/config`) keeps all of those but `ask` and `end_turn` for scripts too. The daemon runs each such call as a step of the `exec` call, decided
 as the same call from the model would be: the agent's rules, sandbox and
 approvals, its audit row and its stop. A command runs in the foreground,
-and one of them runs at a time. The tools Sonny answers for the agent are
+and one of them runs at a time. As in Codex's code mode, such a call
+resolves to what the tool returns, declared in `exec`'s description:
+`tools.shell` to how its command ended (`stdout`, `stderr`, `exit_code`
+and the rest, read directly), `tools.read`, `tools.write`, `tools.edit`
+and `tools.apply_patch` to their text, the others to the object they
+answer, and an answer with pictures to a `CallToolResult` holding them,
+as `image()` takes them. One that fails, refused at its gate or with an
+error of the tool's, rejects with an `Error` saying why, so an uncaught
+failure ends the script and the model reads it after what the script
+printed; how a command ended is no failure, whatever its exit code. An
+MCP server's tools keep their `CallToolResult`, its own `isError` reply
+too, as in Codex. The tools Sonny answers for the agent are
 on `tools` too, those it declared ([served.rs](../sonny/src/served.rs)):
 `tools.start_task`, `tools.memory`, `tools.follows`, `tools.automations`
 and the rest, whatever its role has. Each is a step of the `exec` call its
 daemon decides and records as the same call from the model, a gate that
 names the tool waiting for its verdict, then Sonny runs it as it runs that
-call, for the agent, its result a `CallToolResult` (an error is the
-`{"error", "detail"}` a direct call's model reads, with `isError`). Only
+call, for the agent, its result what it answers, the object a JSON
+answer holds or else its text (an error, the `{"error", "detail"}` a
+direct call's model reads, rejects with `tools.NAME: ERROR: DETAIL`). Only
 `exec` stays out of scripts (a script runs no script inside it): calling
 it says it runs only as a direct call. The daemon's `wait` and `history`
 are steps too. The daemon keeps each step in the agent's history beside

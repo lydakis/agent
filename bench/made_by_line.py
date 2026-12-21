@@ -1,11 +1,14 @@
-"""Judged rounds on a helper two below a lead whose 16 questions the person
-answered, in a store of `agents` agents, judged by `sonny reviewer`.
+"""Judged rounds on a helper two below a lead whose `answers` questions (16
+by default, each covering an action) the person answered, then `plain`
+answered questions that cover none, then `filler` plain turns, in a store
+of `agents` agents, judged by `sonny reviewer`.
 
 Arms, by who opened the helper's turn:
 - `task`: its maker's turn, which the lead's opened: every build reads the
   same agents above it.
 - `sibling`: a sibling's note: only a build that reads the made-by line
   reads the lead's answers.
+- `lead`: the rounds are the lead's own, its own answers read.
 
 Reported per round: the reviewer's own review time, its CPU, and submit to
 turn finished. Usage: python -m bench.made_by_line --binary .local/target/release/agent
@@ -31,7 +34,7 @@ ASK = {'name': 'ask', 'description': 'Ask the person.', 'parameters': {'type': '
        'answered_by': 'sonny'}
 
 
-def run(binary, agents, rounds, arm):
+def run(binary, agents, rounds, arm, answers=16, plain=0, filler=0):
     server, url = start()
     with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parent.parent / '.local') as temp, \
             tempfile.TemporaryDirectory(prefix='agent-bench-', dir='/tmp') as short:
@@ -58,7 +61,8 @@ def run(binary, agents, rounds, arm):
 
             for n in range(agents - 4):
                 create(f'f{n}')
-            lead = create('lead', declare=[ASK])
+            lead = create('lead', declare=[ASK], approve=['shell'], approver='auto',
+                          settings={'approval_hold_ms': 2000})
             task = create('task', lead)
             create('docs', lead)
             create('helper', task, approve=['shell'], approver='auto', settings={'approval_hold_ms': 2000})
@@ -71,10 +75,12 @@ def run(binary, agents, rounds, arm):
                 assert 'result' in result, result
                 return result['result']['message']
 
-            for n in range(16):
+            for n in range(answers + plain):
                 arguments = {'question': f'Publish {n}?', 'why': 'w', 'one_way': True,
-                             'options': [{'label': 'Do it'}, {'label': 'Not yet'}],
-                             'covers': {'action': 'publish', 'target': f'notes-{n}', 'revision': 'A'}}
+                             'options': [{'label': 'Do it'}, {'label': 'Not yet'}]}
+                covers = n < answers
+                if covers:
+                    arguments['covers'] = {'action': 'publish', 'target': f'notes-{n}', 'revision': 'A'}
                 turn = submit('lead', 'ask:' + json.dumps(arguments))
                 deadline = time.monotonic() + 5
                 while 'error' in control.request('tool_result', bot='lead', turn=turn, call_id='ask-1',
@@ -86,11 +92,13 @@ def run(binary, agents, rounds, arm):
                 items = control.request('history_items', bot='lead',
                                         nodes=[x['node'] for x in nodes if x['turn'] == turn])['result']['items']
                 node = next(e['node'] for e in items if e['item'].get('type') == 'function_call')
-                words = (f'You asked (ask:{turn}/ask-1): Publish {n}?\nCovers: publish · notes-{n} · at A'
-                         '\n\nDo it')
+                words = (f'You asked (ask:{turn}/ask-1): Publish {n}?'
+                         + (f'\nCovers: publish · notes-{n} · at A' if covers else '') + '\n\nDo it')
                 control.finished(submit('lead', words, delivery='queue',
                                         relates_to={'kind': 'answer', 'body': {'words': 'Do it'},
                                                     'target': {'node': node, 'call_id': 'ask-1'}}))
+            for n in range(filler):
+                control.finished(submit('lead', f'note {n}'))
             opened = submit('lead', 'hand it down')
             control.finished(opened)
             above = submit('task', 'publish once picked', **{'from': {'bot': 'lead', 'turn': opened}})
@@ -111,7 +119,8 @@ def run(binary, agents, rounds, arm):
             latency = []
             for n in range(rounds):
                 at = time.monotonic()
-                turn = submit('helper', 'shell:true', **{'from': sender})
+                turn = (submit('lead', 'shell:true') if arm == 'lead'
+                        else submit('helper', 'shell:true', **{'from': sender}))
                 finished = control.finished(turn, timeout=30)
                 assert finished['data']['status'] == 'completed', finished
                 latency.append((finished['_received_at'] - at) * 1000)
@@ -133,7 +142,7 @@ def run(binary, agents, rounds, arm):
         lines.append(judged.get())
     reviewed = [line for line in lines if line.get('event') == 'reviewed']
     review_ms = [line['review_ms'] for line in reviewed]
-    return {'agents': agents, 'arm': arm, 'rounds': len(reviewed),
+    return {'agents': agents, 'arm': arm, 'answers': answers, 'plain': plain, 'filler': filler, 'rounds': len(reviewed),
             'review_ms': percentiles(review_ms, (50, 95)),
             'latency_ms': {k: round(v, 1) for k, v in percentiles(latency, (50, 95)).items()},
             'approver_cpu_ms_per_round': round(cpu * 1000 / rounds, 2)}
@@ -145,10 +154,13 @@ def main():
     parser.add_argument('--agents', default='50,5000,10000')
     parser.add_argument('--rounds', type=int, default=30)
     parser.add_argument('--arms', default='task,sibling')
+    parser.add_argument('--answers', type=int, default=16)
+    parser.add_argument('--plain', type=int, default=0)
+    parser.add_argument('--filler', type=int, default=0)
     args = parser.parse_args()
     for agents in map(int, args.agents.split(',')):
         for arm in args.arms.split(','):
-            print(json.dumps(run(args.binary.resolve(), agents, args.rounds, arm)), flush=True)
+            print(json.dumps(run(args.binary.resolve(), agents, args.rounds, arm, args.answers, args.plain, args.filler)), flush=True)
 
 
 if __name__ == '__main__':

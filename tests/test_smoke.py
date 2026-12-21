@@ -52,9 +52,10 @@ def expected(row, tool):
 
 
 def call(tool, arguments):
-    """A script making one call of `tool`: what it said, or why it failed."""
+    """A script making one call of `tool`: what it answered, its text or
+    its object, or why it failed."""
     return (f'const r = await tools.{tool}({json.dumps(arguments)}).then(\n'
-            '  r => (r.isError ? "failed: " : "") + r.content.map(c => c.text).join("\\n"),\n'
+            '  r => typeof r === "string" ? r : JSON.stringify(r),\n'
             '  e => "refused: " + e.message);\n'
             'text(r);')
 
@@ -170,7 +171,6 @@ class ReleaseSmoke(ServedFixture):
                     said = self.made(tool, {**arguments, **machine},
                                      'allow' if expected(row, tool) == ASKS else None)
                     self.assertNotIn('refused: ', said)
-                    self.assertNotIn('failed: ', said)
                     ran(said)
         # What leaves the sandbox here waits for the row's reviewer, and
         # runs once allowed; with no reviewer it runs at once.
