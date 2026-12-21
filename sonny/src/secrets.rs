@@ -720,7 +720,7 @@ async fn call_entry(client: &agent_client::Client, bot: &str, id: &str) -> Optio
 fn answered(entry: &Value, id: &str) -> Option<Outcome> {
     let (_, call) = named(id)?;
     (entry["relations"].as_array()?.iter())
-        .filter(|relation| relation["target"]["call_id"] == call)
+        .filter(|relation| relation["call_id"] == call)
         .find_map(outcome)
 }
 
@@ -1177,8 +1177,9 @@ mod tests {
     /// call names, not to another of the same reply.
     #[test]
     fn an_answer_is_to_the_request_its_call_names() {
-        let entry = json!({"relations": [{"kind": ANSWERED,
-            "target": {"node": 8, "call_id": "c1"}, "body": {"outcome": "declined"}}]});
+        // As the daemon reads it back: the call by its id, at the entry.
+        let entry = json!({"relations": [{"id": 1, "kind": ANSWERED, "node": 8,
+            "call_id": "c1", "at": 9, "body": {"outcome": "declined"}}]});
         assert_eq!(answered(&entry, "secret:4/c1"), Some(Outcome::Declined));
         assert_eq!(answered(&entry, "secret:4/c2"), None);
     }

@@ -55393,8 +55393,8 @@ mod tests {
                 "history_nodes" => json!({"nodes": [{"turn": 4, "node": 8}]}),
                 "history_items" => json!({"items": [{"node": 8,
                     "item": {"type": "function_call", "call_id": "c1"},
-                    "relations": [{"kind": secrets::ANSWERED,
-                        "target": {"node": 8, "call_id": "c1"},
+                    "relations": [{"id": 1, "kind": secrets::ANSWERED, "node": 8,
+                        "call_id": "c1", "at": 9,
                         "body": {"outcome": "declined"}}]}]}),
                 _ => json!({}),
             }
