@@ -5355,8 +5355,12 @@ mod tests {
                  os.close(fds[0])\n\
                  time.sleep(3)\n"
             );
-            let (mut sandboxed, _ended, handed) =
+            let (mut sandboxed, ended, handed) =
                 command(&launched, python, &["-I", "-c", &script], false).unwrap();
+            // Its placeholders held first, as the daemon holds them, so no
+            // other test's sandbox, letting the same ones go, holds their
+            // lock to remove them while bubblewrap's init takes its own.
+            let mut held = hold(&launched).await;
             let said = base.join("stderr");
             let mut child = handed
                 .spawn((sandboxed.current_dir(&base)).stderr(std::fs::File::create(&said).unwrap()))
@@ -5387,6 +5391,9 @@ mod tests {
             .await;
             assert_eq!(matches!(read, Ok(Ok(0))), ended_while_running, "{read:?}");
             assert!(child.wait().await.unwrap().success());
+            drop(sandboxed);
+            held.waits_for(ended);
+            held.release();
         }
         let _ = std::fs::remove_dir_all(&base);
     }

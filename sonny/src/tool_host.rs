@@ -132,6 +132,18 @@ async fn serve(store: PathBuf, socket: PathBuf) -> Result<(), String> {
             // For as long as this connection lasts: a daemon met again is
             // told Sonny's sets again, which changes nothing it holds.
             let following = tokio::spawn(follow_config(client.clone(), store.clone()));
+            // Each agent made reads its own secrets and its project's, none
+            // of its maker's: one at a time, as a store's start may follow
+            // the making of every agent it holds.
+            let (made, mut making) = tokio::sync::mpsc::unbounded_channel::<String>();
+            let reading = tokio::spawn({
+                let client = client.clone();
+                async move {
+                    while let Some(bot) = making.recv().await {
+                        crate::secrets::let_read(&client, &bot).await;
+                    }
+                }
+            });
             let follow = json!({"bot": "*", "after": cursor, "kinds": KINDS});
             match client.request("follow", follow).await {
                 Ok(_) => {
@@ -161,15 +173,10 @@ async fn serve(store: PathBuf, socket: PathBuf) -> Result<(), String> {
                                         crate::secrets::forget_closed(&client, &bot).await
                                     });
                                 }
-                                // Each agent made reads its own secrets and
-                                // its project's, none of its maker's.
                                 if let ("created" | "forked", Some(bot)) =
                                     (event["event"].as_str().unwrap_or_default(), event["bot"].as_str())
                                 {
-                                    let (client, bot) = (client.clone(), bot.to_owned());
-                                    tokio::spawn(async move {
-                                        crate::secrets::let_read(&client, &bot).await
-                                    });
+                                    let _ = made.send(bot.to_owned());
                                 }
                                 if let Some(maker) = maker(&event) {
                                     let store = store.clone();
@@ -196,6 +203,7 @@ async fn serve(store: PathBuf, socket: PathBuf) -> Result<(), String> {
             }
             server.disconnected();
             following.abort();
+            reading.abort();
         }
         if gone.get_or_insert_with(Instant::now).elapsed() >= GONE_AFTER {
             say(json!({"event": "daemon_gone"}));

@@ -1500,7 +1500,7 @@ async fn seed(client: &Client, store: &Path) -> Option<Seeded> {
     let mut running = Vec::new();
     for (name, runs) in wanted {
         match reads.take(&name) {
-            Some(read) if !read.asks.is_empty() => needs.seen(&name, read, false, runs),
+            Some(read) if !read.is_empty() => needs.seen(&name, read, false, runs),
             Some(_) => {}
             None => needs.failed(&name),
         }

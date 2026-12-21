@@ -241,17 +241,22 @@ pub async fn let_read(client: &agent_client::Client, bot: &str) -> bool {
     let Some(root) = root() else {
         return true;
     };
-    let record = match client.request("inspect", json!({"bot": bot})).await {
-        Ok(record) => record,
-        Err(error) => return error.code == "bot_not_found",
-    };
-    let (dir, id) = (place(&root, bot, Scope::Agent), record["bot_id"].as_i64());
+    match client.request("inspect", json!({"bot": bot})).await {
+        Ok(record) => read_as(client, &root, bot, record).await,
+        Err(error) => error.code == "bot_not_found",
+    }
+}
+
+/// [`let_read`], for the agent `record` describes, as the daemon lists or
+/// inspects it.
+async fn read_as(client: &agent_client::Client, root: &Path, bot: &str, record: Value) -> bool {
+    let (dir, id) = (place(root, bot, Scope::Agent), record["bot_id"].as_i64());
     let store = client.identity().unwrap_or_default();
     if let Some(dir) = dir.filter(|dir| stale(dir, store, id)) {
         let _ = tokio::task::spawn_blocking(move || remove_path(&dir)).await;
     }
     let of_project = of_project(client, record, &crate::served::project_of(bot)).await;
-    let settings = json!({"readable": readable(&root, bot, of_project)});
+    let settings = json!({"readable": readable(root, bot, of_project)});
     match client
         .request("configure", json!({"bot": bot, "settings": settings}))
         .await
@@ -323,13 +328,19 @@ fn own(dir: &Path, store: &str, id: i64) -> std::io::Result<()> {
 /// [`let_read`] for every open agent, a page of the daemon's listing at a
 /// time. Whether every page came and every agent was given it.
 pub async fn let_all_read(client: &agent_client::Client) -> bool {
+    let Some(root) = root() else {
+        return true;
+    };
     let mut pages = crate::tool_host::Pages::filtered(json!({"open": true}));
     let mut whole = true;
     loop {
         match pages.next(client, None).await {
+            // Each as its row lists it: no agent is read again.
             Ok(Some(rows)) => {
-                for name in rows.iter().filter_map(|row| row["name"].as_str()) {
-                    whole &= let_read(client, name).await;
+                for row in rows {
+                    if let Some(name) = row["name"].as_str().map(str::to_owned) {
+                        whole &= read_as(client, &root, &name, row).await;
+                    }
                 }
             }
             Ok(None) => return whole,

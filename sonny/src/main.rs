@@ -2202,6 +2202,7 @@ async fn read_status_of(
             },
             _ => Seen {
                 asks: Vec::from_iter(ask),
+                ..Default::default()
             },
         };
         // Done: closed, by itself, its lead or the person, once no turn of
@@ -2462,7 +2463,7 @@ async fn fill_status(
     // Cached positives from an earlier refresh may have closed without
     // a new turn. Keep the negatives and this pass's own fresh results.
     if view.waiting.is_none() {
-        asks_seen.retain(|_, (_, seen)| seen.asks.is_empty());
+        asks_seen.retain(|_, (_, seen)| seen.is_empty());
     }
     // The agents unread as the card opened: once each is read, the rest is
     // read as a refresh reads it, whole.
@@ -2688,7 +2689,7 @@ async fn read_asks(
         .filter(|bot| bot.head.is_some() && bot.running_turn.is_none())
         .filter_map(|bot| Some((bot.name.as_str(), bot.last.as_ref()?.turn)))
         .filter(|(name, last)| {
-            (asks_seen.get(*name)).is_none_or(|(turn, seen)| turn != last || !seen.asks.is_empty())
+            (asks_seen.get(*name)).is_none_or(|(turn, seen)| turn != last || !seen.is_empty())
         })
         .collect();
     if unread.is_empty() {
@@ -22632,6 +22633,7 @@ impl App {
             self.discard_suggestion();
             return;
         }
+        let pane_had = self.pane_keys;
         if self.full_screen(&event) {
             for what in std::mem::take(&mut self.pressed) {
                 self.press(&what).await;
@@ -22639,6 +22641,11 @@ impl App {
             if std::mem::take(&mut self.opening_all) {
                 self.open_all().await;
             }
+            return;
+        }
+        // A paste over the pane hands the keys back to the composer, so
+        // it is the secret's field again.
+        if pane_had && self.secret_composing().is_some() && self.secret_key(&event) {
             return;
         }
         if let Some((replies, list)) = &mut self.reacting {
@@ -27942,7 +27949,7 @@ impl App {
             if !self
                 .asks_seen
                 .get(name)
-                .is_some_and(|(at, seen)| *at == turn && seen.asks.is_empty())
+                .is_some_and(|(at, seen)| *at == turn && seen.is_empty())
             {
                 unread.insert(name.to_owned(), turn);
             }
@@ -27968,7 +27975,7 @@ impl App {
             };
             for (name, turn) in unread {
                 if let Some(read) = reads.take(&name)
-                    && !read.asks.is_empty()
+                    && !read.is_empty()
                     && tell.send((name, turn, Some(read))).is_err()
                 {
                     break;
@@ -27990,7 +27997,7 @@ impl App {
         let done = loop {
             match told.try_recv() {
                 Ok((name, turn, Some(seen))) => {
-                    if !seen.open(false, false).is_empty() {
+                    if !seen.secrets.is_empty() || !seen.open(false, false).is_empty() {
                         open.push((name, turn));
                     }
                 }
@@ -34906,6 +34913,7 @@ mod tests {
             "turn": 2, "arguments": arguments.to_string()});
         let question = needs::Seen {
             asks: asks::opens(&[call]),
+            ..Default::default()
         };
         assert!(!question.asks.is_empty());
         app.asks_seen.insert("notes".into(), (2, question));
@@ -35515,6 +35523,7 @@ mod tests {
         };
         let seen = Seen {
             asks: vec![ask(3, "Ship it?"), ask(4, "Tag it?")],
+            ..Default::default()
         };
         let mut latest =
             HashMap::from([("shop.fix".to_owned(), (json!([2, 9]), Latest::default()))]);
@@ -35604,6 +35613,7 @@ mod tests {
             if !running {
                 let seen = Seen {
                     asks: Vec::from_iter(latest.ask.clone()),
+                    ..Default::default()
                 };
                 asks.insert("shop.fix".to_owned(), (4, seen));
             }
@@ -36702,6 +36712,7 @@ mod tests {
         // that follow, not what it read, says nothing waits.
         let seen = needs::Seen {
             asks: vec![ask("old")],
+            ..Default::default()
         };
         app.asks_seen.insert("calc.lead".into(), (1, seen));
         async fn counted(app: &mut App) -> usize {
@@ -50685,7 +50696,10 @@ mod tests {
             "data": {"kind": "answer", "node": 7, "call_id": "q1", "at": 9,
                 "body": {"words": "No"}}}));
         assert!(fleet.needs.open_of("calc.ask").is_empty());
-        let stale = needs::Read::from(needs::Seen { asks: open });
+        let stale = needs::Read::from(needs::Seen {
+            asks: open,
+            ..Default::default()
+        });
         fleet.rescanned(Rescanned {
             followed: None,
             scanned: vec![("calc.ask".into(), Some(2), stale, stirred)],
@@ -50757,7 +50771,10 @@ mod tests {
         };
         app.take_asks(
             needs::Read {
-                seen: Seen { asks: vec![ask] },
+                seen: Seen {
+                    asks: vec![ask],
+                    ..Default::default()
+                },
                 in_line: Some(vec![answer]),
             },
             Vec::new(),
@@ -50779,7 +50796,10 @@ mod tests {
         let mut app = app(client);
         let mut ask = asks::call("ask:4/c1", &ship_it()).unwrap();
         ask.node = Some(16);
-        let old = needs::Read::from(Seen { asks: vec![ask] });
+        let old = needs::Read::from(Seen {
+            asks: vec![ask],
+            ..Default::default()
+        });
         let job = tokio::spawn(async move { Some((old, Vec::new())) });
         app.asks_reading = Some(AsksReading { job, again: false });
         app.related(&related_at(16, asks::answer_relation("c1", 18, "Now")));
@@ -50814,7 +50834,10 @@ mod tests {
             .await;
             let mut ask = asks::call(&asks::id(4, "q1"), &json!({"question": "Ship it?"})).unwrap();
             ask.node = Some(8);
-            let kept = Seen { asks: vec![ask] };
+            let kept = Seen {
+                asks: vec![ask],
+                ..Default::default()
+            };
             let asked = TasksAsked {
                 client,
                 all: true,
@@ -55379,6 +55402,27 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A paste over a pane that hands the keys back to the composer goes
+    /// to the secret's field, not the composer.
+    #[tokio::test]
+    async fn a_paste_over_a_pane_goes_to_the_secret_field() {
+        let mut app = app(daemon_answering(|_| json!({})).await);
+        app.bot = "tally.halves".into();
+        app.commit_secret(secrets::Request {
+            id: secrets::id(4, "c1"),
+            label: "Stripe test key".into(),
+            reason: String::new(),
+            url: None,
+            fields: Vec::new(),
+        });
+        app.open_pane(pane::Pane::card("note", "esc close"));
+        app.pane_keys = true;
+        app.key(Event::Paste("made-up value".into())).await;
+        assert!(!app.pane_keys);
+        assert_eq!(app.secret_typed(), "made-up value");
+        assert!(app.input.is_empty());
     }
 
     /// A secret request another window answered first keeps that answer:
@@ -61088,7 +61132,14 @@ mod tests {
         // answers: its question is told anew, and what is said here
         // answers it, as words typed here would, with nothing said to the
         // agent before.
-        next.take_asks(Seen { asks: vec![ask] }.into(), Vec::new());
+        next.take_asks(
+            Seen {
+                asks: vec![ask],
+                ..Default::default()
+            }
+            .into(),
+            Vec::new(),
+        );
         next.voice_tell();
         assert!(
             told(&mut hears).await["text"]
