@@ -212,23 +212,38 @@ pub fn root() -> Option<PathBuf> {
 /// its own secrets and its project's ([`let_all_read`]), once a store.
 pub const READABLE: &str = "secrets-readable";
 
-/// The folders under `root` the agent `bot` reads: its own and its
-/// project's, as its `readable` setting names them.
-pub fn readable(root: &Path, bot: &str) -> Vec<String> {
-    [Scope::Agent, Scope::Project]
-        .into_iter()
-        .filter_map(|scope| place(root, bot, scope))
+/// The folders under `root` the agent `bot` reads, as its `readable`
+/// setting names them: its own, and its project's when it is one of the
+/// project's ([`of_project`]).
+pub fn readable(root: &Path, bot: &str, of_project: bool) -> Vec<String> {
+    let scopes: &[Scope] = match of_project {
+        true => &[Scope::Agent, Scope::Project],
+        false => &[Scope::Agent],
+    };
+    (scopes.iter())
+        .filter_map(|&scope| place(root, bot, scope))
         .map(|dir| dir.to_string_lossy().into_owned())
         .collect()
 }
 
 /// Give `bot` its `readable` setting ([`readable`]), as it is made: one
-/// made by another reads none of its maker's. Whether it came through.
+/// made by another reads none of its maker's, and an agent's folder left
+/// by one before it of the same name is removed first ([`stale`]).
+/// Whether it came through.
 pub async fn let_read(client: &agent_client::Client, bot: &str) -> bool {
     let Some(root) = root() else {
         return true;
     };
-    let settings = json!({"readable": readable(&root, bot)});
+    let record = match client.request("inspect", json!({"bot": bot})).await {
+        Ok(record) => record,
+        Err(error) => return error.code == "bot_not_found",
+    };
+    let (dir, id) = (place(&root, bot, Scope::Agent), record["bot_id"].as_i64());
+    if let Some(dir) = dir.filter(|dir| stale(dir, id)) {
+        let _ = tokio::task::spawn_blocking(move || remove_path(&dir)).await;
+    }
+    let of_project = of_project(client, record, &crate::served::project_of(bot)).await;
+    let settings = json!({"readable": readable(&root, bot, of_project)});
     match client
         .request("configure", json!({"bot": bot, "settings": settings}))
         .await
@@ -236,6 +251,52 @@ pub async fn let_read(client: &agent_client::Client, bot: &str) -> bool {
         Ok(_) => true,
         Err(error) => error.code == "bot_not_found",
     }
+}
+
+/// Whether the agent `record` describes is one of `project`'s: the first
+/// of its makers, the one a person made, is of that project by its name.
+/// Its name alone says nothing, as an agent names the ones it makes.
+async fn of_project(client: &agent_client::Client, mut record: Value, project: &str) -> bool {
+    loop {
+        let (Some(maker), Some(id)) = (
+            record["created_by"].as_str(),
+            record["created_by_id"].as_i64(),
+        ) else {
+            let name = record["name"].as_str().unwrap_or_default();
+            return crate::served::project_of(name) == project;
+        };
+        record = match client.request("inspect", json!({"bot": maker})).await {
+            Ok(maker) if maker["bot_id"].as_i64() == Some(id) => maker,
+            _ => return false,
+        };
+    }
+}
+
+/// The file in an agent's folder naming the agent it is for, by id.
+const OWNER: &str = ".owner";
+
+/// Whether the agent folder `dir` is there for another agent than the one
+/// with id `id`: one gone before it of the same name.
+fn stale(dir: &Path, id: Option<i64>) -> bool {
+    let owner = std::fs::read_to_string(dir.join(OWNER)).ok();
+    dir.exists() && owner.and_then(|owner| owner.trim().parse().ok()) != id
+}
+
+/// The agent folder `dir` made for the agent with id `id`, and what one
+/// before it of the same name kept there removed.
+fn own(dir: &Path, id: i64) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    if stale(dir, Some(id)) {
+        remove_path(dir)?;
+    }
+    made(dir)?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(dir.join(OWNER))?;
+    file.write_all(id.to_string().as_bytes())
 }
 
 /// [`let_read`] for every open agent, a page of the daemon's listing at a
@@ -446,9 +507,10 @@ pub fn agents(root: &Path) -> Vec<String> {
     names(&root.join("agents"))
 }
 
-/// [`forget`] for `bot`, as the tool host hears it was closed, unless it
-/// is open again by now. Nothing is asked of the daemon for one with no
-/// secrets of its own.
+/// [`forget`] for `bot`, as the tool host hears it was closed or
+/// deleted, unless it is open again by now: the same agent, not another
+/// made since with its name ([`stale`]). Nothing is asked of the daemon
+/// for one with no secrets of its own.
 pub async fn forget_closed(client: &agent_client::Client, bot: &str) {
     let Some(root) = root() else {
         return;
@@ -456,8 +518,11 @@ pub async fn forget_closed(client: &agent_client::Client, bot: &str) {
     if !agents(&root).iter().any(|own| own == bot) {
         return;
     }
+    let dir = root.join("agents").join(bot);
     match client.request("inspect", json!({"bot": bot})).await {
-        Ok(record) if record["closed_ms"].is_null() => return,
+        Ok(record) if record["closed_ms"].is_null() && !stale(&dir, record["bot_id"].as_i64()) => {
+            return;
+        }
         Ok(_) => {}
         Err(error) if error.code == "bot_not_found" => {}
         Err(_) => return,
@@ -536,10 +601,19 @@ pub async fn give(
     let saved = match values {
         Some(values) => {
             let dir = place(&root, bot, scope).ok_or("no folder to save it in")?;
+            // An agent's own folder names it, so one made later with its
+            // name reads none of it.
+            let owner = match scope {
+                Scope::Agent => Some(bot_id(client, bot).await.ok_or(LOST)?),
+                Scope::Project => None,
+            };
             let request = request.clone();
-            let saved = tokio::task::spawn_blocking(move || save(&dir, &request, &values))
-                .await
-                .map_err(|e| e.to_string())?;
+            let saved = tokio::task::spawn_blocking(move || {
+                owner.map_or(Ok(()), |owner| own(&dir, owner))?;
+                save(&dir, &request, &values)
+            })
+            .await
+            .map_err(|e| e.to_string())?;
             Some(saved.map_err(|e| format!("could not save it: {e}"))?)
         }
         None => None,
@@ -559,6 +633,12 @@ pub async fn give(
         }
         Err(error) => Err(error.to_string()),
     }
+}
+
+/// The id of the agent named `bot` now.
+async fn bot_id(client: &agent_client::Client, bot: &str) -> Option<i64> {
+    let record = client.request("inspect", json!({"bot": bot})).await.ok()?;
+    record["bot_id"].as_i64()
 }
 
 /// The entry of `bot`'s history holding the call that made request `id`.
@@ -981,17 +1061,64 @@ mod tests {
         assert_eq!(place(root, "..", Scope::Agent), None);
         // What each agent reads again of the folder kept from them all.
         assert_eq!(
-            readable(root, "tally.halves"),
+            readable(root, "tally.halves", true),
             ["/s/agents/tally.halves", "/s/projects/tally"]
         );
         assert_eq!(
-            readable(root, "tally.lead"),
+            readable(root, "tally.lead", true),
             ["/s/agents/tally.lead", "/s/projects/tally"]
         );
         // A second agent in the project reads the project's and not
         // another agent's.
-        assert!(!readable(root, "tally.lead").contains(&"/s/agents/tally.halves".to_owned()));
-        assert!(!readable(root, "atlas.maps").contains(&"/s/projects/tally".to_owned()));
+        assert!(!readable(root, "tally.lead", true).contains(&"/s/agents/tally.halves".to_owned()));
+        assert!(!readable(root, "atlas.maps", true).contains(&"/s/projects/tally".to_owned()));
+        // One not of the project its name says reads its own alone.
+        assert_eq!(
+            readable(root, "tally.steal", false),
+            ["/s/agents/tally.steal"]
+        );
+    }
+
+    /// An agent made by another is of a project only through the agent a
+    /// person made first: a name it was given says nothing.
+    #[tokio::test]
+    async fn only_an_agent_a_person_made_in_a_project_passes_it_on() {
+        let client = crate::tests::daemon_answering(|asked| match asked["bot"].as_str() {
+            Some("atlas.lead") => json!({"name": "atlas.lead", "bot_id": 1}),
+            Some("atlas.maps") => json!({"name": "atlas.maps", "bot_id": 2,
+                "created_by": "atlas.lead", "created_by_id": 1}),
+            Some("tally.lead") => json!({"name": "tally.lead", "bot_id": 3}),
+            _ => json!({}),
+        })
+        .await;
+        let made = |name: &str, maker: &str, id: i64| json!({"name": name, "bot_id": 9, "created_by": maker, "created_by_id": id});
+        let person = json!({"name": "tally.halves", "bot_id": 9});
+        assert!(of_project(&client, person, "tally").await);
+        assert!(of_project(&client, made("atlas.x", "atlas.maps", 2), "atlas").await);
+        // An agent of atlas names one it makes for tally.
+        assert!(!of_project(&client, made("tally.steal", "atlas.maps", 2), "tally").await);
+        // A maker since replaced by another of its name passes on nothing.
+        assert!(!of_project(&client, made("tally.x", "tally.lead", 7), "tally").await);
+    }
+
+    /// An agent's folder is for the agent it was made for: one made
+    /// later with the same name finds it gone.
+    #[test]
+    fn an_agent_folder_is_for_the_agent_it_was_saved_for() {
+        let root = root();
+        let dir = place(&root, "tally.halves", Scope::Agent).unwrap();
+        assert!(!stale(&dir, Some(3)), "none yet");
+        own(&dir, 3).unwrap();
+        save(&dir, &stripe(), &["made-up one".into()]).unwrap();
+        assert!(!stale(&dir, Some(3)));
+        assert!(stale(&dir, Some(4)));
+        own(&dir, 4).unwrap();
+        assert_eq!(
+            names(&dir),
+            Vec::<String>::new(),
+            "the first agent's is gone"
+        );
+        assert!(saved(&root).is_empty());
     }
 
     #[test]

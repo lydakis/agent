@@ -315,6 +315,14 @@ impl View {
         }
     }
 
+    /// A removal asked for given up, as the keys leave the pane.
+    pub fn keep(&mut self) {
+        if self.confirm.take().is_some() {
+            self.notice = Some("not removed".into());
+            self.changed = self.changed.wrapping_add(1);
+        }
+    }
+
     /// The line under the card: the removal to confirm, or what one did.
     pub fn footer(&self) -> Option<Line<'static>> {
         if let Some(secret) = self.confirm.and_then(|at| self.secrets.get(at)) {

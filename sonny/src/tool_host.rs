@@ -33,10 +33,11 @@ const GONE_AFTER: Duration = Duration::from_secs(30);
 /// started, whose task's worktree it makes again if it was removed, that
 /// an agent was made, which it has read its own secrets, that
 /// an agent was closed, whose open questions it withdraws and whose own
-/// secrets it removes, or that an
+/// secrets it removes, that one was deleted, whose own secrets it
+/// removes too, or that an
 /// agent made another, whose maker it has follow it. The calls themselves
 /// it reads from the daemon.
-const KINDS: [&str; 9] = [
+const KINDS: [&str; 10] = [
     "created",
     "forked",
     "accepted",
@@ -46,6 +47,7 @@ const KINDS: [&str; 9] = [
     "lifted_ended",
     "yield_asked",
     "closed",
+    "deleted",
 ];
 
 /// How often the host's place in the stream is saved, when it moved: every
@@ -149,6 +151,14 @@ async fn serve(store: PathBuf, socket: PathBuf) -> Result<(), String> {
                                     tokio::spawn(async move {
                                         crate::asks::withdraw_closed(&client, &bot).await;
                                         crate::secrets::forget_closed(&client, &bot).await;
+                                    });
+                                }
+                                if event["event"] == "deleted"
+                                    && let Some(bot) = event["bot"].as_str()
+                                {
+                                    let (client, bot) = (client.clone(), bot.to_owned());
+                                    tokio::spawn(async move {
+                                        crate::secrets::forget_closed(&client, &bot).await
                                     });
                                 }
                                 // Each agent made reads its own secrets and

@@ -22106,6 +22106,9 @@ impl App {
         if let Some(view) = &mut watch.memory {
             view.keep();
         }
+        if let Some(view) = &mut watch.secrets {
+            view.keep();
+        }
         if watch.stop.take().is_some() {
             self.notice = Some("not stopped".into());
         }
@@ -55028,6 +55031,7 @@ mod tests {
                     "history_items" => json!({"items": [{"node": 8,
                         "item": {"type": "function_call", "call_id": "c1"}}]}),
                     "submit" => json!({"message": 5}),
+                    "inspect" => json!({"name": "tally.halves", "bot_id": 3}),
                     _ => json!({}),
                 }
             })
@@ -55383,6 +55387,22 @@ mod tests {
         assert_eq!(rows[0], "tally");
         assert!(rows[1].contains("Stripe test key · halves"), "{rows:?}");
         assert!(!rows.join("\n").contains("made-up value"));
+        // A removal asked for and left with Tab is given up, not kept for
+        // an `enter` when the keys come back.
+        app.key(Event::Key(KeyCode::Char('x').into())).await;
+        let view = app.watch.as_ref().and_then(|watch| watch.secrets.as_ref());
+        assert!(
+            view.unwrap()
+                .footer()
+                .unwrap()
+                .to_string()
+                .starts_with("Remove")
+        );
+        app.key(Event::Key(KeyCode::Tab.into())).await;
+        app.key(Event::Key(KeyCode::Char('a').into())).await;
+        let view = app.watch.as_ref().and_then(|watch| watch.secrets.as_ref());
+        assert_eq!(view.unwrap().footer().unwrap().to_string(), "not removed");
+        assert_eq!(secrets::saved(&root).len(), 1);
         let _ = std::fs::remove_dir_all(&root);
     }
 
