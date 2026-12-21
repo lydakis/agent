@@ -14497,8 +14497,6 @@ impl App {
             // An answer goes back to the newest rows, where what it starts
             // comes, as sending does.
             self.screen.latest();
-            // A picked answer stops every reading, as a typed one does.
-            self.listen_stop();
             match &ask.task {
                 Some(_) => self.answer_task(&ask, &answer, &[], None, None),
                 None => self.send(answer, None, (false, false), &[], Then::Closes(ask)),
@@ -18622,7 +18620,6 @@ impl App {
             .map_or(&watch.asked.own, |task| &task.bot)
             .clone();
         let answer = asks::answer(&ask, &n.to_string());
-        self.listen_stop();
         match &ask.task {
             Some(_) => self.answer_task(&ask, &answer, &[], None, None),
             None => self.send(answer, None, (false, false), &[], Then::Closes(ask.clone())),
@@ -23795,6 +23792,9 @@ impl App {
         pictures: &[attach::Picture],
         then: Then,
     ) -> Sent {
+        // Every message the person sends stops every reading, however it
+        // is sent: typed, picked, a command's or a zen focus.
+        self.listen_stop();
         // A message to a busy bot joins its running turn, on that turn's
         // model, unless explicitly queued.
         let steer = !queue && (join || self.running.is_some());
@@ -24196,6 +24196,8 @@ impl App {
             self.notice = Some("that question is not a task's".into());
             return;
         };
+        // An answer stops every reading, as a message does.
+        self.listen_stop();
         let mut submitted = json!({"bot": task.bot, "prompt": prompt,
             "delivery": "steer", "images": attach::submitted(pictures)});
         // Said, by voice call `call`: spoken, with the talk behind it, as
@@ -25016,8 +25018,6 @@ impl App {
         if let Some(voice) = &mut self.voice {
             voice.hush();
         }
-        // So does every reading, as voice stops.
-        self.listen_stop();
     }
 
     /// Voice the window before had on, this window's agent's now: the
@@ -40417,9 +40417,15 @@ mod tests {
             app.notice.as_deref(),
             Some("/zen FOCUS: say the one thing to talk about")
         );
+        // Its focus goes as a message, which stops every reading.
+        let (helper, mut hears, _says) = mock_voice();
+        app.listen.helper = Some(helper);
+        app.listen.queued(9);
         app.input.set("/zen the receipts' currency");
         app.submit().await;
         app.beside_done().await;
+        assert_eq!(told(&mut hears).await, json!({"type": "stop_reading"}));
+        assert!(!app.listen.busy());
         assert_eq!(app.zen.as_deref(), Some("the receipts' currency"));
         assert_eq!(
             zen::focus(Some("0000-9")).as_deref(),
