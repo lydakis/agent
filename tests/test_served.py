@@ -2083,7 +2083,9 @@ for (let i = 0; ; i++) await agent(`say ${i}`)
         """Its start declares Sonny's six tool sets, six requests whatever
         the fleet's size, and moves the agents Sonny declared on onto them,
         once a store, reading one agent of each tool list they hold; the
-        config pass reads each agent once, as before (finding G)."""
+        config pass reads each agent once, as before (finding G), and each
+        agent's creation, followed from the store's start here, once more
+        for the secrets it reads."""
         bots = [f'calc{n}.lead' for n in range(4)]
         for bot in bots:
             self.daemon.request('create', bot=bot, workspace=str(self.path), instructions='Lead.',
@@ -2098,7 +2100,7 @@ for (let i = 0; ; i++) await agent(`say ${i}`)
         time.sleep(2)
         declared_sets, inspected, configured = (
             after - had for after, had in zip(self.ops('declare_set', 'inspect', 'configure'), before))
-        self.assertEqual((declared_sets, inspected), (6, 1 + len(bots)))
+        self.assertEqual((declared_sets, inspected), (6, 1 + 2 * len(bots)))
         self.assertGreaterEqual(configured, len(bots))
         held = {s['set'] for s in self.daemon.request('sets')['result']['sets']}
         self.assertTrue({'sonny', 'sonny.agent', 'sonny.tasks', 'sonny.lead'} <= held, held)

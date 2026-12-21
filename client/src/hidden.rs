@@ -3,16 +3,18 @@
 //! sandbox (the daemon's `read` tool, a client's template `file()`) gives
 //! it back. `~/.agent/keys`, the keys the CLI starts the daemon with and
 //! the ChatGPT sign-ins, is always one, and so is `~/.agent/sonny/programs`, the programs Sonny's
-//! tool host runs as the person; the person adds more as
-//! `[sandbox] unreadable`.
+//! tool host runs as the person, and `~/.agent/sonny/secrets`, the secrets
+//! the person gives agents, each of which reads its own again by its
+//! `readable` setting; the person adds more as `[sandbox] unreadable`.
 use std::path::PathBuf;
 
-/// `~/.agent/keys`, Sonny's programs and the folders `config` lists, as
+/// `~/.agent/keys`, Sonny's programs and secrets and the folders `config` lists, as
 /// named: the agent CLI starts the daemon with each as `--unreadable`,
 /// which makes the missing.
 pub fn folders(config: &crate::config::Config) -> Vec<PathBuf> {
     (crate::env_file::folder().into_iter())
         .chain(crate::config::programs())
+        .chain(crate::config::secrets())
         .chain(crate::config::unreadable(config))
         .collect()
 }

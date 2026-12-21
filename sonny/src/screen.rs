@@ -91,6 +91,8 @@ pub enum Tag {
     Live(u64),
     /// A question's card, by the client's number for it.
     Ask(u64),
+    /// A secret card, by the client's number for it.
+    Secret(u64),
     /// A call waiting on the person, written out, then folded to its
     /// verdict once answered, by the client's number for it.
     Request(u64),
