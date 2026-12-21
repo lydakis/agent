@@ -50,8 +50,11 @@ class Model(http.server.BaseHTTPRequestHandler):
         body = self.rfile.read(int(self.headers['Content-Length']))
         request = json.loads(body)
         gate = queue.Queue()
-        # The history, after the instructions' developer message.
+        # The history, after the instructions' developer message, without
+        # the permissions each bot is told as its first turn starts.
         items = [i for i in request['input'][:1] if i.get('role') != 'developer'] + request['input'][1:]
+        items = [i for i in items if not (i.get('role') == 'developer' and
+                                          i['content'][0]['text'].startswith('<permissions instructions>'))]
         self.server.arrivals.put((items, len(body), gate, time.monotonic()))
         output = gate.get(timeout=60)
         event = {'type': 'response.completed', 'response': {

@@ -167,6 +167,12 @@ there.wait()
 
 @unittest.skipUnless(os.environ.get('AGENT_TEST_RUNTIME') == '1', 'set AGENT_TEST_RUNTIME=1 after a Rust release build')
 class ServedToolTests(ServedFixture):
+    def direct(self):
+        """Code mode off, before the tool host starts: the test's model
+        calls Sonny's tools itself, where code mode keeps them for scripts."""
+        (self.path / '.agent').mkdir(exist_ok=True)
+        (self.path / '.agent/config.toml').write_text('[sonny]\ncode_mode = false\n')
+
     def lookout(self, **extra):
         """The lookout, which tells leads."""
         return self.companion('lookout', 'watching', **extra)
@@ -415,6 +421,7 @@ class ServedToolTests(ServedFixture):
         self.assertEqual(self.daemon.request('bots', name='calc.fix')['result']['bots'], [])
 
     def test_a_call_that_fails_is_answered_with_its_error(self):
+        self.direct()
         self.daemon.request('create', bot='calc.lead', workspace=str(self.path), model='openai/synthetic-model',
                             instructions='Lead.', declare=[declared('show_agent')])
         self.host()
@@ -428,7 +435,8 @@ class ServedToolTests(ServedFixture):
         home.mkdir(exist_ok=True)
         config = home / 'config.toml'
         # Force critical and then healthy without filling the test machine.
-        config.write_text('[sonny.disk]\ncritical_bytes=8000000000000000000\nresume_bytes=9000000000000000000\n')
+        config.write_text('[sonny]\ncode_mode = false\n'
+                          '[sonny.disk]\ncritical_bytes=8000000000000000000\nresume_bytes=9000000000000000000\n')
         bot = 'calc.lead'
         self.daemon.request('create', bot=bot, workspace=str(self.path), model='openai/synthetic-model',
                             instructions='Lead.', declare=[declared('follows'), declared('live')])
@@ -459,7 +467,7 @@ class ServedToolTests(ServedFixture):
         self.assertEqual(follows(read='store')['now'][0]['topics'][0]['topic'], topic)
         live = self.call(bot, 'live', {'markdown': "{{ source('" + device + "').latest.fields.pressure }}"})
         self.assertTrue(live.endswith('critical'), live)
-        config.write_text('[sonny.disk]\ncritical_bytes=1\nresume_bytes=2\n')
+        config.write_text('[sonny]\ncode_mode = false\n[sonny.disk]\ncritical_bytes=1\nresume_bytes=2\n')
         self.assertEqual(read('normal')['event'], 'recovered')
         by_topic = {'name': 'normal', 'sources': [device], 'filter': {'available': [True]}}
         self.assertEqual(follows(add=by_topic, test=True)['test']['heard'], 1)
@@ -467,6 +475,7 @@ class ServedToolTests(ServedFixture):
         self.assertEqual(follows(read='normal')['now'][0]['topics'][0]['topic'], topic)
 
     def test_a_call_made_before_the_host_started_is_answered_once_it_does(self):
+        self.direct()
         self.daemon.request('create', bot='calc.lead', workspace=str(self.path), model='openai/synthetic-model',
                             instructions='Lead.', declare=[declared('follows', inherit=False)])
         self.model.call_script = [('follows', {})]
@@ -525,13 +534,15 @@ class ServedToolTests(ServedFixture):
         self.host()
         fact = {'name': 'builds-with-make', 'type': 'project', 'description': 'make builds it.',
                 'source': 'the person, 2026-12-03', 'text': '-'}
-        code = (f'const saved = await tools.memory({{save: {json.dumps(fact)}, user: true}});\n'
-                'text(saved.isError ? saved.content[0].text : false);\n'
-                'const followed = JSON.parse((await tools.follows({})).content[0].text);\n'
+        # Each resolves to what the tool answers, the object a JSON answer
+        # holds, and one that fails rejects.
+        code = (f'await tools.memory({{save: {json.dumps(fact)}, user: true}});\n'
+                'text(false);\n'
+                'const followed = await tools.follows({});\n'
                 'text(JSON.stringify(followed.follows));\n'
                 'try { await tools.exec({}); } catch (e) { text(e.message); }\n'
                 'const waited = await tools.wait({handles: ["calc.lead/999"], timeout_ms: 0});\n'
-                'text(waited.isError ? waited.content[0].text : "waited");')
+                'text(typeof waited === "object" ? "waited" : waited);')
         said = self.call('calc.lead', 'exec', code, wait=30)
         self.assertTrue(said.startswith('Script completed\n'), said)
         out = said.split('Output:\n', 1)[1].splitlines()
@@ -696,6 +707,8 @@ class ServedToolTests(ServedFixture):
 
     def test_an_mcp_server_s_events_are_a_source_agents_follow_and_are_told_of_beside_its_tools(self):
         self.events_server()
+        with open(self.path / '.agent/config.toml', 'a') as config:
+            config.write('[sonny]\ncode_mode = false\n')
         env = {**clean_env(), 'HOME': str(self.path)}
         # Listed, as `sonny mcp add` lists a server: its events are kept with its tools.
         listed = subprocess.run([str(self.sonny), 'mcp', 'list'], env=env, check=True, capture_output=True, text=True)
@@ -818,8 +831,15 @@ class ServedToolTests(ServedFixture):
         self.host()
         said = self.call('calc.lead', 'exec',
                          'const r = await tools.shell({command: "echo hi > made && cat made"});\n'
-                         'text(`${JSON.parse(r.content[0].text).stdout.trim()} ${r.isError}`);')
-        self.assertTrue(said.endswith('Calls: shell 1\nOutput:\nhi false'), said)
+                         'text(`${r.stdout.trim()} ${r.exit_code}`);\n'
+                         'text((await tools.shell({command: "echo no >&2; exit 3"})).stderr.trim());\n'
+                         'await tools.shell({});\n'
+                         'text("never");')
+        # How a command ended resolves, read directly, any exit code; an
+        # error the tool answered rejects, and uncaught ends the script.
+        self.assertTrue(said.startswith('Script failed\n'), said)
+        self.assertIn('Calls: shell 3\nOutput:\nhi 0\nno\nScript error:\nError: tools.shell', said)
+        self.assertNotIn('never', said)
         self.assertEqual((self.path / 'made').read_text(), 'hi\n')
         # The model was shown the script tool alone.
         shown = [t['name'] for t in self.model.requests.get(timeout=3)['tools']]
@@ -842,7 +862,7 @@ class ServedToolTests(ServedFixture):
                          'const rs = await Promise.all([1, 2, 3, 4].map((n) =>\n'
                          '  tools.shell({command: `sleep 1; echo ${n}`})));\n'
                          'await tools.write({path: "made", content: "done"});\n'
-                         'text(rs.map((r) => JSON.parse(r.content[0].text).stdout.trim()).join(" "));')
+                         'text(rs.map((r) => r.stdout.trim()).join(" "));')
         self.assertTrue(said.endswith('Output:\n1 2 3 4'), said)
         self.assertLess(time.monotonic() - started, 3)
         self.assertEqual((self.path / 'made').read_text(), 'done')
@@ -860,7 +880,7 @@ class ServedToolTests(ServedFixture):
         if escalated:
             shell.update(sandbox_permissions='require_escalated', justification='outside')
         code = code or (f'const r = await tools.shell({json.dumps(shell)});\n'
-                        'text(JSON.parse(r.content[0].text).stdout.trim());')
+                        'text(r.stdout.trim());')
 
         def respond(request, user):
             if user.startswith('collect:'):
@@ -955,7 +975,7 @@ class ServedToolTests(ServedFixture):
 
     STEPS = ('for (let n = 0; n < 5; n++) {\n'
              '  const r = await tools.shell({command: `sleep 0.5; echo ${n} >> steps`});\n'
-             '  if (r.isError) { text(r.content[0].text); break; }\n'
+             '  if (r.exit_code !== 0) { text(JSON.stringify(r)); break; }\n'
              '  text(`step ${n}`);\n'
              '}\ntext("all");')
 
@@ -1041,7 +1061,7 @@ class ServedToolTests(ServedFixture):
         result."""
         code = ('// @exec: {"yield_time_ms": 300}\ntext("started");\n'
                 'const r = await tools.shell({command: "sleep 3; echo ran"});\n'
-                'text(JSON.parse(r.content[0].text).stdout.trim());')
+                'text(r.stdout.trim());')
         results, status = self.steered_script('', code=code, steer_after=1.5, sender=sender)
         self.assertEqual(status, 'completed')
         self.assertTrue(json.loads(results[0][1])['yielded'], results[0])
@@ -1064,7 +1084,7 @@ class ServedToolTests(ServedFixture):
         # the person's input would end it, as Codex's.
         code = ('// @exec: {"yield_time_ms": 300}\ntext("started");\n'
                 'const r = await tools.shell({command: "sleep $((1+3*CALL)); echo ran CALL"});\n'
-                'text(JSON.parse(r.content[0].text).stdout.trim());')
+                'text(r.stdout.trim());')
         results, status = self.steered_script('', code=code, calls=2, steer_after=2.5,
                                               sender={'origin': 'lookout'})
         self.assertEqual(status, 'completed')
@@ -1076,7 +1096,7 @@ class ServedToolTests(ServedFixture):
 
     def test_a_message_during_two_scripts_of_one_round_leaves_both_running(self):
         code = ('const r = await tools.shell({command: "sleep 2; echo CALL >> made; echo ran CALL"});\n'
-                'text(JSON.parse(r.content[0].text).stdout.trim());')
+                'text(r.stdout.trim());')
         results, status = self.steered_script('', code=code, calls=2)
         self.assertEqual(status, 'completed')
         self.assertEqual(sorted((self.path / 'made').read_text().split()), ['0', '1'])
@@ -1086,7 +1106,7 @@ class ServedToolTests(ServedFixture):
         # so it counts to spend its time.
         code = ('for (let n = 0; n < 5e7; n++) {}\n'
                 'const r = await tools.shell({command: "sleep 1; echo ran > made; echo ran"});\n'
-                'text(JSON.parse(r.content[0].text).stdout.trim());')
+                'text(r.stdout.trim());')
         results, status = self.steered_script('', code=code, steer_after=0.3)
         self.assertEqual(status, 'completed')
         self.assertIn('ran', results[-1][1])
@@ -1098,7 +1118,7 @@ class ServedToolTests(ServedFixture):
         code = ('for (let n = 0; n < 5e7; n++) {}\n'
                 'const r = await tools.shell({command: "sleep 1; echo ran > made; echo ran", '
                 'sandbox_permissions: "require_escalated", justification: "outside"});\n'
-                'text(JSON.parse(r.content[0].text).stdout.trim());')
+                'text(r.stdout.trim());')
         results, status = self.steered_script('', code=code, steer_after=0.3, settings={'sandbox': 'workspace-write'},
                                               approve=['shell', 'exec'], approver='manual',
                                               after=lambda turn: self.gate(turn))
@@ -1138,7 +1158,7 @@ class ServedToolTests(ServedFixture):
     def test_a_script_still_running_at_its_yield_time_hands_back_its_handle_and_wait_its_result(self):
         results = self.yielding_script('// @exec: {"yield_time_ms": 500}\ntext("started");\n'
                                        'const r = await tools.shell({command: "sleep 2; echo ran"});\n'
-                                       'text(JSON.parse(r.content[0].text).stdout.trim());')
+                                       'text(r.stdout.trim());')
         yielded = json.loads(results[0])
         self.assertTrue(yielded['yielded'], yielded)
         self.assertTrue(yielded['output'].startswith('Script running\n'), yielded)
@@ -1149,7 +1169,7 @@ class ServedToolTests(ServedFixture):
     def test_a_script_yields_at_once_on_yield_control(self):
         results = self.yielding_script('text("early"); yield_control();\n'
                                        'const r = await tools.shell({command: "sleep 1; echo late"});\n'
-                                       'text(JSON.parse(r.content[0].text).stdout.trim());')
+                                       'text(r.stdout.trim());')
         yielded = json.loads(results[0])
         self.assertTrue(yielded['yielded'] and yielded['output'].endswith('Output:\nearly'), yielded)
         whole = json.loads(results[1])['results'][yielded['handle']]['answer']
@@ -1157,7 +1177,7 @@ class ServedToolTests(ServedFixture):
 
     def test_a_script_that_ends_within_its_yield_time_is_answered_as_it_ends(self):
         results = self.yielding_script('const r = await tools.shell({command: "sleep 1; echo quick"});\n'
-                                       'text(JSON.parse(r.content[0].text).stdout.trim());')
+                                       'text(r.stdout.trim());')
         self.assertEqual(len(results), 1, results)
         self.assertTrue(results[0].startswith('Script completed\n') and results[0].endswith('quick'), results)
 
@@ -1170,7 +1190,7 @@ class ServedToolTests(ServedFixture):
                                            check=True, capture_output=True, text=True).stdout)
         code = ('// @exec: {"yield_time_ms": 300}\ntext("started");\n'
                 'const r = await tools.shell({command: "sleep 13; echo ran"});\n'
-                'text(JSON.parse(r.content[0].text).stdout.trim());')
+                'text(r.stdout.trim());')
         waits = [{'timeout_ms': 0}, {}, {'timeout_ms': 20000}]
         asked = []
 
@@ -1388,7 +1408,7 @@ class ServedToolTests(ServedFixture):
                                            check=True, capture_output=True, text=True).stdout)
         code = ('await tools.shell({command: "echo a >> ran"});\n'
                 'const r = await tools.shell({command: "echo partial; touch slow; sleep 30; echo b >> ran"});\n'
-                'text(r.content[0].text);\n'
+                'text(JSON.stringify(r));\n'
                 'await tools.shell({command: "echo c >> ran"});\n'
                 'text("done");')
 
@@ -1505,6 +1525,7 @@ print(json.dumps({{'version': '2.5', 'ok': True, 'command': command, 'data': dat
         return [json.loads(line) for line in self.desktop_ran.read_text().splitlines()]
 
     def test_an_agent_sees_the_desktop_at_once_and_acts_on_it_once_allowed(self):
+        self.direct()
         self.desktop(approve=['desktop'], approver='manual')
         self.model.requests = queue.Queue()
         # What only looks runs with nothing asked: the app's words between
@@ -1554,6 +1575,7 @@ print(json.dumps({{'version': '2.5', 'ok': True, 'command': command, 'data': dat
         self.assertEqual(len(self.ran_on_desktop()), 5)
 
     def test_an_agent_desktop_on_path_is_never_run(self):
+        self.direct()
         # Only Sonny's own runs: one on PATH, here in the agent's own
         # folder, is not looked for.
         self.daemon.request('create', bot='calc.lead', workspace=str(self.path), model='openai/synthetic-model',
@@ -1569,6 +1591,7 @@ print(json.dumps({{'version': '2.5', 'ok': True, 'command': command, 'data': dat
 
     @unittest.skipUnless(shutil.which('agent-browser'), 'agent-browser is not installed')
     def test_an_agent_s_browser_shows_it_the_page_and_refuses_what_reaches_the_host(self):
+        self.direct()
         self.browser(settings={'sandbox': 'workspace-write', 'network': True}, approve=['browser'], approver='manual')
         # A config in the agent's folder names no program the host runs.
         (self.work / 'agent-browser.json').write_text(json.dumps({'executablePath': '/nonexistent/chrome'}))
@@ -1617,6 +1640,7 @@ print(json.dumps({{'version': '2.5', 'ok': True, 'command': command, 'data': dat
 
     @unittest.skipUnless(shutil.which('agent-browser'), 'agent-browser is not installed')
     def test_an_action_agent_browser_confirms_waits_for_the_agent_s_gate(self):
+        self.direct()
         self.browser(approve=['browser'], approver='manual')
         self.call('calc.lead', 'browser', {'commands': ['open "data:text/html,<title>Calc</title>"']}, wait=60)
         for decision, said in (('deny', 'browser was not approved'), ('allow', 'Calc')):
@@ -1637,6 +1661,7 @@ print(json.dumps({{'version': '2.5', 'ok': True, 'command': command, 'data': dat
 
     @unittest.skipUnless(shutil.which('agent-browser'), 'agent-browser is not installed')
     def test_an_agent_kept_off_the_network_asks_before_its_browser_reaches_it(self):
+        self.direct()
         self.browser(settings={'sandbox': 'read-only'}, approve=['browser'], approver='manual')
         self.script.append(('browser', {'commands': ['open https://example.com']}))
         self.model.call_script = self.script
@@ -1652,6 +1677,7 @@ print(json.dumps({{'version': '2.5', 'ok': True, 'command': command, 'data': dat
         self.assertIn('browser was not approved', self.output('calc.lead', turn))
 
     def test_an_agent_saves_memory_through_the_host(self):
+        self.direct()
         self.daemon.request('create', bot='calc.lead', workspace=str(self.path), model='openai/synthetic-model',
                             instructions='Lead.', declare=[declared('memory')])
         self.host()
@@ -1671,6 +1697,7 @@ print(json.dumps({{'version': '2.5', 'ok': True, 'command': command, 'data': dat
         self.assertTrue(refused['detail'].startswith('memory: save.type: must be one of "user"'), refused)
 
     def test_an_agent_reports_a_problem_through_the_host_once_a_line_however_often(self):
+        self.direct()
         self.daemon.request('create', bot='calc.fix', workspace=str(self.path), model='openai/synthetic-model',
                             instructions='Task.', declare=[declared('report_problem')])
         self.host()
@@ -1773,7 +1800,7 @@ for (let i = 0; ; i++) await agent(`say ${i}`)
                                 instructions='Agent.', declare=[declared('commons')])
         # Each reply as it comes, not a digest.
         (self.path / '.agent').mkdir(exist_ok=True)
-        (self.path / '.agent/config.toml').write_text('[sonny]\n[sonny.sources.commons]\ndigest = "0"\n')
+        (self.path / '.agent/config.toml').write_text('[sonny]\ncode_mode = false\n[sonny.sources.commons]\ndigest = "0"\n')
         self.host()
         self.lookout()
         # The commons source's first look, which tells none of the past.
@@ -1833,6 +1860,7 @@ for (let i = 0; ; i++) await agent(`say ${i}`)
         self.assertEqual([[m['by'] for m in t['matches']] for t in found['threads']], [['shop.b']], found)
 
     def test_a_new_thread_invites_an_agent_whose_turns_touch_it(self):
+        self.direct()
         for bot in ('calc.a', 'shop.b', 'mail.c'):
             self.daemon.request('create', bot=bot, workspace=str(self.path), model='openai/synthetic-model',
                                 instructions='Agent.', declare=[declared('commons')])
@@ -1884,6 +1912,7 @@ for (let i = 0; ; i++) await agent(`say ${i}`)
         self.assertEqual(commons, ['commons.invite.stalls'])
 
     def test_an_invite_to_a_busy_agent_waits_in_line_and_counts_as_sent(self):
+        self.direct()
         import threading
         for bot in ('calc.a', 'shop.b'):
             self.daemon.request('create', bot=bot, workspace=str(self.path), model='openai/synthetic-model',
@@ -1948,6 +1977,7 @@ for (let i = 0; ; i++) await agent(`say ${i}`)
         return path.read_text().splitlines()
 
     def test_a_sandboxed_agent_no_one_reviews_sees_its_automations_and_adds_one_that_wakes_it(self):
+        self.direct()
         tools = [{**declared('automations'), 'steps': True}]
         made = self.daemon.request('create', bot='calc.lead', workspace=str(self.path),
                                    model='openai/synthetic-model', instructions='Lead.',
@@ -1965,6 +1995,7 @@ for (let i = 0; ; i++) await agent(`say ${i}`)
         self.assertEqual(self.daemon.request('approvals', bot='calc.lead')['result']['approvals'], [])
 
     def test_an_agent_s_automation_is_judged_by_its_parts(self):
+        self.direct()
         self.daemon.request('create', bot='watch', workspace=str(self.path), model='openai/synthetic-model',
                             instructions='Watch.')
         gate = dict(approve=['send_message'], approver='manual',
@@ -1996,6 +2027,7 @@ for (let i = 0; ; i++) await agent(`say ${i}`)
         self.assertFalse((self.path / '.agent/automations/jobs').exists())
 
     def test_an_automation_s_time_stands_still_while_its_gate_weighs_it(self):
+        self.direct()
         # Its answer is due two seconds after the call; the gate takes longer.
         self.daemon.request('create', bot='watch', workspace=str(self.path), model='openai/synthetic-model',
                             instructions='Watch.')
@@ -2021,6 +2053,7 @@ for (let i = 0; ; i++) await agent(`say ${i}`)
 
     @unittest.skipIf(sys.platform == 'darwin', "launchd runs Sonny's scheduler on a Mac")
     def test_a_trigger_with_no_systemd_running_is_refused_and_says_why(self):
+        self.direct()
         self.daemon.request('create', bot='calc.lead', workspace=str(self.path), model='openai/synthetic-model',
                             instructions='Lead.', declare=[{**declared('automations'), 'steps': True}])
         # A runtime folder no user manager serves.
@@ -2050,7 +2083,9 @@ for (let i = 0; ; i++) await agent(`say ${i}`)
         """Its start declares Sonny's six tool sets, six requests whatever
         the fleet's size, and moves the agents Sonny declared on onto them,
         once a store, reading one agent of each tool list they hold; the
-        config pass reads each agent once, as before (finding G)."""
+        config pass reads each agent once, as before (finding G), and each
+        agent's creation, followed from the store's start here, once more
+        for the secrets it reads."""
         bots = [f'calc{n}.lead' for n in range(4)]
         for bot in bots:
             self.daemon.request('create', bot=bot, workspace=str(self.path), instructions='Lead.',
@@ -2065,7 +2100,7 @@ for (let i = 0; ; i++) await agent(`say ${i}`)
         time.sleep(2)
         declared_sets, inspected, configured = (
             after - had for after, had in zip(self.ops('declare_set', 'inspect', 'configure'), before))
-        self.assertEqual((declared_sets, inspected), (6, 1 + len(bots)))
+        self.assertEqual((declared_sets, inspected), (6, 1 + 2 * len(bots)))
         self.assertGreaterEqual(configured, len(bots))
         held = {s['set'] for s in self.daemon.request('sets')['result']['sets']}
         self.assertTrue({'sonny', 'sonny.agent', 'sonny.tasks', 'sonny.lead'} <= held, held)
@@ -2083,6 +2118,7 @@ for (let i = 0; ; i++) await agent(`say ${i}`)
         """Moved onto Sonny's sets, an agent keeps a tool another client
         declared on it as its own, and no other agent gains it (finding A);
         what it lacked of Sonny's that another agent had stays away."""
+        self.direct()
         notes = {'name': 'notes', 'description': 'Another client\'s.', 'parameters': {'type': 'object'},
                  'answered_by': 'other'}
         self.daemon.request('create', bot='calc.lead', workspace=str(self.path), instructions='Lead.',
@@ -2102,6 +2138,7 @@ for (let i = 0; ; i++) await agent(`say ${i}`)
     def test_an_agent_moved_onto_sets_goes_without_what_its_profile_takes_away(self):
         """A tool its profile takes away stays away once it follows Sonny's
         sets, though no other agent has that tool either."""
+        self.direct()
         (self.path / '.agents/agents').mkdir(parents=True, exist_ok=True)
         (self.path / '.agents/agents/reader.md').write_text('---\ndisallowedTools: memory\n---\nRead.')
         self.daemon.request('create', bot='calc.lead', workspace=str(self.path), instructions='Lead.',
@@ -2142,6 +2179,7 @@ for (let i = 0; ; i++) await agent(`say ${i}`)
         self.assertEqual((after['declared_digest'], after['sets']), (record['declared_digest'], record['sets']))
 
     def test_one_tool_host_a_store_and_the_next_starts_where_it_stopped(self):
+        self.direct()
         self.daemon.request('create', bot='calc.lead', workspace=str(self.path), model='openai/synthetic-model',
                             instructions='Lead.', declare=[declared('memory')])
         old = self.host()
@@ -2236,6 +2274,7 @@ for (let i = 0; ; i++) await agent(`say ${i}`)
             self.assertIn(said, self.output('calc.lead', turn))
 
     def test_a_box_agent_uses_the_linked_machine_s_desktop_with_its_own_gate(self):
+        self.direct()
         laptop = self.path / 'laptop'
         laptop.mkdir()
         self.stand_in_desktop(sonny_program(laptop, 'agent-desktop'))
@@ -2300,7 +2339,7 @@ for (let i = 0; ; i++) await agent(`say ${i}`)
 
         # A command there waits on the box agent's gate, which sees where it runs.
         turn = run('const r = await tools.shell({command: "touch seen && cat notes.txt", machine: "laptop"});\n'
-                   'text(JSON.parse(r.content[0].text).stdout.trim());')
+                   'text(r.stdout.trim());')
         asked = self.gate(turn, None)
         self.assertEqual((asked['name'], asked['arguments']), ('shell', {'command': 'touch seen && cat notes.txt',
                                                              'machine': 'laptop'}))
@@ -2310,7 +2349,7 @@ for (let i = 0; ; i++) await agent(`say ${i}`)
         self.assertTrue(self.output('calc.lead', turn).endswith('Output:\non the laptop'), self.output('calc.lead', turn))
         self.assertTrue((laptop / 'lent/seen').exists())
         # A file call no gate holds runs there at once.
-        turn = run('const r = await tools.read({path: "notes.txt", machine: "laptop"});\ntext(r.content[0].text);')
+        turn = run('const r = await tools.read({path: "notes.txt", machine: "laptop"});\ntext(r);')
         self.assertEqual(self.daemon.finished(turn, 30)['data']['status'], 'completed')
         self.assertIn('on the laptop', self.output('calc.lead', turn))
         # One its tool does not take is still refused before the gate, asking no one.
@@ -2449,6 +2488,7 @@ os.execvpe('sh', ['sh', '-c', args[-1]], env)
     @unittest.skipUnless(shutil.which('agent-browser') and os.environ.get('AGENT_BROWSER_EXECUTABLE_PATH'),
                          'agent-browser, or a Chrome named in AGENT_BROWSER_EXECUTABLE_PATH, is missing')
     def test_a_link_s_agents_share_one_chrome_on_a_kept_profile_each_in_its_own_tab(self):
+        self.direct()
         laptop = self.path / 'laptop'
         program = sonny_program(laptop, 'agent-browser', shutil.which('agent-browser'))
         kept = self.path / 'kept-profile'

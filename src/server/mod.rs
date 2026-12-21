@@ -2366,6 +2366,17 @@ fn confine(settings: &mut Settings, resolve: bool) -> Result<()> {
     }
     settings.unix_sockets.sort();
     settings.unix_sockets.dedup();
+    // By its real path, as the read tool and the sandbox see what they
+    // open: what of it is there, and the rest as written.
+    for path in &mut settings.readable {
+        if let Some(real) = agent_client::files::real(std::path::Path::new(&*path))
+            .and_then(|real| real.to_str().map(str::to_owned))
+        {
+            *path = real;
+        }
+    }
+    settings.readable.sort();
+    settings.readable.dedup();
     Ok(())
 }
 /// Each of `paths` by its real path, as the sandbox sees it: what exists
@@ -2447,14 +2458,17 @@ struct Configure {
     metadata: Option<serde_json::Map<String, Value>>,
 }
 
+/// The settings a running turn takes at its next round, rather than at
+/// its end: its command rules and the folders it reads again.
+const LIVE: [&str; 2] = ["rules", "readable"];
+
 impl Configure {
-    /// A change of the command rules alone, which a running turn's next
-    /// round takes.
-    fn rules_only(&self) -> bool {
-        self.settings
-            .as_ref()
-            .is_some_and(|changes| changes.len() == 1 && changes.contains_key("rules"))
-            && self.instructions.is_none()
+    /// A change of the command rules or the folders read again alone,
+    /// which a running turn's next round takes ([`LIVE`]).
+    fn live_only(&self) -> bool {
+        self.settings.as_ref().is_some_and(|changes| {
+            !changes.is_empty() && changes.keys().all(|key| LIVE.contains(&key.as_str()))
+        }) && self.instructions.is_none()
             && self.model.is_none()
             && self.effort.is_none()
             && self.approve.is_none()
@@ -3107,6 +3121,9 @@ struct Active {
     /// Command rules a `configure` gave while the turn runs, which its next
     /// round takes.
     given_rules: Arc<std::sync::Mutex<Option<Arc<agent_runtime::rules::Rules>>>>,
+    /// Folders read again a `configure` gave while the turn runs, which
+    /// its next round takes.
+    given_readable: Arc<std::sync::Mutex<Option<Vec<String>>>>,
     /// The turn's [`turn::TurnTrace::progress`]: when the model last showed
     /// progress on the call the turn waits on, 0 while none is in flight.
     progress: Arc<std::sync::atomic::AtomicU64>,
@@ -3394,6 +3411,49 @@ fn spawn_models() -> String {
     said.trim_end().to_owned()
 }
 
+/// The most hosts heard that one write takes: the runtime thread folds a
+/// bounded run of them, then yields while the store writes it.
+const HEARD_BATCH: usize = 4096;
+
+/// Keep each host a sandboxed call's proxy let through or refused with
+/// that call's row of the audit trail: what is heard while one write runs
+/// goes in the next, folded so a host reached again only counts. Ends
+/// with the daemon.
+async fn keep_reached(
+    store: Store,
+    mut heard: mpsc::UnboundedReceiver<(i64, String, agent_runtime::sandbox::proxy::Reached)>,
+) {
+    use agent_runtime::store::audit::Heard;
+    while let Some(first) = heard.recv().await {
+        let mut folded: HashMap<_, Heard> = HashMap::new();
+        let mut next = Some(first);
+        for _ in 0..HEARD_BATCH {
+            let Some((turn, call, reached)) = next.take().or_else(|| heard.try_recv().ok()) else {
+                break;
+            };
+            let key = (
+                turn,
+                call.clone(),
+                reached.host.clone(),
+                reached.port,
+                reached.protocol,
+                reached.reason,
+            );
+            folded
+                .entry(key)
+                .and_modify(|kept| {
+                    kept.last_ms = kept.last_ms.max(reached.at_ms);
+                    kept.count += 1;
+                })
+                .or_insert_with(|| Heard::once(turn, call, reached));
+        }
+        let batch: Vec<Heard> = folded.into_values().collect();
+        let _ = store
+            .op("audit_hosts", move |db| db.audit_hosts(&batch))
+            .await;
+    }
+}
+
 pub async fn run(config: Configuration) -> Result<()> {
     // From the start: the replaced daemon's drain began before this one.
     let owner_until = (config.await_owner)
@@ -3537,6 +3597,15 @@ pub async fn run(config: Configuration) -> Result<()> {
             Ok(std::fs::canonicalize(&folder)?)
         })
         .collect::<Result<Vec<_>>>()?;
+    let named = (unreadable.iter())
+        .map(|folder| folder.to_string_lossy().into_owned())
+        .collect();
+    store
+        .call(move |db| {
+            db.set_unreadable(named);
+            Ok(())
+        })
+        .await?;
     // Made now, so a sandbox started before a socket is in one hides it all
     // the same, and no other user's sockets are in it.
     let walled = (config.walled.iter())
@@ -3574,6 +3643,7 @@ pub async fn run(config: Configuration) -> Result<()> {
         // them.
         helper: agent_bin().ok(),
         capabilities: None,
+        recording: None,
         protected: config.protected.clone(),
         protected_existing: config.protected_existing.clone(),
         // Each by its real path once it exists, as a root is matched; a
@@ -3622,6 +3692,21 @@ pub async fn run(config: Configuration) -> Result<()> {
     let (left_sender, mut left_foreground) = mpsc::unbounded_channel::<(i64, String)>();
     // Kept, so the channel never closes while the loop reads it.
     let _left_kept = left_sender.clone();
+    // Each host a sandboxed call's proxy let through or refused, kept with
+    // that call in the audit trail.
+    // Its sender is let go at shutdown, whatever still holds the daemon,
+    // so the task keeps what it heard and ends.
+    let (reached_sender, reached) = mpsc::unbounded_channel();
+    let reached_keeper = tokio::spawn(keep_reached(store.clone(), reached));
+    let reached_open = Arc::new(std::sync::Mutex::new(Some(reached_sender)));
+    let open = reached_open.clone();
+    daemon.recording = Some(agent_runtime::sandbox::Recording(Arc::new(
+        move |turn, call: &str, heard| {
+            if let Some(sender) = open.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                let _ = sender.send((turn, call.to_owned(), heard));
+            }
+        },
+    )));
     daemon.capabilities = daemon.socket.as_deref().map(|socket| {
         socket::capabilities(socket, sender.clone(), sessions_next.clone(), left_sender)
     });
@@ -4636,6 +4721,12 @@ pub async fn run(config: Configuration) -> Result<()> {
     let handles = service.handles.clone();
     let firehose_hub = service.hub.clone();
     drop(service);
+    // Every host heard is kept, and the task holding the store ends.
+    reached_open
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    let _ = reached_keeper.await;
     if tokio::time::timeout(Duration::from_secs(5), &mut publisher)
         .await
         .is_err()
@@ -6520,6 +6611,7 @@ impl Service {
             lift.arm(by);
         }
         let given_rules: Arc<std::sync::Mutex<_>> = Arc::default();
+        let given_readable: Arc<std::sync::Mutex<_>> = Arc::default();
         let trace = turn::TurnTrace::new(self.turn_timings.clone());
         let slot = (self.active)
             .start(bot.clone(), |slot| Active {
@@ -6531,6 +6623,7 @@ impl Service {
                 lift: lift.clone(),
                 slot,
                 given_rules: given_rules.clone(),
+                given_readable: given_readable.clone(),
                 progress: trace.progress.clone(),
             })
             .slot
@@ -6555,6 +6648,7 @@ impl Service {
             settings: Default::default(),
             rules: Default::default(),
             given_rules,
+            given_readable,
             ruled: Default::default(),
             window: Default::default(),
             marking: Default::default(),
@@ -6751,10 +6845,10 @@ impl Service {
         // The command rules alone may change while a turn runs: its
         // next round takes them, and a round already announced keeps
         // the rules it was announced under.
-        let rules_only = change.rules_only();
+        let live_only = change.live_only();
         // One kept before is older: this one goes over it, and both are
         // checked as one.
-        let change = match !rules_only && self.kept.contains(&bot) {
+        let change = match !live_only && self.kept.contains(&bot) {
             true => {
                 let name = bot.clone();
                 let kept = self
@@ -6781,7 +6875,7 @@ impl Service {
         // A model of the other family, for an idle bot with history: the
         // history is translated a page at a time beside the run loop first.
         let change = match (&prepared, &change.model) {
-            (None, Some(reference)) if !rules_only => {
+            (None, Some(reference)) if !live_only => {
                 match (self.switch_begin(
                     &bot,
                     bot_id,
@@ -6928,7 +7022,7 @@ impl Service {
                 // the filesystem: off the runtime thread, and only
                 // when the sandbox changes, so a folder gone since
                 // fails no other setting.
-                let sandboxed = (agent_runtime::store::SANDBOX.iter())
+                let sandboxed = (agent_runtime::store::SANDBOX.iter().chain(&["readable"]))
                     .any(|key| named.iter().any(|name| name == key));
                 if sandboxed {
                     merged = tokio::task::spawn_blocking(move || {
@@ -6985,15 +7079,27 @@ impl Service {
             .then_some(given.as_ref())
             .flatten()
             .map(|given| given.rules.clone().unwrap_or_default());
-        // Rules given with more while a turn runs reach it at once, as rules
-        // alone do, once the whole change is checked; the rest is kept.
-        let live = given_rules.as_ref().and(given.clone());
+        // So do the folders it reads again, its own alone.
+        let given_readable = (named.iter().any(|key| key == "readable"))
+            .then_some(given.as_ref())
+            .flatten()
+            .map(|given| given.readable.clone());
+        // Rules or folders given with more while a turn runs reach it at
+        // once, as they do alone, once the whole change is checked; the
+        // rest is kept.
+        let live_named: Vec<String> = (named.iter())
+            .filter(|key| LIVE.contains(&key.as_str()))
+            .cloned()
+            .collect();
+        let live = (!live_named.is_empty()).then(|| given.clone()).flatten();
         let mut rest = raw.clone();
         if let Some(fields) = rest.as_object_mut() {
             fields.remove("metadata");
         }
         if let Some(settings) = rest.get_mut("settings").and_then(Value::as_object_mut) {
-            settings.remove("rules");
+            for key in LIVE {
+                settings.remove(key);
+            }
             if settings.is_empty()
                 && let Some(fields) = rest.as_object_mut()
             {
@@ -7011,7 +7117,7 @@ impl Service {
                     // While a turn runs, a parked one too, which reads the bot
                     // again when it resumes, the change is kept for its end:
                     // checked as the store would take it, then undone.
-                    let running = match rules_only {
+                    let running = match live_only {
                         true => None,
                         false => db.inspect(&bot)?.running_turn,
                     };
@@ -7125,12 +7231,9 @@ impl Service {
                         Some(turn) => {
                             db.trial(write)?;
                             let (changed, kin) = match &live {
-                                Some(given) => db.set_settings_of_kin(
-                                    &bot,
-                                    Some(id),
-                                    &["rules".to_owned()],
-                                    given,
-                                )?,
+                                Some(given) => {
+                                    db.set_settings_of_kin(&bot, Some(id), &live_named, given)?
+                                }
                                 None => (Vec::new(), Vec::new()),
                             };
                             let mut rest = rest;
@@ -7147,8 +7250,9 @@ impl Service {
                         None => {
                             let (changed, kin) = write(db)?;
                             // What was kept is taken with it; a change of rules
-                            // alone lets go only of the older rules kept.
-                            db.taken_configure(id, rules_only)?;
+                            // or folders alone lets go only of the older ones
+                            // kept.
+                            db.taken_configure(id, live_only.then_some(&live_named[..]))?;
                             (json!({"bot":bot,"bot_id":id}), changed, kin)
                         }
                     };
@@ -7165,7 +7269,7 @@ impl Service {
         let name = answer["bot"].as_str().unwrap_or_default().to_owned();
         match answer.get("configure_pending") {
             Some(_) => self.kept.insert(name),
-            None if !rules_only => self.kept.remove(&name),
+            None if !live_only => self.kept.remove(&name),
             None => false,
         };
         // Followers read the bot again; nothing durable to replay.
@@ -7186,6 +7290,14 @@ impl Service {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner()) = Some(rules.clone());
                 }
+            }
+            if let Some(readable) = given_readable
+                && let Some(running) = self.active.get(name)
+            {
+                *running
+                    .given_readable
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(readable);
             }
             let mut event = answer.clone();
             event["event"] = json!("configured");
@@ -9742,11 +9854,11 @@ impl Service {
                     let result = async {
                         let mut trimmed = 0;
                         loop {
-                            let piece = store
+                            let (piece, more) = store
                                 .op("audit_trim", move |db| db.audit_trim(bound))
                                 .await?;
                             trimmed += piece;
-                            if piece < agent_runtime::store::audit::TRIM_PIECE {
+                            if !more {
                                 return Ok(json!({"trimmed":trimmed,"before":bound}));
                             }
                         }
@@ -10804,7 +10916,7 @@ mod tests {
             "settings": {"sandbox": "read-only", "speed": null},
             "compaction_model": null,
         }));
-        assert!(!newer.rules_only());
+        assert!(!newer.live_only());
         assert_eq!(
             serde_json::to_value(newer.over(older)).unwrap(),
             json!({
@@ -10815,8 +10927,9 @@ mod tests {
                 "fallback": "openai/f", "compaction_model": null,
             })
         );
-        assert!(change(json!({"settings": {"rules": {}}})).rules_only());
-        assert!(!change(json!({"settings": {"rules": {}, "speed": null}})).rules_only());
+        assert!(change(json!({"settings": {"rules": {}}})).live_only());
+        assert!(change(json!({"settings": {"readable": ["/s/a"]}})).live_only());
+        assert!(!change(json!({"settings": {"rules": {}, "speed": null}})).live_only());
     }
 
     /// A panic in a turn fails that turn with its words; the daemon goes on.
@@ -10897,6 +11010,7 @@ mod tests {
             lift: Arc::default(),
             slot: Slot::alone(),
             given_rules: Default::default(),
+            given_readable: Default::default(),
             progress: Default::default(),
         };
         assert!(active.cancel(turn::INTERRUPTED));
@@ -11278,6 +11392,7 @@ mod tests {
                 lift: Arc::default(),
                 slot,
                 given_rules: Default::default(),
+                given_readable: Default::default(),
                 progress: Default::default(),
             }),
             next_task: 1,
@@ -11376,6 +11491,7 @@ mod tests {
             lift: Arc::default(),
             slot: Slot::alone(),
             given_rules: Default::default(),
+            given_readable: Default::default(),
             progress: Default::default(),
         };
         // A pause only parks the turn: an interrupt after it ends it.
@@ -11514,6 +11630,7 @@ mod tests {
                 lift: Arc::default(),
                 slot,
                 given_rules: Default::default(),
+                given_readable: Default::default(),
                 progress: Default::default(),
             }),
             next_task: 1,
@@ -11846,6 +11963,7 @@ mod tests {
                     lift: Arc::default(),
                     slot,
                     given_rules: Default::default(),
+                    given_readable: Default::default(),
                     progress: Default::default(),
                 })
             }),
@@ -12388,6 +12506,7 @@ mod tests {
             lift: Arc::default(),
             slot,
             given_rules: Default::default(),
+            given_readable: Default::default(),
             progress: Default::default(),
         });
         let later = now_ms() + 60_000;
@@ -12433,6 +12552,7 @@ mod tests {
             lift: Arc::default(),
             slot,
             given_rules: Default::default(),
+            given_readable: Default::default(),
             progress: Default::default(),
         });
         service.pool_wake("Bob".into(), bob);

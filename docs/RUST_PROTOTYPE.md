@@ -782,13 +782,15 @@ when it sets either.
 | `long_context` | The input tokens past which each model's provider prices a whole request at its long-context rates, `{"PROVIDER/MODEL": TOKENS}` patterned and ranked as `speeds`: a call whose `input_tokens` (cache reads and writes included) is past its model's is filed under the `long` tier in `usage`, as Pi's model cost tiers price one past `inputTokensAbove`. OpenAI and Bedrock price GPT-5.4 and later past 272,000 (OpenAI's pricing page and Bedrock's model cards: the long rates apply to every input and output token of the request), and Anthropic and Bedrock price Claude Haiku 5.5 past 100,000 (Claude's pricing page: all input tokens, cache reads and writes included). The daemon names none: clients send the thresholds of the person's price sheet (`long.above`) as `speeds`; a call is filed by the thresholds its bot has when its usage is kept. A bot made by another takes its creator's unless its client gives its own. At most 16 KiB as JSON. | none |
 | `sandbox` (`--sandbox`) | How the bot's commands, writes and edits are confined, by Codex's names: `read-only`, `workspace-write` or `danger-full-access` (see [sandbox](#sandbox)). | none |
 | `writable` (`--writable`, repeatable) | Absolute folders a `workspace-write` bot may write besides its own; each is stored by the real path of what exists of it, the rest as named, so one not made yet is kept, as Codex keeps a writable root. At most 64, 32 KiB as JSON. | none |
+| `readable` (none) | Absolute folders inside those the daemon keeps unreadable (`serve --unreadable`) that a sandboxed bot's commands read all the same, read-only, and its `read` tool reads for it, as Codex lets a narrower read entry win over a broader deny (see [sandbox](#sandbox)). Each is stored by its real path while it exists. A bot made by another reads only what it asks of what its creator reads: unasked, none of it; asking for others, refused. At most 64, 32 KiB as JSON. Protocol 146. | none |
 | `network` (`--network`) | A `workspace-write` bot's commands may use the network. Off, or in `read-only`, the bot is neither offered nor runs `web_fetch` or `web_search` (see [sandbox](#sandbox)). | off |
 | `hold_ms` (`--hold`) | How long a turn waits on a cause a person can fix (a sign-in, a key, a usage limit, a provider down or not set up) before it fails with it ([held turns](#held-turns)), up to 365 days; 0 fails at once. `hold = "5d"` in `~/.agent/config.toml` sets it on the bots the CLI and Sonny make. | 5 days |
 | `trailer` (`--trailer sender,time`) | What the line after each prompt's words names for its model (see [fleet controllers](#fleet-controllers)): `sender`, who wrote it, and `time`, when it was sent, in the daemon's local time; an empty list adds no line. `trailer = [...]` in `~/.agent/config.toml` sets it on the bots the CLI and Sonny make; with none there, Sonny's agents name both. Protocol 75 (`hide_senders` before it). | `["sender"]` |
+| `include_permissions_instructions` (none) | Tell the model its permissions, as Codex's setting of that name does (see [permissions block](#permissions-block)); off, the bot's turns are told none. Protocol 145. | on |
 | `quiet_background` (`--quiet-background`) | The end of a background command no wait collected is left for a wait, untold (see [deferred tool results](#deferred-tool-results)): for a client that collects results itself. Protocol 46. | off |
 | `outputs` (`--outputs`) | An absolute folder that holds each tool output stream cut for the model whole, one file per stream, in place of the store's copy (see [retained outputs](#retained-outputs)). The daemon makes it, owner-only, and writes there only while the bot's sandbox cannot write it; otherwise the stream stays in the store. `agent run --new` and Sonny name `outputs` beside the store unless told otherwise. | none |
 | `unix_sockets` (`--unix-socket`, repeatable) | Absolute Unix sockets, or folders of them, the only ones a sandboxed bot's commands reach, such as a Docker or SSH agent socket (see [sandbox](#sandbox)). Each is stored by its real path while it exists. At most 64. | none |
-| `domains` (`--domain PATTERN[=deny]`, repeatable) | With `network`, the hosts its commands and `web_fetch` reach, each pattern `allow` or `deny`, through the daemon's proxy (see [domains](#domains)), as Codex's network proxy takes its `domains`: `example.com`, `*.example.com` (its subdomains), `**.example.com` (both). A bot another made whose creator names some reaches only those. At most 256, 16 KiB as JSON. Protocol 101. | none: every host |
+| `domains` (`--domain PATTERN[=deny]`, repeatable) | With `network`, the hosts its commands and `web_fetch` reach, each pattern `allow` or `deny`, through the daemon's proxy (see [domains](#domains)), as Codex's network proxy takes its `domains`: `example.com`, `*.example.com` (its subdomains), `**.example.com` (both), `*` (every host, allowed only; each host still recorded in the audit trail). A bot another made whose creator names some reaches only those. At most 256, 16 KiB as JSON. Protocol 101. | none: every host |
 | `rules` (none) | The bot's [command rules](#command-rules), as its client read them: `prefix_rules`, `host_executables`, or `invalid` with why they couldn't be read. A bot another made takes its creator's, always. At most 256 KiB as JSON. | none |
 | `namespace` (`--namespace`) | The group its client puts the bot in: its daemon tools list `NAMESPACE.*` when they name no bots, and `spawn_agent` names a bot it makes `NAMESPACE.NAME` when the name has no dot. 1 to 128 of `A-Z a-z 0-9 . _ -`, as a bot name. A bot made by another takes its creator's unless its client sets one; a fork keeps its source's. Sonny sets each agent's to its name up to the first dot. Schema 108 gives every bot made before its name up to the first dot, the group the daemon used to read from the name. Protocol 96. | none: those tools list every bot and take names whole |
 | `env` (none) | Variables its commands get beside the daemon's environment, as a map of name to value, as Codex's `shell_environment_policy.set` sets them for every shell: a client names a fact for its bots' shells, such as Sonny's `SONNY_STATE`. Names are a letter or `_`, then letters, digits and `_`; `AGENT_` ones are the daemon's own and refused. A bot another made takes its creator's, always, and a change reaches the bots it made, as `rules` do, so no bot plants a variable (`PATH`, `LD_PRELOAD`) that changes what a command approved to leave its sandbox runs. `inspect` shows the values, so they hold no secrets. At most 16 KiB as JSON. Protocol 53. | none |
@@ -2101,7 +2103,8 @@ changes nothing, so a resend is harmless. A change is told to the bot's
 followers as a live `configured` event with the same fields, which is not
 kept, so a client that attaches later reads the bot as it is. While a
 turn runs or waits parked, a change of `rules` alone reaches the running
-turn's next round ([command rules](#command-rules)); since protocol 61 any
+turn's next round ([command rules](#command-rules)), and so does one of
+`readable` alone, for the bot itself (protocol 146); since protocol 61 any
 other change is kept for the turn's end instead of refused `bot_busy`
 (Astra's review, 11-08: a change a client was told it made must not live
 only in a window). It is checked as the store would take it, every check
@@ -2109,9 +2112,10 @@ above, then kept with the bot, merged over one kept before: each field
 given replaces the older's, a `model` takes its `effort` with it (absent
 is the model's default), a gate its approver and expiry, `settings` go by
 name with `sandbox` taking the rest of the sandbox, and a change of
-`rules` alone taken meanwhile lets go of the older rules kept. `rules`
-given with more are checked with the rest, then reach the running turn as
-rules alone do; a change refused reaches nothing. It answers `{bot,
+`rules` or `readable` alone taken meanwhile lets go of the older ones
+kept. `rules` or `readable` given with more are checked with the rest,
+then reach the running turn as they do alone; a change refused reaches
+nothing. It answers `{bot,
 bot_id, running_turn, changed, configure_pending}`, `changed` naming the
 rules if they changed now and `configure_pending` the rest kept, which
 `inspect` shows as `configure_pending` and a durable `configure_pending`
@@ -3783,11 +3787,11 @@ profile names its tools and `settings` others, and sends it `message` as its fir
 takes them, so a `schema` makes its first reply JSON that follows it, as
 nanocode's subagent output contracts and Sonny's workflow `agent()` do. A `name` with no
 dot is put in the caller's project (`review` from `shop.lead` is
-`shop.review`). Its instructions are those `run --new` gives: the preamble
-alone; with `agents`, those a client composes for the folder (its
-`AGENTS.md` files, skills and memory); with `profile`, those in that role,
-with its model and tools; or `instructions`, exactly as given, which takes
-neither of the others. `model` and `effort` default to the caller's, or the
+`shop.review`). Its instructions are those a client composes for the
+folder (the preamble, its `AGENTS.md` files, skills and memory), as Codex's
+sub-agents are told their folder's `AGENTS.md`; with `profile`, those in
+that role, with its model and tools; or `instructions`, exactly as given,
+which takes no profile. `model` and `effort` default to the caller's, or the
 profile's model. `budget_tokens`, `budget_counts`,
 `compaction_instructions` (empty: it never compacts), `compaction_model`,
 `fallback` and a gate (`approve`, `approver`, `approve_expire_ms`) are
@@ -4350,24 +4354,49 @@ A bot with `network` and `domains` reaches only the hosts they let
 through, as Codex's network proxy lets them: a deny wins over every allow,
 with no allow nothing goes, and a pattern is an exact host, `*.example.com`
 (its subdomains), `**.example.com` (the domain and its subdomains), with
-`?` one byte and `*` inside a label any run of its bytes; a lone `*` is
-refused. A local or private address is reached only by its own literal
-(`127.0.0.1`, `[::1]`) or `localhost` allowed, and a name that resolves to
-one never is. Its commands run as with the network off (no network of
-their own, only the Unix sockets `unix_sockets` names) and reach the
-daemon's HTTP proxy alone: their `HTTP_PROXY`, `HTTPS_PROXY`, `WS_PROXY`
-and `WSS_PROXY` (and lowercase) name it. The proxy forwards `http://`
-requests and tunnels the rest with `CONNECT`, never opening them, and
-answers a host the list keeps out with `403` and `x-proxy-error`
-(`blocked-by-allowlist`, `blocked-by-denylist`,
-`blocked-by-local-network`). It connects to the addresses it checked, so a
-name resolved again can't take it elsewhere. On Linux the command runs
+`?` one byte and `*` inside a label any run of its bytes; a lone `*` lets
+every host through, as an allow only (`*` denied is refused, as Codex
+refuses it: no network is `network` off). A local or private address is
+reached only by its own literal (`127.0.0.1`, `[::1]`) or `localhost`
+allowed, and a name that resolves to one never is, `*` or not. Its
+commands run as with the network off (no network of their own, only the
+Unix sockets `unix_sockets` names) and reach the daemon's proxy alone:
+their `HTTP_PROXY`, `HTTPS_PROXY`, `WS_PROXY` and `WSS_PROXY` (and
+lowercase) name it as an HTTP proxy, and `ALL_PROXY` and `FTP_PROXY` (and
+lowercase) as SOCKS5 (`socks5h://`), as Codex sets them. The proxy
+forwards `http://` requests and tunnels the rest with `CONNECT`, never
+opening them, and answers a host the list keeps out with `403` and
+`x-proxy-error` (`blocked-by-allowlist`, `blocked-by-denylist`,
+`blocked-by-local-network`). The same port answers SOCKS5, told apart by a
+connection's first byte: `CONNECT` with no authentication, to a host the
+same list lets through, else reply `2` (not allowed); `UDP ASSOCIATE` is
+refused (reply `7`), where Codex relays it, since a command's datagrams have
+no way to the proxy on Linux. On macOS, as Codex does, a command whose
+environment names no `GIT_SSH_COMMAND` gets one that has ssh reach its host
+through the SOCKS5 (`ssh -o ProxyCommand='nc -X 5 -x 127.0.0.1:PORT %h
+%p'`), so git over ssh goes by the list; on Linux, as Codex's default,
+ssh has no way out. It connects to the addresses it checked, so a
+name resolved again can't take it elsewhere.
+
+Every host the proxy lets through or refuses for a command of a call is
+kept with that call's row of the [audit trail](#audit-trail) (schema 137),
+with the fields of Codex's audit event: the host, the port, the protocol
+(`http`, `https_connect` or `socks5_tcp`), the decision (`allow` or
+`deny`) and its reason (`allow`, `denied`, `not_allowed`,
+`not_allowed_local`), one entry for each, counting how often and when
+first and last. So `*` records where a command went without keeping it
+from anywhere. The proxy tells a daemon task, which writes what it heard
+while its last write ran in one job of at most 4,096, folded by call and
+host, off every turn's path. A step's row is found by its call and step
+(an index of the trail's step rows). A trim deletes hosts a piece at a
+time, before their rows. On Linux the command runs
 under a bridge, the agent binary (`--agent-run-as-proxy`), that listens on
 the sandbox's own loopback and hands each connection to the proxy by a
 descriptor, as the bot's socket is handed; loopback stays the sandbox's
 own (`NO_PROXY`). On macOS the proxy listens on one loopback port per
-list while a command or fetch of a bot naming it runs, and Seatbelt lets
-the command reach that port and nothing else. `web_fetch` goes by the same proxy, its
+call while its commands run (one per list for `web_fetch`), so each
+connection is known to be the call's, and Seatbelt lets the command reach
+that port and nothing else. `web_fetch` goes by the same proxy, its
 redirects too; `web_search`, which the provider answers, is offered as
 with the network on. A confined write reaches no network. `agent tool`
 takes `--domain` too.
@@ -4490,6 +4519,16 @@ first, private (mode 700), so its mask has a place to go and none made
 while the command runs is open to it. The CLI passes `~/.agent/keys`,
 which holds `env`, the keys it gives every daemon it starts.
 
+A bot reads again, read-only, the folders inside one of these that its
+`readable` setting names, as Codex lets a narrower read entry win over a
+broader deny: a client can keep a folder from every bot and show each bot
+only its own part of it. Seatbelt allows reading each after the denies;
+bubblewrap makes the mask one a command may pass through but not list
+(`--perms 111`), with the folders on the way made in it, and binds each
+read-only on its place (`--ro-bind-try`, so one gone since is skipped).
+The `read` tool reads in them too; `write`, `edit` and `apply_patch` never
+do, nor does any command write, link or rename there.
+
 Nor reach a program a client runs for bots outside the sandbox, which does
 what it is asked as the person: `serve --wall FOLDER`, which repeats, keeps
 every sandboxed command from the Unix sockets in FOLDER, the network on or
@@ -4528,6 +4567,39 @@ check`, which are gone; Sonny reads the folder and runs `sonny rules
 check`. A store from before
 schema 75 drops the setting from its bots; Sonny moves its own
 `[sonny] unsandboxed` list into `allow` rules in `default.rules` once.
+
+### Permissions block
+
+Each turn of a bot is told its permissions in Codex's
+`<permissions instructions>` block (openai/codex 907d489,
+codex-rs/prompts/src/permissions_instructions.rs), in Codex's words,
+copied into src/permissions (see NOTICE), with the bot's facts put in: its
+`sandbox` mode, whether its commands reach the network, how its commands are
+approved, the command prefixes its rules `allow`, the folders it may write
+(the folder the turn runs in, each `writable` folder, `$TMPDIR` and `/tmp`, each by its
+real path) and those `serve --unreadable` keeps from it. Codex's approval
+policies map to the bot's gates: `never` when its `approval_policy` is
+`never` or no gate holds `shell`, `on-request` when one does and the bot is
+sandboxed, since a command then asks to run outside it, and `unless-trusted`
+when one does and the bot runs unconfined, since every command a rule
+doesn't allow waits on the gate. Codex names no hosts, and neither does
+the block: `domains` limit a network it calls on.
+
+The block is kept as each turn starts, the same text stored once for
+every turn that had it. A request says it ahead of the first turn of its
+window that kept one and again ahead of each turn whose block differs from
+the one before's, as Codex's world state sends it only on a change
+(core/src/context/world_state/permissions.rs): whole, or, when the only
+change is prefixes allowed since, as `Approved command prefix saved:` and
+the new prefixes. So a bot moved from no sandbox to `workspace-write` is
+told at its next turn, a turn that changes nothing adds nothing, and each
+request starts with the bytes the one before sent, for the cache. A window
+that starts after a compaction says it again, as Codex does. It goes as a
+developer message on Responses, as Codex sends it, and on Claude, which has
+none, as a user message, on every provider route. `include_permissions_instructions`
+off keeps none, so the turns after say nothing; turned on again, the next
+turn says the block whole. A store from before schema 138 keeps none for the
+turns it has.
 
 ### Declared tools
 
@@ -5563,6 +5635,7 @@ sees and only that; nothing is guessed. A row holds:
 | `access` | `read` or `write` only where the tool declares which (the daemon's file, web and agents tools; a client's step); `unknown` otherwise, and always for a shell command |
 | `ms`, `outcome` | How long it ran and how it ended: `completed`, `failed`, `denied`, `interrupted` (an interrupt, a pause, a park, a daemon stop or a crash closed it before its end, so it may have had effects; `ms` runs to the close), or `unknown` while it runs, or for a client's step its client never told |
 | `preview` | The first 256 characters of its arguments |
+| `hosts` | Only on a call or step whose commands reached the network through the [domains](#domains) proxy (protocol 144): each host it let through or refused, oldest first, as `{host, port, protocol, decision, reason, first_ms, last_ms, count}`. A page holds at most 500 hosts in all; a row past that has `hosts_more`, how many it left out |
 
 A call's row is written in the commit that starts it (or denies it), and
 its end updates the row in the commit that records the result: no store job
@@ -6087,19 +6160,36 @@ behind it until the steps reach the tail. The `compacted` event says `catch_up`.
 turns means walking the lineage back from the head, since nodes only point
 to their parents and forks give a node several children. That walk reads
 metadata in pieces of 1,024 nodes, so other bots' reads interleave with it,
-and only rows inside the item budget leave SQLite. A
-round larger than the whole budget goes with its largest tool results as
-digests, until no result sent whole is larger than a digest: the summarizer first reads each such result on its own, in pieces
-as large as its requests where the result is larger, and what it writes of
+and only rows inside the item budget leave SQLite. The byte budget is an
+estimate (the summarizer's window by the bytes a token of the bot's last
+call took), so it chooses where to cut but never refuses: a round larger
+than the whole budget goes whole, and the provider says whether it fits, as
+Codex and Pi send theirs. Only a summary request the provider refuses as
+too long (`provider_context_full`, or an untyped 400, which is how
+Anthropic and Bedrock refuse a prompt too long) is made smaller: a copy of
+the bot's call goes again as a request of its own, and that with its
+largest text tool results as digests, until no result sent whole is larger
+than a digest. The refused request counts as filling the window, as a
+turn's refused view does, so the digests make the request's items fit the
+usable share of it, or the estimate's room where that is less. The
+summarizer first reads each such result on its own, in pieces
+as large as that room where the result is larger, and what it writes of
 it takes the result's place in the summary request, each digest an even
 share of the room the rest of the round leaves (schema 136 keeps them by
 result and summarizer, each piece's as it is written, so a summary asked
-for again, or a turn parked part way, goes on from what is written). Only a
-round whose other items do not fit beside a digest of each result answers
-`compaction_span_limit`, with the sizes that did not fit. Catch-up
+for again, or a turn parked part way, goes on from what is written). A
+request refused even so fails with its sizes (the step, what was sent,
+the estimate, the rate, the previous summary and the largest item and its
+kind). Refused as past the window (`provider_context_full`), the bot keeps
+that refusal, and the same summary is not asked for again, whatever the
+view, until the summary it extends, the summarizer or its window changes;
+an untyped 400 may not be about length, so it is asked for again at a
+later boundary, as a turn's call refused so twice is taken as refused for
+something else. Only a round with more items than a request may take
+answers `compaction_span_limit`. Catch-up
 converges while a step covers more than one round adds. The complete
-summarizer input is byte-bounded including its previous summary and request
-marker and the item count, and the final marker gives the summarizer its
+summarizer input, its previous summary and request marker included, is
+sized by that estimate and bounded by the item count, and the final marker gives the summarizer its
 maximum summary size in characters: half its limit in bytes, since a model
 can aim at characters but not bytes, and Latin, Greek, Cyrillic, Hebrew
 and Arabic letters take at most two bytes. Oversized summaries are rejected above a third of the byte budget

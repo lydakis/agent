@@ -13,7 +13,7 @@ from pathlib import Path
 from bench.runtime_client import Client, node_item, poll, serve_args
 from bench.socket_client import SocketClient
 from bench.targets import clean_env
-from tests.test_runtime import ModelFixture
+from tests.test_runtime import ModelFixture, UNTOLD
 
 
 @unittest.skipUnless(os.environ.get('AGENT_TEST_RUNTIME') == '1', 'set AGENT_TEST_RUNTIME=1 after a Rust release build')
@@ -1035,7 +1035,7 @@ class WaitTests(ModelFixture):
         client = self.client('wait')
         # The bound is the bot's own setting.
         client.request('create', bot='Anchor', workspace=str(self.path))
-        client.request('create', bot='Loop', workspace=str(self.path), settings={'max_rounds': 200})
+        client.request('create', bot='Loop', workspace=str(self.path), settings={**UNTOLD, 'max_rounds': 200})
         anchor = client.request('submit', bot='Anchor', request_id='a', prompt='gate')['result']
         prompt = 'budget:' + anchor['handle']
         turn = client.request('submit', bot='Loop', request_id='loop', prompt=prompt)['result']['message']

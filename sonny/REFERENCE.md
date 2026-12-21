@@ -759,6 +759,7 @@ Settings live in `~/.agent/config.toml` (editable via `/config`) and can be over
 | Reviewer timeout | `[reviewer] timeout_ms` | — | `90000` ms (`0` = unlimited) |
 | Default permissions row | `[sonny] default_permissions` | — | `"auto"` (or custom `[sonny.permissions.NAME]`) |
 | Code mode | `[sonny] code_mode` | — | `true` |
+| Agent tools in scripts | `[sonny] agent_tools_in_scripts` | — | `false`: in code mode, `send_message`, `spawn_agent`, `start_task` and the other agent and task tools stay direct calls; `true` keeps them for `exec` scripts too |
 | Side chat mode | `[sonny] side_chat` | — | `"work"` (full tools) or `"answer"` (no tools) |
 | Conversation view & chime | `[sonny] view`, `chime` | — | `"words"` (`steps`, `verbose`); `chime = false` |
 | Conversation width | `[sonny] text_width` | — | `100` (min `40`; `0` = full window width) |
@@ -775,6 +776,7 @@ Settings live in `~/.agent/config.toml` (editable via `/config`) and can be over
 | Away, and back | `[sonny] away_minutes` | — | `20` (`0` = never): minutes without your use of any window or a message through `sonny acp` before every lead is told you are away; it raises only decisions until you are back, then gives the rest in one message. A lead hears you are back when you look at it: use its window, open it, switch to it, or write to it through `sonny acp`; the others stay away until you do. On, Sonny starts its scheduler, which tells them, with no automation; a lead the daemon did not answer for is told again each minute |
 | Start daemon at boot | `[sonny] start_at_boot` | — | `false` |
 | Auto update (release install) | `[sonny] auto_update` | — | `true` |
+| Keep a linked Mac awake while it runs a lent call | `[sonny] prevent_idle_sleep` | — | `true` |
 | External lookout sources | `[sonny.sources.NAME]` | — | `command`, `every`, `digest`, `steer`, `watch`, `wants`, `icon` |
 | Lookout note trailer | `[sonny] lookout_trailer` | — | By default: unseen news, not instructions; no routine updates unless asked (`""` for none) |
 
@@ -1482,7 +1484,7 @@ has something on it, or is off the screen, no time shows.
 
 Type `/` to open the fuzzy command menu (ranked by frequency and recency in `~/.agent/sonny/picks.json`). Typos like `/stauts` stay in the composer instead of sending; paths like `/etc/hosts is wrong` send normally.
 
-**Quick commands:** `/copy` (copy last reply) · `/parts` (open a file or copy one block) · `/verbose` (toggle all tool calls in this window) · `/compact` (confirm & summarize conversation now; daemon also auto-compacts at `compact_tokens` and between turns at 70% context) · `/retry` (inspect and allow one retry of a reviewer-denied call) · `/margin` (reopen margin) · `/mcp` (list MCP servers & tools) · `/audit` (view tool audit trail: `a` all agents, `t` kind, `w` where it ran, `b` who allowed it, `Ctrl+F` finds) · `/problems` (read what agents reported as broken with `report_problem`, every project's: New and Earlier, `enter` opens a report's turn, `y` copies it as Markdown, `Ctrl+F` finds; the first new one says `NAME reported a problem · /problems` on the status row) · `/pause REASON` & `/resume` (fleet-wide andon cord) · `/pin` (pin this agent at the top of Projects, `←` then its number opens it; again unpins) · `/voice` (talk with this agent out loud; below) · `/quit` (exit window, leaving daemon and turns running).
+**Quick commands:** `/copy` (copy last reply) · `/parts` (open a file or copy one block) · `/verbose` (toggle all tool calls in this window) · `/compact` (confirm & summarize conversation now; daemon also auto-compacts at `compact_tokens` and between turns at 70% context) · `/retry` (inspect and allow one retry of a reviewer-denied call) · `/margin` (reopen margin) · `/mcp` (list MCP servers & tools) · `/audit` (view tool audit trail: `a` all agents, `t` kind, `w` where it ran, `b` who allowed it, `→` lists the hosts a call reached and `←` folds them, `Ctrl+F` finds; below) · `/problems` (read what agents reported as broken with `report_problem`, every project's: New and Earlier, `enter` opens a report's turn, `y` copies it as Markdown, `Ctrl+F` finds; the first new one says `NAME reported a problem · /problems` on the status row) · `/secrets` (the secrets you gave agents, by project; `x` removes one) · `/pause REASON` & `/resume` (fleet-wide andon cord) · `/pin` (pin this agent at the top of Projects, `←` then its number opens it; again unpins) · `/voice` (talk with this agent out loud; below) · `/listen` (hear a reply read aloud; below) · `/quit` (exit window, leaving daemon and turns running).
 
 ### `/side` — Mid-turn side chats
 
@@ -1522,6 +1524,26 @@ speaker = "Desk Speakers"         # the speaker it speaks through, by name; unse
 model = "bedrock/amazon.nova-2-5-sonic"   # the default; "openai/gpt-live-1.1" for GPT-Live; file only
 region = "us-east-1"              # Nova Sonic: unset, the AWS chain's region; file only
 profile = "voice"                 # ~/.agents/voice/NAME.md; unset, the model's own (voice, gpt-live); file only
+```
+
+### `/listen` — Hear replies read aloud
+
+Listen reads an agent's reply aloud, word for word, with Amazon Polly's generative voices. It is off until you turn it on in `/config` (Voice group, `listen`): it needs AWS credentials allowed to use `polly:StartSpeechSynthesisStream`. While it is off, no listen mark is drawn, and `/listen` and `/listen auto` say `Listen isn't set up: turn it on in /config (needs AWS credentials allowed to use Polly)`.
+
+- **The listen mark `♪`:** hover an agent's reply and a muted `♪` shows two spaces after the react mark `☺`, after any reactions too. Click it, or the cell either side, to hear the reply. While the reply is read its `♪` stays without the mouse, in the agents' hue of voice's meter, in the same cell; click it to stop. Only one reply's mark is lit at a time. A click on another reply's `♪` stops what reads and reads that one. A reply that waits its turn shows nothing.
+- **`/listen`** opens the list of the agent's latest replies, as `/react` does; Enter reads the one you pick. `/listen` again while something reads stops it (the menu reads `Stop reading aloud` then).
+- **`/listen auto`** reads each turn's final answer as the turn ends, whole, the same answers `/voice` speaks but word for word and with no length limit. Progress notes and tool output are never read. `/listen auto` again turns it off. It stays on when the window goes to another agent and is off when Sonny restarts. It is off while `/voice` is on, which speaks each answer itself; starting `/voice` turns it off.
+- **A new reading waits its turn** behind the one playing; it never cuts one off. **Typing doesn't stop it; sending does:** when you send a message (typed, an answer picked from a question, a `!` command, a `/zen` focus), every reading stops and the line empties. Turning `listen` off in `/config` turns auto off and stops what reads.
+- **What is read** is the reply as Sonny draws it: no Markdown marks, links by their text and never the address, inline code as words, code blocks left out, a table row by row with its cells in order.
+- **The footer** leads with listen's part: `listen` and voice's six-cell meter while a reading plays (speech in the agents' hue, silence as the lowest bar, muted), then `+N` for the answers waiting; `listen auto`, muted, while auto is on and nothing reads; nothing otherwise. A click on it while it reads stops the reading and drops what waits, and auto stays on. With `/voice` on there is no listen part: voice's meter carries the reading. When the row is short, `+N` goes first and the part stays. With `NO_COLOR` the bars keep their heights, the lit mark is in the text's own weight and the hovered one dim.
+- **Where it runs:** the `sonny-voice` helper, as `/voice` does. With voice off, Sonny starts it with no voice model, so no microphone is opened, only the speaker (`[sonny.voice] speaker`); over SSH it plays on the machine you type from. With voice on, voice's own helper reads, and speaking over a reading stops it.
+- **When it fails** the window says why in one red line, never a code or Polly's own words: `✗ listen stopped: this AWS account can't use Polly · add polly:StartSpeechSynthesisStream`. When the row is too short, the why is cut at a word with `…` and what to do stays. Listen stays on.
+
+```toml
+[sonny.listen]
+on = true                         # off by default; /config's Voice group
+voice = "Matthew"                 # a Polly generative voice, Matthew by default
+region = "us-east-1"              # unset, the AWS chain's region
 ```
 
 ### `/config` — Interactive settings
@@ -1635,6 +1657,14 @@ Renders every open agent on the daemon as a live constellation (you at the cente
 - **Human-only steps (`ask` with no options):** The line to run (e.g., an interactive login) is in the card's why as a code block. Run it inside Sonny with `!COMMAND` while the card is focused to share output and answer the card in one step, or say in words how it went.
 
 ![Three decisions: one the lead goes ahead with meanwhile, one that goes ahead at 21:17 unless you pick, and one that waits for you with a reminder](../docs/sonny/ask-meanwhile.png)
+
+### Secrets (`request_secret`) and `/secrets`
+
+When an agent needs a value only you have (an API key, a password), it asks with a card instead of a question. The composer becomes that card's field: paste or type the value, and it shows eight dots and a count, never the value. `tab` chooses who can read it: only the agent that asked (until it is done), or every agent in its project (until you remove it). `enter` saves, `esc` clears what you typed, and `esc` with nothing typed declines (or, on a card with several fields, goes back a field).
+
+The value is saved to a file of yours alone under `~/.agent/sonny/secrets`, which no agent's sandbox can read except its own folder and its project's. The agent is told only where it went; the value never reaches the daemon, so it is in no history, log, draft or store. `/secrets` lists what you saved by project, with who can read each and when it was saved; `x` removes one after a confirm, and `Ctrl+F` finds.
+
+![The secret card and /secrets on made-up data](../docs/sonny/secrets-dark-100.png)
 
 ### Experimental & SSH notes
 
@@ -2402,8 +2432,19 @@ Renders every open agent on the daemon as a live constellation (you at the cente
   running turns stop where they are and continue on `/resume`, and what
   arrives meanwhile waits, across restarts too. The slash menu lists
   `/resume` only while the agents are paused.
-  Every window says who paused and why, and which agents it parked; Esc in
-  one of their windows ends that agent's turn before you resume.
+  Every window says it in a few rows pinned above the composer, in every
+  view, with Projects open and beside the sky too: `■ Every agent is paused
+  by NAME` (an agent's name a link, `you` for you), then why, whole,
+  wrapped and hung under the words, six rows at most, and under it the
+  agents it parked, `esc ends this one` in the window of one it parked,
+  `/resume`, and `an approval waits` when one does. Esc in one of their
+  windows ends that agent's turn before you resume. Narrow, the parked
+  names give way one at a time into `+N`, then the approval, then the last
+  name into a count, `parked 9`; the reason, `/resume` and `esc ends this
+  one` stay. Nothing is written into the conversation, and the rows leave on
+  `/resume`.
+
+  ![A pause's rows above the composer, at 100 columns](../docs/sonny/pause-rows-dark-100-main.png)
   `agent pauses` lists every pause, who pulled it and who let it go.
   Agents pull the same cord with
   `agent pause --reason` from their shell
@@ -2414,7 +2455,8 @@ Renders every open agent on the daemon as a live constellation (you at the cente
   then hangs there, calmer, until the line goes on. A resume draws it back
   up while white rings sweep out from whoever resumed, waking each star.
   The chat log says who pulled it and why, then who resumed and after how
-  long, and the footer says who paused it and how long ago.
+  long, and the footer says who paused it and how long ago; why is whole
+  above the composer.
 
   ![/sky as an agent pulls the cord](../docs/sonny/sky-cord.png)
 - `/mcp` lists your MCP servers (`[sonny.mcp_servers]` in
@@ -3136,7 +3178,9 @@ pages fill the pane. A folder shows as a tree, folders first: a click
 on a folder opens it in place, a chain of folders that each hold only
 the next shows on one row, and what git says of a file shows at its
 row's end (M changed, A added, D deleted, R renamed, U new, a dot on a
-folder that holds a change, ignored ones dim). A click on a picture,
+folder that holds a change, ignored ones dim). You can type or leave
+the pane while the folder opens. Its entries can be browsed as soon as
+they appear, even if git is still reading the changes. A click on a picture,
 diagram or page in the conversation opens it in the pane, bigger. A
 link in what the pane shows opens there too, and the pane goes back and
 forward as a browser does: ‹ and › in its title, Ctrl+[ and Ctrl+]
@@ -3251,6 +3295,38 @@ given it.
 ![ctrl+f in /memory at 150, 60 and 44 columns: the field on the row under the title, nothing typed, then words typed with the rows narrowed](../docs/sonny/find-field.png)
 
 ![ctrl+f in /status, /background, /commons, /audit and Projects at 60 columns, words typed: the field on the row under each title](../docs/sonny/find-views.png)
+
+**Hosts a call reached, in `/audit`.** A sandboxed command's network goes
+through the daemon's proxy, which keeps each host it let through or
+refused with the call's row. A row with hosts has a muted `▸` before its
+time, `▾` once open; every other row has a space there. A row says more
+only when a host was refused: after how the call ended, in red,
+`✗ refused telemetry.example` (the first refused, without its port), or
+`✗ refused ads.example +2` for more. A call that worked with a host
+refused says both, `worked ✗ refused telemetry.example`. Short of room
+the preview is cut first, then the host's name becomes a count
+(`✗ refused 1`), then where it ran and who allowed it go; the refused
+words stay. `→` on the picked call, or a click on its mark, opens it,
+and `←` folds it; on a row with no hosts the arrows do what they did, and
+`enter` still opens the agent. The hosts are listed under the call from
+the agent's column and are not picked: `↑` `↓` move between calls. Every
+refused host comes first, `✗ HOST:PORT` in red, then why, muted: `a deny
+rule names it`, `no rule allows it` or `local address, not named`. Then
+the first five it reached, in the order first asked for, two cells in so
+the names line up, and one muted row for the rest, `+31 more reached`,
+which counts the hosts the page left out too. How often is at the right
+edge, muted (`once`, `twice`, `12 times`), and goes first when the row is
+short; the protocol is said only when it is not an HTTPS tunnel
+(`nodejs.org:80 http`, `github.com:22 socks5`). A call stays open across
+the view's reads, by its row, and the pick stays on its call. `ctrl+f`
+reads the hosts too: a call that holds a match stays and stands open,
+the count is of calls, `refused` keeps every call with a refused host,
+and `esc` puts back the rows, the pick and what was open. Nothing here
+asks the daemon for more than the read it already made.
+
+![/audit at 100 columns, dark: two calls open, one with a refused host and one past five hosts](../docs/sonny/audit-hosts-audit-dark-100.png)
+
+![/audit at 60 columns, dark: the refused host's name becomes a count and where it ran goes](../docs/sonny/audit-hosts-audit-dark-60.png)
 
 Every view is laid out the same way, too. Its title row is the command
 that opens it (`mcp`, not "MCP servers") and the keys it takes. Under it

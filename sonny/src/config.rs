@@ -267,6 +267,15 @@ pub const SETTINGS: &[Setting] = &[
         default: "true",
     },
     Setting {
+        key: "sonny.agent_tools_in_scripts",
+        group: "Agents",
+        name: "agent tools in scripts",
+        label: "whether agents message agents and start tasks only from scripts",
+        about: "in code mode, whether agents reach their agent and task tools (send_message, spawn_agent, start_task, workflow and the rest) only from exec scripts too, as Codex's multi_agent_tools_in_code_mode; off, they stay direct calls; from each agent's next turn",
+        values: SWITCH,
+        default: "false",
+    },
+    Setting {
         key: "trailer",
         group: "Agents",
         name: "senders",
@@ -465,6 +474,15 @@ pub const SETTINGS: &[Setting] = &[
         default: "true",
     },
     Setting {
+        key: "sonny.prevent_idle_sleep",
+        group: "This machine",
+        name: "prevent idle sleep",
+        label: "keep this Mac awake while it runs a linked host's call",
+        about: "this Mac kept from idle sleep while it runs a call a linked host's agents made of it (browser, desktop, voice, shell), as Codex's Prevent sleep while running keeps it while a turn runs; let go as the last call ends. Closing the lid still sleeps it",
+        values: SWITCH,
+        default: "true",
+    },
+    Setting {
         key: "sonny.start_at_boot",
         group: "This machine",
         name: "start at boot",
@@ -506,6 +524,33 @@ pub const SETTINGS: &[Setting] = &[
         name: "speaker",
         label: "the speaker /voice speaks through, by name; unset, the system's",
         about: "the speaker `/voice` speaks through, by the name the system gives it, as the microphone is named; unset, the system's own; read as `/voice` starts",
+        values: &[],
+        default: "",
+    },
+    Setting {
+        key: "sonny.listen.on",
+        group: "Voice",
+        name: "listen",
+        label: "read replies aloud with Amazon Polly: the listen mark, /listen",
+        about: "whether `/listen`, `/listen auto` and the listen mark under an agent's reply read replies aloud, word for word, with Amazon Polly's generative voices; it needs AWS credentials allowed to use `polly:StartSpeechSynthesisStream`; off, no mark is drawn and `/listen` says how to turn it on; read as a window opens and as `/config` closes",
+        values: SWITCH,
+        default: "false",
+    },
+    Setting {
+        key: "sonny.listen.voice",
+        group: "Voice",
+        name: "listen voice",
+        label: "the Polly generative voice /listen reads in, by name",
+        about: "the Amazon Polly generative voice `/listen` reads in, by Polly's name for it (`Matthew`, `Ruth`, `Stephen` and others); read as a reading starts its helper",
+        values: &[],
+        default: "Matthew",
+    },
+    Setting {
+        key: "sonny.listen.region",
+        group: "Voice",
+        name: "listen region",
+        label: "the AWS region Polly runs in for /listen; unset, the AWS chain's",
+        about: "the AWS region Amazon Polly runs in for `/listen`, one with its generative voices, such as us-east-1 or us-west-2; unset, the region the AWS chain gives; read as a reading starts its helper",
         values: &[],
         default: "",
     },
@@ -1136,7 +1181,7 @@ mod tests {
                 assert!(!setting.name.contains(['_', '.']), "{}", setting.name);
             }
         }
-        assert_eq!(listed().len(), 48);
+        assert_eq!(listed().len(), 53);
         // What only tunes stays in the file, and in the reference.
         for key in [
             "sonny.sky_haiku_daily",
@@ -1218,7 +1263,10 @@ mod tests {
         // Up from the first wraps to the last.
         let mut view = View::at(PathBuf::from("/nowhere/config.toml"));
         press(&mut view, KeyCode::Up);
-        assert_eq!(view.picked().map(|at| SETTINGS[at].name), Some("speaker"));
+        assert_eq!(
+            view.picked().map(|at| SETTINGS[at].name),
+            Some("listen region")
+        );
         // Typing narrows, best first, without group names.
         let mut view = View::at(PathBuf::from("/nowhere/config.toml"));
         for c in "view".chars() {

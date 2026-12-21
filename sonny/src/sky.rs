@@ -1149,12 +1149,11 @@ struct Note {
     written: Option<i64>,
 }
 
-/// The andon cord while it hangs: who pulled it, why and when; once
+/// The andon cord while it hangs: who pulled it and when; once
 /// resumed, who resumed it and when, until the start has rung out.
 struct Cord {
     /// The agent that pulled it, by name, or none for the person.
     by: Option<String>,
-    reason: String,
     /// When it was pulled here: none for a pause already holding when the
     /// view opened, which hangs without its drop.
     pulled: Option<Instant>,
@@ -1619,9 +1618,7 @@ impl View {
                         // wait in line, without advancing the task's turn.
                         // Only a negative read is reusable at that turn.
                         let kept = (self.kept.get(&name)).filter(|(turn, seen)| {
-                            agent.running.is_none()
-                                && agent.ended == Some(*turn)
-                                && seen.asks.is_empty()
+                            agent.running.is_none() && agent.ended == Some(*turn) && seen.is_empty()
                         });
                         if let Some((_, seen)) = kept {
                             known.push((name, seen.clone()));
@@ -2962,7 +2959,6 @@ impl View {
         }
         self.cord = Some(Cord {
             by,
-            reason,
             pulled: live.then_some(now),
             at_ms: pause["at_ms"].as_i64(),
             lifted: None,
@@ -2992,9 +2988,8 @@ impl View {
             .collect();
         self.say(now, said, None, &about);
         // One the view never saw pulled still lifts, from the middle.
-        let cord = self.cord.get_or_insert_with(|| Cord {
+        let cord = self.cord.get_or_insert(Cord {
             by: None,
-            reason: String::new(),
             pulled: None,
             at_ms: None,
             lifted: None,
@@ -4811,7 +4806,7 @@ impl View {
             .dim(),
         ];
         // The cord, while it hangs: by whom and how long, before anything
-        // else is counted; why, at the end, as far as it fits.
+        // else is counted. Why is whole above the composer.
         let hanging = self.cord.as_ref().filter(|cord| cord.lifted.is_none());
         if let Some(cord) = hanging {
             let mut said = format!(" paused by {}", self.called(&cord.by));
@@ -4922,13 +4917,6 @@ impl View {
         let used: usize = spans.iter().map(|span| span.content.width()).sum();
         if used + sent.width() <= width && hanging.is_none() {
             spans.push(Span::raw(sent).dim());
-        }
-        if let Some(cord) = hanging.filter(|cord| !cord.reason.is_empty()) {
-            let used: usize = spans.iter().map(|span| span.content.width()).sum();
-            let room = width.saturating_sub(used + 3);
-            if room >= 8 {
-                spans.push(Span::raw(format!(" · {}", cut(&cord.reason, room))).dim());
-            }
         }
         Line::from(spans)
     }
@@ -7051,13 +7039,11 @@ mod tests {
         );
         assert_eq!(note.hue, Some(NEEDS));
         assert_eq!(note.about, vec!["shop.pricing".to_owned()]);
-        // The footer says by whom and how long, and why where it fits.
+        // The footer says by whom and how long; why is whole above the
+        // composer, not here.
         let footer = text(&[view.footer(120)]);
         assert!(footer.contains("■ paused by pricing, 1m"), "{footer}");
-        assert!(
-            footer.contains("the deploy is about to touch prod"),
-            "{footer}"
-        );
+        assert!(!footer.contains("the deploy"), "{footer}");
         // The cord drops on its puller, in its colour, and the stop rings
         // out from there; the puller's name is drawn in it too.
         let sky = Sky::new(60, 30);
@@ -10466,6 +10452,7 @@ mod tests {
         question.node = Some(8);
         let read = crate::needs::Read::from(crate::needs::Seen {
             asks: vec![question],
+            ..Default::default()
         });
         send.send(Feed::Asked(bot, turn, Some(Box::new(read)), ran))
             .unwrap();
@@ -10500,7 +10487,10 @@ mod tests {
             crate::asks::call(&crate::asks::id(8, "q1"), &json!({"question": "Ship it?"})).unwrap();
         ask.node = Some(8);
         let read = crate::needs::Read {
-            seen: crate::needs::Seen { asks: vec![ask] },
+            seen: crate::needs::Seen {
+                asks: vec![ask],
+                ..Default::default()
+            },
             in_line: Some(Vec::new()),
         };
         // The person answers while that read is under way.
@@ -10642,6 +10632,7 @@ mod tests {
         let read = |ask: &Option<crate::asks::Ask>| {
             Some(Box::new(crate::needs::Read::from(crate::needs::Seen {
                 asks: Vec::from_iter(ask.clone()),
+                ..Default::default()
             })))
         };
         let finished = |bot: &str, turn: i64| {
@@ -10772,10 +10763,11 @@ mod tests {
             .map(|ask| (ask.id.as_str(), ask.question.as_str(), ask.node))
             .collect();
         assert_eq!(asks, [("ask:1/a1", "Ship it?", Some(3))]);
-        // What is flagged open once, then only the question still open.
+        // What is flagged open once, questions and secret requests each,
+        // then only the question still open.
         let ops = asked.lock().unwrap();
         assert_eq!(ops[0], "flagged *");
-        assert_eq!(ops.iter().filter(|op| op.starts_with("flagged")).count(), 1);
+        assert_eq!(ops.iter().filter(|op| op.starts_with("flagged")).count(), 2);
         assert!(
             ops.iter()
                 .all(|op| !op.ends_with(" a") && !op.ends_with(" b")),
@@ -10926,6 +10918,7 @@ mod tests {
                 &crate::asks::id(2, "q1"),
                 &json!({"question": "q1", "options": [{"label": "a"}]}),
             )),
+            ..Default::default()
         };
         // Its lead closed the cart past the turn that asked; the login
         // still asks, as does the cart once a later turn opens it again.

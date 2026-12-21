@@ -1249,7 +1249,7 @@ section, no `m`) and a task's agents are each their own row.
 `/pause REASON` pulls a fleet-wide **andon cord** across every project on the daemon:
 
 - Running turns stop immediately and park (`Paused`), running commands terminate without auto-retry, and incoming messages, automations, and lookout notes wait durably in the store (across restarts too).
-- Every Sonny window displays who paused, why, and which turns were parked—press `Esc` inside any parked agent's window to cancel that turn before resuming.
+- Every Sonny window displays who paused, why (every line of it, in rows pinned above the composer), and which turns were parked—press `esc` inside any parked agent's window to cancel that turn before resuming.
 - `/resume` resumes all paused turns from where they stopped.
 - Agents can pull the cord themselves via `pause_agents` when they spot runaway or harmful behavior; only a human client can resume. `/sky` animates pauses and resumes live.
 
@@ -1287,8 +1287,9 @@ the agents listed with each one's status, the calls awaiting approval.
 
 ![The steps view: messages sent with send_message folded into one row, list_agents with each agent's status, and a check of approvals](sonny/agent-tools-verbose.png)
 
-They make and close agents with the daemon too: `spawn_agent` starts a
-plain agent in the caller's folder and project, with its first message,
+They make and close agents with the daemon too: `spawn_agent` starts an
+agent in the caller's folder and project, told that folder's `AGENTS.md`
+files, skills and memory, with its first message,
 for a look, a review or a question asked in parallel, and `close_agent`
 closes one it made once its work is done, its history kept. Sonny draws
 `Started` with the agent's name and its first message under it, and
@@ -1713,7 +1714,7 @@ approval_mode = "approve"
 Instead of dumping dozens of individual MCP tool schemas into every model prompt, Sonny gives agents **one `exec` tool** running JavaScript in sandboxed QuickJS (no filesystem, network, or timers):
 
 - Call MCP tools via `await tools.mcp__SERVER__TOOL(args)`, filter/transform in JS, and return only what matters via `text(...)` and `image(...)` (up to 20 images / 5 MiB; PNG/JPEG/GIF/WebP auto-scaled to 1568px).
-- **Code mode (`[sonny] code_mode = true`, default):** Exposes the agent's built-in tools (`tools.shell`, `tools.read`, `tools.write`, `tools.edit`, `tools.apply_patch`, `tools.web_fetch`) inside `exec` as well, hiding raw tool schemas via `steps_only`, and the agent tools (`tools.send_message`, `tools.list_agents`, `tools.pause_agents`, `tools.spawn_agent`, `tools.close_agent`), which stay direct calls too.
+- **Code mode (`[sonny] code_mode = true`, default):** Exposes the agent's built-in tools (`tools.shell`, `tools.read`, `tools.write`, `tools.edit`, `tools.apply_patch`, `tools.web_fetch`) inside `exec` as well, hiding raw tool schemas via `steps_only`, and Sonny's own tools that keep, find and do things beside the conversation (`memory`, `follows`, `automations`, `commons`, `browser`, `desktop`, `live`, `margin`, `react`, `plan`, `report_problem`, `show_agent`), as Codex nests a client's tools. The agent tools (`tools.send_message`, `tools.list_agents`, `tools.pause_agents`, `tools.spawn_agent`, `tools.close_agent`, `tools.interrupt_agent`) are on `tools` too and stay direct calls, with `ask`, `close_ask`, `start_task`, `remove_task`, `workflow`, `new_project`, `end_turn`, `wait`, `history` and the provider's web search, as Codex keeps its multi-agent tools and `request_user_input`. **`[sonny] agent_tools_in_scripts = true`** (off by default, as Codex's `multi_agent_tools_in_code_mode`) keeps the agent and task tools and `close_ask` for scripts too.
 - **Tool discovery & limits:** `ALL_TOOLS` and `tools.tool_search(query)` find tools beyond the 3,000-token TypeScript header; `store`/`load` persist small values between scripts. Limits: 256 MiB heap, 10m timeout (overridable with `// @exec: {"max_output_tokens": 1000, "timeout_ms": 60000}`), 10k-token return (full output saved to disk up to 1 GiB for 7 days), 8 concurrent in-script calls, 16 MiB per call result.
 - **Shared server pool:** `sonny-tool-host` maintains one connection per server across all agents (started on first call, stopped after 10 idle minutes) and caches tool schemas in `~/.agent/sonny/mcp`. A script's tools come from those listings: a server is started to list it only when it has none, and one whose last start on its config failed is known by that failure, so scripts do not wait on it again; a call of one of its tools, `sonny mcp list` or `sonny mcp add`, or a changed config starts it again. A stdio server stopped gets 2 s after its stdin closes, then is killed.
 - **Outside agents (`sonny mcp exec SCRIPT`, or `-` for stdin):** Runs one such script as the person, each `text()` a line on stdout as it is said, every call on one connection to each server for the whole script, so a lookout source pages a server that keeps cursors per session ([Lookout](LOOKOUT.md#sources-that-call-mcp-tools)). Its servers run in the command's process group, so whatever stops the command stops them, and the command, ending, stops every one it started, all at once.
@@ -1867,19 +1868,41 @@ script the agent's own tools too: `tools.shell`, `tools.read`,
 `tools.write`, `tools.edit`, `tools.apply_patch` and `tools.web_fetch`, as
 far as the agent has them, and its model is shown `exec` in their place
 (the daemon's `steps_only` setting, `"*"`, on every agent Sonny makes or
-opens). Its agent tools are on `tools` as well, `tools.send_message`,
-`tools.list_agents`, `tools.pause_agents`, `tools.spawn_agent` and
-`tools.close_agent`, and stay direct calls too. The daemon runs each such call as a step of the `exec` call, decided
+opens). So are Sonny's tools that keep, find and do things beside the
+conversation (`memory`, `follows`, `automations`, `commons`, `browser`,
+`desktop`, `live`, `margin`, `react`, `plan`, `report_problem`,
+`show_agent`), named in the same setting: `exec`'s description has a
+line for each, and the full declarations of the small ones called most
+while 6,500 bytes hold them, the rest in `ALL_TOOLS`, so `exec` with its
+sandbox copy stays inside the daemon's 64 KiB a tool set. Its agent tools
+are on `tools` as well, `tools.send_message`, `tools.list_agents`,
+`tools.pause_agents`, `tools.spawn_agent`, `tools.close_agent` and
+`tools.interrupt_agent`, and stay direct calls too, as do `ask`,
+`close_ask`, `start_task`, `remove_task`, `workflow`, `new_project` and
+`end_turn`; `[sonny] agent_tools_in_scripts = true` (off by default, in
+`/config`) keeps all of those but `ask` and `end_turn` for scripts too. The daemon runs each such call as a step of the `exec` call, decided
 as the same call from the model would be: the agent's rules, sandbox and
 approvals, its audit row and its stop. A command runs in the foreground,
-and one of them runs at a time. The tools Sonny answers for the agent are
+and one of them runs at a time. As in Codex's code mode, such a call
+resolves to what the tool returns, declared in `exec`'s description:
+`tools.shell` to how its command ended (`stdout`, `stderr`, `exit_code`
+and the rest, read directly), `tools.read`, `tools.write`, `tools.edit`
+and `tools.apply_patch` to their text, the others to the object they
+answer, and an answer with pictures to a `CallToolResult` holding them,
+as `image()` takes them. One that fails, refused at its gate or with an
+error of the tool's, rejects with an `Error` saying why, so an uncaught
+failure ends the script and the model reads it after what the script
+printed; how a command ended is no failure, whatever its exit code. An
+MCP server's tools keep their `CallToolResult`, its own `isError` reply
+too, as in Codex. The tools Sonny answers for the agent are
 on `tools` too, those it declared ([served.rs](../sonny/src/served.rs)):
 `tools.start_task`, `tools.memory`, `tools.follows`, `tools.automations`
 and the rest, whatever its role has. Each is a step of the `exec` call its
 daemon decides and records as the same call from the model, a gate that
 names the tool waiting for its verdict, then Sonny runs it as it runs that
-call, for the agent, its result a `CallToolResult` (an error is the
-`{"error", "detail"}` a direct call's model reads, with `isError`). Only
+call, for the agent, its result what it answers, the object a JSON
+answer holds or else its text (an error, the `{"error", "detail"}` a
+direct call's model reads, rejects with `tools.NAME: ERROR: DETAIL`). Only
 `exec` stays out of scripts (a script runs no script inside it): calling
 it says it runs only as a direct call. The daemon's `wait` and `history`
 are steps too. The daemon keeps each step in the agent's history beside
@@ -2006,7 +2029,9 @@ writable = ["~/code/shop"]     # folders the host's agents' shell and file tools
 network = false                # whether their commands here reach the network, with writable folders (default: false)
 ```
 
-Error codes: `not_connected` (asleep/offline, with why its link is down when the host knows), `tool_outcome_unknown` (link dropped mid-call), `link_busy` (at `calls` cap), `voice_refused` (no voice helper there). Both ends must speak the same link protocol (2); a machine on another is never connected, and its refusal says so, for example `mac is not connected: it runs an older Sonny (link protocol 1, here 2): run the same Sonny on both`.
+While it runs a call of the host's agents, a linked Mac is kept from idle sleep: its tool host holds IOKit's `PreventUserIdleSystemSleep` assertion, as Codex's "Prevent sleep while running" does for a turn, from the first lent call's start to the last one's end ([awake.rs](../sonny/src/awake.rs)). Closing the lid still sleeps it. `[sonny] prevent_idle_sleep = false` (or `/config`, This machine) turns it off; a Linux machine holds nothing.
+
+Error codes: `not_connected` (asleep/offline, with why its link is down when the host knows), `tool_outcome_unknown` (link dropped mid-call, saying when the link was last heard, for example `(last heard from at 03:12, 47 s before it closed)`), `link_busy` (at `calls` cap), `voice_refused` (no voice helper there). Both ends must speak the same link protocol (2); a machine on another is never connected, and its refusal says so, for example `mac is not connected: it runs an older Sonny (link protocol 1, here 2): run the same Sonny on both`.
 
 ### Upgrading linked machines
 

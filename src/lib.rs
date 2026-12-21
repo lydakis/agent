@@ -4,6 +4,7 @@ mod doubling;
 pub mod footprint;
 pub mod open_files;
 pub mod output;
+pub mod permissions;
 pub mod provider;
 pub mod rules;
 pub mod sandbox;

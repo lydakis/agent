@@ -489,6 +489,9 @@ pub async fn relation(
 ) -> Option<Value> {
     match name {
         TOOL if !lists(arguments) => Some(json!({"kind": OPENED, "raise": FLAG})),
+        crate::secrets::TOOL => {
+            Some(json!({"kind": crate::secrets::ASKED, "raise": crate::secrets::FLAG}))
+        }
         CLOSE => {
             let (asked, state) = closing(arguments)?;
             let (_, call) = named(&asked)?;
@@ -1644,7 +1647,7 @@ pub async fn call_node(client: &agent_client::Client, bot: &str, asked: &str) ->
 /// `asked`, as [`call_node`] finds it. Read forward from its turn's first
 /// prompt; a fork, whose inherited turns were another agent's messages,
 /// reads back from its head instead.
-async fn call_entry(client: &agent_client::Client, bot: &str, asked: &str) -> Option<Value> {
+pub async fn call_entry(client: &agent_client::Client, bot: &str, asked: &str) -> Option<Value> {
     let (turn, call) = named(asked)?;
     let model_call = call.split('/').next()?;
     let holds = |entry: &Value| {

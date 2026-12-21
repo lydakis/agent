@@ -19,6 +19,8 @@ pub enum Esc {
     Cancel,
     /// In the composer, leaves a question or an approval for your own words.
     WriteInstead,
+    /// Says no to what was asked: a secret card's.
+    Decline,
 }
 
 impl Esc {
@@ -28,6 +30,7 @@ impl Esc {
             Esc::Back => "back",
             Esc::Cancel => "cancel",
             Esc::WriteInstead => "write instead",
+            Esc::Decline => "decline",
         }
     }
 }

@@ -15,12 +15,16 @@ mod events;
 mod eventstream;
 mod frames;
 mod levels;
+mod listen;
 mod live;
 mod lock;
 mod log;
+mod polly;
 mod session;
 mod sonic;
 
+#[cfg(test)]
+mod listen_tests;
 #[cfg(test)]
 mod tests;
 
@@ -87,10 +91,14 @@ async fn serve() -> i32 {
     // Every setting, and the sizes of what the voice model is told, never
     // the words.
     note!(
-        "started: sonny-voice {}, protocol {}, model {}, region {}, voice {}, silence {:?}, window {}, mic {}, speaker {}, audio {}, instructions {} bytes, context {} bytes, {} tools ({} bytes)",
+        "started: sonny-voice {}, protocol {}, model {}, region {}, voice {}, silence {:?}, window {}, mic {}, speaker {}, audio {}, instructions {} bytes, context {} bytes, {} tools ({} bytes), listen {}",
         env!("CARGO_PKG_VERSION"),
         start.protocol,
-        start.model,
+        if start.model.is_empty() {
+            "(none)"
+        } else {
+            &start.model
+        },
         start.region.as_deref().unwrap_or("(the AWS chain's)"),
         start.voice,
         start.silence,
@@ -102,6 +110,17 @@ async fn serve() -> i32 {
         start.context.len(),
         start.tools.len(),
         serde_json::to_vec(&start.tools).map_or(0, |tools| tools.len()),
+        start
+            .listen
+            .as_ref()
+            .map_or("off".to_owned(), |listen| format!(
+                "{} in {}",
+                listen.voice,
+                listen
+                    .region
+                    .as_deref()
+                    .unwrap_or("(the AWS chain's region)")
+            )),
     );
     if start.protocol != frames::PROTOCOL {
         let detail = format!(
@@ -112,8 +131,23 @@ async fn serve() -> i32 {
         failed("protocol", detail);
         return finish(out_tx, writer, 1).await;
     }
-    let model = match Model::of(&start) {
-        Ok(model) => model,
+    // No voice model: only reading aloud, which `listen` must then ask for.
+    let model = match (start.model.is_empty(), &start.listen) {
+        (true, Some(_)) => Ok(None),
+        (true, None) => Err((
+            "invalid_frame",
+            "a start with no voice model and nothing to read aloud".to_owned(),
+        )),
+        (false, _) => Model::of(&start).map(Some),
+    };
+    let listen = match &start.listen {
+        Some(listen) => {
+            polly_endpoint(listen).map(|endpoint| Some((endpoint, listen.voice.clone())))
+        }
+        None => Ok(None),
+    };
+    let (model, listen) = match model.and_then(|model| Ok((model, listen?))) {
+        Ok(both) => both,
         Err((code, detail)) => {
             failed(code, detail);
             return finish(out_tx, writer, 1).await;
@@ -158,6 +192,7 @@ async fn serve() -> i32 {
         name: start.name.clone(),
         microphone: start.microphone.clone(),
         speaker: start.speaker.clone(),
+        speaker_only: model.is_none(),
     };
     let audio = match (start.audio.as_str(), command) {
         (Some("local"), _) => tokio::task::spawn_blocking(move || devices::open(&opening))
@@ -176,8 +211,15 @@ async fn serve() -> i32 {
             return finish(out_tx, writer, 1).await;
         }
     };
+    let reader = listen.map(|(endpoint, voice)| {
+        listen::Reader::new(Arc::new(endpoint), voice, out_tx.clone(), audio.to.clone())
+    });
     let outcome = match model {
-        Model::Sonic(endpoint, name) => {
+        None => {
+            let reader = reader.expect("listen is set when no model is");
+            listen::run(reader, audio, out_tx.clone(), in_rx).await
+        }
+        Some(Model::Sonic(endpoint, name)) => {
             let start = Start {
                 model: name,
                 ..start
@@ -188,11 +230,19 @@ async fn serve() -> i32 {
                 session::Timing::default(),
                 out_tx.clone(),
                 audio,
+                reader,
             );
             session.run(in_rx).await
         }
-        Model::Live(endpoint, name) => {
-            let live = live::Live::new(start, name, Arc::new(endpoint), out_tx.clone(), audio);
+        Some(Model::Live(endpoint, name)) => {
+            let live = live::Live::new(
+                start,
+                name,
+                Arc::new(endpoint),
+                out_tx.clone(),
+                audio,
+                reader,
+            );
             live.run(in_rx).await
         }
     };
@@ -296,32 +346,53 @@ fn openai_key() -> Option<String> {
 }
 
 /// Bedrock Runtime in the region `start` names, else the AWS chain's, with
-/// keys from the AWS chain: the variables Sonny keeps in ~/.agent/keys/env
-/// (where setup keeps `AWS_PROFILE`) over this process's own, as Sonny
-/// signs its MCP servers.
+/// keys from the AWS chain.
 fn endpoint(start: &Start) -> Result<sonic::Endpoint, (&'static str, String)> {
-    let kept: Vec<(String, String)> = agent_client::env_file::path()
-        .and_then(|file| agent_client::env_file::read(&file).ok())
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|(name, _)| name.starts_with("AWS_"))
-        .collect();
-    let region = match &start.region {
-        Some(region) => region.clone(),
-        None => {
-            let env = |name: &str| match kept.iter().rev().find(|(key, _)| key == name) {
-                Some((_, value)) => Some(value.clone()).filter(|v| !v.is_empty()),
-                None => std::env::var(name).ok().filter(|v| !v.is_empty()),
-            };
-            let read = |path: &str| std::fs::read_to_string(path).ok();
-            aws::region(None, &env, &read)
-                .map_err(|why| ("region_unsupported", why))?
-                .unwrap_or_else(|| aws::DEFAULT_REGION.to_owned())
-        }
-    };
+    let kept = aws_env();
+    let region = region(&start.region, &kept)?;
     if !sonic::REGIONS.contains(&region.as_str()) {
         return Err(("region_unsupported", region));
     }
     let aws = Arc::new(Aws::new(region.clone(), "bedrock", None, None, kept));
     sonic::Endpoint::bedrock(&region, aws).map_err(|why| ("network", why))
+}
+
+/// Polly in the region `listen` names, else the AWS chain's, with keys
+/// from the AWS chain: the same whichever Bedrock API the agent uses, and
+/// out of reach of a Bedrock API key alone.
+fn polly_endpoint(listen: &frames::Listen) -> Result<polly::Endpoint, (&'static str, String)> {
+    let kept = aws_env();
+    let region = region(&listen.region, &kept)?;
+    let aws = Arc::new(Aws::new(region.clone(), "polly", None, None, kept));
+    polly::Endpoint::new(&region, aws).map_err(|why| ("network", why))
+}
+
+/// The AWS variables Sonny keeps in ~/.agent/keys/env (where setup keeps
+/// `AWS_PROFILE`): they stand over this process's own, as when Sonny signs
+/// its MCP servers.
+fn aws_env() -> Vec<(String, String)> {
+    agent_client::env_file::path()
+        .and_then(|file| agent_client::env_file::read(&file).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(name, _)| name.starts_with("AWS_"))
+        .collect()
+}
+
+/// `named`, else the AWS chain's region.
+fn region(
+    named: &Option<String>,
+    kept: &[(String, String)],
+) -> Result<String, (&'static str, String)> {
+    if let Some(region) = named {
+        return Ok(region.clone());
+    }
+    let env = |name: &str| match kept.iter().rev().find(|(key, _)| key == name) {
+        Some((_, value)) => Some(value.clone()).filter(|v| !v.is_empty()),
+        None => std::env::var(name).ok().filter(|v| !v.is_empty()),
+    };
+    let read = |path: &str| std::fs::read_to_string(path).ok();
+    Ok(aws::region(None, &env, &read)
+        .map_err(|why| ("region_unsupported", why))?
+        .unwrap_or_else(|| aws::DEFAULT_REGION.to_owned()))
 }
