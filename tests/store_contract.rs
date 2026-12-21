@@ -6255,7 +6255,7 @@ fn schema_42_backfills_absorbed_effort_or_rolls_back_when_history_is_missing() {
             // The daemon takes what the steer kept at the turn's end; let
             // go here, the bot's default stays.
             let id = db.inspect("Bob").unwrap().bot_id;
-            db.taken_configure(id, false).unwrap();
+            db.taken_configure(id, None).unwrap();
             // A source without an override is known too: its bot's default applies.
             let default = db
                 .begin(
@@ -26403,7 +26403,8 @@ fn a_configure_kept_for_a_turns_end_is_kept_once_and_let_go_when_taken() {
     let mut db = db();
     let (bot, _) = db.create("Bob", Some("/synthetic"), binding()).unwrap();
     let id = bot.bot_id;
-    let kept = json!({"instructions": "new", "settings": {"rules": {}, "speed": null}});
+    let kept = json!({"instructions": "new",
+        "settings": {"rules": {}, "readable": ["/s/a"], "speed": null}});
     let answer = db.keep_configure("Bob", id, 7, &kept).unwrap();
     assert_eq!(
         answer,
@@ -26425,13 +26426,19 @@ fn a_configure_kept_for_a_turns_end_is_kept_once_and_let_go_when_taken() {
     );
     assert_eq!(db.configures_kept().unwrap(), ["Bob"]);
     // A change of rules alone taken while the turn runs lets go of the
-    // older rules kept, and nothing else.
-    db.taken_configure(id, true).unwrap();
+    // older rules kept, and nothing else; one of folders, of the folders.
+    db.taken_configure(id, Some(&["rules".to_owned()])).unwrap();
+    assert_eq!(
+        db.kept_configure(id).unwrap(),
+        Some(json!({"instructions": "new", "settings": {"readable": ["/s/a"], "speed": null}}))
+    );
+    db.taken_configure(id, Some(&["readable".to_owned()]))
+        .unwrap();
     assert_eq!(
         db.kept_configure(id).unwrap(),
         Some(json!({"instructions": "new", "settings": {"speed": null}}))
     );
-    db.taken_configure(id, false).unwrap();
+    db.taken_configure(id, None).unwrap();
     assert_eq!(db.kept_configure(id).unwrap(), None);
     assert!(db.configures_kept().unwrap().is_empty());
     // One that cannot be taken is let go, and said with why.

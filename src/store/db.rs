@@ -14422,19 +14422,25 @@ impl Database {
         Ok(text.map(|text| serde_json::from_str(&text)).transpose()?)
     }
     /// Let go of the `configure` kept for the bot with identity `id`: it
-    /// was taken. With `rules_only`, a change of `rules` alone taken while
-    /// the turn runs, only the rules it kept go, which are older.
-    pub fn taken_configure(&mut self, id: i64, rules_only: bool) -> Result<()> {
-        let sql = match rules_only {
-            true => {
-                "UPDATE bots SET configure_pending=json_remove(configure_pending,'$.settings.rules')
-                 WHERE id=? AND configure_pending IS NOT NULL"
-            }
-            false => {
-                "UPDATE bots SET configure_pending=NULL WHERE id=? AND configure_pending IS NOT NULL"
-            }
+    /// was taken. With `only`, the settings of a change of rules or
+    /// folders alone taken while the turn runs, only those it kept go,
+    /// which are older.
+    pub fn taken_configure(&mut self, id: i64, only: Option<&[String]>) -> Result<()> {
+        let Some(keys) = only else {
+            self.conn
+                .prepare_cached(
+                    "UPDATE bots SET configure_pending=NULL WHERE id=? AND configure_pending IS NOT NULL",
+                )?
+                .execute([id])?;
+            return Ok(());
         };
-        self.conn.prepare_cached(sql)?.execute([id])?;
+        let mut remove = self.conn.prepare_cached(
+            "UPDATE bots SET configure_pending=json_remove(configure_pending,'$.settings.'||?2)
+             WHERE id=?1 AND configure_pending IS NOT NULL",
+        )?;
+        for key in keys {
+            remove.execute(params![id, key])?;
+        }
         Ok(())
     }
     /// A kept `configure` that could not be taken when its turn ended:

@@ -489,6 +489,9 @@ pub async fn relation(
 ) -> Option<Value> {
     match name {
         TOOL if !lists(arguments) => Some(json!({"kind": OPENED, "raise": FLAG})),
+        crate::secrets::TOOL => {
+            Some(json!({"kind": crate::secrets::ASKED, "raise": crate::secrets::FLAG}))
+        }
         CLOSE => {
             let (asked, state) = closing(arguments)?;
             let (_, call) = named(&asked)?;

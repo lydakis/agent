@@ -27,6 +27,13 @@ pub const TOOL: &str = "request_secret";
 /// The kind of the relation the person's answer carries about the call:
 /// its body says whether they saved or declined ([`Outcome`]).
 pub const ANSWERED: &str = "secret";
+/// The kind of the relation a request's call carries as it is shown,
+/// raising [`FLAG`].
+pub const ASKED: &str = "secret_asked";
+/// The flag a request's call carries while it waits on the person:
+/// raised as it is shown, lowered by the answer, so a window finds those
+/// waiting however far back they were asked ([`waiting`]).
+pub const FLAG: &str = "sonny.secret";
 /// The most values one card asks for, as T3 Code's.
 const FIELDS: usize = 8;
 /// The file in a secrets folder that keeps each secret's label by its
@@ -561,7 +568,45 @@ pub fn relation(request: &Request, node: i64, outcome: Outcome) -> Value {
         Outcome::Saved(Scope::Project) => json!({"outcome": "saved", "for": "project"}),
         Outcome::Declined => json!({"outcome": "declined"}),
     };
-    json!({"kind": ANSWERED, "target": {"node": node, "call_id": call}, "body": body})
+    json!({"kind": ANSWERED, "target": {"node": node, "call_id": call}, "body": body,
+        "lower": FLAG})
+}
+
+/// The requests of `bot` still waiting on the person, oldest first,
+/// however far back they were asked: those whose call carries [`FLAG`].
+/// None unless every page came.
+pub async fn waiting(client: &agent_client::Client, bot: &str) -> Option<Vec<Request>> {
+    let mut waiting = Vec::new();
+    let mut after = Value::Null;
+    loop {
+        let asked = json!({"bot": bot, "flag": FLAG, "after": after, "limit": 1024});
+        let page = client.request("flagged", asked).await.ok()?;
+        for flagged in page["flagged"].as_array().into_iter().flatten() {
+            let (Some(node), Some(call), Some(turn)) = (
+                flagged["node"].as_i64(),
+                flagged["call_id"].as_str(),
+                flagged["relation"]["by"]["from"]["turn"].as_i64(),
+            ) else {
+                continue;
+            };
+            let read = json!({"bot": bot, "nodes": [node]});
+            let items = client.request("history_items", read).await.ok()?;
+            let made = (items["items"].as_array().into_iter().flatten())
+                .flat_map(|entry| crate::responses(&entry["item"]))
+                .find(|item| item["type"] == "function_call" && item["call_id"] == call);
+            let arguments = made
+                .and_then(|made| serde_json::from_str::<Value>(made["arguments"].as_str()?).ok());
+            if let Some(Ok(request)) =
+                arguments.map(|arguments| self::call(&id(turn, call), &arguments))
+            {
+                waiting.push(request);
+            }
+        }
+        after = page["next_after"].clone();
+        if after.is_null() {
+            return Some(waiting);
+        }
+    }
 }
 
 /// What the person did with a request, as `relation`, one a history
@@ -594,7 +639,7 @@ pub async fn give(
 ) -> Result<Outcome, String> {
     const LOST: &str = "could not find that request; nothing was saved";
     let entry = call_entry(client, bot, &request.id).await.ok_or(LOST)?;
-    if let Some(outcome) = answered(&entry) {
+    if let Some(outcome) = answered(&entry, &request.id) {
         return Ok(outcome);
     }
     let node = entry["node"].as_i64().ok_or(LOST)?;
@@ -647,15 +692,20 @@ async fn call_entry(client: &agent_client::Client, bot: &str, id: &str) -> Optio
     crate::asks::call_entry(client, bot, &crate::asks::id(turn, call)).await
 }
 
-/// The person's answer the call's `entry` carries, if one came.
-fn answered(entry: &Value) -> Option<Outcome> {
-    (entry["relations"].as_array()?.iter()).find_map(outcome)
+/// The person's answer to request `id` the call's `entry` carries, if
+/// one came: an entry holds every call of a reply, so another request of
+/// the same reply has its own.
+fn answered(entry: &Value, id: &str) -> Option<Outcome> {
+    let (_, call) = named(id)?;
+    (entry["relations"].as_array()?.iter())
+        .filter(|relation| relation["target"]["call_id"] == call)
+        .find_map(outcome)
 }
 
 /// The person's answer to request `id`, as `bot`'s history holds it now:
 /// for a window that was away while another answered it.
 pub async fn answered_now(client: &agent_client::Client, bot: &str, id: &str) -> Option<Outcome> {
-    answered(&call_entry(client, bot, id).await?)
+    answered(&call_entry(client, bot, id).await?, id)
 }
 
 /// Where a card stands, as it is drawn.
@@ -1099,6 +1149,16 @@ mod tests {
         assert!(!of_project(&client, made("tally.steal", "atlas.maps", 2), "tally").await);
         // A maker since replaced by another of its name passes on nothing.
         assert!(!of_project(&client, made("tally.x", "tally.lead", 7), "tally").await);
+    }
+
+    /// A reply's calls share one entry: an answer is to the request its
+    /// call names, not to another of the same reply.
+    #[test]
+    fn an_answer_is_to_the_request_its_call_names() {
+        let entry = json!({"relations": [{"kind": ANSWERED,
+            "target": {"node": 8, "call_id": "c1"}, "body": {"outcome": "declined"}}]});
+        assert_eq!(answered(&entry, "secret:4/c1"), Some(Outcome::Declined));
+        assert_eq!(answered(&entry, "secret:4/c2"), None);
     }
 
     /// An agent's folder is for the agent it was made for: one made

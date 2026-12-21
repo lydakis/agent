@@ -2103,7 +2103,8 @@ changes nothing, so a resend is harmless. A change is told to the bot's
 followers as a live `configured` event with the same fields, which is not
 kept, so a client that attaches later reads the bot as it is. While a
 turn runs or waits parked, a change of `rules` alone reaches the running
-turn's next round ([command rules](#command-rules)); since protocol 61 any
+turn's next round ([command rules](#command-rules)), and so does one of
+`readable` alone, for the bot itself (protocol 146); since protocol 61 any
 other change is kept for the turn's end instead of refused `bot_busy`
 (Astra's review, 11-08: a change a client was told it made must not live
 only in a window). It is checked as the store would take it, every check
@@ -2111,9 +2112,10 @@ above, then kept with the bot, merged over one kept before: each field
 given replaces the older's, a `model` takes its `effort` with it (absent
 is the model's default), a gate its approver and expiry, `settings` go by
 name with `sandbox` taking the rest of the sandbox, and a change of
-`rules` alone taken meanwhile lets go of the older rules kept. `rules`
-given with more are checked with the rest, then reach the running turn as
-rules alone do; a change refused reaches nothing. It answers `{bot,
+`rules` or `readable` alone taken meanwhile lets go of the older ones
+kept. `rules` or `readable` given with more are checked with the rest,
+then reach the running turn as they do alone; a change refused reaches
+nothing. It answers `{bot,
 bot_id, running_turn, changed, configure_pending}`, `changed` naming the
 rules if they changed now and `configure_pending` the rest kept, which
 `inspect` shows as `configure_pending` and a durable `configure_pending`

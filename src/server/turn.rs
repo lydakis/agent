@@ -402,6 +402,9 @@ pub struct Turn {
     /// Rules a `configure` gave the bot while this turn runs, which its
     /// next round takes.
     pub given_rules: Arc<std::sync::Mutex<Option<Arc<agent_runtime::rules::Rules>>>>,
+    /// Folders read again a `configure` gave the bot while this turn runs,
+    /// which its next round takes.
+    pub given_readable: Arc<std::sync::Mutex<Option<Vec<String>>>>,
     /// While a resumed park's calls run, what the rules made of them as
     /// their round was announced; otherwise the turn's own `rules`.
     pub ruled: std::sync::Mutex<Option<Arc<agent_runtime::rules::Rules>>>,
@@ -4502,8 +4505,17 @@ impl Turn {
             if self.stopping.load(Relaxed) {
                 return Ok(Round::Drained);
             }
-            // Rules given while the turn runs rule this round's calls on.
+            // Rules given while the turn runs rule this round's calls on,
+            // and the folders given are read again from it.
             self.take_given_rules();
+            let given = self
+                .given_readable
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(readable) = given {
+                record.settings.readable = readable;
+            }
             // One planned at a boundary that started over has not run.
             beside = None;
             // The budget is checked before each call. One the turn has
@@ -11707,6 +11719,7 @@ mod tests {
             settings: Default::default(),
             rules: Default::default(),
             given_rules: Default::default(),
+            given_readable: Default::default(),
             ruled: Default::default(),
             window: Default::default(),
             marking: Default::default(),
@@ -11903,6 +11916,7 @@ mod tests {
             settings: Default::default(),
             rules: Default::default(),
             given_rules: Default::default(),
+            given_readable: Default::default(),
             ruled: Default::default(),
             window: Default::default(),
             marking: Default::default(),
@@ -12068,6 +12082,7 @@ mod tests {
                 settings: Default::default(),
                 rules: Default::default(),
                 given_rules: Default::default(),
+                given_readable: Default::default(),
                 ruled: Default::default(),
                 window: Default::default(),
                 marking: Default::default(),
@@ -12240,6 +12255,7 @@ mod tests {
             settings: Default::default(),
             rules: Default::default(),
             given_rules: Default::default(),
+            given_readable: Default::default(),
             ruled: Default::default(),
             window: Default::default(),
             marking: Default::default(),
@@ -12466,6 +12482,7 @@ mod tests {
             settings: Default::default(),
             rules: Default::default(),
             given_rules: Default::default(),
+            given_readable: Default::default(),
             ruled: Default::default(),
             window: Default::default(),
             marking: Default::default(),

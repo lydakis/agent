@@ -12056,6 +12056,7 @@ impl App {
                 }
                 Wrote::TaskAnswered(answering, reply) => self.task_answered(*answering, reply),
                 Wrote::Secret(id, said) => self.secret_answered(id, said),
+                Wrote::SecretsWaiting(waiting) => self.secrets_waiting(waiting),
                 // What it wrote stands; one refused is as before it was
                 // asked.
                 Wrote::Reacted(node, wanted, related, error) => {
@@ -16117,8 +16118,14 @@ impl App {
             self.unpaired = unpaired;
         }
         // Its questions, however far back, read beside the window: pinned
-        // and settled once in ([`App::asks_in`]).
+        // and settled once in ([`App::asks_in`]). Its secret requests too.
         self.asks_bring(from_start);
+        if from_start && self.options.side.is_none() {
+            let (client, bot) = (self.client.clone(), self.bot.clone());
+            self.write(async move {
+                Wrote::SecretsWaiting(secrets::waiting(&client, &bot).await.unwrap_or_default())
+            });
+        }
         if every {
             self.recheck_reactions().await;
         }
@@ -25626,13 +25633,7 @@ impl App {
         let tag = self.card_count;
         self.card_count += 1;
         self.secret_cards.insert(id.clone(), (tag, request));
-        if !self.secrets_settled.contains_key(&id) && !self.secrets_open.contains(&id) {
-            let turn = |id: &str| secrets::named(id).map(|(turn, _)| turn);
-            let at = (self.secrets_open.iter())
-                .position(|open| turn(open) > turn(&id))
-                .unwrap_or(self.secrets_open.len());
-            self.secrets_open.insert(at, id.clone());
-        }
+        self.open_secret(&id);
         let (rows, marks) = self.secret_rows(&id);
         let from = self.pending.len() + usize::from(self.any_history);
         let count = rows.len();
@@ -25642,6 +25643,35 @@ impl App {
         let tag = screen::Mark::Tag(screen::Tag::Secret(tag));
         self.marks
             .extend((from..from + count).map(|row| (row, tag.clone())));
+    }
+
+    /// Request `id` waiting on the person, in the order they were asked,
+    /// unless it was answered.
+    fn open_secret(&mut self, id: &str) {
+        if !self.secrets_settled.contains_key(id)
+            && !self.secrets_open.iter().any(|open| open == id)
+        {
+            let turn = |id: &str| secrets::named(id).map(|(turn, _)| turn);
+            let at = (self.secrets_open.iter())
+                .position(|open| turn(open) > turn(id))
+                .unwrap_or(self.secrets_open.len());
+            self.secrets_open.insert(at, id.to_owned());
+        }
+    }
+
+    /// The requests still waiting however far back they were asked
+    /// ([`secrets::waiting`]): the composer is the field of the oldest,
+    /// and each card is drawn where the conversation reaches it.
+    fn secrets_waiting(&mut self, waiting: Vec<secrets::Request>) {
+        for request in waiting {
+            let id = request.id.clone();
+            if !self.secret_cards.contains_key(&id) {
+                self.secret_cards
+                    .insert(id.clone(), (self.card_count, request));
+                self.card_count += 1;
+            }
+            self.open_secret(&id);
+        }
     }
 
     /// The rows of request `id`'s card as it stands, with the lead each
@@ -32469,6 +32499,8 @@ enum Wrote {
     /// The person's answer to a secret request, by its id: the answer
     /// that stands, or why none was saved and told.
     Secret(String, Result<secrets::Outcome, String>),
+    /// The requests still waiting, however far back ([`secrets::waiting`]).
+    SecretsWaiting(Vec<secrets::Request>),
 }
 
 /// An answer to a call that waits on the person ([`App::answer`]).
@@ -55390,6 +55422,40 @@ mod tests {
                 .unwrap()
                 .iter()
                 .any(|request| request["op"] == "submit")
+        );
+    }
+
+    /// A request still waiting, asked further back than the first page
+    /// read, is found as the window opens: the composer is its field.
+    #[tokio::test]
+    async fn a_secret_request_asked_further_back_waits_in_a_new_window() {
+        let call = json!({"type": "function_call", "call_id": "c1", "name": secrets::TOOL,
+            "arguments": json!({"label": "Stripe test key", "reason": "To charge."}).to_string()});
+        let client = daemon_answering(move |request| match request["op"].as_str() {
+            Some("flagged") if request["flag"] == secrets::FLAG => json!({"flagged": [{"node": 8,
+                "call_id": "c1", "relation": {"by": {"from": {"turn": 4}}}}]}),
+            Some("history_items") if request["nodes"] == json!([8]) => {
+                json!({"items": [{"node": 8, "item": call}]})
+            }
+            _ => json!({}),
+        })
+        .await;
+        let mut app = app(client);
+        app.bot = "tally.halves".into();
+        let history = History {
+            after: 0,
+            every: false,
+            nodes: Vec::new(),
+            turns: HashMap::new(),
+            older: None,
+            page: None,
+        };
+        app.draw_since(history).await;
+        app.beside_done().await;
+        let field = app.secret_field().expect("the composer is its field");
+        assert_eq!(
+            (field.id.as_str(), field.label.as_str()),
+            ("secret:4/c1", "Stripe test key")
         );
     }
 
