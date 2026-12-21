@@ -603,15 +603,19 @@ struct Finding {
 
 impl Screen {
     /// The conversation drawn again from the start, as a repaint does.
-    /// What is being found stays, looked for again in the rows drawn anew.
+    /// What is being found stays, looked for again in the rows drawn anew,
+    /// and so does whether listen is set up.
     pub fn clear(&mut self) {
         let finding = self.finding.take().map(|finding| Finding {
             at: AGAIN,
             laid: usize::MAX,
             ..finding
         });
-        *self = Self::default();
-        self.finding = finding;
+        *self = Self {
+            finding,
+            listen: self.listen,
+            ..Self::default()
+        };
     }
 
     pub fn push(&mut self, lines: Vec<Line<'static>>) {
@@ -2530,7 +2534,7 @@ impl Screen {
             let on = at >= top
                 && (at < bottom || (at == screen.shown.len() && at == bottom && under))
                 && x < area.width as usize;
-            let (y, x) = (area.y + (at - top) as u16, area.x + x as u16);
+            let (y, x) = (area.y + at.checked_sub(top)? as u16, area.x + x as u16);
             (on && drawn.contains((x, y).into())).then_some((y, x))
         };
         if let Some(hovered) = hovered.filter(|hovered| !hovered.mine)
@@ -3968,6 +3972,14 @@ mod tests {
         screen.render(area, &mut buf, |_| None);
         assert_eq!(buf[(7, 1)].symbol(), " ");
         assert_eq!(buf[(10, 1)].symbol(), LISTEN);
+        // Read while scrolled out of sight above, nothing is drawn for it.
+        let low = Rect::new(0, 0, 30, 2);
+        let mut buf = Buffer::empty(low);
+        screen.render(low, &mut buf, |_| None);
+        assert!(!(0..30).any(|x| (0..2).any(|y| buf[(x, y)].symbol() == LISTEN)));
+        // A repaint, as /zen draws the conversation again, keeps it set up.
+        screen.clear();
+        assert!(screen.listen);
     }
 
     #[test]

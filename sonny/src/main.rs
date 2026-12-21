@@ -21857,8 +21857,9 @@ impl App {
             // The footer's voice: what f9 does.
             "voice" => self.voice_mute(),
             // The footer's listen: what reads and what waits stopped; auto
-            // stays on, and with nothing read it does nothing.
-            "listen" => self.listen_stop(),
+            // stays on, and with nothing read it does nothing. A reply's
+            // listen mark, `listen/NODE`, is a row's.
+            "listen" if id.is_empty() => self.listen_stop(),
             "status" if self.options.side.is_none() => self.status().await,
             "projects" if self.projects_here() => self.open_projects().await,
             "projects" => {}
@@ -30781,7 +30782,7 @@ impl App {
                 line.push('…');
             }
             let focus = format!("zen · {}", transcript::cut(&line, room));
-            items.retain(|item| matches!(item.slot, Slot::Needs | Slot::Voice));
+            items.retain(|item| matches!(item.slot, Slot::Needs | Slot::Voice | Slot::Listen));
             let mut place = vec![Span::raw(focus).dim()];
             place.extend(boost.map(Span::raw));
             items.push(Item::new(Slot::Place, vec![place]));
@@ -40453,6 +40454,18 @@ mod tests {
         app.needs_pulse.set(pulse);
         assert_eq!(mark(&app), Some(false));
         assert_eq!(app.footer(60).0.width(), 60);
+    }
+
+    #[tokio::test]
+    async fn in_zen_listen_s_part_stays_before_the_focus_as_voice_s_does() {
+        let mut app = app_in_zen(zen_daemon().await);
+        app.history().await;
+        app.listen.auto = true;
+        let footer = app.footer(60).0.to_string();
+        assert!(
+            footer.starts_with("listen auto · zen · the rounding"),
+            "{footer}"
+        );
     }
 
     #[tokio::test]
@@ -59821,8 +59834,8 @@ mod tests {
         let (helper, mut hears, mut says) = mock_voice();
         app.listen.helper = Some(helper);
         // Two clicks before the first reply's words came: the second wins.
-        app.press_row("listen/2").await;
-        app.press_row("listen/4").await;
+        app.press("listen/2").await;
+        app.press("listen/4").await;
         app.beside_done().await;
         // Read as Sonny draws its words; its mark lit from the click.
         assert_eq!(
@@ -59843,7 +59856,7 @@ mod tests {
         assert!(footer.starts_with("listen ▁▁▁▁▁▆ · "), "{footer}");
         // Another reply's mark while one is read: the first stops, and
         // the second is read on the same helper.
-        app.press_row("listen/7").await;
+        app.press("listen/7").await;
         app.beside_done().await;
         assert_eq!(told(&mut hears).await, json!({"type": "stop_reading"}));
         assert_eq!(told(&mut hears).await["id"], "7");
@@ -59873,10 +59886,10 @@ mod tests {
         app.listen.helper = Some(helper);
         app.listen.auto = true;
         // A click on the lit mark stops it; auto keeps the helper.
-        app.press_row("listen/4").await;
+        app.press("listen/4").await;
         app.beside_done().await;
         assert_eq!(told(&mut hears).await["type"], "read");
-        app.press_row("listen/4").await;
+        app.press("listen/4").await;
         assert_eq!(told(&mut hears).await, json!({"type": "stop_reading"}));
         assert!(!app.listen.busy() && app.listen.helper.is_some());
         assert!(
@@ -59949,7 +59962,7 @@ mod tests {
         app.screen.listen = true;
         let (voice, mut hears, mut says) = mock_voice();
         app.voice = Some(voice);
-        app.press_row("listen/4").await;
+        app.press("listen/4").await;
         app.beside_done().await;
         assert_eq!(
             told(&mut hears).await,
