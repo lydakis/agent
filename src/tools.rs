@@ -3126,13 +3126,13 @@ impl Registry {
                 let file = resolve(workspace, &path);
                 // What a sandboxed bot may not read, checked on the file
                 // opened, as the daemon reads it outside the sandbox.
-                let hidden = sandbox
+                let (hidden, seen) = sandbox
                     .as_ref()
-                    .map_or(&[][..], |policy| &policy.unreadable);
+                    .map_or((&[][..], &[][..]), |policy| policy.kept());
                 // Paged a line at a time on a blocking worker, as Pi's read
                 // streams a file: only the page is held, however long the
                 // file is.
-                let opened = files::open_std(&file, hidden).await?;
+                let opened = files::open_std(&file, hidden, seen).await?;
                 let paged = tokio::task::spawn_blocking(move || page_text(opened, offset, limit))
                     .await
                     .map_err(|_| Error::new("io_error"))??;
@@ -3148,7 +3148,7 @@ impl Registry {
                 // the file is read whole only in its turn.
                 if picture
                     && let Some((image, line)) =
-                        picture::read_apart(files::read_whole(&file, hidden)).await?
+                        picture::read_apart(files::read_whole(&file, hidden, seen)).await?
                 {
                     return Ok(Outcome {
                         parts: vec![crate::codec::Part::Image(image)],
@@ -3205,7 +3205,7 @@ impl Registry {
                 let hidden = sandbox
                     .as_ref()
                     .map_or(&[][..], |policy| &policy.unreadable);
-                let mut opened = files::open_std(&target, hidden).await?;
+                let mut opened = files::open_std(&target, hidden, &[]).await?;
                 // Reading, matching and replacing grow with the file: in
                 // one job off the runtime's thread, as a patch's matching is.
                 let (count, updated) = tokio::task::spawn_blocking(move || {

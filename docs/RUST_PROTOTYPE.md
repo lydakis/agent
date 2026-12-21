@@ -782,6 +782,7 @@ when it sets either.
 | `long_context` | The input tokens past which each model's provider prices a whole request at its long-context rates, `{"PROVIDER/MODEL": TOKENS}` patterned and ranked as `speeds`: a call whose `input_tokens` (cache reads and writes included) is past its model's is filed under the `long` tier in `usage`, as Pi's model cost tiers price one past `inputTokensAbove`. OpenAI and Bedrock price GPT-5.4 and later past 272,000 (OpenAI's pricing page and Bedrock's model cards: the long rates apply to every input and output token of the request), and Anthropic and Bedrock price Claude Haiku 5.5 past 100,000 (Claude's pricing page: all input tokens, cache reads and writes included). The daemon names none: clients send the thresholds of the person's price sheet (`long.above`) as `speeds`; a call is filed by the thresholds its bot has when its usage is kept. A bot made by another takes its creator's unless its client gives its own. At most 16 KiB as JSON. | none |
 | `sandbox` (`--sandbox`) | How the bot's commands, writes and edits are confined, by Codex's names: `read-only`, `workspace-write` or `danger-full-access` (see [sandbox](#sandbox)). | none |
 | `writable` (`--writable`, repeatable) | Absolute folders a `workspace-write` bot may write besides its own; each is stored by the real path of what exists of it, the rest as named, so one not made yet is kept, as Codex keeps a writable root. At most 64, 32 KiB as JSON. | none |
+| `readable` (none) | Absolute folders inside those the daemon keeps unreadable (`serve --unreadable`) that a sandboxed bot's commands read all the same, read-only, and its `read` tool reads for it, as Codex lets a narrower read entry win over a broader deny (see [sandbox](#sandbox)). Each is stored by its real path while it exists. A bot made by another reads only what it asks of what its creator reads: unasked, none of it; asking for others, refused. At most 64, 32 KiB as JSON. Protocol 146. | none |
 | `network` (`--network`) | A `workspace-write` bot's commands may use the network. Off, or in `read-only`, the bot is neither offered nor runs `web_fetch` or `web_search` (see [sandbox](#sandbox)). | off |
 | `hold_ms` (`--hold`) | How long a turn waits on a cause a person can fix (a sign-in, a key, a usage limit, a provider down or not set up) before it fails with it ([held turns](#held-turns)), up to 365 days; 0 fails at once. `hold = "5d"` in `~/.agent/config.toml` sets it on the bots the CLI and Sonny make. | 5 days |
 | `trailer` (`--trailer sender,time`) | What the line after each prompt's words names for its model (see [fleet controllers](#fleet-controllers)): `sender`, who wrote it, and `time`, when it was sent, in the daemon's local time; an empty list adds no line. `trailer = [...]` in `~/.agent/config.toml` sets it on the bots the CLI and Sonny make; with none there, Sonny's agents name both. Protocol 75 (`hide_senders` before it). | `["sender"]` |
@@ -2102,7 +2103,8 @@ changes nothing, so a resend is harmless. A change is told to the bot's
 followers as a live `configured` event with the same fields, which is not
 kept, so a client that attaches later reads the bot as it is. While a
 turn runs or waits parked, a change of `rules` alone reaches the running
-turn's next round ([command rules](#command-rules)); since protocol 61 any
+turn's next round ([command rules](#command-rules)), and so does one of
+`readable` alone, for the bot itself (protocol 146); since protocol 61 any
 other change is kept for the turn's end instead of refused `bot_busy`
 (Astra's review, 11-08: a change a client was told it made must not live
 only in a window). It is checked as the store would take it, every check
@@ -2110,9 +2112,10 @@ above, then kept with the bot, merged over one kept before: each field
 given replaces the older's, a `model` takes its `effort` with it (absent
 is the model's default), a gate its approver and expiry, `settings` go by
 name with `sandbox` taking the rest of the sandbox, and a change of
-`rules` alone taken meanwhile lets go of the older rules kept. `rules`
-given with more are checked with the rest, then reach the running turn as
-rules alone do; a change refused reaches nothing. It answers `{bot,
+`rules` or `readable` alone taken meanwhile lets go of the older ones
+kept. `rules` or `readable` given with more are checked with the rest,
+then reach the running turn as they do alone; a change refused reaches
+nothing. It answers `{bot,
 bot_id, running_turn, changed, configure_pending}`, `changed` naming the
 rules if they changed now and `configure_pending` the rest kept, which
 `inspect` shows as `configure_pending` and a durable `configure_pending`
@@ -4515,6 +4518,16 @@ is staged beside itself first. One missing as a command starts is made
 first, private (mode 700), so its mask has a place to go and none made
 while the command runs is open to it. The CLI passes `~/.agent/keys`,
 which holds `env`, the keys it gives every daemon it starts.
+
+A bot reads again, read-only, the folders inside one of these that its
+`readable` setting names, as Codex lets a narrower read entry win over a
+broader deny: a client can keep a folder from every bot and show each bot
+only its own part of it. Seatbelt allows reading each after the denies;
+bubblewrap makes the mask one a command may pass through but not list
+(`--perms 111`), with the folders on the way made in it, and binds each
+read-only on its place (`--ro-bind-try`, so one gone since is skipped).
+The `read` tool reads in them too; `write`, `edit` and `apply_patch` never
+do, nor does any command write, link or rename there.
 
 Nor reach a program a client runs for bots outside the sandbox, which does
 what it is asked as the person: `serve --wall FOLDER`, which repeats, keeps

@@ -2482,7 +2482,8 @@ class CliTests(ModelFixture):
             args = cmdline.read_text().split('\0')
             self.assertEqual([args[i + 1] for i, arg in enumerate(args) if arg == '--unreadable'],
                              [str(home/'.agent'/'keys'), str(home/'.agent'/'sonny'/'programs'),
-                              str(home/'cookies'), str(home/'later'/'keys')])
+                              str(home/'.agent'/'sonny'/'secrets'), str(home/'cookies'),
+                              str(home/'later'/'keys')])
         # A folder named from neither / nor ~/ is refused by name.
         config.write_text('[sandbox]\nunreadable = ["cookies"]\n')
         refused = run(*read)

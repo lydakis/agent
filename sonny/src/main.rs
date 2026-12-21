@@ -112,6 +112,8 @@ mod rules;
 mod said;
 mod scheduler;
 mod screen;
+mod secrets;
+mod secrets_view;
 mod seed;
 mod served;
 mod settings;
@@ -2203,6 +2205,7 @@ async fn read_status_of(
             },
             _ => Seen {
                 asks: Vec::from_iter(ask),
+                ..Default::default()
             },
         };
         // Done: closed, by itself, its lead or the person, once no turn of
@@ -2463,7 +2466,7 @@ async fn fill_status(
     // Cached positives from an earlier refresh may have closed without
     // a new turn. Keep the negatives and this pass's own fresh results.
     if view.waiting.is_none() {
-        asks_seen.retain(|_, (_, seen)| seen.asks.is_empty());
+        asks_seen.retain(|_, (_, seen)| seen.is_empty());
     }
     // The agents unread as the card opened: once each is read, the rest is
     // read as a refresh reads it, whole.
@@ -2689,7 +2692,7 @@ async fn read_asks(
         .filter(|bot| bot.head.is_some() && bot.running_turn.is_none())
         .filter_map(|bot| Some((bot.name.as_str(), bot.last.as_ref()?.turn)))
         .filter(|(name, last)| {
-            (asks_seen.get(*name)).is_none_or(|(turn, seen)| turn != last || !seen.asks.is_empty())
+            (asks_seen.get(*name)).is_none_or(|(turn, seen)| turn != last || !seen.is_empty())
         })
         .collect();
     if unread.is_empty() {
@@ -6481,7 +6484,7 @@ fn unknown_command(prompt: &str) -> Option<String> {
 /// the slash: name and what it does, in the Sonny Rulebook's order (talk,
 /// agents, this agent, work without you, every project, Sonny). Each
 /// has one name.
-const COMMANDS: [(&str, &str); 32] = [
+const COMMANDS: [(&str, &str); 33] = [
     ("/side", "Start a side chat with a copy of this agent"),
     ("/zen", "Talk about one thing and keep the rest for later"),
     ("/voice", "Talk with this agent out loud"),
@@ -6501,6 +6504,10 @@ const COMMANDS: [(&str, &str); 32] = [
     (
         "/memory",
         "Show what agents remember about you and this project",
+    ),
+    (
+        "/secrets",
+        "Show the secrets you gave agents, and remove them",
     ),
     ("/model", "Pick the model, effort and speed"),
     (
@@ -7458,6 +7465,8 @@ struct Watch {
     sky: Option<sky::View>,
     /// `/problems` holds it instead.
     problems: Option<problems_view::View>,
+    /// `/secrets` holds it instead.
+    secrets: Option<secrets_view::View>,
     /// The row of the picked item (`/background`'s, `/commons`'s or
     /// `/status`'s) as the pane last drew it, so a new pick scrolls to it
     /// and scrolling otherwise stays put.
@@ -7643,6 +7652,7 @@ impl Watch {
             && self.memory.is_none()
             && self.sky.is_none()
             && self.problems.is_none()
+            && self.secrets.is_none()
     }
 
     /// `/status` as rows of its own: no other view and no run's page over
@@ -7966,6 +7976,22 @@ struct App {
     cards: HashMap<String, (u64, asks::Ask, bool)>,
     /// How many cards were drawn, which numbers the next.
     card_count: u64,
+    /// The secret cards drawn here, by request id: the number their rows
+    /// are tagged with, and the request.
+    secret_cards: HashMap<String, (u64, secrets::Request)>,
+    /// The requests that wait on the person here, by id, oldest first.
+    /// The composer is the first one's field ([`App::secret_field`]).
+    secrets_open: Vec<String>,
+    /// How each request settled, as heard or answered from here.
+    secrets_settled: HashMap<String, secrets::Stands>,
+    /// What is typed for the first open request. Never sent as a message,
+    /// kept in the composer's history or a draft, or written to a log.
+    secret_typing: secrets::Typing,
+    /// Whether the open cards were last drawn with this agent closed,
+    /// when their requests went away.
+    secrets_gone: bool,
+    /// Where the secrets the person gives are kept ([`secrets::root`]).
+    secrets_root: Option<PathBuf>,
     /// The questions of agents below answered from this agent's windows,
     /// kept beside its reactions so a replay draws each where it was
     /// ([`answered`]).
@@ -10535,6 +10561,12 @@ impl App {
             unpinned: Vec::new(),
             cards: HashMap::new(),
             card_count: 0,
+            secret_cards: HashMap::new(),
+            secrets_open: Vec::new(),
+            secrets_settled: HashMap::new(),
+            secret_typing: Default::default(),
+            secrets_gone: false,
+            secrets_root: secrets::root(),
             answered: answered::Answered::default(),
             drawn_after: HashMap::new(),
             cards_kept: 0,
@@ -11275,6 +11307,7 @@ impl App {
             changed |= self.started_in().await;
             // What the person sent lands before the events after it.
             self.wrote();
+            changed |= self.secrets_went_away();
             self.hear();
             changed |= self.drawings();
             changed |= self.prepared().await;
@@ -12110,6 +12143,8 @@ impl App {
                     }
                 }
                 Wrote::TaskAnswered(answering, reply) => self.task_answered(*answering, reply),
+                Wrote::Secret(id, said) => self.secret_answered(id, said),
+                Wrote::SecretsWaiting(waiting) => self.secrets_waiting(waiting),
                 // What it wrote stands; one refused is as before it was
                 // asked.
                 Wrote::Reacted(node, wanted, related, error) => {
@@ -13128,6 +13163,7 @@ impl App {
                         staged: self.staged.iter().map(|(message, _)| *message).collect(),
                         in_line: self.held_in_line(),
                         reviews: approvals::reviews(self.mode).then(|| self.model.clone()),
+                        secrets: self.secrets_open.clone(),
                     };
                     let woken = self.woken.clone();
                     self.reattaching = Some(tokio::spawn(async move {
@@ -13198,7 +13234,11 @@ impl App {
             began,
             approvals,
             notices,
+            secrets: answered,
         } = back;
+        for (id, outcome) in answered {
+            self.settle_secret(&id, outcome.into());
+        }
         self.paused = caught.paused(&client);
         self.catchup.reconnect(
             &self.options.store,
@@ -13355,9 +13395,9 @@ impl App {
         if !self.words() && name == workflow::NAME && !failed {
             self.set_going(name, arguments, output);
         }
-        // Words only, the agent's questions are all of its calls drawn,
-        // and its plan is the margin's alone.
-        let asking = name == asks::TOOL && !asks::lists(arguments);
+        // Words only, the agent's questions and its secret requests are
+        // all of its calls drawn, and its plan is the margin's alone.
+        let asking = (name == asks::TOOL && !asks::lists(arguments)) || name == secrets::TOOL;
         if self.words() && !asking && name != live::TOOL {
             if name == plan::TOOL
                 && !failed
@@ -13403,6 +13443,16 @@ impl App {
         }
         // A question closed shows on its card, not as a row of its own.
         if name == asks::CLOSE && !failed {
+            return;
+        }
+        // A secret asked for stands out where it was asked, as a question
+        // does; the composer is its field while it waits.
+        if name == secrets::TOOL
+            && !failed
+            && let Some(turn) = turn
+            && let Ok(request) = secrets::call(&secrets::id(turn, id), arguments)
+        {
+            self.commit_secret(request);
             return;
         }
         // A decision for the person stands out where it was asked, each
@@ -16163,8 +16213,14 @@ impl App {
             self.unpaired = unpaired;
         }
         // Its questions, however far back, read beside the window: pinned
-        // and settled once in ([`App::asks_in`]).
+        // and settled once in ([`App::asks_in`]). Its secret requests too.
         self.asks_bring(from_start);
+        if from_start && self.options.side.is_none() {
+            let (client, bot) = (self.client.clone(), self.bot.clone());
+            self.write(async move {
+                Wrote::SecretsWaiting(secrets::waiting(&client, &bot).await.unwrap_or_default())
+            });
+        }
         if every {
             self.recheck_reactions().await;
         }
@@ -18382,6 +18438,7 @@ impl App {
                 || (watch.memory.as_ref()).is_some_and(|view| view.finding())
                 || (watch.audit.as_ref()).is_some_and(|view| view.finding())
                 || (watch.problems.as_ref()).is_some_and(|view| view.finding())
+                || (watch.secrets.as_ref()).is_some_and(|view| view.finding())
         })
     }
 
@@ -18426,6 +18483,7 @@ impl App {
             memory: None,
             sky: None,
             problems: None,
+            secrets: None,
             picked: None,
             pick: None,
             helpers: Vec::new(),
@@ -18694,6 +18752,7 @@ impl App {
             memory: None,
             sky: None,
             problems: None,
+            secrets: None,
             picked: None,
             pick: None,
             helpers: Vec::new(),
@@ -18844,6 +18903,7 @@ impl App {
             memory: None,
             sky: None,
             problems: None,
+            secrets: None,
             picked: None,
             pick: None,
             helpers: Vec::new(),
@@ -18882,6 +18942,7 @@ impl App {
             memory: None,
             sky: None,
             problems: None,
+            secrets: None,
             picked: None,
             pick: None,
             helpers: Vec::new(),
@@ -18959,6 +19020,7 @@ impl App {
             memory: Some(view),
             sky: None,
             problems: None,
+            secrets: None,
             picked: None,
             pick: None,
             helpers: Vec::new(),
@@ -18999,6 +19061,7 @@ impl App {
             memory: None,
             sky: None,
             problems: Some(view),
+            secrets: None,
             picked: None,
             pick: None,
             helpers: Vec::new(),
@@ -19012,6 +19075,41 @@ impl App {
             sent: None,
         });
         self.open_pane(pane::Pane::card("problems", STATUS_KEYS));
+    }
+
+    /// The secrets the person gave agents, every project's, this one's
+    /// first: `/secrets` in the pane, as `/memory` is, until Esc.
+    fn secrets(&mut self) {
+        let view = secrets_view::View::open(self.secrets_root.clone(), self.scope().project);
+        self.watch = Some(Watch {
+            project: self.scope().project,
+            rows: Vec::new(),
+            read: Instant::now(),
+            alerts: Vec::new(),
+            machine: Vec::new(),
+            machine_open: false,
+            open: Vec::new(),
+            background: None,
+            usage: None,
+            audit: None,
+            commons: None,
+            memory: None,
+            sky: None,
+            problems: None,
+            secrets: Some(view),
+            picked: None,
+            pick: None,
+            helpers: Vec::new(),
+            more: false,
+            run: None,
+            stop: None,
+            listed: true,
+            drawn: Default::default(),
+            finding: None,
+            asked: Default::default(),
+            sent: None,
+        });
+        self.open_pane(pane::Pane::card("secrets", STATUS_KEYS));
     }
 
     /// What the agents of every project share: `/commons` in the pane,
@@ -19038,6 +19136,7 @@ impl App {
             memory: None,
             sky: None,
             problems: None,
+            secrets: None,
             picked: None,
             pick: None,
             helpers: Vec::new(),
@@ -19105,6 +19204,7 @@ impl App {
                 self.woken.clone(),
             )),
             problems: None,
+            secrets: None,
             picked: None,
             pick: None,
             helpers: Vec::new(),
@@ -19201,7 +19301,7 @@ impl App {
         // `/memory` reads when it opens, on `a` and after a removal only;
         // `/problems` as it opens and as a report comes.
         if let Some(watch) = &mut self.watch
-            && (watch.memory.is_some() || watch.problems.is_some())
+            && (watch.memory.is_some() || watch.problems.is_some() || watch.secrets.is_some())
         {
             watch.read = Instant::now();
             return;
@@ -20365,6 +20465,14 @@ impl App {
             {
                 return true;
             }
+            Event::Paste(text)
+                if self.pane_keys
+                    && self.finding.is_none()
+                    && let Some(view) = self.watch.as_mut().and_then(|w| w.secrets.as_mut())
+                    && view.paste(text) =>
+            {
+                return true;
+            }
             // A paste over a preview or `/status` is for the composer,
             // which comes back into view to show it.
             Event::Paste(_) if self.pane_keys && self.finding.is_none() => {
@@ -20603,6 +20711,7 @@ impl App {
             && watch.memory.is_none()
             && watch.sky.is_none()
             && watch.problems.is_none()
+            && watch.secrets.is_none()
         {
             let plain = !(key.modifiers)
                 .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER);
@@ -20739,6 +20848,7 @@ impl App {
             && watch.memory.is_none()
             && watch.sky.is_none()
             && watch.problems.is_none()
+            && watch.secrets.is_none()
             && watch.run.is_none()
             && watch.stop.is_none()
         {
@@ -21067,6 +21177,30 @@ impl App {
                 }
                 return true;
             }
+            // `/secrets` takes its own keys: picking, `x` to remove and
+            // its confirm, a find.
+            if self.pane_keys
+                && pane.is_card()
+                && let Some(view) = self.watch.as_mut().and_then(|w| w.secrets.as_mut())
+            {
+                match key.code {
+                    _ if switches(key) || key.code == KeyCode::Tab => self.pane_keys = false,
+                    _ if copy && let Some(text) = pane.screen.selected() => {
+                        pane.screen.unselect();
+                        self.copied(&text);
+                    }
+                    KeyCode::PageUp => pane.screen.page(true),
+                    KeyCode::PageDown => pane.screen.page(false),
+                    KeyCode::Char(' ') if !view.finding() => pane.screen.page(false),
+                    KeyCode::Home => pane.screen.hold(usize::MAX),
+                    KeyCode::End => pane.screen.latest(),
+                    _ => match view.key(*key) {
+                        secrets_view::Key::Stay => {}
+                        secrets_view::Key::Close => self.close_pane(true),
+                    },
+                }
+                return true;
+            }
             // `/usage` takes its own keys: the period, whose, cached reads.
             if self.pane_keys
                 && pane.is_card()
@@ -21140,7 +21274,8 @@ impl App {
                             && watch.commons.is_none()
                             && watch.memory.is_none()
                             && watch.sky.is_none()
-                            && watch.problems.is_none() =>
+                            && watch.problems.is_none()
+                            && watch.secrets.is_none() =>
                     {
                         watch.more = !watch.more
                     }
@@ -21155,6 +21290,7 @@ impl App {
                             && watch.memory.is_none()
                             && watch.sky.is_none()
                             && watch.problems.is_none()
+                            && watch.secrets.is_none()
                             && let Some(Picked::Agent(bot)) = watch.pick.and_then(|pick| {
                                 card_picks(watch, self.width.max(40)).into_iter().nth(pick)
                             })
@@ -21938,6 +22074,10 @@ impl App {
                         watch.picked = None;
                         self.pane_keys = true;
                         return;
+                    } else if let Some(view) = &mut watch.secrets {
+                        view.click(at);
+                        self.pane_keys = true;
+                        return;
                     } else {
                         return;
                     }
@@ -22095,6 +22235,9 @@ impl App {
             view.keep();
         }
         if let Some(view) = &mut watch.memory {
+            view.keep();
+        }
+        if let Some(view) = &mut watch.secrets {
             view.keep();
         }
         if watch.stop.take().is_some() {
@@ -22576,6 +22719,11 @@ impl App {
             }
             return;
         }
+        // While a secret waits, the composer is its field: what is typed
+        // or pasted there goes nowhere else.
+        if self.secret_composing().is_some() && self.secret_key(&event) {
+            return;
+        }
         // Tab takes the guess at the next message into the composer, as
         // Claude Code and Codex take theirs; it is not sent. Tab does what
         // it does otherwise when none shows.
@@ -22591,6 +22739,7 @@ impl App {
             self.discard_suggestion();
             return;
         }
+        let pane_had = self.pane_keys;
         if self.full_screen(&event) {
             for what in std::mem::take(&mut self.pressed) {
                 self.press(&what).await;
@@ -22598,6 +22747,11 @@ impl App {
             if std::mem::take(&mut self.opening_all) {
                 self.open_all().await;
             }
+            return;
+        }
+        // A paste over the pane hands the keys back to the composer, so
+        // it is the secret's field again.
+        if pane_had && self.secret_composing().is_some() && self.secret_key(&event) {
             return;
         }
         if let Some((replies, list)) = &mut self.reacting {
@@ -23484,6 +23638,15 @@ impl App {
                 self.notice = Some("/problems is for the agent itself, not a side chat".into());
             } else {
                 self.problems();
+            }
+            return;
+        }
+        if prompt == "/secrets" {
+            self.input.clear();
+            if self.options.side.is_some() {
+                self.notice = Some("/secrets is for the agent itself, not a side chat".into());
+            } else {
+                self.secrets();
             }
             return;
         }
@@ -25776,6 +25939,7 @@ impl App {
                 let state = self.ledger.state(&id);
                 self.settle(&id, state);
             }
+            self.read_secrets(turn, item);
             self.read_reactions(*node, item);
         }
     }
@@ -25812,6 +25976,18 @@ impl App {
             }
             return;
         }
+        // A secret request answered, from here or another window.
+        if let Some(outcome) = secrets::outcome(relation) {
+            // Of its call's requests, the one still open: a provider may
+            // name calls of another turn the same, and those were answered.
+            let id = (self.secrets_open.iter())
+                .find(|id| secrets::named(id).is_some_and(|(_, of)| of == call))
+                .cloned();
+            if let Some(id) = id {
+                self.settle_secret(&id, outcome.into());
+            }
+            return;
+        }
         let Some(state) = asks::state_of(relation) else {
             return;
         };
@@ -25821,6 +25997,308 @@ impl App {
         if let Some(id) = self.own_ask(node, call) {
             self.settle(&id, state);
             self.settle_asks();
+        }
+    }
+
+    /// `request`'s card where the conversation is now, its rows tagged so
+    /// it is drawn again in place as its fields are given or it settles.
+    /// Unless it settled already, it waits, oldest first, and the
+    /// composer is the first one's field.
+    fn commit_secret(&mut self, request: secrets::Request) {
+        let id = request.id.clone();
+        let tag = self.card_count;
+        self.card_count += 1;
+        self.secret_cards.insert(id.clone(), (tag, request));
+        self.open_secret(&id);
+        let (rows, marks) = self.secret_rows(&id);
+        let from = self.pending.len() + usize::from(self.any_history);
+        let count = rows.len();
+        self.commit(rows);
+        self.marks
+            .extend(marks.into_iter().map(|(row, mark)| (from + row, mark)));
+        let tag = screen::Mark::Tag(screen::Tag::Secret(tag));
+        self.marks
+            .extend((from..from + count).map(|row| (row, tag.clone())));
+    }
+
+    /// Request `id` waiting on the person, in the order they were asked,
+    /// unless it was answered.
+    fn open_secret(&mut self, id: &str) {
+        if !self.secrets_settled.contains_key(id)
+            && !self.secrets_open.iter().any(|open| open == id)
+        {
+            let turn = |id: &str| secrets::named(id).map(|(turn, _)| turn);
+            let at = (self.secrets_open.iter())
+                .position(|open| turn(open) > turn(id))
+                .unwrap_or(self.secrets_open.len());
+            self.secrets_open.insert(at, id.to_owned());
+        }
+    }
+
+    /// The requests still waiting however far back they were asked
+    /// ([`secrets::waiting`]): the composer is the field of the oldest,
+    /// and each card is drawn where the conversation reaches it.
+    fn secrets_waiting(&mut self, waiting: Vec<secrets::Request>) {
+        for request in waiting {
+            let id = request.id.clone();
+            if !self.secret_cards.contains_key(&id) {
+                self.secret_cards
+                    .insert(id.clone(), (self.card_count, request));
+                self.card_count += 1;
+            }
+            self.open_secret(&id);
+        }
+    }
+
+    /// The rows of request `id`'s card as it stands, with the lead each
+    /// goes on with when drawn narrower.
+    fn secret_rows(&self, id: &str) -> (Vec<Line<'static>>, Vec<(usize, screen::Mark)>) {
+        let Some((_, request)) = self.secret_cards.get(id) else {
+            return Default::default();
+        };
+        let given = match self.secret_typing.id == id {
+            true => self.secret_typing.counts(),
+            false => Vec::new(),
+        };
+        let stands = self.secret_stands(id);
+        let scope = match self.secret_typing.id == id {
+            true => self.secret_typing.scope,
+            false => secrets::Scope::Agent,
+        };
+        let (name, project) = self.secret_asker();
+        let asker = secrets::Asker {
+            name: &name,
+            project: &project,
+        };
+        let rows = secrets::card(request, stands, &asker, &given, scope, self.width);
+        let hang = match stands {
+            secrets::Stands::Open => Line::from(Span::raw(asks::BAR).dim()),
+            _ => Line::from("  "),
+        };
+        let marks = (0..rows.len())
+            .map(|row| (row, screen::Mark::Hangs(hang.clone())))
+            .collect();
+        (rows, marks)
+    }
+
+    /// Request `id`'s card drawn again where it is, as it stands now.
+    fn draw_secret(&mut self, id: &str) {
+        let Some((tag, _)) = self.secret_cards.get(id) else {
+            return;
+        };
+        let tag = *tag;
+        let (lines, marks) = self.secret_rows(id);
+        self.flush();
+        self.screen
+            .replace_tagged(screen::Tag::Secret(tag), lines, marks);
+    }
+
+    /// Where request `id` stands: as it settled, else gone while this
+    /// agent is closed, else open.
+    fn secret_stands(&self, id: &str) -> secrets::Stands {
+        match self.secrets_settled.get(id) {
+            Some(stands) => *stands,
+            None if self.own_closed => secrets::Stands::Gone,
+            None => secrets::Stands::Open,
+        }
+    }
+
+    /// The asking agent as its secret cards name it, plain in its own
+    /// window: a lead as the composer names it, a task without its
+    /// project. And its project.
+    fn secret_asker(&self) -> (String, String) {
+        let name = match self.bot.split_once('.') {
+            _ if project::is_lead(&self.bot) => self.named(),
+            Some((_, short)) => short.to_owned(),
+            None => self.bot.clone(),
+        };
+        (name, served::project_of(&self.bot))
+    }
+
+    /// Who the person has chosen to read the secret the composer is the
+    /// field of.
+    fn secret_scope(&self) -> secrets::Scope {
+        match self.secret_field() {
+            Some(request) if request.id == self.secret_typing.id => self.secret_typing.scope,
+            _ => secrets::Scope::Agent,
+        }
+    }
+
+    /// Request `id` settled as `stands`: no longer waiting, what was
+    /// typed for it gone, and its card, if drawn, drawn again to say so.
+    fn settle_secret(&mut self, id: &str, stands: secrets::Stands) {
+        self.secrets_settled.insert(id.to_owned(), stands);
+        self.secrets_open.retain(|open| open != id);
+        if self.secret_typing.id == id {
+            self.secret_typing = Default::default();
+        }
+        self.draw_secret(id);
+    }
+
+    /// What the relations on `item`, of `turn`, say of this agent's secret
+    /// requests: each answer settles its card.
+    fn read_secrets(&mut self, turn: Option<i64>, item: &Value) {
+        let Some(turn) = turn else {
+            return;
+        };
+        for relation in item["relations"].as_array().into_iter().flatten() {
+            if let (Some(outcome), Some(call)) =
+                (secrets::outcome(relation), relation["call_id"].as_str())
+            {
+                self.settle_secret(&secrets::id(turn, call), outcome.into());
+            }
+        }
+    }
+
+    /// The open cards drawn again once this agent is closed, their
+    /// requests gone, or opened again: whether any was.
+    fn secrets_went_away(&mut self) -> bool {
+        if self.secrets_gone == self.own_closed {
+            return false;
+        }
+        self.secrets_gone = self.own_closed;
+        self.secret_typing = Default::default();
+        for id in self.secrets_open.clone() {
+            self.draw_secret(&id);
+        }
+        !self.secrets_open.is_empty()
+    }
+
+    /// The request the composer is the field of: the oldest open one,
+    /// while this agent is not closed.
+    fn secret_field(&self) -> Option<&secrets::Request> {
+        let id = self.secrets_open.first().filter(|_| !self.own_closed)?;
+        self.secret_cards.get(id).map(|(_, request)| request)
+    }
+
+    /// The request the composer is the field of now: none while the pane
+    /// has the keys, an approval waits on them, or something else is
+    /// open over the composer, all of which were there first.
+    fn secret_composing(&self) -> Option<&secrets::Request> {
+        let over = self.pane_keys
+            || self.waiting().is_some()
+            || self.listing_open()
+            || self.config.is_some()
+            || self.finding.is_some()
+            || self.choosing.is_some()
+            || self.confirming.is_some()
+            || self.approving.is_some()
+            || self.reacting.is_some();
+        self.secret_field().filter(|_| !over)
+    }
+
+    /// The field being typed, from 0, of the request the composer is the
+    /// field of.
+    fn secret_at(&self) -> usize {
+        match self.secret_field() {
+            Some(request) if request.id == self.secret_typing.id => self.secret_typing.given.len(),
+            _ => 0,
+        }
+    }
+
+    /// What is typed in the field of the request the composer is the
+    /// field of.
+    fn secret_typed(&self) -> &str {
+        match self.secret_field() {
+            Some(request) if request.id == self.secret_typing.id => &self.secret_typing.typed,
+            _ => "",
+        }
+    }
+
+    /// A key or a paste while the composer is a secret's field: what it
+    /// types goes to that field alone, `enter` takes the field and saves
+    /// on the last, `esc` clears what is typed, else goes back a field,
+    /// else declines. Whether the event was the field's: the keys a
+    /// window has anywhere (`ctrl+c`, scrolling, function keys) pass.
+    fn secret_key(&mut self, event: &Event) -> bool {
+        let Some(request) = self.secret_field().cloned() else {
+            return false;
+        };
+        if self.secret_typing.id != request.id {
+            self.secret_typing = secrets::Typing {
+                id: request.id.clone(),
+                ..Default::default()
+            };
+        }
+        let key = match event {
+            Event::Paste(text) => {
+                self.secret_typing.typed.push_str(&secrets::pasted(text));
+                return true;
+            }
+            Event::Key(key) if key.kind != KeyEventKind::Release => key,
+            _ => return false,
+        };
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let typing = &mut self.secret_typing;
+        match key.code {
+            KeyCode::Char('u') if control => typing.typed.clear(),
+            _ if control || alt => return false,
+            KeyCode::Tab => {
+                typing.scope = typing.scope.other();
+                self.draw_secret(&request.id);
+            }
+            KeyCode::Char(c) => typing.typed.push(c),
+            KeyCode::Backspace => {
+                typing.typed.pop();
+            }
+            KeyCode::Esc if !typing.typed.is_empty() => typing.typed.clear(),
+            KeyCode::Esc if !typing.given.is_empty() => {
+                typing.given.pop();
+                self.draw_secret(&request.id);
+            }
+            KeyCode::Esc => self.answer_secret(&request, None),
+            KeyCode::Enter if typing.typed.is_empty() => {}
+            KeyCode::Enter => {
+                let value = std::mem::take(&mut typing.typed);
+                typing.given.push(value);
+                match typing.given.len() >= request.fields.len().max(1) {
+                    true => {
+                        let values = std::mem::take(&mut typing.given);
+                        self.answer_secret(&request, Some(values));
+                    }
+                    false => self.draw_secret(&request.id),
+                }
+            }
+            // Scrolling, paging and the function keys stay the window's.
+            KeyCode::PageUp | KeyCode::PageDown | KeyCode::Home | KeyCode::End | KeyCode::F(_) => {
+                return false;
+            }
+            _ => {}
+        }
+        true
+    }
+
+    /// The person's answer to `request`: `values` saved and told to the
+    /// agent, or with none, declined. It waits no more meanwhile, beside
+    /// the window, which never waits on the daemon. One that fails waits
+    /// again, and the notice says why.
+    fn answer_secret(&mut self, request: &secrets::Request, values: Option<Vec<String>>) {
+        let scope = std::mem::take(&mut self.secret_typing).scope;
+        self.secrets_open.retain(|open| *open != request.id);
+        let Some(root) = self.secrets_root.clone() else {
+            let why = "no folder to save it in".to_owned();
+            self.secret_answered(request.id.clone(), Err(why));
+            return;
+        };
+        let (client, bot, request) = (self.client.clone(), self.bot.clone(), request.clone());
+        self.write(async move {
+            let said = secrets::give(&client, &bot, &request, root, scope, values).await;
+            Wrote::Secret(request.id.clone(), said)
+        });
+    }
+
+    /// What came of the person's answer to request `id`: settled, or
+    /// waiting again, first, with why not in the notice.
+    fn secret_answered(&mut self, id: String, said: Result<secrets::Outcome, String>) {
+        match said {
+            Ok(outcome) => self.settle_secret(&id, outcome.into()),
+            Err(error) => {
+                self.notice = Some(error);
+                if !self.secrets_settled.contains_key(&id) && !self.secrets_open.contains(&id) {
+                    self.secrets_open.insert(0, id);
+                }
+            }
         }
     }
 
@@ -27838,7 +28316,7 @@ impl App {
             if !self
                 .asks_seen
                 .get(name)
-                .is_some_and(|(at, seen)| *at == turn && seen.asks.is_empty())
+                .is_some_and(|(at, seen)| *at == turn && seen.is_empty())
             {
                 unread.insert(name.to_owned(), turn);
             }
@@ -27864,7 +28342,7 @@ impl App {
             };
             for (name, turn) in unread {
                 if let Some(read) = reads.take(&name)
-                    && !read.asks.is_empty()
+                    && !read.is_empty()
                     && tell.send((name, turn, Some(read))).is_err()
                 {
                     break;
@@ -27886,7 +28364,7 @@ impl App {
         let done = loop {
             match told.try_recv() {
                 Ok((name, turn, Some(seen))) => {
-                    if !seen.open(false, false).is_empty() {
+                    if !seen.secrets.is_empty() || !seen.open(false, false).is_empty() {
                         open.push((name, turn));
                     }
                 }
@@ -27950,7 +28428,8 @@ impl App {
             && watch.commons.is_none()
             && watch.memory.is_none()
             && watch.sky.is_none()
-            && watch.problems.is_none();
+            && watch.problems.is_none()
+            && watch.secrets.is_none();
         let picks = card_picks(watch, self.width.max(40));
         (open && listing)
             .then(|| watch.pick.and_then(|at| picks.get(at).cloned()))
@@ -28932,6 +29411,27 @@ impl App {
                             true => pane.screen.show_row(0, 0),
                             false => pane.screen.keep_in_view(card.at, 2),
                         }
+                    }
+                }
+            } else if let Some(view) = &mut watch.secrets {
+                pane.find = view.field();
+                let now = std::time::SystemTime::now();
+                if view.fresh(width, now) {
+                    let card = view.card(width, now);
+                    let lines: Vec<Line<'static>> = (card.lines.into_iter())
+                        .map(|line| {
+                            let mut spans = vec![Span::raw(" ")];
+                            spans.extend(line.spans);
+                            Line::from(spans).style(line.style)
+                        })
+                        .collect();
+                    let marks = row_marks(&lines, &card.starts);
+                    pane.set_card_marked(lines, marks, &view.keys());
+                    pane.foot = view.footer();
+                    // A new pick is scrolled to, with the two rows under it.
+                    if watch.picked != Some(card.at) {
+                        watch.picked = Some(card.at);
+                        pane.screen.keep_in_view(card.at, 2);
                     }
                 }
             } else if let Some(view) = &mut watch.audit {
@@ -29934,6 +30434,24 @@ impl App {
     /// The row over what is typed while it picks an option of a
     /// question: which, and which of those open.
     fn answering_over(&self, width: usize) -> Option<Line<'static>> {
+        // A secret's field says over what is typed what it is for and
+        // its keys; with nothing typed the hint says it.
+        if let Some(request) = self.secret_composing() {
+            let (name, project) = self.secret_asker();
+            let asker = secrets::Asker {
+                name: &name,
+                project: &project,
+            };
+            return (!self.secret_typed().is_empty()).then(|| {
+                secrets::keys_row(
+                    request,
+                    self.secret_at(),
+                    &asker,
+                    self.secret_scope(),
+                    width,
+                )
+            });
+        }
         // `/new`'s first message has what it starts over it.
         if self.new_brief()
             && let Some(making) = &self.making
@@ -29967,6 +30485,26 @@ impl App {
         // once sent; the cursor at a full row's end goes in the band's
         // column past it ([`typed`]).
         let typed = typed(width);
+        // While a secret waits, the composer is its field: its hint, or a
+        // dot for each character typed and the count, and nothing else.
+        if let Some(request) = self.secret_composing() {
+            let lead = Span::raw("? ").bold().fg(Color::Yellow);
+            let typed = self.secret_typed();
+            let mut spans = vec![lead];
+            match typed.is_empty() {
+                true => spans.extend(secrets::hint(
+                    request,
+                    self.secret_at(),
+                    width.saturating_sub(prompt::LEAD),
+                )),
+                false => spans.extend(secrets::field(typed)),
+            }
+            let col = match typed.is_empty() {
+                true => prompt::LEAD,
+                false => prompt::LEAD + "••••••••".width(),
+            };
+            return (vec![Line::from(spans)], (0, col));
+        }
         // What is sent answers the open question in focus.
         let answering = self.asking();
         // The guess at the next message, for Tab to take.
@@ -30783,6 +31321,10 @@ impl App {
         for ask in &self.asks {
             let bot = (ask.task.as_ref()).map_or(self.bot.as_str(), |task| task.bot.as_str());
             *cards.entry(bot).or_default() += 1;
+        }
+        // And this agent's secret cards, which only its window draws.
+        if self.secret_field().is_some() {
+            *cards.entry(self.bot.as_str()).or_default() += self.secrets_open.len();
         }
         let known = |bot: &str| {
             let shown = cards.get(bot).copied().unwrap_or(0);
@@ -31996,6 +32538,8 @@ struct Reattaching {
     in_line: Vec<i64>,
     /// The model the approver serving `auto` reviews with, when it serves.
     reviews: Option<String>,
+    /// The secret requests it shows waiting.
+    secrets: Vec<String>,
 }
 
 /// A window's new connection and what happened while it was away
@@ -32024,6 +32568,9 @@ struct Reattached {
     approvals: Option<Value>,
     /// What went wrong starting Sonny's companions or the approver.
     notices: Vec<String>,
+    /// The secret requests another window answered while it was away,
+    /// and how.
+    secrets: Vec<(String, secrets::Outcome)>,
 }
 
 /// Connect again, starting the daemon if it stopped, follow the bot, and
@@ -32070,6 +32617,12 @@ async fn read_reattached(asked: Reattaching) -> Result<Reattached, String> {
         None => None,
     };
     let approvals = read_approvals(client.clone(), asked.bot.clone(), now).await;
+    let mut answered = Vec::new();
+    for id in asked.secrets {
+        if let Some(outcome) = secrets::answered_now(&client, &asked.bot, &id).await {
+            answered.push((id, outcome));
+        }
+    }
     // A daemon that restarted brings back its companions; one started
     // anew, as by another store's Sonny, gets them now.
     let mut notices = Vec::new();
@@ -32095,6 +32648,7 @@ async fn read_reattached(asked: Reattaching) -> Result<Reattached, String> {
         began,
         approvals,
         notices,
+        secrets: answered,
     })
 }
 
@@ -32320,6 +32874,11 @@ enum Wrote {
     Compacted(agent_client::Result<Value>),
     /// An answer to a task's question, and what the daemon said of it.
     TaskAnswered(Box<TaskAnswering>, Result<Value, String>),
+    /// The person's answer to a secret request, by its id: the answer
+    /// that stands, or why none was saved and told.
+    Secret(String, Result<secrets::Outcome, String>),
+    /// The requests still waiting, however far back ([`secrets::waiting`]).
+    SecretsWaiting(Vec<secrets::Request>),
 }
 
 /// An answer to a call that waits on the person ([`App::answer`]).
@@ -34723,6 +35282,7 @@ mod tests {
             "turn": 2, "arguments": arguments.to_string()});
         let question = needs::Seen {
             asks: asks::opens(&[call]),
+            ..Default::default()
         };
         assert!(!question.asks.is_empty());
         app.asks_seen.insert("notes".into(), (2, question));
@@ -35332,6 +35892,7 @@ mod tests {
         };
         let seen = Seen {
             asks: vec![ask(3, "Ship it?"), ask(4, "Tag it?")],
+            ..Default::default()
         };
         let mut latest =
             HashMap::from([("shop.fix".to_owned(), (json!([2, 9]), Latest::default()))]);
@@ -35421,6 +35982,7 @@ mod tests {
             if !running {
                 let seen = Seen {
                     asks: Vec::from_iter(latest.ask.clone()),
+                    ..Default::default()
                 };
                 asks.insert("shop.fix".to_owned(), (4, seen));
             }
@@ -36519,6 +37081,7 @@ mod tests {
         // that follow, not what it read, says nothing waits.
         let seen = needs::Seen {
             asks: vec![ask("old")],
+            ..Default::default()
         };
         app.asks_seen.insert("calc.lead".into(), (1, seen));
         async fn counted(app: &mut App) -> usize {
@@ -41617,6 +42180,7 @@ mod tests {
                 began: None,
                 approvals: None,
                 notices: Vec::new(),
+                secrets: Vec::new(),
             };
             let job = tokio::spawn(async move { Ok(back) });
             while !job.is_finished() {
@@ -42899,6 +43463,7 @@ mod tests {
             memory: None,
             sky: None,
             problems: None,
+            secrets: None,
             picked: None,
             pick: None,
             helpers: Vec::new(),
@@ -50524,7 +51089,10 @@ mod tests {
             "data": {"kind": "answer", "node": 7, "call_id": "q1", "at": 9,
                 "body": {"words": "No"}}}));
         assert!(fleet.needs.open_of("calc.ask").is_empty());
-        let stale = needs::Read::from(needs::Seen { asks: open });
+        let stale = needs::Read::from(needs::Seen {
+            asks: open,
+            ..Default::default()
+        });
         fleet.rescanned(Rescanned {
             followed: None,
             scanned: vec![("calc.ask".into(), Some(2), stale, stirred)],
@@ -50596,7 +51164,10 @@ mod tests {
         };
         app.take_asks(
             needs::Read {
-                seen: Seen { asks: vec![ask] },
+                seen: Seen {
+                    asks: vec![ask],
+                    ..Default::default()
+                },
                 in_line: Some(vec![answer]),
             },
             Vec::new(),
@@ -50618,7 +51189,10 @@ mod tests {
         let mut app = app(client);
         let mut ask = asks::call("ask:4/c1", &ship_it()).unwrap();
         ask.node = Some(16);
-        let old = needs::Read::from(Seen { asks: vec![ask] });
+        let old = needs::Read::from(Seen {
+            asks: vec![ask],
+            ..Default::default()
+        });
         let job = tokio::spawn(async move { Some((old, Vec::new())) });
         app.asks_reading = Some(AsksReading { job, again: false });
         app.related(&related_at(16, asks::answer_relation("c1", 18, "Now")));
@@ -50653,7 +51227,10 @@ mod tests {
             .await;
             let mut ask = asks::call(&asks::id(4, "q1"), &json!({"question": "Ship it?"})).unwrap();
             ask.node = Some(8);
-            let kept = Seen { asks: vec![ask] };
+            let kept = Seen {
+                asks: vec![ask],
+                ..Default::default()
+            };
             let asked = TasksAsked {
                 client,
                 all: true,
@@ -52668,6 +53245,7 @@ mod tests {
             memory: None,
             sky: None,
             problems: None,
+            secrets: None,
             picked: None,
             pick: None,
             helpers: Vec::new(),
@@ -53176,6 +53754,7 @@ mod tests {
             memory: None,
             sky: None,
             problems: None,
+            secrets: None,
             picked: None,
             pick: None,
             helpers: Vec::new(),
@@ -53261,6 +53840,7 @@ mod tests {
             memory: None,
             sky: None,
             problems: None,
+            secrets: None,
             picked: None,
             pick: Some(1),
             helpers: Vec::new(),
@@ -53408,6 +53988,7 @@ mod tests {
             memory: None,
             sky: None,
             problems: None,
+            secrets: None,
             picked: None,
             pick: None,
             helpers: Vec::new(),
@@ -53532,6 +54113,7 @@ mod tests {
             memory: None,
             sky: None,
             problems: None,
+            secrets: None,
             picked: None,
             pick: Some(0),
             helpers: Vec::new(),
@@ -53615,6 +54197,7 @@ mod tests {
             memory: None,
             sky: None,
             problems: None,
+            secrets: None,
             picked: None,
             pick: None,
             helpers: Vec::new(),
@@ -53660,6 +54243,7 @@ mod tests {
             memory: None,
             sky: None,
             problems: None,
+            secrets: None,
             picked: None,
             pick: None,
             // The task folded with `←`.
@@ -53777,6 +54361,7 @@ mod tests {
             memory: None,
             sky: None,
             problems: None,
+            secrets: None,
             picked: None,
             pick: None,
             helpers: Vec::new(),
@@ -54899,6 +55484,490 @@ mod tests {
 
     /// `/problems` put aside with Esc reads again as a report comes, so
     /// Ctrl+] brings it back with that report in it.
+    /// How a secret card's request ends in [`a_secret_typed_is_in_no_drawn_cell_message_draft_or_history`].
+    #[derive(Clone, Copy, Debug)]
+    enum SecretEnds {
+        Saved,
+        Declined,
+        WentAway,
+    }
+
+    /// The value typed for a secret is in no drawn cell, no message sent
+    /// to the daemon, no history, no draft and no notice after each of
+    /// save, decline and went away; esc with text typed clears it and does
+    /// not decline; a paste with the card open goes to the field alone.
+    #[tokio::test]
+    async fn a_secret_typed_is_in_no_drawn_cell_message_draft_or_history() {
+        let value = "made-up value, thirty-two chars!";
+        for ends in [
+            SecretEnds::Saved,
+            SecretEnds::Declined,
+            SecretEnds::WentAway,
+        ] {
+            let asked = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+            let heard = asked.clone();
+            let client = daemon_answering(move |request| {
+                heard.lock().unwrap().push(request.clone());
+                match request["op"].as_str().unwrap_or_default() {
+                    "messages" => json!({"messages": [{"message": 4, "node": 7}]}),
+                    "history_nodes" => json!({"nodes": [{"turn": 4, "node": 8}]}),
+                    "history_items" => json!({"items": [{"node": 8,
+                        "item": {"type": "function_call", "call_id": "c1"}}]}),
+                    "submit" => json!({"message": 5}),
+                    "inspect" => json!({"name": "tally.halves", "bot_id": 3}),
+                    _ => json!({}),
+                }
+            })
+            .await;
+            let mut app = app(client);
+            app.bot = "tally.halves".into();
+            let root = std::env::temp_dir().join(unique("secret-leak"));
+            app.secrets_root = Some(root.clone());
+            // Asked as the agent asks, in the words-only view.
+            app.words_only = true;
+            let call = json!({"label": "Stripe test key", "reason": "To charge in test mode."});
+            app.commit_call("c1", Some(4), secrets::TOOL, &call, "{}", false);
+            let (first, rest) = value.split_at(10);
+            app.key(Event::Paste(first.into())).await;
+            for c in rest.chars() {
+                app.key(Event::Key(KeyCode::Char(c).into())).await;
+            }
+            assert_eq!(app.secret_typed(), value);
+            let mut terminal =
+                Terminal::new(Shot(ratatui::backend::TestBackend::new(100, 30))).unwrap();
+            let shown = |app: &mut App, terminal: &mut Terminal<Shot>| {
+                app.draw(terminal).unwrap();
+                let area = terminal.backend().0.buffer().area;
+                let mut rows: Vec<String> = (0..area.height)
+                    .map(|y| drawn_row(terminal, area, y).0)
+                    .collect();
+                rows.extend(drawn(app));
+                rows.join("\n")
+            };
+            let now = shown(&mut app, &mut terminal);
+            assert!(
+                now.contains("••••••••") && now.contains("32 characters"),
+                "{now}"
+            );
+            assert!(!now.contains(value) && !now.contains(first) && !now.contains(rest));
+            // esc with text typed clears it; the card still waits.
+            app.key(Event::Key(KeyCode::Esc.into())).await;
+            assert_eq!(app.secret_typed(), "");
+            assert!(
+                app.secret_field().is_some(),
+                "esc with text does not decline"
+            );
+            app.key(Event::Paste(value.into())).await;
+            match ends {
+                SecretEnds::Saved => app.key(Event::Key(KeyCode::Enter.into())).await,
+                SecretEnds::Declined => {
+                    app.key(Event::Key(KeyCode::Esc.into())).await;
+                    app.key(Event::Key(KeyCode::Esc.into())).await;
+                }
+                SecretEnds::WentAway => {
+                    app.own_closed = true;
+                    assert!(app.secrets_went_away());
+                }
+            }
+            app.beside_done().await;
+            let now = shown(&mut app, &mut terminal);
+            let said = match ends {
+                SecretEnds::Saved => "✓ Stripe test key saved for halves",
+                SecretEnds::Declined => "✗ You declined Stripe test key",
+                SecretEnds::WentAway => "– The request for Stripe test key went away",
+            };
+            assert!(now.contains(said), "{ends:?}: {now}");
+            let sent = serde_json::to_string(&*asked.lock().unwrap()).unwrap();
+            for place in [
+                now,
+                sent,
+                app.input.to_string(),
+                drafted(&app.input, &app.pictures, &app.quotes),
+                app.notice.clone().unwrap_or_default(),
+                format!("{:?}", app.recall.all()),
+                app.secret_typed().to_owned(),
+            ] {
+                assert!(
+                    !place.contains(value) && !place.contains(first),
+                    "{ends:?}: {place}"
+                );
+            }
+            let saved = std::fs::read_to_string(root.join("agents/tally.halves/stripe-test-key"));
+            match ends {
+                SecretEnds::Saved => assert_eq!(saved.unwrap(), value),
+                _ => assert!(saved.is_err(), "{ends:?} saved nothing"),
+            }
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    /// Pictures of the secret card and `/secrets` for a pull request, as
+    /// Sonny draws them, on made-up data: each scene's cells as JSON
+    /// under `SHOT_OUT`, at 60, 100 and 150 columns, in the theme
+    /// `SHOT_THEME` says (dark or light; `NO_COLOR` set for none).
+    #[tokio::test]
+    #[ignore = "makes pictures for a pull request"]
+    async fn secret_pictures() {
+        let out = PathBuf::from(std::env::var("SHOT_OUT").expect("SHOT_OUT"));
+        std::fs::create_dir_all(&out).unwrap();
+        match std::env::var("SHOT_THEME").as_deref() {
+            Ok("light") => {
+                term::heard("\x1b]11;rgb:fafa/fafa/fafa\x07");
+                term::heard("\x1b]10;rgb:1f1f/1f1f/2121\x07");
+            }
+            _ => {
+                term::heard("\x1b]11;rgb:1f1f/1f1f/2121\x07");
+                term::heard("\x1b]10;rgb:e4e4/e4e4/e4e4\x07");
+            }
+        }
+        let stripe = || secrets::Request {
+            id: secrets::id(4, "c1"),
+            label: "Stripe test key".into(),
+            reason: "To charge test cards while I build the checkout.".into(),
+            url: Some("https://dashboard.example.com/test/apikeys".into()),
+            fields: Vec::new(),
+        };
+        let registry = || secrets::Request {
+            id: secrets::id(6, "c2"),
+            label: "Registry sign-in".into(),
+            reason: "To publish the package.".into(),
+            url: None,
+            fields: ["Username", "Password"]
+                .iter()
+                .map(|label| secrets::Field {
+                    name: label.to_lowercase(),
+                    label: (*label).into(),
+                })
+                .collect(),
+        };
+        let root = std::env::temp_dir().join(unique("secret-pictures"));
+        for (bot, label, scope, fields, hours) in [
+            (
+                "tally.halves",
+                "Stripe test key",
+                secrets::Scope::Agent,
+                0,
+                72,
+            ),
+            (
+                "tally.halves",
+                "Registry sign-in",
+                secrets::Scope::Project,
+                2,
+                5,
+            ),
+            (
+                "tally.ledger",
+                "Bank feed token",
+                secrets::Scope::Agent,
+                0,
+                30,
+            ),
+            ("atlas.tiles", "Maps key", secrets::Scope::Agent, 0, 200),
+            (
+                "birch.mail",
+                "Mail relay password",
+                secrets::Scope::Project,
+                0,
+                1,
+            ),
+            ("cedar.ci", "Deploy token", secrets::Scope::Agent, 0, 50),
+            ("dune.sync", "Calendar key", secrets::Scope::Agent, 0, 90),
+            ("dune.sync", "Storage key", secrets::Scope::Project, 0, 9),
+        ] {
+            let request = secrets::Request {
+                label: label.into(),
+                fields: (0..fields)
+                    .map(|n| secrets::Field {
+                        name: format!("f{n}"),
+                        label: format!("Field {n}"),
+                    })
+                    .collect(),
+                ..stripe()
+            };
+            let values = vec!["made-up value".to_owned(); fields.max(1)];
+            let dir = secrets::place(&root, bot, scope).unwrap();
+            secrets::save(&dir, &request, &values).unwrap();
+            let at = dir.join(secrets::name(label));
+            let when = std::time::SystemTime::now() - Duration::from_secs(hours * 3600);
+            std::fs::File::open(&at)
+                .unwrap()
+                .set_modified(when)
+                .unwrap();
+        }
+        let typed = "made-up value, thirty-two chars!";
+        for width in [60u16, 100, 150] {
+            let scenes: [&str; 8] = [
+                "open", "typed", "project", "fields", "settled", "list", "confirm", "pasted",
+            ];
+            for scene in scenes {
+                let mut app = app(daemon_answering(|_| json!({})).await);
+                app.bot = "tally.halves".into();
+                app.width = usize::from(width);
+                app.secrets_root = Some(root.clone());
+                app.commit(vec![
+                    Line::from("Before I can charge a test card I need your Stripe test key."),
+                    Line::default(),
+                ]);
+                match scene {
+                    "fields" => app.commit_secret(registry()),
+                    "settled" => {
+                        for (n, stands) in [
+                            secrets::Stands::Saved(secrets::Scope::Agent),
+                            secrets::Stands::Saved(secrets::Scope::Project),
+                            secrets::Stands::Declined,
+                            secrets::Stands::Gone,
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        {
+                            let request = secrets::Request {
+                                id: secrets::id(4 + n as i64, "c1"),
+                                ..stripe()
+                            };
+                            app.commit_secret(request.clone());
+                            app.settle_secret(&request.id, stands);
+                        }
+                    }
+                    "list" | "confirm" => {}
+                    _ => app.commit_secret(stripe()),
+                }
+                match scene {
+                    "typed" | "project" => {
+                        app.key(Event::Paste(typed.into())).await;
+                        if scene == "project" {
+                            app.key(Event::Key(KeyCode::Tab.into())).await;
+                        }
+                    }
+                    "pasted" => {
+                        let lines = "x".repeat(60) + &"\nx".repeat(27);
+                        app.key(Event::Paste(lines)).await;
+                    }
+                    "fields" => {
+                        app.key(Event::Paste("octo42".into())).await;
+                        app.key(Event::Key(KeyCode::Enter.into())).await;
+                        app.key(Event::Paste(typed.into())).await;
+                    }
+                    "list" | "confirm" => {
+                        app.secrets();
+                        if scene == "confirm" {
+                            app.key(Event::Key(KeyCode::Down.into())).await;
+                            app.key(Event::Key(KeyCode::Down.into())).await;
+                            app.key(Event::Key(KeyCode::Char('x').into())).await;
+                        }
+                    }
+                    _ => {}
+                }
+                let mut terminal =
+                    Terminal::new(Shot(ratatui::backend::TestBackend::new(width, 24))).unwrap();
+                app.draw(&mut terminal).unwrap();
+                app.draw(&mut terminal).unwrap();
+                let buffer = terminal.backend().0.buffer();
+                let rows: Vec<Vec<Value>> = (0..buffer.area.height)
+                    .map(|y| {
+                        (0..buffer.area.width)
+                            .map(|x| {
+                                let cell = &buffer[(x, y)];
+                                let m = cell.modifier;
+                                json!([
+                                    cell.symbol(),
+                                    format!("{:?}", cell.fg),
+                                    format!("{:?}", cell.bg),
+                                    m.contains(Modifier::BOLD),
+                                    m.contains(Modifier::DIM),
+                                    m.contains(Modifier::REVERSED)
+                                ])
+                            })
+                            .collect()
+                    })
+                    .collect();
+                let all: String = rows
+                    .iter()
+                    .flatten()
+                    .map(|cell| cell[0].as_str().unwrap())
+                    .collect();
+                assert!(!all.contains(typed), "{scene} at {width} drew the value");
+                std::fs::write(
+                    out.join(format!("{scene}-{width}.json")),
+                    serde_json::to_string(&rows).unwrap(),
+                )
+                .unwrap();
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A paste over a pane that hands the keys back to the composer goes
+    /// to the secret's field, not the composer.
+    #[tokio::test]
+    async fn a_paste_over_a_pane_goes_to_the_secret_field() {
+        let mut app = app(daemon_answering(|_| json!({})).await);
+        app.bot = "tally.halves".into();
+        app.commit_secret(secrets::Request {
+            id: secrets::id(4, "c1"),
+            label: "Stripe test key".into(),
+            reason: String::new(),
+            url: None,
+            fields: Vec::new(),
+        });
+        app.open_pane(pane::Pane::card("note", "esc close"));
+        app.pane_keys = true;
+        app.key(Event::Paste("made-up value".into())).await;
+        assert!(!app.pane_keys);
+        assert_eq!(app.secret_typed(), "made-up value");
+        assert!(app.input.is_empty());
+    }
+
+    /// A secret request another window answered first keeps that answer:
+    /// what is typed here is saved nowhere and sends nothing, and the card
+    /// settles as the other window answered it.
+    #[tokio::test]
+    async fn a_secret_another_window_answered_first_keeps_its_answer() {
+        let asked = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let heard = asked.clone();
+        let client = daemon_answering(move |request| {
+            heard.lock().unwrap().push(request.clone());
+            match request["op"].as_str().unwrap_or_default() {
+                "messages" => json!({"messages": [{"message": 4, "node": 7}]}),
+                "history_nodes" => json!({"nodes": [{"turn": 4, "node": 8}]}),
+                "history_items" => json!({"items": [{"node": 8,
+                    "item": {"type": "function_call", "call_id": "c1"},
+                    "relations": [{"id": 1, "kind": secrets::ANSWERED, "node": 8,
+                        "call_id": "c1", "at": 9,
+                        "body": {"outcome": "declined"}}]}]}),
+                _ => json!({}),
+            }
+        })
+        .await;
+        let mut app = app(client);
+        app.bot = "tally.halves".into();
+        let root = std::env::temp_dir().join(unique("secret-answered"));
+        app.secrets_root = Some(root.clone());
+        let call = json!({"label": "Stripe test key", "reason": "To charge in test mode."});
+        app.commit_call("c1", Some(4), secrets::TOOL, &call, "{}", false);
+        app.key(Event::Paste("made-up value".into())).await;
+        app.key(Event::Key(KeyCode::Enter.into())).await;
+        app.beside_done().await;
+        assert!(app.secret_field().is_none(), "the composer is let go");
+        assert!(
+            drawn(&mut app)
+                .iter()
+                .any(|row| row.contains("✗ You declined Stripe test key"))
+        );
+        assert!(!root.exists(), "nothing saved");
+        assert!(
+            !asked
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|request| request["op"] == "submit")
+        );
+    }
+
+    /// An answer heard live settles the request of its call still open,
+    /// not an earlier one a provider gave the same call id.
+    #[tokio::test]
+    async fn a_live_answer_settles_the_open_request_of_its_call() {
+        let mut app = app(daemon_answering(|_| json!({})).await);
+        app.bot = "tally.halves".into();
+        let call = json!({"label": "Stripe test key", "reason": "To charge in test mode."});
+        for turn in 1..=5 {
+            app.commit_call("c1", Some(turn), secrets::TOOL, &call, "{}", false);
+            app.settle_secret(&secrets::id(turn, "c1"), secrets::Stands::Declined);
+        }
+        app.commit_call("c1", Some(6), secrets::TOOL, &call, "{}", false);
+        app.related(
+            &json!({"id": 2, "kind": secrets::ANSWERED, "node": 9, "call_id": "c1",
+            "at": 10, "body": {"outcome": "saved", "for": "agent"}}),
+        );
+        assert_eq!(app.secret_stands("secret:4/c1"), secrets::Stands::Declined);
+        assert_eq!(
+            app.secret_stands("secret:6/c1"),
+            secrets::Stands::Saved(secrets::Scope::Agent)
+        );
+        assert!(app.secret_field().is_none());
+    }
+
+    /// A request still waiting, asked further back than the first page
+    /// read, is found as the window opens: the composer is its field.
+    #[tokio::test]
+    async fn a_secret_request_asked_further_back_waits_in_a_new_window() {
+        let call = json!({"type": "function_call", "call_id": "c1", "name": secrets::TOOL,
+            "arguments": json!({"label": "Stripe test key", "reason": "To charge."}).to_string()});
+        let client = daemon_answering(move |request| match request["op"].as_str() {
+            Some("flagged") if request["flag"] == secrets::FLAG => json!({"flagged": [{"node": 8,
+                "call_id": "c1", "relation": {"by": {"from": {"turn": 4}}}}]}),
+            Some("history_items") if request["nodes"] == json!([8]) => {
+                json!({"items": [{"node": 8, "item": call}]})
+            }
+            _ => json!({}),
+        })
+        .await;
+        let mut app = app(client);
+        app.bot = "tally.halves".into();
+        let history = History {
+            after: 0,
+            every: false,
+            nodes: Vec::new(),
+            turns: HashMap::new(),
+            older: None,
+            page: None,
+        };
+        app.draw_since(history).await;
+        app.beside_done().await;
+        let field = app.secret_field().expect("the composer is its field");
+        assert_eq!(
+            (field.id.as_str(), field.label.as_str()),
+            ("secret:4/c1", "Stripe test key")
+        );
+    }
+
+    /// `/secrets` lists what was given, grouped by project, and never a
+    /// value.
+    #[tokio::test]
+    async fn slash_secrets_lists_what_was_given_and_never_a_value() {
+        let mut app = app(daemon_answering(|_| json!({})).await);
+        app.bot = "tally.halves".into();
+        let root = std::env::temp_dir().join(unique("secrets-view"));
+        app.secrets_root = Some(root.clone());
+        let request = secrets::Request {
+            id: secrets::id(4, "c1"),
+            label: "Stripe test key".into(),
+            reason: String::new(),
+            url: None,
+            fields: Vec::new(),
+        };
+        let dir = secrets::place(&root, "tally.halves", secrets::Scope::Agent).unwrap();
+        secrets::save(&dir, &request, &["made-up value".into()]).unwrap();
+        app.input.set("/secrets");
+        app.submit().await;
+        let watch = app.watch.as_ref().expect("the pane");
+        let view = watch.secrets.as_ref().expect("/secrets open");
+        let rows: Vec<String> = (view.card(100, std::time::SystemTime::now()).lines.iter())
+            .map(|line| line.to_string())
+            .collect();
+        assert_eq!(rows[0], "tally");
+        assert!(rows[1].contains("Stripe test key · halves"), "{rows:?}");
+        assert!(!rows.join("\n").contains("made-up value"));
+        // A removal asked for and left with Tab is given up, not kept for
+        // an `enter` when the keys come back.
+        app.key(Event::Key(KeyCode::Char('x').into())).await;
+        let view = app.watch.as_ref().and_then(|watch| watch.secrets.as_ref());
+        assert!(
+            view.unwrap()
+                .footer()
+                .unwrap()
+                .to_string()
+                .starts_with("Remove")
+        );
+        app.key(Event::Key(KeyCode::Tab.into())).await;
+        app.key(Event::Key(KeyCode::Char('a').into())).await;
+        let view = app.watch.as_ref().and_then(|watch| watch.secrets.as_ref());
+        assert_eq!(view.unwrap().footer().unwrap().to_string(), "not removed");
+        assert_eq!(secrets::saved(&root).len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[tokio::test]
     async fn problems_put_aside_read_again_as_a_report_comes() {
         let client = daemon_answering(|_| json!({})).await;
@@ -55923,6 +56992,7 @@ mod tests {
             memory: None,
             sky: None,
             problems: None,
+            secrets: None,
             picked: None,
             pick: None,
             helpers: Vec::new(),
@@ -55973,6 +57043,7 @@ mod tests {
             memory: None,
             sky: None,
             problems: None,
+            secrets: None,
             // Reading a thread: the page as it was scrolled.
             picked: Some(usize::MAX),
             pick: None,
@@ -56024,6 +57095,7 @@ mod tests {
             memory: None,
             sky: None,
             problems: None,
+            secrets: None,
             picked: None,
             pick: Some(0),
             helpers: Vec::new(),
@@ -60747,7 +61819,14 @@ mod tests {
         // answers: its question is told anew, and what is said here
         // answers it, as words typed here would, with nothing said to the
         // agent before.
-        next.take_asks(Seen { asks: vec![ask] }.into(), Vec::new());
+        next.take_asks(
+            Seen {
+                asks: vec![ask],
+                ..Default::default()
+            }
+            .into(),
+            Vec::new(),
+        );
         next.voice_tell();
         assert!(
             told(&mut hears).await["text"]

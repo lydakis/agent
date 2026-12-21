@@ -31,10 +31,13 @@ const GONE_AFTER: Duration = Duration::from_secs(30);
 /// The events that tell the host a call waits, that a turn whose calls
 /// it runs ended, that a script it runs is asked to yield, that a turn
 /// started, whose task's worktree it makes again if it was removed, that
-/// an agent was closed, whose open questions it withdraws, or that an
+/// an agent was made, which it has read its own secrets, that
+/// an agent was closed, whose open questions it withdraws and whose own
+/// secrets it removes, that one was deleted, whose own secrets it
+/// removes too, or that an
 /// agent made another, whose maker it has follow it. The calls themselves
 /// it reads from the daemon.
-const KINDS: [&str; 9] = [
+const KINDS: [&str; 10] = [
     "created",
     "forked",
     "accepted",
@@ -44,6 +47,7 @@ const KINDS: [&str; 9] = [
     "lifted_ended",
     "yield_asked",
     "closed",
+    "deleted",
 ];
 
 /// How often the host's place in the stream is saved, when it moved: every
@@ -121,6 +125,9 @@ async fn serve(store: PathBuf, socket: PathBuf) -> Result<(), String> {
     let mut cursor = saved(&store);
     let mut kept = cursor;
     let mut gone: Option<Instant> = None;
+    // The agents made whose readable folders are not set yet, kept across
+    // connections: one is let go only once it is set.
+    let made = Arc::new(Made::default());
     loop {
         if let Ok((client, mut events)) = Client::connect(&socket).await {
             gone = None;
@@ -128,6 +135,10 @@ async fn serve(store: PathBuf, socket: PathBuf) -> Result<(), String> {
             // For as long as this connection lasts: a daemon met again is
             // told Sonny's sets again, which changes nothing it holds.
             let following = tokio::spawn(follow_config(client.clone(), store.clone()));
+            // Each agent made reads its own secrets and its project's, none
+            // of its maker's: one at a time, as a store's start may follow
+            // the making of every agent it holds.
+            let reading = tokio::spawn(made.clone().read(client.clone()));
             let follow = json!({"bot": "*", "after": cursor, "kinds": KINDS});
             match client.request("follow", follow).await {
                 Ok(_) => {
@@ -145,8 +156,22 @@ async fn serve(store: PathBuf, socket: PathBuf) -> Result<(), String> {
                                 {
                                     let (client, bot) = (client.clone(), bot.to_owned());
                                     tokio::spawn(async move {
-                                        crate::asks::withdraw_closed(&client, &bot).await
+                                        crate::asks::withdraw_closed(&client, &bot).await;
+                                        crate::secrets::forget_closed(&client, &bot).await;
                                     });
+                                }
+                                if event["event"] == "deleted"
+                                    && let Some(bot) = event["bot"].as_str()
+                                {
+                                    let (client, bot) = (client.clone(), bot.to_owned());
+                                    tokio::spawn(async move {
+                                        crate::secrets::forget_closed(&client, &bot).await
+                                    });
+                                }
+                                if let ("created" | "forked", Some(bot)) =
+                                    (event["event"].as_str().unwrap_or_default(), event["bot"].as_str())
+                                {
+                                    made.push(bot);
                                 }
                                 if let Some(maker) = maker(&event) {
                                     let store = store.clone();
@@ -173,6 +198,7 @@ async fn serve(store: PathBuf, socket: PathBuf) -> Result<(), String> {
             }
             server.disconnected();
             following.abort();
+            reading.abort();
         }
         if gone.get_or_insert_with(Instant::now).elapsed() >= GONE_AFTER {
             say(json!({"event": "daemon_gone"}));
@@ -278,6 +304,7 @@ async fn settle_asks(client: &Client, record: &Path, imported: bool) {
             "ms": started.elapsed().as_millis() as u64}));
     }
     crate::asks::withdraw_all_closed(client).await;
+    crate::secrets::forget_all_closed(client).await;
 }
 
 /// Where the host's stream starts again: after the last event it saw, or,
@@ -377,6 +404,39 @@ const CONFIG_EVERY: Duration = Duration::from_secs(5);
 /// the fleet's size, a set unchanged changing nothing. Once they are, the
 /// agents Sonny declared on before this build are moved onto them, once a
 /// store ([`crate::declared::move_onto`]).
+/// The agents made that are yet to be given their readable folders, oldest
+/// first ([`crate::secrets::let_read`]).
+#[derive(Default)]
+struct Made {
+    bots: std::sync::Mutex<std::collections::VecDeque<String>>,
+    pushed: tokio::sync::Notify,
+}
+
+impl Made {
+    fn push(&self, bot: &str) {
+        (self.bots.lock().unwrap_or_else(|e| e.into_inner())).push_back(bot.to_owned());
+        self.pushed.notify_one();
+    }
+
+    /// Give each its folders over `client`, one at a time. One cut short
+    /// by the connection's end stays first, for the next connection.
+    async fn read(self: Arc<Self>, client: Arc<Client>) {
+        loop {
+            let next = (self.bots.lock().unwrap_or_else(|e| e.into_inner()))
+                .front()
+                .cloned();
+            let Some(bot) = next else {
+                self.pushed.notified().await;
+                continue;
+            };
+            if !crate::secrets::let_read(&client, &bot).await && client.is_closed() {
+                return;
+            }
+            (self.bots.lock().unwrap_or_else(|e| e.into_inner())).pop_front();
+        }
+    }
+}
+
 async fn follow_config(client: Arc<Client>, store: PathBuf) {
     let sets = crate::declared::sets();
     let declared = publish(&client, &sets).await;
@@ -395,6 +455,18 @@ async fn follow_config(client: Arc<Client>, store: PathBuf) {
     tokio::join!(
         histories(&client, &record, home.as_deref(), &store),
         watch(&client, &record, sets, declared),
+        // The agents open before this build read their own secrets and
+        // their project's, once.
+        async {
+            if !crate::upgrade::done(&record, crate::secrets::READABLE)
+                && crate::secrets::let_all_read(&client).await
+                && let Err(error) =
+                    crate::upgrade::record_steps(&record, vec![crate::secrets::READABLE.to_owned()])
+                        .await
+            {
+                say(json!({"event":"migration_unwritten","error":error}));
+            }
+        },
         // The agents that made others before this build follow them, once.
         async {
             if !crate::upgrade::done(&record, MAKERS_FOLLOW)
@@ -814,6 +886,40 @@ mod tests {
     use super::*;
     use std::collections::HashSet;
     use std::sync::LazyLock;
+
+    /// An agent made keeps its place until its folders are set: a
+    /// connection that ends first leaves it for the next one, which sets
+    /// it, and only then is it let go.
+    #[tokio::test]
+    async fn an_agent_made_waits_for_its_folders_across_connections() {
+        let made = Arc::new(Made::default());
+        made.push("shop.fix");
+        let gone = crate::tests::daemon_answering(|_| json!({})).await;
+        gone.close().await;
+        while !gone.is_closed() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        made.clone().read(gone).await;
+        assert_eq!(made.bots.lock().unwrap().len(), 1, "kept for the next");
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let heard = asked.clone();
+        let client = crate::tests::daemon_answering(move |request| {
+            heard.lock().unwrap().push(request["op"].clone());
+            match request["op"].as_str() {
+                Some("inspect") => json!({"name": "shop.fix", "bot_id": 2}),
+                _ => json!({}),
+            }
+        })
+        .await;
+        let reading = tokio::spawn(made.clone().read(client));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !made.bots.lock().unwrap().is_empty() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        reading.abort();
+        assert!(made.bots.lock().unwrap().is_empty());
+        assert!(asked.lock().unwrap().contains(&json!("configure")));
+    }
 
     #[test]
     fn an_agent_that_makes_another_follows_it_but_a_side_chat_s_or_a_worker_s_maker() {
