@@ -1484,7 +1484,7 @@ has something on it, or is off the screen, no time shows.
 
 Type `/` to open the fuzzy command menu (ranked by frequency and recency in `~/.agent/sonny/picks.json`). Typos like `/stauts` stay in the composer instead of sending; paths like `/etc/hosts is wrong` send normally.
 
-**Quick commands:** `/copy` (copy last reply) · `/parts` (open a file or copy one block) · `/verbose` (toggle all tool calls in this window) · `/compact` (confirm & summarize conversation now; daemon also auto-compacts at `compact_tokens` and between turns at 70% context) · `/retry` (inspect and allow one retry of a reviewer-denied call) · `/margin` (reopen margin) · `/mcp` (list MCP servers & tools) · `/audit` (view tool audit trail: `a` all agents, `t` kind, `w` where it ran, `b` who allowed it, `→` lists the hosts a call reached and `←` folds them, `Ctrl+F` finds; below) · `/problems` (read what agents reported as broken with `report_problem`, every project's: New and Earlier, `enter` opens a report's turn, `y` copies it as Markdown, `Ctrl+F` finds; the first new one says `NAME reported a problem · /problems` on the status row) · `/secrets` (the secrets you gave agents, by project; `x` removes one) · `/pause REASON` & `/resume` (fleet-wide andon cord) · `/pin` (pin this agent at the top of Projects, `←` then its number opens it; again unpins) · `/voice` (talk with this agent out loud; below) · `/quit` (exit window, leaving daemon and turns running).
+**Quick commands:** `/copy` (copy last reply) · `/parts` (open a file or copy one block) · `/verbose` (toggle all tool calls in this window) · `/compact` (confirm & summarize conversation now; daemon also auto-compacts at `compact_tokens` and between turns at 70% context) · `/retry` (inspect and allow one retry of a reviewer-denied call) · `/margin` (reopen margin) · `/mcp` (list MCP servers & tools) · `/audit` (view tool audit trail: `a` all agents, `t` kind, `w` where it ran, `b` who allowed it, `→` lists the hosts a call reached and `←` folds them, `Ctrl+F` finds; below) · `/problems` (read what agents reported as broken with `report_problem`, every project's: New and Earlier, `enter` opens a report's turn, `y` copies it as Markdown, `Ctrl+F` finds; the first new one says `NAME reported a problem · /problems` on the status row) · `/secrets` (the secrets you gave agents, by project; `x` removes one) · `/pause REASON` & `/resume` (fleet-wide andon cord) · `/pin` (pin this agent at the top of Projects, `←` then its number opens it; again unpins) · `/voice` (talk with this agent out loud; below) · `/listen` (hear a reply read aloud; below) · `/quit` (exit window, leaving daemon and turns running).
 
 ### `/side` — Mid-turn side chats
 
@@ -1524,6 +1524,26 @@ speaker = "Desk Speakers"         # the speaker it speaks through, by name; unse
 model = "bedrock/amazon.nova-2-5-sonic"   # the default; "openai/gpt-live-1.1" for GPT-Live; file only
 region = "us-east-1"              # Nova Sonic: unset, the AWS chain's region; file only
 profile = "voice"                 # ~/.agents/voice/NAME.md; unset, the model's own (voice, gpt-live); file only
+```
+
+### `/listen` — Hear replies read aloud
+
+Listen reads an agent's reply aloud, word for word, with Amazon Polly's generative voices. It is off until you turn it on in `/config` (Voice group, `listen`): it needs AWS credentials allowed to use `polly:StartSpeechSynthesisStream`. While it is off, no listen mark is drawn, and `/listen` and `/listen auto` say `Listen isn't set up: turn it on in /config (needs AWS credentials allowed to use Polly)`.
+
+- **The listen mark `♪`:** hover an agent's reply and a muted `♪` shows two spaces after the react mark `☺`, after any reactions too. Click it, or the cell either side, to hear the reply. While the reply is read its `♪` stays without the mouse, in the agents' hue of voice's meter, in the same cell; click it to stop. Only one reply's mark is lit at a time. A click on another reply's `♪` stops what reads and reads that one. A reply that waits its turn shows nothing.
+- **`/listen`** opens the list of the agent's latest replies, as `/react` does; Enter reads the one you pick. `/listen` again while something reads stops it (the menu reads `Stop reading aloud` then).
+- **`/listen auto`** reads each turn's final answer as the turn ends, whole, the same answers `/voice` speaks but word for word and with no length limit. Progress notes and tool output are never read. `/listen auto` again turns it off. It stays on when the window goes to another agent and is off when Sonny restarts. It is off while `/voice` is on, which speaks each answer itself; starting `/voice` turns it off.
+- **A new reading waits its turn** behind the one playing; it never cuts one off. **Typing doesn't stop it; sending does:** when you send a message (typed, an answer picked from a question, a `!` command, a `/zen` focus), every reading stops and the line empties. Turning `listen` off in `/config` turns auto off and stops what reads.
+- **What is read** is the reply as Sonny draws it: no Markdown marks, links by their text and never the address, inline code as words, code blocks left out, a table row by row with its cells in order.
+- **The footer** leads with listen's part: `listen` and voice's six-cell meter while a reading plays (speech in the agents' hue, silence as the lowest bar, muted), then `+N` for the answers waiting; `listen auto`, muted, while auto is on and nothing reads; nothing otherwise. A click on it while it reads stops the reading and drops what waits, and auto stays on. With `/voice` on there is no listen part: voice's meter carries the reading. When the row is short, `+N` goes first and the part stays. With `NO_COLOR` the bars keep their heights, the lit mark is in the text's own weight and the hovered one dim.
+- **Where it runs:** the `sonny-voice` helper, as `/voice` does. With voice off, Sonny starts it with no voice model, so no microphone is opened, only the speaker (`[sonny.voice] speaker`); over SSH it plays on the machine you type from. With voice on, voice's own helper reads, and speaking over a reading stops it.
+- **When it fails** the window says why in one red line, never a code or Polly's own words: `✗ listen stopped: this AWS account can't use Polly · add polly:StartSpeechSynthesisStream`. When the row is too short, the why is cut at a word with `…` and what to do stays. Listen stays on.
+
+```toml
+[sonny.listen]
+on = true                         # off by default; /config's Voice group
+voice = "Matthew"                 # a Polly generative voice, Matthew by default
+region = "us-east-1"              # unset, the AWS chain's region
 ```
 
 ### `/config` — Interactive settings
