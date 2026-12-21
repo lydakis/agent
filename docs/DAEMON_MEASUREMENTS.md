@@ -20410,6 +20410,50 @@ no Sonny code changed):
 Zero store-work-count regressions and zero timing warnings (`bench.perf_gate`
 daemon checks: 0 failed, 0 warned).
 
+## Per-bot `readable` folders inside unreadable ones (protocol 146), 2026-12-21
+
+A bot's `readable` setting reopens, read-only, folders inside the
+daemon-wide `unreadable` list: bubblewrap binds each back over the mask, the
+Seatbelt profile allows reading it after the denies, and the `read` tool
+checks it. A bot without it builds the same sandbox as before. A configure
+that sets it while a turn runs reaches the turn's next round, as rules do.
+Sonny's tool host sets it for each agent: once as the agent is made, and
+once for every agent open before this build.
+
+### Hot-path screen (`bench.perf_gate`, Perf workflow on `f9226f5`)
+
+The daemon's code is the same at the PR's later heads; only a sandbox test
+and Sonny changed after it.
+
+| Bench | Measure | Base | Head | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 45.704 | 46.54 | +1.8% |
+| admission | burst submit p99, ms | 5.527 | 5.398 | -2.3% |
+| completion | release to terminal p99, ms | 12.432 | 12.574 | +1.1% |
+| footprint | idle RSS, MiB | 22.004 | 21.982 | -0.1% |
+| footprint | per idle bot, KiB | 2.226 | 2.318 | +4.1% |
+| footprint | RSS after a turn each, MiB | 40.27 | 42.77 | +6.2% |
+| footprint | CPU per turn, ms | 1.122 | 1.134 | +1.1% |
+| footprint | written to disk per turn, KiB | 45.17 | 44.62 | -1.2% |
+| sonny | quiet window CPU, ms/s | 0.585 | 0.99 | +69.2% |
+| sonny | quiet window reads, KiB/s | 0.0 | 1.935 | new |
+| sonny | quiet window requests, /s | 0.0 | 0.0 | +0.0% |
+| lifecycle | CPU, s | 0.705 | 0.69 | -2.1% |
+| lifecycle | p95 turn, ms | 578.464 | 581.638 | +0.5% |
+| lifecycle | peak RSS, MiB | 33.586 | 33.961 | +1.1% |
+
+Zero store-work-per-turn increases and zero failures. The two quiet-window
+warnings come from the tool host's one-time work, by the code rather than a
+separate profile. In the screen the host starts beside the window and goes
+through every fleet agent's creation, setting each one's `readable` once.
+A configure that changes something sends one `configured` event, which the
+window, following the store, reads. The window asks for nothing more
+(requests stay at 0 per second). Once each agent has its folders, a
+configure that changes nothing sends no event.
+
+`bench.store_growth` (N, grown, lead, agents, store) passes locally on the
+later head, with the host giving each agent its folders one at a time.
+
 ## One daemon list per user, outside any home, 2026-12-17
 
 Every daemon lists itself in one folder per person, and each entry now

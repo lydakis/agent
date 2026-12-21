@@ -402,6 +402,9 @@ pub struct Turn {
     /// Rules a `configure` gave the bot while this turn runs, which its
     /// next round takes.
     pub given_rules: Arc<std::sync::Mutex<Option<Arc<agent_runtime::rules::Rules>>>>,
+    /// Folders read again a `configure` gave the bot while this turn runs,
+    /// which its next round takes.
+    pub given_readable: Arc<std::sync::Mutex<Option<Vec<String>>>>,
     /// While a resumed park's calls run, what the rules made of them as
     /// their round was announced; otherwise the turn's own `rules`.
     pub ruled: std::sync::Mutex<Option<Arc<agent_runtime::rules::Rules>>>,
@@ -4502,8 +4505,17 @@ impl Turn {
             if self.stopping.load(Relaxed) {
                 return Ok(Round::Drained);
             }
-            // Rules given while the turn runs rule this round's calls on.
+            // Rules given while the turn runs rule this round's calls on,
+            // and the folders given are read again from it.
             self.take_given_rules();
+            let given = self
+                .given_readable
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(readable) = given {
+                record.settings.readable = readable;
+            }
             // One planned at a boundary that started over has not run.
             beside = None;
             // The budget is checked before each call. One the turn has
@@ -6402,10 +6414,12 @@ impl Turn {
                 // A sandboxed bot's read, which the daemon does outside any
                 // sandbox, keeps out of the folders no sandboxed bot reads.
                 Ok(prepared @ Prepared::Read { .. }) if record.sandboxed() => {
-                    read_sandbox(self.registry.daemon()).await.map(|policy| {
-                        sandbox = Some(policy);
-                        prepared
-                    })
+                    read_sandbox(self.registry.daemon(), &record.settings.readable)
+                        .await
+                        .map(|policy| {
+                            sandbox = Some(policy);
+                            prepared
+                        })
                 }
                 Ok(prepared @ Prepared::WebFetch(_)) => {
                     sandbox = fetch_sandbox(&record.settings, self.registry.daemon());
@@ -6883,7 +6897,7 @@ impl Turn {
             .iter()
             .any(|(_, prepared)| matches!(prepared, Prepared::Read { .. }));
         let reads = match read && record.sandboxed() {
-            true => Some(read_sandbox(self.registry.daemon()).await),
+            true => Some(read_sandbox(self.registry.daemon(), &record.settings.readable).await),
             false => None,
         };
         let runs = batch.into_iter().map(|(call, prepared)| {
@@ -9047,10 +9061,12 @@ impl Lifts {
         let mut reads = None;
         let prepared = match prepared {
             Ok(prepared @ Prepared::Read { .. }) if bot.sandboxed() => {
-                read_sandbox(self.registry.daemon()).await.map(|policy| {
-                    reads = Some(policy);
-                    prepared
-                })
+                read_sandbox(self.registry.daemon(), &bot.settings.readable)
+                    .await
+                    .map(|policy| {
+                        reads = Some(policy);
+                        prepared
+                    })
             }
             prepared => prepared,
         };
@@ -10165,6 +10181,7 @@ pub(super) fn bot_sandbox(
                 capability,
                 listening,
                 ..policy
+                    .with_readable(&settings.readable)
                     .with_sockets(&settings.unix_sockets)
                     .with_domains(&settings.domains)
             }
@@ -11085,13 +11102,16 @@ fn priced_at(
 
 /// What a sandboxed bot's reads, which the daemon does outside any
 /// sandbox, keep out of: the folders no sandboxed bot reads, this daemon's
-/// and every other listed one's. Built off the runtime thread, as it reads
-/// the daemons' list.
-pub(super) async fn read_sandbox(daemon: &agent_runtime::sandbox::Daemon) -> Result<Arc<Policy>> {
-    let daemon = daemon.clone();
+/// and every other listed one's, less the bot's `readable` inside them.
+/// Built off the runtime thread, as it reads the daemons' list.
+pub(super) async fn read_sandbox(
+    daemon: &agent_runtime::sandbox::Daemon,
+    readable: &[String],
+) -> Result<Arc<Policy>> {
+    let (daemon, readable) = (daemon.clone(), readable.to_vec());
     tokio::task::spawn_blocking(move || {
         let (daemon, _) = daemon.with_others()?;
-        Ok(Arc::new(Policy::reads(&daemon)))
+        Ok(Arc::new(Policy::reads(&daemon).with_readable(&readable)))
     })
     .await
     .map_err(|_| Error::new("sandbox_unavailable"))
@@ -11732,6 +11752,7 @@ mod tests {
             settings: Default::default(),
             rules: Default::default(),
             given_rules: Default::default(),
+            given_readable: Default::default(),
             ruled: Default::default(),
             window: Default::default(),
             marking: Default::default(),
@@ -11928,6 +11949,7 @@ mod tests {
             settings: Default::default(),
             rules: Default::default(),
             given_rules: Default::default(),
+            given_readable: Default::default(),
             ruled: Default::default(),
             window: Default::default(),
             marking: Default::default(),
@@ -12093,6 +12115,7 @@ mod tests {
                 settings: Default::default(),
                 rules: Default::default(),
                 given_rules: Default::default(),
+                given_readable: Default::default(),
                 ruled: Default::default(),
                 window: Default::default(),
                 marking: Default::default(),
@@ -12265,6 +12288,7 @@ mod tests {
             settings: Default::default(),
             rules: Default::default(),
             given_rules: Default::default(),
+            given_readable: Default::default(),
             ruled: Default::default(),
             window: Default::default(),
             marking: Default::default(),
@@ -12491,6 +12515,7 @@ mod tests {
             settings: Default::default(),
             rules: Default::default(),
             given_rules: Default::default(),
+            given_readable: Default::default(),
             ruled: Default::default(),
             window: Default::default(),
             marking: Default::default(),

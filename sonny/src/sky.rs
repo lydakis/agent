@@ -1618,9 +1618,7 @@ impl View {
                         // wait in line, without advancing the task's turn.
                         // Only a negative read is reusable at that turn.
                         let kept = (self.kept.get(&name)).filter(|(turn, seen)| {
-                            agent.running.is_none()
-                                && agent.ended == Some(*turn)
-                                && seen.asks.is_empty()
+                            agent.running.is_none() && agent.ended == Some(*turn) && seen.is_empty()
                         });
                         if let Some((_, seen)) = kept {
                             known.push((name, seen.clone()));
@@ -10454,6 +10452,7 @@ mod tests {
         question.node = Some(8);
         let read = crate::needs::Read::from(crate::needs::Seen {
             asks: vec![question],
+            ..Default::default()
         });
         send.send(Feed::Asked(bot, turn, Some(Box::new(read)), ran))
             .unwrap();
@@ -10488,7 +10487,10 @@ mod tests {
             crate::asks::call(&crate::asks::id(8, "q1"), &json!({"question": "Ship it?"})).unwrap();
         ask.node = Some(8);
         let read = crate::needs::Read {
-            seen: crate::needs::Seen { asks: vec![ask] },
+            seen: crate::needs::Seen {
+                asks: vec![ask],
+                ..Default::default()
+            },
             in_line: Some(Vec::new()),
         };
         // The person answers while that read is under way.
@@ -10630,6 +10632,7 @@ mod tests {
         let read = |ask: &Option<crate::asks::Ask>| {
             Some(Box::new(crate::needs::Read::from(crate::needs::Seen {
                 asks: Vec::from_iter(ask.clone()),
+                ..Default::default()
             })))
         };
         let finished = |bot: &str, turn: i64| {
@@ -10760,10 +10763,11 @@ mod tests {
             .map(|ask| (ask.id.as_str(), ask.question.as_str(), ask.node))
             .collect();
         assert_eq!(asks, [("ask:1/a1", "Ship it?", Some(3))]);
-        // What is flagged open once, then only the question still open.
+        // What is flagged open once, questions and secret requests each,
+        // then only the question still open.
         let ops = asked.lock().unwrap();
         assert_eq!(ops[0], "flagged *");
-        assert_eq!(ops.iter().filter(|op| op.starts_with("flagged")).count(), 1);
+        assert_eq!(ops.iter().filter(|op| op.starts_with("flagged")).count(), 2);
         assert!(
             ops.iter()
                 .all(|op| !op.ends_with(" a") && !op.ends_with(" b")),
@@ -10914,6 +10918,7 @@ mod tests {
                 &crate::asks::id(2, "q1"),
                 &json!({"question": "q1", "options": [{"label": "a"}]}),
             )),
+            ..Default::default()
         };
         // Its lead closed the cart past the turn that asked; the login
         // still asks, as does the cart once a later turn opens it again.

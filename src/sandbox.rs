@@ -126,6 +126,12 @@ pub struct Policy {
     /// rename, and the `read` tool doesn't read for it
     /// ([`Daemon::unreadable`]).
     pub unreadable: Vec<PathBuf>,
+    /// Folders inside those it may not read that its commands read all
+    /// the same, read-only, and the `read` tool reads for it, each by its
+    /// real path: its bot's `readable` ([`Policy::with_readable`]), as
+    /// Codex lets a narrower read entry win over a broader deny.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub readable: Vec<PathBuf>,
     /// With the network off, the hosts its commands still reach, by
     /// pattern, through the daemon's proxy ([`proxy`]): its bot's
     /// `domains`, as Codex's network proxy takes them.
@@ -336,6 +342,7 @@ impl Policy {
                     }
                     kept
                 }),
+            readable: Vec::new(),
             domains: BTreeMap::new(),
             recorder: None,
             rebuild: Some(rebuild),
@@ -381,10 +388,35 @@ impl Policy {
             daemons: Vec::new(),
             owned: Vec::new(),
             unreadable: daemon.unreadable.clone(),
+            readable: Vec::new(),
             domains: BTreeMap::new(),
             recorder: None,
             rebuild: None,
         }
+    }
+
+    /// This policy, its commands and its `read` reading again, read-only,
+    /// each of `paths`, real paths, that is inside a folder it keeps
+    /// unreadable: its bot's `readable`. Another is read already.
+    pub fn with_readable(mut self, paths: &[String]) -> Policy {
+        for path in paths.iter().map(PathBuf::from) {
+            let inside = self
+                .unreadable
+                .iter()
+                .any(|hidden| path.starts_with(hidden));
+            if inside && !self.readable.contains(&path) {
+                self.readable.push(path);
+            }
+        }
+        self.readable
+            .sort_by_key(|path| (depth(path), path.clone()));
+        self
+    }
+
+    /// What its `read` keeps from: the folders it may not read, and those
+    /// inside them it reads all the same.
+    pub fn kept(&self) -> (&[PathBuf], &[PathBuf]) {
+        (&self.unreadable, &self.readable)
     }
 
     pub fn with_sockets(mut self, paths: &[String]) -> Policy {
@@ -435,8 +467,15 @@ impl Policy {
         real(path).is_some_and(|path| !self.hides(&path))
     }
 
-    /// Whether `path`, a real path, is kept unreadable, or is under what is.
+    /// Whether `path`, a real path, is kept unreadable, or is under what is,
+    /// and not read again ([`Policy::readable`]).
     fn hides(&self, path: &Path) -> bool {
+        self.kept_away(path) && !self.readable.iter().any(|open| path.starts_with(open))
+    }
+
+    /// Whether `path`, a real path, is in a folder kept unreadable, read
+    /// again or not: none of it is written.
+    fn kept_away(&self, path: &Path) -> bool {
         self.unreadable
             .iter()
             .any(|hidden| path.starts_with(hidden))
@@ -456,7 +495,7 @@ impl Policy {
     /// Whether `path`, a real path, is not kept unreadable and the deepest
     /// root that holds it lets it be written.
     fn writes(&self, path: &Path) -> bool {
-        !self.hides(path)
+        !self.kept_away(path)
             && self
                 .roots
                 .iter()
@@ -2042,14 +2081,38 @@ mod linux {
                 .iter()
                 .any(|walled| hidden.starts_with(walled))
         }) {
+            // What of it is read all the same is bound back, read-only, as
+            // Codex reopens a narrower folder inside a denied one: the mask
+            // then lets a command pass through, though not list it, to
+            // the folders on the way, made in the mask.
+            let open: Vec<&PathBuf> = (policy.readable.iter())
+                .filter(|open| open.starts_with(hidden))
+                .collect();
+            let perms = match open.is_empty() {
+                true => "000",
+                false => "111",
+            };
             args.extend([
                 "--perms".into(),
-                "000".into(),
+                perms.into(),
                 "--tmpfs".into(),
                 path(hidden),
-                "--remount-ro".into(),
-                path(hidden),
             ]);
+            let mut ways: Vec<&Path> = (open.iter())
+                .flat_map(|open| open.ancestors().skip(1))
+                .filter(|way| way.starts_with(hidden) && way != hidden)
+                .collect();
+            ways.sort_by_key(|way| (depth(way), way.to_path_buf()));
+            ways.dedup();
+            for way in ways {
+                args.extend(["--perms".into(), "111".into(), "--dir".into(), path(way)]);
+            }
+            // One gone since the policy was built is skipped rather than
+            // stopping the command.
+            for open in open {
+                args.extend(["--ro-bind-try".into(), path(open), path(open)]);
+            }
+            args.extend(["--remount-ro".into(), path(hidden)]);
         }
         args.extend(["--unshare-user", "--unshare-pid", "--unshare-ipc"].map(String::from));
         if !policy.network {
@@ -3476,6 +3539,12 @@ pub fn seatbelt(policy: &Policy) -> (String, Vec<(String, PathBuf)>) {
              (deny file-link (subpath (param \"{key}\")))"
         ));
     }
+    // What of that it reads all the same, read only: after the denies, so
+    // the narrower read wins, as Codex's narrower entry does.
+    for open in &policy.readable {
+        let key = param(open);
+        sections.push(format!("(allow file-read* (subpath (param \"{key}\")))"));
+    }
     sections.push(SEATBELT_PREFERENCES.to_owned());
     sections.push("(deny mach-lookup (xpc-service-name-prefix \"\"))".to_owned());
     // These fcntls change a file through a read-only descriptor, past
@@ -3955,6 +4024,173 @@ mod tests {
             }
         }
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// A bot's `readable` reads again, read-only, what of a folder kept
+    /// unreadable it names, as Codex's narrower read entry wins over a
+    /// broader deny; the rest of that folder stays closed, to it and to
+    /// every bot that names none.
+    #[test]
+    fn a_readable_folder_inside_an_unreadable_one_is_read_and_never_written() {
+        let base = std::env::temp_dir().join(format!("agent-sandbox-open-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        for folder in ["work", "kept/agents/a", "kept/agents/b", "kept/projects/p"] {
+            std::fs::create_dir_all(base.join(folder)).unwrap();
+        }
+        let base = std::fs::canonicalize(&base).unwrap();
+        let (work, kept) = (base.join("work"), base.join("kept"));
+        let (own, other, shared) = (
+            kept.join("agents/a"),
+            kept.join("agents/b"),
+            kept.join("projects/p"),
+        );
+        let daemon = Daemon {
+            unreadable: vec![kept.clone()],
+            ..protecting()
+        };
+        let plain = Policy::new(Some(Mode::WorkspaceWrite), Some(&work), &[], true, &daemon)
+            .unwrap()
+            .unwrap();
+        let named = [own.clone(), shared.clone(), work.join("x")]
+            .map(|path| path.to_string_lossy().into_owned());
+        let policy = plain.clone().with_readable(&named);
+        // One outside what is kept unreadable is read already.
+        assert_eq!(policy.readable, [own.clone(), shared.clone()]);
+        assert_eq!(
+            policy.kept(),
+            (&[kept.clone()][..], &[own.clone(), shared.clone()][..])
+        );
+        for open in [&own, &own.join("key"), &shared.join("key")] {
+            assert!(policy.can_read(open), "{}", open.display());
+            assert!(!policy.can_write(open), "{}", open.display());
+            assert!(!plain.can_read(open), "{}", open.display());
+        }
+        for closed in [&kept, &kept.join("agents"), &other, &other.join("key")] {
+            assert!(!policy.can_read(closed), "{}", closed.display());
+        }
+        assert!(!policy.can_remove(&own.join("key")));
+        let (profile, params) = seatbelt(&policy);
+        let deny = profile.rfind("(deny file-read*").unwrap();
+        for open in [&own, &shared] {
+            let (key, _) = params.iter().find(|(_, path)| path == open).unwrap();
+            let rule = format!("(allow file-read* (subpath (param \"{key}\")))");
+            assert!(profile.find(&rule).unwrap() > deny, "{rule}");
+            assert!(!profile.contains(&format!("(allow file-write* (subpath (param \"{key}\")))")));
+        }
+        let (plain_profile, _) = seatbelt(&plain);
+        assert!(!plain_profile.contains("(allow file-read* (subpath"));
+        #[cfg(target_os = "linux")]
+        {
+            let args = linux::args(&policy, false);
+            let at = |wanted: &[&str]| {
+                args.windows(wanted.len())
+                    .position(|w| w.iter().zip(wanted).all(|(a, b)| a == b))
+                    .unwrap_or_else(|| panic!("{wanted:?} in {args:?}"))
+            };
+            let path = |path: &Path| path.to_string_lossy().into_owned();
+            let mask = at(&["111", "--tmpfs", &path(&kept)]);
+            let way = at(&["111", "--dir", &path(&kept.join("agents"))]);
+            let bound = at(&["--ro-bind-try", &path(&own), &path(&own)]);
+            let closed = at(&["--remount-ro", &path(&kept)]);
+            assert!(mask < way && way < bound && bound < closed);
+            at(&["--ro-bind-try", &path(&shared), &path(&shared)]);
+            assert!(!args.iter().any(|arg| *arg == path(&other)));
+            let plain = linux::args(&plain, false);
+            assert!(
+                plain
+                    .windows(3)
+                    .any(|w| w[0] == "000" && w[1] == "--tmpfs" && w[2] == path(&kept))
+            );
+        }
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// What a bot's `readable` opens its commands read, and nothing else
+    /// of the folder kept unreadable: run in bubblewrap.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_command_reads_its_own_readable_folder_and_not_another_s() {
+        if available().is_err() {
+            return;
+        }
+        let base = std::env::temp_dir().join(format!("agent-sandbox-reads-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        for folder in ["work", "kept/agents/a", "kept/agents/b", "kept/projects/p"] {
+            std::fs::create_dir_all(base.join(folder)).unwrap();
+        }
+        let base = std::fs::canonicalize(&base).unwrap();
+        let (work, kept) = (base.join("work"), base.join("kept"));
+        std::fs::write(kept.join("agents/a/key"), "own").unwrap();
+        std::fs::write(kept.join("agents/b/key"), "other").unwrap();
+        std::fs::write(kept.join("projects/p/key"), "shared").unwrap();
+        let daemon = Daemon {
+            unreadable: vec![kept.clone()],
+            ..protecting()
+        };
+        let policy = |readable: &[&str]| {
+            let named: Vec<String> = (readable.iter())
+                .map(|path| kept.join(path).to_string_lossy().into_owned())
+                .collect();
+            Policy::new(Some(Mode::WorkspaceWrite), Some(&work), &[], false, &daemon)
+                .unwrap()
+                .unwrap()
+                .with_readable(&named)
+        };
+        async fn run(policy: &Policy, work: &Path, script: &str) -> (bool, String) {
+            let (mut command, ended, handed) =
+                command(policy, "sh", &["-c", script], false).unwrap();
+            let mut held = hold(policy).await;
+            let output = handed
+                .spawn(
+                    command
+                        .current_dir(work)
+                        .stdout(std::process::Stdio::piped())
+                        .stderr(std::process::Stdio::piped()),
+                )
+                .unwrap()
+                .wait_with_output()
+                .await
+                .unwrap();
+            drop(command);
+            held.waits_for(ended);
+            held.release();
+            let said = String::from_utf8_lossy(&output.stdout).into_owned();
+            (output.status.success(), said)
+        }
+        let cat = |path: &str| format!("cat {}", kept.join(path).display());
+        let a = policy(&["agents/a", "projects/p"]);
+        assert_eq!(
+            run(&a, &work, &cat("agents/a/key")).await,
+            (true, "own".into())
+        );
+        assert_eq!(
+            run(&a, &work, &cat("projects/p/key")).await,
+            (true, "shared".into())
+        );
+        assert!(!run(&a, &work, &cat("agents/b/key")).await.0);
+        assert!(!run(&a, &work, &format!("ls {}", kept.display())).await.0);
+        assert!(
+            !run(&a, &work, &format!("ls {}", kept.join("agents").display()))
+                .await
+                .0
+        );
+        let write = format!("echo x > {}", kept.join("agents/a/key").display());
+        assert!(!run(&a, &work, &write).await.0);
+        assert_eq!(
+            std::fs::read_to_string(kept.join("agents/a/key")).unwrap(),
+            "own"
+        );
+        // A second bot of the project reads the project's, not the first's.
+        let b = policy(&["agents/b", "projects/p"]);
+        assert_eq!(
+            run(&b, &work, &cat("projects/p/key")).await,
+            (true, "shared".into())
+        );
+        assert!(!run(&b, &work, &cat("agents/a/key")).await.0);
+        // A bot that names none reads none of it.
+        let none = policy(&[]);
+        assert!(!run(&none, &work, &cat("projects/p/key")).await.0);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -4834,6 +5070,7 @@ mod tests {
             owned: Vec::new(),
             daemons: Vec::new(),
             unreadable: Vec::new(),
+            readable: Vec::new(),
             domains: BTreeMap::new(),
             recorder: None,
             rebuild: None,
@@ -5246,8 +5483,12 @@ mod tests {
                  os.close(fds[0])\n\
                  time.sleep(3)\n"
             );
-            let (mut sandboxed, _ended, handed) =
+            let (mut sandboxed, ended, handed) =
                 command(&launched, python, &["-I", "-c", &script], false).unwrap();
+            // Its placeholders held first, as the daemon holds them, so no
+            // other test's sandbox, letting the same ones go, holds their
+            // lock to remove them while bubblewrap's init takes its own.
+            let mut held = hold(&launched).await;
             let said = base.join("stderr");
             let mut child = handed
                 .spawn((sandboxed.current_dir(&base)).stderr(std::fs::File::create(&said).unwrap()))
@@ -5278,6 +5519,9 @@ mod tests {
             .await;
             assert_eq!(matches!(read, Ok(Ok(0))), ended_while_running, "{read:?}");
             assert!(child.wait().await.unwrap().success());
+            drop(sandboxed);
+            held.waits_for(ended);
+            held.release();
         }
         let _ = std::fs::remove_dir_all(&base);
     }

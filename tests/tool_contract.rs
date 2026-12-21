@@ -1184,6 +1184,33 @@ async fn a_sandboxed_command_writes_only_its_roots() {
         .execute(read, &dir, &[], Some(policy.clone()))
         .await
         .unwrap();
+    // A folder inside it its bot's `readable` names is read for it, and
+    // nothing else of it.
+    std::fs::create_dir_all(keys.join("open")).unwrap();
+    std::fs::write(keys.join("open/key"), "KEY=open").unwrap();
+    let open = std::fs::canonicalize(keys.join("open")).unwrap();
+    let opened = Arc::new(
+        (*policy)
+            .clone()
+            .with_readable(&[open.to_string_lossy().into_owned()]),
+    );
+    let read = |path: &std::path::Path| {
+        tools
+            .prepare("read", &json!({ "path": path }).to_string())
+            .unwrap()
+    };
+    let said = tools
+        .execute(read(&open.join("key")), &dir, &[], Some(opened.clone()))
+        .await
+        .unwrap();
+    assert!(format!("{said:?}").contains("KEY=open"));
+    for (path, sandbox) in [(&open.join("key"), &policy), (&outside, &opened)] {
+        let error = tools
+            .execute(read(path), &dir, &[], Some(sandbox.clone()))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "read_denied", "{}", path.display());
+    }
     std::fs::remove_dir_all(base).unwrap();
 }
 
@@ -1844,6 +1871,7 @@ async fn a_terminal_takes_typed_input_and_reports_its_end() {
         owned: Vec::new(),
         daemons: Vec::new(),
         unreadable: Vec::new(),
+        readable: Vec::new(),
         domains: Default::default(),
         recorder: None,
         rebuild: None,
