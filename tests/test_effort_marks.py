@@ -205,10 +205,12 @@ class PersistentModeTests(Turns, ModelFixture):
         first = self.turn(client, 'one')
         self.assertEqual(first['reasoning']['effort'], 'disabled')
         texts = [developer(i) for i in first['input']]
-        self.assertTrue(texts[0].startswith('<persistent_mode>'))
-        self.assertTrue(texts[1].startswith('<developer_instructions># Instructions'))
-        self.assertEqual(first['input'][2]['role'], 'user')
-        self.assertTrue(texts[3].startswith('<current_time_reminder>'))
+        # Its permissions go first, as Codex's initial context opens with them.
+        self.assertTrue(texts[0].startswith('<permissions instructions>'))
+        self.assertTrue(texts[1].startswith('<persistent_mode>'))
+        self.assertTrue(texts[2].startswith('<developer_instructions># Instructions'))
+        self.assertEqual(first['input'][3]['role'], 'user')
+        self.assertTrue(texts[4].startswith('<current_time_reminder>'))
         second = self.turn(client, 'two')
         # The next turn has its own budget, and the mode is not said again.
         texts = [developer(i) or '' for i in second['input']]

@@ -544,7 +544,7 @@ class AcpTests(ModelFixture):
         self.daemon.request('configure', bot='calc.task', sets=None, select=None,
                             **{k: v for k, v in made.items() if k != 'workspace'})
         self.model.call_script = [('exec', 'const r = await tools.shell({command: "sleep 3; echo ran"});\n'
-                                           'text(JSON.parse(r.content[0].text).stdout.trim());')]
+                                           'text(r.stdout.trim());')]
         turn = self.daemon.request('submit', bot='calc.task', request_id='s', prompt='script')['result']['message']
         while not [c for c in self.daemon.request('tool_calls', tag='sonny')['result']['calls'] if c['taken_ms']]:
             self.assertLess(time.monotonic(), deadline, 'the script never started')

@@ -2424,8 +2424,19 @@ Renders every open agent on the daemon as a live constellation (you at the cente
   running turns stop where they are and continue on `/resume`, and what
   arrives meanwhile waits, across restarts too. The slash menu lists
   `/resume` only while the agents are paused.
-  Every window says who paused and why, and which agents it parked; Esc in
-  one of their windows ends that agent's turn before you resume.
+  Every window says it in a few rows pinned above the composer, in every
+  view, with Projects open and beside the sky too: `■ Every agent is paused
+  by NAME` (an agent's name a link, `you` for you), then why, whole,
+  wrapped and hung under the words, six rows at most, and under it the
+  agents it parked, `esc ends this one` in the window of one it parked,
+  `/resume`, and `an approval waits` when one does. Esc in one of their
+  windows ends that agent's turn before you resume. Narrow, the parked
+  names give way one at a time into `+N`, then the approval, then the last
+  name into a count, `parked 9`; the reason, `/resume` and `esc ends this
+  one` stay. Nothing is written into the conversation, and the rows leave on
+  `/resume`.
+
+  ![A pause's rows above the composer, at 100 columns](../docs/sonny/pause-rows-dark-100-main.png)
   `agent pauses` lists every pause, who pulled it and who let it go.
   Agents pull the same cord with
   `agent pause --reason` from their shell
@@ -2436,7 +2447,8 @@ Renders every open agent on the daemon as a live constellation (you at the cente
   then hangs there, calmer, until the line goes on. A resume draws it back
   up while white rings sweep out from whoever resumed, waking each star.
   The chat log says who pulled it and why, then who resumed and after how
-  long, and the footer says who paused it and how long ago.
+  long, and the footer says who paused it and how long ago; why is whole
+  above the composer.
 
   ![/sky as an agent pulls the cord](../docs/sonny/sky-cord.png)
 - `/mcp` lists your MCP servers (`[sonny.mcp_servers]` in
@@ -3158,7 +3170,9 @@ pages fill the pane. A folder shows as a tree, folders first: a click
 on a folder opens it in place, a chain of folders that each hold only
 the next shows on one row, and what git says of a file shows at its
 row's end (M changed, A added, D deleted, R renamed, U new, a dot on a
-folder that holds a change, ignored ones dim). A click on a picture,
+folder that holds a change, ignored ones dim). You can type or leave
+the pane while the folder opens. Its entries can be browsed as soon as
+they appear, even if git is still reading the changes. A click on a picture,
 diagram or page in the conversation opens it in the pane, bigger. A
 link in what the pane shows opens there too, and the pane goes back and
 forward as a browser does: ‹ and › in its title, Ctrl+[ and Ctrl+]

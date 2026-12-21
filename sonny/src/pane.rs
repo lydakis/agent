@@ -199,8 +199,10 @@ impl Pane {
         let mut screen = Screen::default();
         let mut coloring = None;
         let mut laid = None;
-        let tree = std::fs::metadata(&path)
-            .is_ok_and(|meta| meta.is_dir())
+        let metadata = std::fs::metadata(&path).ok();
+        let tree = metadata
+            .as_ref()
+            .is_some_and(|m| m.is_dir())
             .then(|| crate::tree::Tree::new(&path));
         if tree.is_none()
             && let Some(range) = line.filter(|r| r.first != r.last)
@@ -213,12 +215,7 @@ impl Pane {
             None => width,
         };
         let (target, prose) = match &tree {
-            Some(tree) => {
-                for (line, url) in tree.lines(width) {
-                    list(&mut screen, line, url);
-                }
-                (0, true)
-            }
+            Some(_) => (0, true),
             None => preview(&path, width, line, &mut screen, &mut coloring, &mut laid)?,
         };
         screen.show_row(target, ABOVE);
@@ -226,14 +223,15 @@ impl Pane {
         // the line left off.
         let link = url.split('#').next().unwrap_or(url);
         // A pipe named `.svg` is no drawing: reading it could wait forever.
-        let bigger = (path.is_file() && is_drawing(&path)).then(|| path.clone());
+        let bigger =
+            (metadata.is_some_and(|m| m.is_file()) && is_drawing(&path)).then(|| path.clone());
         Ok(Self {
             title,
             link: Some(link.to_owned()),
             cited: line
                 .filter(|range| tree.is_none() && range.first <= MOST_LINES)
                 .map(|range| range.first - 1),
-            folder: match path.is_dir() {
+            folder: match tree.is_some() {
                 true => Some(path.clone()),
                 false => path.parent().map(Path::to_path_buf),
             },
@@ -367,21 +365,32 @@ impl Pane {
         let Some((path, _)) = file_url(url) else {
             return false;
         };
-        if !tree.toggle(&path) {
-            return false;
+        tree.toggle(&path)
+    }
+
+    /// Only this pane receives its rows, including when it comes back
+    /// from history. While a folder opens the old view stays usable.
+    fn folder_ready(&mut self, width: usize) {
+        let Some(tree) = &mut self.tree else { return };
+        let first = tree.loading();
+        let Some(rows) = tree.update(width) else {
+            return;
+        };
+        let mut screen = Screen::default();
+        for (line, url) in rows {
+            list(&mut screen, line, url);
         }
-        // A tree reads at the conversation's width, as it is drawn.
-        let width = (self.area.width as usize).min(crate::measure());
-        let back = self.screen.back();
-        let before = self.screen.height(width);
-        self.screen = Screen::default();
-        for (line, url) in tree.lines(self.width) {
-            list(&mut self.screen, line, url);
+        if first {
+            screen.show_row(0, ABOVE);
+        } else {
+            // Rows open and close under the view: its top stays put.
+            let before = self.screen.height(width);
+            let after = screen.height(width);
+            screen.hold((self.screen.back() + after).saturating_sub(before));
+            // Badges arriving, or a folder opened, keep the entry picked.
+            screen.keep_pick(&mut self.screen);
         }
-        // Rows open and close under the view: its top stays put.
-        let after = self.screen.height(width);
-        self.screen.hold((back + after).saturating_sub(before));
-        true
+        self.screen = screen;
     }
 
     /// Whether `(column, row)` is on the title's ‹ (true) or › (false),
@@ -731,6 +740,7 @@ impl Pane {
         if area.height == 0 {
             return None;
         }
+        self.folder_ready((area.width as usize).min(crate::measure()));
         let mut keys = match focused {
             true => format!("  {} ", self.title_keys()),
             false => format!("  {switch} keys "),
@@ -1874,12 +1884,13 @@ mod tests {
         crate::testing::cleaned(fixture, &dir);
     }
 
-    #[test]
-    fn a_folders_entries_open_whatever_their_names() {
+    #[tokio::test]
+    async fn a_folders_entries_open_whatever_their_names() {
         let dir = std::env::temp_dir().join(format!("sonny-dir-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("a b.rs"), "x\n").unwrap();
         let mut pane = Pane::preview(&format!("file://{}", dir.display()), &dir, 80).unwrap();
+        pane.tree.as_ref().unwrap().settled().await;
         let area = Rect::new(0, 0, 80, 4);
         let mut buf = Buffer::empty(area);
         pane.render(area, &mut buf, true, "tab", |_| None);
@@ -1969,8 +1980,8 @@ mod tests {
         assert!(!card.asleep() && !Pane::margin().asleep());
     }
 
-    #[test]
-    fn the_pane_goes_back_and_forward_as_a_browser_does() {
+    #[tokio::test]
+    async fn the_pane_goes_back_and_forward_as_a_browser_does() {
         let dir = std::env::temp_dir().join(format!("sonny-back-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("src")).unwrap();
         std::fs::write(dir.join("a.md"), "# A\n").unwrap();
@@ -1978,12 +1989,15 @@ mod tests {
         let url = |name: &str| format!("file://{}", dir.join(name).display());
         let mut folder = Pane::preview(&url(""), &dir, 60).unwrap();
         // A folder opened in its tree stays open when it is come back to.
+        folder.tree.as_ref().unwrap().settled().await;
+        rows(&mut folder, 60, 6);
         assert!(folder.toggle(&url("src")));
         let a = Pane::preview(&url("a.md"), &dir, 60).unwrap().after(folder);
         let b = Pane::preview(&url("src/b.rs"), &dir, 60).unwrap().after(a);
         assert!(b.can_go(true) && !b.can_go(false));
         let mut shown = b.go(true).go(true);
         assert!(!shown.can_go(true) && shown.can_go(false));
+        shown.tree.as_ref().unwrap().settled().await;
         let shown_rows = rows(&mut shown, 60, 6);
         assert!(
             shown_rows[2..5].contains(&" ▾ src/".to_owned()),
@@ -2024,12 +2038,33 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    #[test]
-    fn a_wide_name_is_written_again_a_character_at_a_time() {
+    #[tokio::test]
+    async fn the_entry_picked_from_the_keys_stays_picked_as_the_tree_redraws() {
+        let dir = std::env::temp_dir().join(format!("sonny-pick-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/b.rs"), "x\n").unwrap();
+        std::fs::write(dir.join("a.md"), "# A\n").unwrap();
+        let mut pane = Pane::preview(&format!("file://{}", dir.display()), &dir, 60).unwrap();
+        pane.tree.as_ref().unwrap().settled().await;
+        rows(&mut pane, 60, 6);
+        assert!(pane.screen.pick_link(true, false));
+        let src = pane.screen.picked_link().unwrap().to_owned();
+        assert!(src.ends_with("/src"), "{src}");
+        assert!(pane.toggle(&src));
+        pane.tree.as_ref().unwrap().settled().await;
+        let shown = rows(&mut pane, 60, 6);
+        assert!(shown.iter().any(|row| row.contains("b.rs")), "{shown:?}");
+        assert_eq!(pane.screen.picked_link(), Some(src.as_str()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_wide_name_is_written_again_a_character_at_a_time() {
         let dir = std::env::temp_dir().join(format!("sonny-wide-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("日本.rs"), "x\n").unwrap();
         let mut pane = Pane::preview(&format!("file://{}", dir.display()), &dir, 80).unwrap();
+        pane.tree.as_ref().unwrap().settled().await;
         let area = Rect::new(0, 0, 80, 4);
         let mut buf = Buffer::empty(area);
         pane.render(area, &mut buf, true, "tab", |_| None);

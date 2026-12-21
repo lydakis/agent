@@ -206,7 +206,7 @@ class Model(http.server.BaseHTTPRequestHandler):
             # A task: one slow command, then its turn ends with a reply.
             if 'exec' in names():
                 return call('exec', {'input': 'const r = await tools.shell({command: "sleep 3; ls"});\n'
-                                              'text(r.content.map(c => c.text).join("\\n"));'})
+                                              'text(r.stdout);'})
             return call('shell', {'command': 'sleep 3; ls'})
         server.notes += 1
         if server.notes % 7 == 1 and server.tasks < server.max_tasks:
@@ -216,7 +216,7 @@ class Model(http.server.BaseHTTPRequestHandler):
         if server.notes % 3 == 0:
             # A script slow enough that the next note lands while it runs.
             script = ('const r = await tools.shell({command: "sleep 4; git log --oneline -3"});\n'
-                      'text(r.content.map(c => c.text).join("\\n"));')
+                      'text(r.stdout);')
             if 'exec' in names():
                 return call('exec', {'input': script})
             return call('shell', {'command': 'sleep 4; git log --oneline -3'})

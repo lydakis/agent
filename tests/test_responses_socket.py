@@ -225,15 +225,16 @@ class ResponsesSocketTests(unittest.TestCase):
             self.assertEqual([b['input'][0] == developer for b in bodies], [True, False, False, False, True])
             for body in (bodies[0], bodies[4]):
                 body['input'] = body['input'][1:]
-            # The first call carries the prompt; each continuation only what is new.
-            self.assertEqual(len(bodies[0]['input']), 1)
+            # The first call carries the bot's permissions and the prompt;
+            # each continuation only what is new.
+            self.assertEqual([i['role'] for i in bodies[0]['input']], ['developer', 'user'])
             self.assertEqual([i.get('type') for i in bodies[1]['input']], ['function_call_output'])
             self.assertEqual([i.get('role') for i in bodies[2]['input']], ['user'])
             self.assertEqual([i.get('type') for i in bodies[3]['input']], ['function_call_output'])
             # The forgotten continuation is sent again with the whole history.
             full = bodies[4]['input']
             self.assertEqual([i.get('type') or i.get('role') for i in full],
-                             ['user', 'function_call', 'function_call_output', 'message',
+                             ['developer', 'user', 'function_call', 'function_call_output', 'message',
                               'user', 'function_call', 'function_call_output'])
             self.assertEqual(full[-1], bodies[3]['input'][0])
             # The call's usage is the resend's, and so is the time it records.

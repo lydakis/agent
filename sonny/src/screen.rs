@@ -1290,6 +1290,12 @@ impl Screen {
         self.link_pick = None;
     }
 
+    /// The link `old` had picked from the keys, kept by the next draw only
+    /// where a link to the same place is still on its row.
+    pub fn keep_pick(&mut self, old: &mut Screen) {
+        self.link_pick = old.link_pick.take();
+    }
+
     /// The address of the link picked from the keys, while it is in view.
     pub fn picked_link(&self) -> Option<&str> {
         let (row, _, url) = self.link_pick.as_ref()?;

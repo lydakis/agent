@@ -172,6 +172,7 @@ async fn helper(
         false => {
             unbridged = Policy {
                 domains: Default::default(),
+                recorder: None,
                 ..policy.clone()
             };
             &unbridged
