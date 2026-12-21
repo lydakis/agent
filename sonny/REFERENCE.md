@@ -1484,7 +1484,7 @@ has something on it, or is off the screen, no time shows.
 
 Type `/` to open the fuzzy command menu (ranked by frequency and recency in `~/.agent/sonny/picks.json`). Typos like `/stauts` stay in the composer instead of sending; paths like `/etc/hosts is wrong` send normally.
 
-**Quick commands:** `/copy` (copy last reply) · `/parts` (open a file or copy one block) · `/verbose` (toggle all tool calls in this window) · `/compact` (confirm & summarize conversation now; daemon also auto-compacts at `compact_tokens` and between turns at 70% context) · `/retry` (inspect and allow one retry of a reviewer-denied call) · `/margin` (reopen margin) · `/mcp` (list MCP servers & tools) · `/audit` (view tool audit trail: `a` all agents, `t` kind, `w` where it ran, `b` who allowed it, `Ctrl+F` finds) · `/problems` (read what agents reported as broken with `report_problem`, every project's: New and Earlier, `enter` opens a report's turn, `y` copies it as Markdown, `Ctrl+F` finds; the first new one says `NAME reported a problem · /problems` on the status row) · `/secrets` (the secrets you gave agents, by project; `x` removes one) · `/pause REASON` & `/resume` (fleet-wide andon cord) · `/pin` (pin this agent at the top of Projects, `←` then its number opens it; again unpins) · `/voice` (talk with this agent out loud; below) · `/quit` (exit window, leaving daemon and turns running).
+**Quick commands:** `/copy` (copy last reply) · `/parts` (open a file or copy one block) · `/verbose` (toggle all tool calls in this window) · `/compact` (confirm & summarize conversation now; daemon also auto-compacts at `compact_tokens` and between turns at 70% context) · `/retry` (inspect and allow one retry of a reviewer-denied call) · `/margin` (reopen margin) · `/mcp` (list MCP servers & tools) · `/audit` (view tool audit trail: `a` all agents, `t` kind, `w` where it ran, `b` who allowed it, `→` lists the hosts a call reached and `←` folds them, `Ctrl+F` finds; below) · `/problems` (read what agents reported as broken with `report_problem`, every project's: New and Earlier, `enter` opens a report's turn, `y` copies it as Markdown, `Ctrl+F` finds; the first new one says `NAME reported a problem · /problems` on the status row) · `/secrets` (the secrets you gave agents, by project; `x` removes one) · `/pause REASON` & `/resume` (fleet-wide andon cord) · `/pin` (pin this agent at the top of Projects, `←` then its number opens it; again unpins) · `/voice` (talk with this agent out loud; below) · `/quit` (exit window, leaving daemon and turns running).
 
 ### `/side` — Mid-turn side chats
 
@@ -3275,6 +3275,38 @@ given it.
 ![ctrl+f in /memory at 150, 60 and 44 columns: the field on the row under the title, nothing typed, then words typed with the rows narrowed](../docs/sonny/find-field.png)
 
 ![ctrl+f in /status, /background, /commons, /audit and Projects at 60 columns, words typed: the field on the row under each title](../docs/sonny/find-views.png)
+
+**Hosts a call reached, in `/audit`.** A sandboxed command's network goes
+through the daemon's proxy, which keeps each host it let through or
+refused with the call's row. A row with hosts has a muted `▸` before its
+time, `▾` once open; every other row has a space there. A row says more
+only when a host was refused: after how the call ended, in red,
+`✗ refused telemetry.example` (the first refused, without its port), or
+`✗ refused ads.example +2` for more. A call that worked with a host
+refused says both, `worked ✗ refused telemetry.example`. Short of room
+the preview is cut first, then the host's name becomes a count
+(`✗ refused 1`), then where it ran and who allowed it go; the refused
+words stay. `→` on the picked call, or a click on its mark, opens it,
+and `←` folds it; on a row with no hosts the arrows do what they did, and
+`enter` still opens the agent. The hosts are listed under the call from
+the agent's column and are not picked: `↑` `↓` move between calls. Every
+refused host comes first, `✗ HOST:PORT` in red, then why, muted: `a deny
+rule names it`, `no rule allows it` or `local address, not named`. Then
+the first five it reached, in the order first asked for, two cells in so
+the names line up, and one muted row for the rest, `+31 more reached`,
+which counts the hosts the page left out too. How often is at the right
+edge, muted (`once`, `twice`, `12 times`), and goes first when the row is
+short; the protocol is said only when it is not an HTTPS tunnel
+(`nodejs.org:80 http`, `github.com:22 socks5`). A call stays open across
+the view's reads, by its row, and the pick stays on its call. `ctrl+f`
+reads the hosts too: a call that holds a match stays and stands open,
+the count is of calls, `refused` keeps every call with a refused host,
+and `esc` puts back the rows, the pick and what was open. Nothing here
+asks the daemon for more than the read it already made.
+
+![/audit at 100 columns, dark: two calls open, one with a refused host and one past five hosts](../docs/sonny/audit-hosts-audit-dark-100.png)
+
+![/audit at 60 columns, dark: the refused host's name becomes a count and where it ran goes](../docs/sonny/audit-hosts-audit-dark-60.png)
 
 Every view is laid out the same way, too. Its title row is the command
 that opens it (`mcp`, not "MCP servers") and the keys it takes. Under it

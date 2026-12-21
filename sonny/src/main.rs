@@ -21010,8 +21010,13 @@ impl App {
                     KeyCode::Char(' ') if !view.finding() => pane.screen.page(false),
                     KeyCode::Home => pane.screen.hold(usize::MAX),
                     KeyCode::End => pane.screen.latest(),
-                    // Nothing in `/audit` opens or closes.
-                    KeyCode::Left if key.modifiers.is_empty() => self.left_ends(),
+                    // `←` closes the picked call's hosts; with none open,
+                    // it goes back as in every view.
+                    KeyCode::Left if key.modifiers.is_empty() => {
+                        if !view.fold(false) {
+                            self.left_ends();
+                        }
+                    }
                     _ => match view.key(*key) {
                         audit::Key::Stay => {}
                         audit::Key::Close => self.close_pane(true),
@@ -21924,6 +21929,16 @@ impl App {
             },
             "background" if self.options.side.is_none() => self.background(),
             "status" | "background" => {}
+            // A call's `▸` or `▾` in `/audit` clicked: picked, and its
+            // hosts opened or closed.
+            "audit-fold" => {
+                if let Ok(id) = id.parse::<i64>()
+                    && let Some(view) = self.watch.as_mut().and_then(|w| w.audit.as_mut())
+                {
+                    view.toggle(id);
+                    self.pane_keys = true;
+                }
+            }
             // A row of a list in the pane clicked: picked, then `enter`.
             "row" => {
                 let Ok(at) = id.parse::<usize>() else {
@@ -29026,6 +29041,7 @@ impl App {
                         .collect();
                     let mut marks = row_marks(&lines, &view.starts());
                     marks.extend(agent_marks(view.agents()));
+                    fold_marks(&mut marks, view.folds());
                     pane.set_card_marked(lines, marks, &view.keys());
                     pane.foot = None;
                     // A new pick is scrolled to, with the two rows under it.
@@ -31558,6 +31574,23 @@ fn agent_marks(links: links::Agents) -> Vec<(usize, screen::Mark)> {
     (rows.into_iter())
         .map(|(row, buttons)| (row, screen::Mark::Buttons(buttons)))
         .collect()
+}
+
+/// `/audit`'s `▸` and `▾`: a button on the mark's cell of each call that
+/// has hosts, beside its agent's, which opens or closes it as `→` and `←`
+/// do. The card's rows sit a cell in.
+fn fold_marks(marks: &mut Vec<(usize, screen::Mark)>, folds: Vec<(usize, i64)>) {
+    for (row, id) in folds {
+        let button = (1, 2, format!("{}audit-fold/{id}", screen::BUTTON));
+        let buttons = marks.iter_mut().find_map(|(at, mark)| match mark {
+            screen::Mark::Buttons(buttons) if *at == row => Some(buttons),
+            _ => None,
+        });
+        match buttons {
+            Some(buttons) => buttons.insert(0, button),
+            None => marks.push((row, screen::Mark::Buttons(vec![button]))),
+        }
+    }
 }
 
 /// The marks that make each row of a list in the pane a button: a click
@@ -55993,6 +56026,86 @@ mod tests {
         let marked = marked.unwrap_or_else(|| panic!("{:?}", all()));
         assert_eq!(buffer[(2, marked)].symbol(), "•", "{:?}", all());
         assert_ne!(buffer[(4, marked)].symbol(), " ", "{}", row(marked));
+    }
+
+    #[tokio::test]
+    async fn an_audit_calls_mark_opens_its_hosts_and_left_closes_them_before_it_goes_back() {
+        let mut app = app(daemon_answering(|_| json!({})).await);
+        let mut watch = watch_of("calc");
+        let mut audit = audit::View::new(background::Scope {
+            project: "calc".into(),
+            lead: "calc.lead".into(),
+            glob: "calc.*".into(),
+        });
+        audit.loaded(Ok(json!({"rows": [
+            {"id": 7, "bot": "calc.lead", "tool": "shell", "kind": "shell", "place": "sandbox",
+                "approved": "nobody", "outcome": "completed", "at_ms": 0, "preview": "pnpm install",
+                "hosts": [{"host": "registry.npmjs.org", "port": 443, "protocol": "https_connect",
+                    "decision": "allow", "reason": "allow", "first_ms": 0, "last_ms": 0, "count": 3}]},
+        ]})));
+        watch.audit = Some(audit);
+        app.open_pane(pane::Pane::card("audit", PICK_KEYS));
+        app.pane_keys = true;
+        app.watch = Some(watch);
+        let mut terminal =
+            Terminal::new(Shot(ratatui::backend::TestBackend::new(100, 12))).unwrap();
+        app.draw(&mut terminal).unwrap();
+        let drawn = |app: &mut App, terminal: &mut Terminal<Shot>| {
+            app.draw(terminal).unwrap();
+            let buffer = terminal.backend().0.buffer().clone();
+            (0..buffer.area.height)
+                .map(|y| {
+                    (0..buffer.area.width)
+                        .map(|x| buffer[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+        };
+        let opened = |rows: &[String]| {
+            rows.iter()
+                .any(|row| row.contains("registry.npmjs.org:443"))
+        };
+        assert!(!opened(&drawn(&mut app, &mut terminal)));
+        // A click on `▸`: open, picked.
+        app.press("audit-fold/7").await;
+        assert!(opened(&drawn(&mut app, &mut terminal)));
+        // `←` closes it and leaves the keys in the pane.
+        let left = Event::Key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        assert!(app.full_screen(&left));
+        assert!(!opened(&drawn(&mut app, &mut terminal)));
+        assert!(app.pane_keys && app.pane.is_some());
+        // `→` opens it again, and the next two `←` close it, then go back.
+        let right = Event::Key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        app.full_screen(&right);
+        assert!(opened(&drawn(&mut app, &mut terminal)));
+        app.full_screen(&left);
+        app.full_screen(&left);
+        assert!(
+            !app.pane_keys,
+            "with nothing to close ← gives the keys back"
+        );
+    }
+
+    #[test]
+    fn an_audit_calls_fold_button_sits_on_its_mark_beside_its_agents_link() {
+        let mut marks = agent_marks(vec![(2, 10, 14, "calc.lead".into())]);
+        fold_marks(&mut marks, vec![(2, 7), (5, 8)]);
+        let buttons: Vec<(usize, screen::Buttons)> = (marks.into_iter())
+            .filter_map(|(row, mark)| match mark {
+                screen::Mark::Buttons(buttons) => Some((row, buttons)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(buttons.len(), 2);
+        assert_eq!(
+            buttons[0].1[0],
+            (1, 2, format!("{}audit-fold/7", screen::BUTTON))
+        );
+        assert_eq!(buttons[0].1[1].0, 11);
+        assert_eq!(
+            buttons[1],
+            (5, vec![(1, 2, format!("{}audit-fold/8", screen::BUTTON))])
+        );
     }
 
     #[tokio::test]
