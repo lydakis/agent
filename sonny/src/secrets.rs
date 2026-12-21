@@ -246,7 +246,8 @@ pub async fn let_read(client: &agent_client::Client, bot: &str) -> bool {
         Err(error) => return error.code == "bot_not_found",
     };
     let (dir, id) = (place(&root, bot, Scope::Agent), record["bot_id"].as_i64());
-    if let Some(dir) = dir.filter(|dir| stale(dir, id)) {
+    let store = client.identity().unwrap_or_default();
+    if let Some(dir) = dir.filter(|dir| stale(dir, store, id)) {
         let _ = tokio::task::spawn_blocking(move || remove_path(&dir)).await;
     }
     let of_project = of_project(client, record, &crate::served::project_of(bot)).await;
@@ -279,21 +280,34 @@ async fn of_project(client: &agent_client::Client, mut record: Value, project: &
     }
 }
 
-/// The file in an agent's folder naming the agent it is for, by id.
+/// The file in an agent's folder naming the agent it is for: its
+/// daemon's store, by identity, on one line, and its id there on the next.
 const OWNER: &str = ".owner";
 
-/// Whether the agent folder `dir` is there for another agent than the one
-/// with id `id`: one gone before it of the same name.
-fn stale(dir: &Path, id: Option<i64>) -> bool {
-    let owner = std::fs::read_to_string(dir.join(OWNER)).ok();
-    dir.exists() && owner.and_then(|owner| owner.trim().parse().ok()) != id
+/// The id of the agent the folder `dir` is for, as `store` has it: none
+/// for a folder that names no agent, and for one of another store's
+/// agents, `Err`, as only its own daemon's host may judge it gone.
+fn owner(dir: &Path, store: &str) -> Result<Option<i64>, ()> {
+    let Ok(text) = std::fs::read_to_string(dir.join(OWNER)) else {
+        return Ok(None);
+    };
+    match text.split_once('\n') {
+        Some((of, id)) if of == store => Ok(id.trim().parse().ok()),
+        _ => Err(()),
+    }
 }
 
-/// The agent folder `dir` made for the agent with id `id`, and what one
-/// before it of the same name kept there removed.
-fn own(dir: &Path, id: i64) -> std::io::Result<()> {
+/// Whether the agent folder `dir` is there for another agent of `store`
+/// than the one with id `id`: one gone before it of the same name.
+fn stale(dir: &Path, store: &str, id: Option<i64>) -> bool {
+    dir.exists() && owner(dir, store).is_ok_and(|owner| owner != id)
+}
+
+/// The agent folder `dir` made for the agent of `store` with id `id`, and
+/// what one before it of the same name kept there removed.
+fn own(dir: &Path, store: &str, id: i64) -> std::io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
-    if stale(dir, Some(id)) {
+    if stale(dir, store, Some(id)) {
         remove_path(dir)?;
     }
     made(dir)?;
@@ -303,7 +317,7 @@ fn own(dir: &Path, id: i64) -> std::io::Result<()> {
         .truncate(true)
         .mode(0o600)
         .open(dir.join(OWNER))?;
-    file.write_all(id.to_string().as_bytes())
+    file.write_all(format!("{store}\n{id}").as_bytes())
 }
 
 /// [`let_read`] for every open agent, a page of the daemon's listing at a
@@ -517,7 +531,8 @@ pub fn agents(root: &Path) -> Vec<String> {
 /// [`forget`] for `bot`, as the tool host hears it was closed or
 /// deleted, unless it is open again by now: the same agent, not another
 /// made since with its name ([`stale`]). Nothing is asked of the daemon
-/// for one with no secrets of its own.
+/// for one with no secrets of its own, and nothing is done with those of
+/// another store's agent, which its own daemon's host judges.
 pub async fn forget_closed(client: &agent_client::Client, bot: &str) {
     let Some(root) = root() else {
         return;
@@ -526,8 +541,14 @@ pub async fn forget_closed(client: &agent_client::Client, bot: &str) {
         return;
     }
     let dir = root.join("agents").join(bot);
+    let store = client.identity().unwrap_or_default();
+    if owner(&dir, store).is_err() {
+        return;
+    }
     match client.request("inspect", json!({"bot": bot})).await {
-        Ok(record) if record["closed_ms"].is_null() && !stale(&dir, record["bot_id"].as_i64()) => {
+        Ok(record)
+            if record["closed_ms"].is_null() && !stale(&dir, store, record["bot_id"].as_i64()) =>
+        {
             return;
         }
         Ok(_) => {}
@@ -653,8 +674,9 @@ pub async fn give(
                 Scope::Project => None,
             };
             let request = request.clone();
+            let store = client.identity().unwrap_or_default().to_owned();
             let saved = tokio::task::spawn_blocking(move || {
-                owner.map_or(Ok(()), |owner| own(&dir, owner))?;
+                owner.map_or(Ok(()), |owner| own(&dir, &store, owner))?;
                 save(&dir, &request, &values)
             })
             .await
@@ -1167,12 +1189,15 @@ mod tests {
     fn an_agent_folder_is_for_the_agent_it_was_saved_for() {
         let root = root();
         let dir = place(&root, "tally.halves", Scope::Agent).unwrap();
-        assert!(!stale(&dir, Some(3)), "none yet");
-        own(&dir, 3).unwrap();
+        assert!(!stale(&dir, "s1", Some(3)), "none yet");
+        own(&dir, "s1", 3).unwrap();
         save(&dir, &stripe(), &["made-up one".into()]).unwrap();
-        assert!(!stale(&dir, Some(3)));
-        assert!(stale(&dir, Some(4)));
-        own(&dir, 4).unwrap();
+        assert!(!stale(&dir, "s1", Some(3)));
+        assert!(stale(&dir, "s1", Some(4)));
+        // Another store's host leaves it to its own daemon's.
+        assert!(!stale(&dir, "s2", Some(4)));
+        assert_eq!(owner(&dir, "s2"), Err(()));
+        own(&dir, "s1", 4).unwrap();
         assert_eq!(
             names(&dir),
             Vec::<String>::new(),
