@@ -4735,9 +4735,10 @@ async fn run() -> Result<bool, String> {
     set_measure(settings.text_width);
     app.drag_width = settings.drag_width;
     // Listening the window before left on is this one's now, unless
-    // listen was turned off meanwhile.
+    // listen was turned off meanwhile: stopped once voice, which may be
+    // reading, has come too ([`App::voice_comes`]).
     app.listen = listen::Listen::left();
-    app.listen_turned(settings.listen);
+    app.screen.listen = settings.listen;
     margin::set_limits(settings.margin_notes, settings.margin_note_lines);
     app.blanks.store = Some(app.options.store.clone());
     app.set_template_settings(&settings);
@@ -25047,6 +25048,9 @@ impl App {
             None => self.history().await,
         }
         self.voice_comes();
+        if !self.screen.listen {
+            self.listen_turned(false);
+        }
     }
 
     fn voice_comes(&mut self) {
@@ -60577,6 +60581,26 @@ mod tests {
             context.contains("Run the tests") && context.contains("All 40 tests pass."),
             "{context}"
         );
+    }
+
+    #[tokio::test]
+    async fn listen_turned_off_meanwhile_stops_what_voice_reads_once_it_comes() {
+        let _left = VOICE_LEFT.lock().await;
+        let client = daemon_answering(|_| json!({})).await;
+        // A reply read through voice as the window goes to another agent.
+        let (voice, mut hears, _says) = mock_voice();
+        let mut left = app(client.clone());
+        left.voice = Some(voice);
+        left.listen.queued(4);
+        left.voice_leaves();
+        left.listen_leaves();
+        // Listen was turned off meanwhile: the next window stops it once
+        // voice, which reads it, has come.
+        let mut next = app(client);
+        next.listen = listen::Listen::left();
+        next.first_page().await;
+        assert!(next.voice.is_some() && !next.listen.busy());
+        assert_eq!(told(&mut hears).await, json!({"type": "stop_reading"}));
     }
 
     #[tokio::test]
