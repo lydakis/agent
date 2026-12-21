@@ -110,6 +110,7 @@ mod said;
 mod scheduler;
 mod screen;
 mod secrets;
+mod secrets_view;
 mod seed;
 mod served;
 mod settings;
@@ -6452,7 +6453,7 @@ fn unknown_command(prompt: &str) -> Option<String> {
 /// the slash: name and what it does, in the Sonny Rulebook's order (talk,
 /// agents, this agent, work without you, every project, Sonny). Each
 /// has one name.
-const COMMANDS: [(&str, &str); 31] = [
+const COMMANDS: [(&str, &str); 32] = [
     ("/side", "Start a side chat with a copy of this agent"),
     ("/zen", "Talk about one thing and keep the rest for later"),
     ("/voice", "Talk with this agent out loud"),
@@ -6471,6 +6472,10 @@ const COMMANDS: [(&str, &str); 31] = [
     (
         "/memory",
         "Show what agents remember about you and this project",
+    ),
+    (
+        "/secrets",
+        "Show the secrets you gave agents, and remove them",
     ),
     ("/model", "Pick the model, effort and speed"),
     (
@@ -7413,6 +7418,8 @@ struct Watch {
     sky: Option<sky::View>,
     /// `/problems` holds it instead.
     problems: Option<problems_view::View>,
+    /// `/secrets` holds it instead.
+    secrets: Option<secrets_view::View>,
     /// The row of the picked item (`/background`'s, `/commons`'s or
     /// `/status`'s) as the pane last drew it, so a new pick scrolls to it
     /// and scrolling otherwise stays put.
@@ -7598,6 +7605,7 @@ impl Watch {
             && self.memory.is_none()
             && self.sky.is_none()
             && self.problems.is_none()
+            && self.secrets.is_none()
     }
 
     /// `/status` as rows of its own: no other view and no run's page over
@@ -7935,6 +7943,8 @@ struct App {
     /// Whether the open cards were last drawn with this agent closed,
     /// when their requests went away.
     secrets_gone: bool,
+    /// Where the secrets the person gives are kept ([`secrets::root`]).
+    secrets_root: Option<PathBuf>,
     /// The questions of agents below answered from this agent's windows,
     /// kept beside its reactions so a replay draws each where it was
     /// ([`answered`]).
@@ -10482,6 +10492,7 @@ impl App {
             secrets_settled: HashMap::new(),
             secret_typing: Default::default(),
             secrets_gone: false,
+            secrets_root: secrets::root(),
             answered: answered::Answered::default(),
             drawn_after: HashMap::new(),
             cards_kept: 0,
@@ -18311,6 +18322,7 @@ impl App {
                 || (watch.memory.as_ref()).is_some_and(|view| view.finding())
                 || (watch.audit.as_ref()).is_some_and(|view| view.finding())
                 || (watch.problems.as_ref()).is_some_and(|view| view.finding())
+                || (watch.secrets.as_ref()).is_some_and(|view| view.finding())
         })
     }
 
@@ -18355,6 +18367,7 @@ impl App {
             memory: None,
             sky: None,
             problems: None,
+            secrets: None,
             picked: None,
             pick: None,
             helpers: Vec::new(),
@@ -18623,6 +18636,7 @@ impl App {
             memory: None,
             sky: None,
             problems: None,
+            secrets: None,
             picked: None,
             pick: None,
             helpers: Vec::new(),
@@ -18773,6 +18787,7 @@ impl App {
             memory: None,
             sky: None,
             problems: None,
+            secrets: None,
             picked: None,
             pick: None,
             helpers: Vec::new(),
@@ -18811,6 +18826,7 @@ impl App {
             memory: None,
             sky: None,
             problems: None,
+            secrets: None,
             picked: None,
             pick: None,
             helpers: Vec::new(),
@@ -18888,6 +18904,7 @@ impl App {
             memory: Some(view),
             sky: None,
             problems: None,
+            secrets: None,
             picked: None,
             pick: None,
             helpers: Vec::new(),
@@ -18928,6 +18945,7 @@ impl App {
             memory: None,
             sky: None,
             problems: Some(view),
+            secrets: None,
             picked: None,
             pick: None,
             helpers: Vec::new(),
@@ -18941,6 +18959,41 @@ impl App {
             sent: None,
         });
         self.open_pane(pane::Pane::card("problems", STATUS_KEYS));
+    }
+
+    /// The secrets the person gave agents, every project's, this one's
+    /// first: `/secrets` in the pane, as `/memory` is, until Esc.
+    fn secrets(&mut self) {
+        let view = secrets_view::View::open(self.secrets_root.clone(), self.scope().project);
+        self.watch = Some(Watch {
+            project: self.scope().project,
+            rows: Vec::new(),
+            read: Instant::now(),
+            alerts: Vec::new(),
+            machine: Vec::new(),
+            machine_open: false,
+            open: Vec::new(),
+            background: None,
+            usage: None,
+            audit: None,
+            commons: None,
+            memory: None,
+            sky: None,
+            problems: None,
+            secrets: Some(view),
+            picked: None,
+            pick: None,
+            helpers: Vec::new(),
+            more: false,
+            run: None,
+            stop: None,
+            listed: true,
+            drawn: Default::default(),
+            finding: None,
+            asked: Default::default(),
+            sent: None,
+        });
+        self.open_pane(pane::Pane::card("secrets", STATUS_KEYS));
     }
 
     /// What the agents of every project share: `/commons` in the pane,
@@ -18967,6 +19020,7 @@ impl App {
             memory: None,
             sky: None,
             problems: None,
+            secrets: None,
             picked: None,
             pick: None,
             helpers: Vec::new(),
@@ -19034,6 +19088,7 @@ impl App {
                 self.woken.clone(),
             )),
             problems: None,
+            secrets: None,
             picked: None,
             pick: None,
             helpers: Vec::new(),
@@ -19130,7 +19185,7 @@ impl App {
         // `/memory` reads when it opens, on `a` and after a removal only;
         // `/problems` as it opens and as a report comes.
         if let Some(watch) = &mut self.watch
-            && (watch.memory.is_some() || watch.problems.is_some())
+            && (watch.memory.is_some() || watch.problems.is_some() || watch.secrets.is_some())
         {
             watch.read = Instant::now();
             return;
@@ -20293,6 +20348,14 @@ impl App {
             {
                 return true;
             }
+            Event::Paste(text)
+                if self.pane_keys
+                    && self.finding.is_none()
+                    && let Some(view) = self.watch.as_mut().and_then(|w| w.secrets.as_mut())
+                    && view.paste(text) =>
+            {
+                return true;
+            }
             // A paste over a preview or `/status` is for the composer,
             // which comes back into view to show it.
             Event::Paste(_) if self.pane_keys && self.finding.is_none() => {
@@ -20531,6 +20594,7 @@ impl App {
             && watch.memory.is_none()
             && watch.sky.is_none()
             && watch.problems.is_none()
+            && watch.secrets.is_none()
         {
             let plain = !(key.modifiers)
                 .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER);
@@ -20667,6 +20731,7 @@ impl App {
             && watch.memory.is_none()
             && watch.sky.is_none()
             && watch.problems.is_none()
+            && watch.secrets.is_none()
             && watch.run.is_none()
             && watch.stop.is_none()
         {
@@ -20990,6 +21055,30 @@ impl App {
                 }
                 return true;
             }
+            // `/secrets` takes its own keys: picking, `x` to remove and
+            // its confirm, a find.
+            if self.pane_keys
+                && pane.is_card()
+                && let Some(view) = self.watch.as_mut().and_then(|w| w.secrets.as_mut())
+            {
+                match key.code {
+                    _ if switches(key) || key.code == KeyCode::Tab => self.pane_keys = false,
+                    _ if copy && let Some(text) = pane.screen.selected() => {
+                        pane.screen.unselect();
+                        self.copied(&text);
+                    }
+                    KeyCode::PageUp => pane.screen.page(true),
+                    KeyCode::PageDown => pane.screen.page(false),
+                    KeyCode::Char(' ') if !view.finding() => pane.screen.page(false),
+                    KeyCode::Home => pane.screen.hold(usize::MAX),
+                    KeyCode::End => pane.screen.latest(),
+                    _ => match view.key(*key) {
+                        secrets_view::Key::Stay => {}
+                        secrets_view::Key::Close => self.close_pane(true),
+                    },
+                }
+                return true;
+            }
             // `/usage` takes its own keys: the period, whose, cached reads.
             if self.pane_keys
                 && pane.is_card()
@@ -21063,7 +21152,8 @@ impl App {
                             && watch.commons.is_none()
                             && watch.memory.is_none()
                             && watch.sky.is_none()
-                            && watch.problems.is_none() =>
+                            && watch.problems.is_none()
+                            && watch.secrets.is_none() =>
                     {
                         watch.more = !watch.more
                     }
@@ -21078,6 +21168,7 @@ impl App {
                             && watch.memory.is_none()
                             && watch.sky.is_none()
                             && watch.problems.is_none()
+                            && watch.secrets.is_none()
                             && let Some(Picked::Agent(bot)) = watch.pick.and_then(|pick| {
                                 card_picks(watch, self.width.max(40)).into_iter().nth(pick)
                             })
@@ -21845,6 +21936,10 @@ impl App {
                         // page, as `/memory`'s rows do.
                         view.click(at);
                         watch.picked = None;
+                        self.pane_keys = true;
+                        return;
+                    } else if let Some(view) = &mut watch.secrets {
+                        view.click(at);
                         self.pane_keys = true;
                         return;
                     } else {
@@ -23394,6 +23489,15 @@ impl App {
                 self.notice = Some("/problems is for the agent itself, not a side chat".into());
             } else {
                 self.problems();
+            }
+            return;
+        }
+        if prompt == "/secrets" {
+            self.input.clear();
+            if self.options.side.is_some() {
+                self.notice = Some("/secrets is for the agent itself, not a side chat".into());
+            } else {
+                self.secrets();
             }
             return;
         }
@@ -25747,7 +25851,7 @@ impl App {
             Some(_) => secrets::Outcome::Saved(scope),
             None => secrets::Outcome::Declined,
         };
-        let Some(root) = secrets::root() else {
+        let Some(root) = self.secrets_root.clone() else {
             let why = "no folder to save it in".to_owned();
             self.secret_answered(request.id.clone(), outcome, Err(why));
             return;
@@ -27899,7 +28003,8 @@ impl App {
             && watch.commons.is_none()
             && watch.memory.is_none()
             && watch.sky.is_none()
-            && watch.problems.is_none();
+            && watch.problems.is_none()
+            && watch.secrets.is_none();
         let picks = card_picks(watch, self.width.max(40));
         (open && listing)
             .then(|| watch.pick.and_then(|at| picks.get(at).cloned()))
@@ -28880,6 +28985,27 @@ impl App {
                             true => pane.screen.show_row(0, 0),
                             false => pane.screen.keep_in_view(card.at, 2),
                         }
+                    }
+                }
+            } else if let Some(view) = &mut watch.secrets {
+                pane.find = view.field();
+                let now = std::time::SystemTime::now();
+                if view.fresh(width, now) {
+                    let card = view.card(width, now);
+                    let lines: Vec<Line<'static>> = (card.lines.into_iter())
+                        .map(|line| {
+                            let mut spans = vec![Span::raw(" ")];
+                            spans.extend(line.spans);
+                            Line::from(spans).style(line.style)
+                        })
+                        .collect();
+                    let marks = row_marks(&lines, &card.starts);
+                    pane.set_card_marked(lines, marks, &view.keys());
+                    pane.foot = view.footer();
+                    // A new pick is scrolled to, with the two rows under it.
+                    if watch.picked != Some(card.at) {
+                        watch.picked = Some(card.at);
+                        pane.screen.keep_in_view(card.at, 2);
                     }
                 }
             } else if let Some(view) = &mut watch.audit {
@@ -42849,6 +42975,7 @@ mod tests {
             memory: None,
             sky: None,
             problems: None,
+            secrets: None,
             picked: None,
             pick: None,
             helpers: Vec::new(),
@@ -52618,6 +52745,7 @@ mod tests {
             memory: None,
             sky: None,
             problems: None,
+            secrets: None,
             picked: None,
             pick: None,
             helpers: Vec::new(),
@@ -53126,6 +53254,7 @@ mod tests {
             memory: None,
             sky: None,
             problems: None,
+            secrets: None,
             picked: None,
             pick: None,
             helpers: Vec::new(),
@@ -53211,6 +53340,7 @@ mod tests {
             memory: None,
             sky: None,
             problems: None,
+            secrets: None,
             picked: None,
             pick: Some(1),
             helpers: Vec::new(),
@@ -53358,6 +53488,7 @@ mod tests {
             memory: None,
             sky: None,
             problems: None,
+            secrets: None,
             picked: None,
             pick: None,
             helpers: Vec::new(),
@@ -53482,6 +53613,7 @@ mod tests {
             memory: None,
             sky: None,
             problems: None,
+            secrets: None,
             picked: None,
             pick: Some(0),
             helpers: Vec::new(),
@@ -53565,6 +53697,7 @@ mod tests {
             memory: None,
             sky: None,
             problems: None,
+            secrets: None,
             picked: None,
             pick: None,
             helpers: Vec::new(),
@@ -53610,6 +53743,7 @@ mod tests {
             memory: None,
             sky: None,
             problems: None,
+            secrets: None,
             picked: None,
             pick: None,
             // The task folded with `←`.
@@ -53727,6 +53861,7 @@ mod tests {
             memory: None,
             sky: None,
             problems: None,
+            secrets: None,
             picked: None,
             pick: None,
             helpers: Vec::new(),
@@ -54849,6 +54984,155 @@ mod tests {
 
     /// `/problems` put aside with Esc reads again as a report comes, so
     /// Ctrl+] brings it back with that report in it.
+    /// How a secret card's request ends in [`a_secret_typed_is_in_no_drawn_cell_message_draft_or_history`].
+    #[derive(Clone, Copy, Debug)]
+    enum SecretEnds {
+        Saved,
+        Declined,
+        WentAway,
+    }
+
+    /// The value typed for a secret is in no drawn cell, no message sent
+    /// to the daemon, no history, no draft and no notice after each of
+    /// save, decline and went away; esc with text typed clears it and does
+    /// not decline; a paste with the card open goes to the field alone.
+    #[tokio::test]
+    async fn a_secret_typed_is_in_no_drawn_cell_message_draft_or_history() {
+        let value = "made-up value, thirty-two chars!";
+        for ends in [
+            SecretEnds::Saved,
+            SecretEnds::Declined,
+            SecretEnds::WentAway,
+        ] {
+            let asked = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+            let heard = asked.clone();
+            let client = daemon_answering(move |request| {
+                heard.lock().unwrap().push(request.clone());
+                match request["op"].as_str().unwrap_or_default() {
+                    "messages" => json!({"messages": [{"message": 4, "node": 7}]}),
+                    "history_nodes" => json!({"nodes": [{"turn": 4, "node": 8}]}),
+                    "history_items" => json!({"items": [{"node": 8,
+                        "item": {"type": "function_call", "call_id": "c1"}}]}),
+                    "submit" => json!({"message": 5}),
+                    _ => json!({}),
+                }
+            })
+            .await;
+            let mut app = app(client);
+            app.bot = "tally.halves".into();
+            let root = std::env::temp_dir().join(unique("secret-leak"));
+            app.secrets_root = Some(root.clone());
+            app.commit_secret(secrets::Request {
+                id: secrets::id(4, "c1"),
+                label: "Stripe test key".into(),
+                reason: "To charge in test mode.".into(),
+                url: None,
+                fields: Vec::new(),
+            });
+            let (first, rest) = value.split_at(10);
+            app.key(Event::Paste(first.into())).await;
+            for c in rest.chars() {
+                app.key(Event::Key(KeyCode::Char(c).into())).await;
+            }
+            assert_eq!(app.secret_typed(), value);
+            let mut terminal =
+                Terminal::new(Shot(ratatui::backend::TestBackend::new(100, 30))).unwrap();
+            let shown = |app: &mut App, terminal: &mut Terminal<Shot>| {
+                app.draw(terminal).unwrap();
+                let area = terminal.backend().0.buffer().area;
+                let mut rows: Vec<String> = (0..area.height)
+                    .map(|y| drawn_row(terminal, area, y).0)
+                    .collect();
+                rows.extend(drawn(app));
+                rows.join("\n")
+            };
+            let now = shown(&mut app, &mut terminal);
+            assert!(
+                now.contains("••••••••") && now.contains("32 characters"),
+                "{now}"
+            );
+            assert!(!now.contains(value) && !now.contains(first) && !now.contains(rest));
+            // esc with text typed clears it; the card still waits.
+            app.key(Event::Key(KeyCode::Esc.into())).await;
+            assert_eq!(app.secret_typed(), "");
+            assert!(
+                app.secret_field().is_some(),
+                "esc with text does not decline"
+            );
+            app.key(Event::Paste(value.into())).await;
+            match ends {
+                SecretEnds::Saved => app.key(Event::Key(KeyCode::Enter.into())).await,
+                SecretEnds::Declined => {
+                    app.key(Event::Key(KeyCode::Esc.into())).await;
+                    app.key(Event::Key(KeyCode::Esc.into())).await;
+                }
+                SecretEnds::WentAway => {
+                    app.own_closed = true;
+                    assert!(app.secrets_went_away());
+                }
+            }
+            app.beside_done().await;
+            let now = shown(&mut app, &mut terminal);
+            let said = match ends {
+                SecretEnds::Saved => "✓ Stripe test key saved for halves",
+                SecretEnds::Declined => "✗ You declined Stripe test key",
+                SecretEnds::WentAway => "– The request for Stripe test key went away",
+            };
+            assert!(now.contains(said), "{ends:?}: {now}");
+            let sent = serde_json::to_string(&*asked.lock().unwrap()).unwrap();
+            for place in [
+                now,
+                sent,
+                app.input.to_string(),
+                drafted(&app.input, &app.pictures, &app.quotes),
+                app.notice.clone().unwrap_or_default(),
+                format!("{:?}", app.recall.all()),
+                app.secret_typed().to_owned(),
+            ] {
+                assert!(
+                    !place.contains(value) && !place.contains(first),
+                    "{ends:?}: {place}"
+                );
+            }
+            let saved = std::fs::read_to_string(root.join("agents/tally.halves/stripe-test-key"));
+            match ends {
+                SecretEnds::Saved => assert_eq!(saved.unwrap(), value),
+                _ => assert!(saved.is_err(), "{ends:?} saved nothing"),
+            }
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    /// `/secrets` lists what was given, grouped by project, and never a
+    /// value.
+    #[tokio::test]
+    async fn slash_secrets_lists_what_was_given_and_never_a_value() {
+        let mut app = app(daemon_answering(|_| json!({})).await);
+        app.bot = "tally.halves".into();
+        let root = std::env::temp_dir().join(unique("secrets-view"));
+        app.secrets_root = Some(root.clone());
+        let request = secrets::Request {
+            id: secrets::id(4, "c1"),
+            label: "Stripe test key".into(),
+            reason: String::new(),
+            url: None,
+            fields: Vec::new(),
+        };
+        let dir = secrets::place(&root, "tally.halves", secrets::Scope::Agent).unwrap();
+        secrets::save(&dir, &request, &["made-up value".into()]).unwrap();
+        app.input.set("/secrets");
+        app.submit().await;
+        let watch = app.watch.as_ref().expect("the pane");
+        let view = watch.secrets.as_ref().expect("/secrets open");
+        let rows: Vec<String> = (view.card(100, std::time::SystemTime::now()).lines.iter())
+            .map(|line| line.to_string())
+            .collect();
+        assert_eq!(rows[0], "tally");
+        assert!(rows[1].contains("Stripe test key · halves"), "{rows:?}");
+        assert!(!rows.join("\n").contains("made-up value"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[tokio::test]
     async fn problems_put_aside_read_again_as_a_report_comes() {
         let client = daemon_answering(|_| json!({})).await;
@@ -55793,6 +56077,7 @@ mod tests {
             memory: None,
             sky: None,
             problems: None,
+            secrets: None,
             picked: None,
             pick: None,
             helpers: Vec::new(),
@@ -55843,6 +56128,7 @@ mod tests {
             memory: None,
             sky: None,
             problems: None,
+            secrets: None,
             // Reading a thread: the page as it was scrolled.
             picked: Some(usize::MAX),
             pick: None,
@@ -55894,6 +56180,7 @@ mod tests {
             memory: None,
             sky: None,
             problems: None,
+            secrets: None,
             picked: None,
             pick: Some(0),
             helpers: Vec::new(),

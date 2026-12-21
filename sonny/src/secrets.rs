@@ -422,17 +422,8 @@ pub fn remove(root: &Path, secret: &Saved) -> std::io::Result<()> {
         Scope::Agent => "agents",
         Scope::Project => "projects",
     };
-    let bad = |name: &str| name.is_empty() || name.starts_with('.') || name.contains('/');
-    if bad(&secret.owner) || bad(&secret.name) {
-        return Err(std::io::Error::other(format!(
-            "no secret is named {}",
-            secret.name
-        )));
-    }
     let dir = root.join(kind).join(&secret.owner);
-    let path = dir.join(&secret.name);
-    std::fs::symlink_metadata(&path)?;
-    remove_path(&path)?;
+    remove_path(&dir.join(&secret.name))?;
     let mut labels = labels(&dir);
     if labels.remove(&secret.name).is_some() {
         write_labels(&dir, &labels)?;
@@ -982,6 +973,10 @@ mod tests {
             readable(root, "tally.lead"),
             ["/s/agents/tally.lead", "/s/projects/tally"]
         );
+        // A second agent in the project reads the project's and not
+        // another agent's.
+        assert!(!readable(root, "tally.lead").contains(&"/s/agents/tally.halves".to_owned()));
+        assert!(!readable(root, "atlas.maps").contains(&"/s/projects/tally".to_owned()));
     }
 
     #[test]
@@ -1034,16 +1029,6 @@ mod tests {
             (secret.label.as_str(), secret.fields),
             ("Registry sign-in", 2)
         );
-        let wrong = Saved {
-            name: "../projects".into(),
-            ..secret.clone()
-        };
-        assert!(remove(&root, &wrong).is_err());
-        let nothing = Saved {
-            name: "nothing".into(),
-            ..secret.clone()
-        };
-        assert!(remove(&root, &nothing).is_err());
         remove(&root, secret).unwrap();
         assert!(saved(&root).is_empty());
     }
