@@ -33,9 +33,13 @@ pub struct Listen {
     pub helper: Option<Voice>,
     /// Whether each turn's final answer is read as the turn ends.
     pub auto: bool,
-    /// The replies sent to be read, by node, oldest first: the first is
-    /// the one read, the rest wait.
-    pub line: VecDeque<i64>,
+    /// The readings sent, by their own id and the reply's node, oldest
+    /// first: the first is the one read, the rest wait. Each reading has
+    /// an id of its own, so a late word on one stopped can't end the same
+    /// reply read again.
+    pub line: VecDeque<(String, i64)>,
+    /// Readings sent so far, for the next one's id.
+    sent: u64,
     /// The speech's level as it plays, for the footer.
     pub meter: Meter,
     /// The running turn's latest reply, by node, read as the turn ends
@@ -66,7 +70,7 @@ impl Listen {
 
     /// Whether `node` is waiting to be read or reading.
     pub fn has(&self, node: i64) -> bool {
-        self.line.contains(&node)
+        self.line.iter().any(|(_, queued)| *queued == node)
     }
 
     /// Whether anything is reading or waiting to.
@@ -74,9 +78,12 @@ impl Listen {
         !self.line.is_empty()
     }
 
-    /// Node `node` sent to be read.
-    pub fn queued(&mut self, node: i64) {
-        self.line.push_back(node);
+    /// Node `node` sent to be read: the reading's id, `NODE/N`.
+    pub fn queued(&mut self, node: i64) -> String {
+        self.sent += 1;
+        let id = format!("{node}/{}", self.sent);
+        self.line.push_back((id.clone(), node));
+        id
     }
 
     /// Every reading stopped: the line emptied.
@@ -86,17 +93,14 @@ impl Listen {
 
     /// The reply being read, whose listen mark is lit.
     pub fn read(&self) -> Option<i64> {
-        self.line.front().copied()
+        self.line.front().map(|(_, node)| *node)
     }
 
     /// The helper says reading `id` is `state`: what the line is now.
     pub fn reading(&mut self, id: &str, state: &str) {
-        let Ok(node) = id.parse::<i64>() else {
-            return;
-        };
         match state {
             "started" => self.meter = Meter::default(),
-            "ended" | "stopped" | "failed" => self.line.retain(|queued| *queued != node),
+            "ended" | "stopped" | "failed" => self.line.retain(|(queued, _)| queued != id),
             _ => {}
         }
     }
@@ -306,18 +310,22 @@ mod tests {
     #[test]
     fn a_reading_moves_through_the_line_as_the_helper_says() {
         let mut listen = Listen::default();
-        for node in [4, 7, 9] {
-            listen.queued(node);
-        }
+        let ids: Vec<String> = [4, 7, 9].map(|node| listen.queued(node)).into();
+        assert_eq!(ids, ["4/1", "7/2", "9/3"]);
         // The first in line is the one read, from the moment it is sent.
         assert_eq!(listen.read(), Some(4));
-        listen.reading("4", "started");
-        listen.reading("4", "ended");
+        listen.reading("4/1", "started");
+        listen.reading("4/1", "ended");
         assert_eq!(listen.read(), Some(7));
         // One stopped before it was read leaves the one read alone.
-        listen.reading("9", "stopped");
-        assert_eq!(Vec::from(listen.line.clone()), [7]);
-        listen.reading("7", "failed");
+        listen.reading("9/3", "stopped");
+        assert_eq!(listen.line, [("7/2".to_owned(), 7)]);
+        // A reply read again is a reading of its own: the late word on
+        // its first reading leaves the second in line.
+        assert_eq!(listen.queued(7), "7/4");
+        listen.reading("7/2", "stopped");
+        assert_eq!(listen.line, [("7/4".to_owned(), 7)]);
+        listen.reading("7/4", "failed");
         assert!(!listen.busy() && listen.read().is_none());
     }
 

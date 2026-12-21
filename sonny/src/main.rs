@@ -14494,6 +14494,8 @@ impl App {
             // An answer goes back to the newest rows, where what it starts
             // comes, as sending does.
             self.screen.latest();
+            // A picked answer stops every reading, as a typed one does.
+            self.listen_stop();
             match &ask.task {
                 Some(_) => self.answer_task(&ask, &answer, &[], None, None),
                 None => self.send(answer, None, (false, false), &[], Then::Closes(ask)),
@@ -17592,9 +17594,7 @@ impl App {
                 {
                     self.voice_reply(turn);
                 }
-                if self.listen.answer.is_some() && !self.listen.called {
-                    self.listen_answer();
-                }
+                self.listen_answer();
                 // A reaction was drawn when it was sent.
                 if let Some(node) = data["node"].as_i64()
                     && let Some(item) = read.items.first()
@@ -18619,6 +18619,7 @@ impl App {
             .map_or(&watch.asked.own, |task| &task.bot)
             .clone();
         let answer = asks::answer(&ask, &n.to_string());
+        self.listen_stop();
         match &ask.task {
             Some(_) => self.answer_task(&ask, &answer, &[], None, None),
             None => self.send(answer, None, (false, false), &[], Then::Closes(ask.clone())),
@@ -22673,7 +22674,7 @@ impl App {
             self.margin_opens = settings.margin_opens;
             self.agent_opens = settings.agent_opens;
             self.drag_width = settings.drag_width;
-            self.screen.listen = settings.listen;
+            self.listen_turned(settings.listen);
             margin::set_limits(settings.margin_notes, settings.margin_note_lines);
             self.set_template_settings(&settings);
             if self.view != settings.view {
@@ -25353,8 +25354,16 @@ impl App {
             return;
         }
         if let Some(voice) = &mut self.voice {
-            voice.read(node, words);
-            self.listen.queued(node);
+            // Started before listen was on, voice's helper has no voice
+            // to read with.
+            if !voice.reads {
+                self.notice = Some(
+                    "✗ listen stopped: voice started before listen was on · turn /voice off and on"
+                        .into(),
+                );
+                return;
+            }
+            voice.read(&self.listen.queued(node), words);
             return;
         }
         if self.listen.helper.is_none() {
@@ -25373,9 +25382,20 @@ impl App {
                 }
             }
         }
+        let id = self.listen.queued(node);
         if let Some(helper) = &mut self.listen.helper {
-            helper.read(node, words);
-            self.listen.queued(node);
+            helper.read(&id, words);
+        }
+    }
+
+    /// Listen set up or not, as `/config` has it: turned off, nothing more
+    /// is read, auto going off and what reads or waits stopping.
+    fn listen_turned(&mut self, on: bool) {
+        self.screen.listen = on;
+        if !on {
+            self.listen.auto = false;
+            self.listen.answer = None;
+            self.listen_stop();
         }
     }
 
@@ -25435,7 +25455,10 @@ impl App {
     /// the answer voice would narrate, word for word and whatever its
     /// length.
     fn listen_answer(&mut self) {
+        // A reply a call came after was a step, not the turn's answer, even
+        // when the turn ends there, stopped or failed: let go unread.
         if let Some((node, answer)) = self.listen.answer.take()
+            && !self.listen.called
             && self.listen.auto
             && self.voice.is_none()
         {
@@ -37693,12 +37716,18 @@ mod tests {
         assert_eq!(app.asking().map(|a| a.id.as_str()), Some("ask:1/c2"));
         assert!(app.unpinned.is_empty());
         app.input.clear();
+        // A picked answer stops every reading, as a typed one does.
+        let (helper, mut hears, _says) = mock_voice();
+        app.listen.helper = Some(helper);
+        app.listen.queued(9);
         app.press("answer/0/ask:1/c2").await;
         app.beside_done().await;
         assert_eq!(
             sent.lock().unwrap().last().unwrap(),
             "You asked (ask:1/c2): Tag it?\n\nKeep it"
         );
+        assert_eq!(told(&mut hears).await, json!({"type": "stop_reading"}));
+        assert!(!app.listen.busy() && app.listen.helper.is_none());
         assert_eq!(app.asks, [ask("ask:1/c3", "Keep the old API?")]);
         // The agent's close closes it.
         app.related(&asks::closed_relation("c3", 10, "moot"));
@@ -59847,14 +59876,14 @@ mod tests {
         // Read as Sonny draws its words; its mark lit from the click.
         assert_eq!(
             told(&mut hears).await,
-            json!({"type": "read", "id": "4", "text": "I merged it."})
+            json!({"type": "read", "id": "4/1", "text": "I merged it."})
         );
         assert_eq!(app.listen.read(), Some(4));
         reader_says(
             &mut app,
             &mut says,
             &[
-                json!({"type": "reading", "id": "4", "state": "started"}),
+                json!({"type": "reading", "id": "4/1", "state": "started"}),
                 json!({"type": "levels", "mic": 0, "voice": 5}),
             ],
         )
@@ -59866,13 +59895,13 @@ mod tests {
         app.press("listen/7").await;
         app.beside_done().await;
         assert_eq!(told(&mut hears).await, json!({"type": "stop_reading"}));
-        assert_eq!(told(&mut hears).await["id"], "7");
-        assert_eq!(Vec::from(app.listen.line.clone()), [7]);
+        assert_eq!(told(&mut hears).await["id"], "7/2");
+        assert_eq!(app.listen.read(), Some(7));
         // The first's late `stopped` leaves the second read.
         reader_says(
             &mut app,
             &mut says,
-            &[json!({"type": "reading", "id": "4", "state": "stopped"})],
+            &[json!({"type": "reading", "id": "4/1", "state": "stopped"})],
         )
         .await;
         assert_eq!(app.listen.read(), Some(7));
@@ -59889,7 +59918,7 @@ mod tests {
         let mut app = app(replying("Merged.").await);
         app.width = 80;
         app.screen.listen = true;
-        let (helper, mut hears, _says) = mock_voice();
+        let (helper, mut hears, mut says) = mock_voice();
         app.listen.helper = Some(helper);
         app.listen.auto = true;
         // A click on the lit mark stops it; auto keeps the helper.
@@ -59899,6 +59928,20 @@ mod tests {
         app.press("listen/4").await;
         assert_eq!(told(&mut hears).await, json!({"type": "stop_reading"}));
         assert!(!app.listen.busy() && app.listen.helper.is_some());
+        // Read again before the first reading's late `stopped` came: that
+        // word ends the first reading, not the new one.
+        app.press("listen/4").await;
+        app.beside_done().await;
+        assert_eq!(told(&mut hears).await["id"], "4/2");
+        reader_says(
+            &mut app,
+            &mut says,
+            &[json!({"type": "reading", "id": "4/1", "state": "stopped"})],
+        )
+        .await;
+        assert_eq!(app.listen.read(), Some(4));
+        app.press("listen/4").await;
+        assert_eq!(told(&mut hears).await, json!({"type": "stop_reading"}));
         assert!(
             app.footer_line(80)
                 .to_string()
@@ -59945,7 +59988,7 @@ mod tests {
         // Past voice's 990 tokens, read whole all the same.
         assert_eq!(
             told(&mut hears).await,
-            json!({"type": "read", "id": "4", "text": long})
+            json!({"type": "read", "id": "4/1", "text": long})
         );
         // A reply a steer keeps from ending its turn is read as the steer
         // joins, as voice tells it.
@@ -59954,7 +59997,31 @@ mod tests {
             .await;
         app.daemon(turn_event("steered", 2, json!({"message": 7})))
             .await;
-        assert_eq!(told(&mut hears).await["id"], "6");
+        assert_eq!(told(&mut hears).await["id"], "6/2");
+        // A reply a call came after is a step, not the answer, though the
+        // turn ends there, stopped.
+        app.listen.cleared();
+        app.daemon(turn_event("message", 2, json!({"node": 8})))
+            .await;
+        app.daemon(turn_event("tool_started", 2, json!({"name": "shell"})))
+            .await;
+        app.daemon(turn_event(
+            "turn_finished",
+            2,
+            json!({"status": "interrupted"}),
+        ))
+        .await;
+        assert!(!app.listen.busy());
+        // Listen turned off in /config: auto goes off with it, and what
+        // reads stops.
+        app.press("listen/4").await;
+        app.beside_done().await;
+        assert_eq!(told(&mut hears).await["id"], "4/3");
+        app.listen_turned(false);
+        assert_eq!(told(&mut hears).await, json!({"type": "stop_reading"}));
+        assert!(!app.listen.auto && !app.listen.busy() && app.listen.helper.is_none());
+        app.listen_turned(true);
+        app.listen.auto = true;
         // Voice on turns it off: voice speaks each answer itself.
         app.listen.cleared();
         app.voice = Some(mock_voice().0);
@@ -59967,13 +60034,24 @@ mod tests {
     async fn with_voice_on_a_reading_goes_to_voice_s_helper_and_polly_failures_name_what_to_add() {
         let mut app = app(replying("Merged.").await);
         app.screen.listen = true;
-        let (voice, mut hears, mut says) = mock_voice();
+        let (mut voice, mut hears, mut says) = mock_voice();
+        // Voice started before listen was on has no voice to read with.
+        app.voice = Some(voice);
+        app.press("listen/4").await;
+        app.beside_done().await;
+        assert_eq!(
+            app.notice.as_deref(),
+            Some("✗ listen stopped: voice started before listen was on · turn /voice off and on")
+        );
+        assert!(!app.listen.busy());
+        voice = app.voice.take().unwrap();
+        voice.reads = true;
         app.voice = Some(voice);
         app.press("listen/4").await;
         app.beside_done().await;
         assert_eq!(
             told(&mut hears).await,
-            json!({"type": "read", "id": "4", "text": "Merged."})
+            json!({"type": "read", "id": "4/1", "text": "Merged."})
         );
         assert!(app.listen.helper.is_none() && app.listen.read() == Some(4));
         // Voice's part alone: its own meter has the reading.
@@ -59984,7 +60062,7 @@ mod tests {
             &mut says,
             &[
                 json!({"type": "error", "code": "polly_denied", "detail": "AccessDeniedException"}),
-                json!({"type": "reading", "id": "4", "state": "failed"}),
+                json!({"type": "reading", "id": "4/1", "state": "failed"}),
             ],
         )
         .await;

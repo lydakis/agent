@@ -440,7 +440,7 @@ pub enum Came {
         input: Value,
         talk: String,
     },
-    /// A reading of `/listen`'s, by the node it reads: `started`,
+    /// A reading of `/listen`'s, by its id: `started`,
     /// `ended`, `stopped` or `failed`.
     Reading {
         id: String,
@@ -775,6 +775,8 @@ pub struct Voice {
     /// this one's name: what it tells meanwhile was said to the agent
     /// before, so it is sent to neither (George, 12-15).
     pub arriving: bool,
+    /// Whether its start set listen up, so it takes `/listen`'s readings.
+    pub reads: bool,
     /// The `start` frame, until the window's conversation is read for it
     /// ([`Voice::begin`]), and the frames written meanwhile, which go
     /// after it.
@@ -835,6 +837,7 @@ impl Voice {
         voice.live = start["model"]
             .as_str()
             .is_some_and(|model| model.starts_with("openai/"));
+        voice.reads = start.get("listen").is_some();
         voice.starting = Some((start, Vec::new()));
         Ok(voice)
     }
@@ -857,6 +860,7 @@ impl Voice {
     /// the background.
     #[cfg(test)]
     pub fn starting_with(mut self, start: Value) -> Self {
+        self.reads = start.get("listen").is_some();
         self.starting = Some((start, Vec::new()));
         self
     }
@@ -912,6 +916,7 @@ impl Voice {
             spoken: None,
             renewing: false,
             arriving: false,
+            reads: false,
             starting: None,
         }
     }
@@ -993,10 +998,10 @@ impl Voice {
         }
     }
 
-    /// `/listen`'s reading of node `id`: `text`, read aloud after any
-    /// reading before it.
-    pub fn read(&mut self, id: i64, text: String) {
-        self.write(json!({"type": "read", "id": id.to_string(), "text": text}));
+    /// `/listen`'s reading `id`: `text`, read aloud after any reading
+    /// before it.
+    pub fn read(&mut self, id: &str, text: String) {
+        self.write(json!({"type": "read", "id": id, "text": text}));
     }
 
     /// Every reading of `/listen`'s stopped: the one playing and those
