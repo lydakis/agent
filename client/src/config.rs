@@ -1896,6 +1896,13 @@ pub fn programs() -> Option<PathBuf> {
     std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".agent/sonny/programs"))
 }
 
+/// Where Sonny keeps the secrets the person gives agents,
+/// `~/.agent/sonny/secrets`: kept from agents ([`crate::hidden`]), each of
+/// which reads its own part of it again by its `readable` setting.
+pub fn secrets() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".agent/sonny/secrets"))
+}
+
 /// Where the agent's clients keep the sockets of programs they run outside
 /// the sandbox for bots, `~/.agent/run`, such as Sonny's agent-desktop
 /// host and agent-browser sessions: the daemon walls it off from every

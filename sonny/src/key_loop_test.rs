@@ -1247,9 +1247,9 @@ const WRITES: &[&str] = &["/resume"];
 /// Read from this machine's files, not asked of the daemon, so no reply
 /// holds the read back: it can land before the first frame, and the
 /// empty sentence it draws then says what was read (memory, in a test
-/// home that keeps no facts, and the problems beside a test store that
-/// has none).
-const READ_HERE: &[&str] = &["/memory", "/problems"];
+/// home that keeps no facts, the problems beside a test store that has
+/// none, and the secrets of a test home that keeps none).
+const READ_HERE: &[&str] = &["/memory", "/problems", "/secrets"];
 
 /// What the probe shows now, every row.
 fn screen_now(frames: &Mutex<Vec<(Instant, String, String)>>) -> String {

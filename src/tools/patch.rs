@@ -301,7 +301,7 @@ impl Patch {
                     chunks,
                 } => {
                     let source = workspace.join(path);
-                    let mut opened = files::open_std(&source, hidden).await?;
+                    let mut opened = files::open_std(&source, hidden, &[]).await?;
                     // Reading, checking and matching grow with the file: in
                     // one job off the runtime's thread.
                     let (chunks, name) = (chunks.clone(), path.clone());
