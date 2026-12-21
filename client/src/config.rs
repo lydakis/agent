@@ -1329,6 +1329,7 @@ mod tests {
         assert_eq!(home(), Some(person.join(".agent")));
         assert_eq!(home_in(Path::new("/h")), Path::new("/h/.agent"));
         assert_eq!(path(), Some(person.join(".agent/config.toml")));
+        assert_eq!(secrets(), Some(person.join(".agent/secrets")));
         // Named: `~` read as the home, a relative path from here.
         let named = |given: &str| named_home(std::ffi::OsStr::new(given), Some(Path::new("/h")));
         assert_eq!(named("~/apps/.sonny"), Some("/h/apps/.sonny".into()));
