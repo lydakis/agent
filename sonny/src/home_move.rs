@@ -1253,6 +1253,7 @@ mod tests {
             let home = self.0.display();
             self.put(".agent/sonny/FEATURES.md", "features");
             self.put(".agent/sonny/links/mine.json", "{}");
+            self.put(".agent/sonny/secrets/agents/a/token", "s3cret");
             self.put(".agent/links/sock", "");
             self.put(".agent/state.sqlite", "store");
             self.put(
@@ -1393,6 +1394,7 @@ mod tests {
         assert!(std::fs::symlink_metadata(home.old()).is_err());
         assert_eq!(home.read(".sonny/FEATURES.md"), "features");
         assert!(new.join("linked/mine.json").exists() && new.join("links/sock").exists());
+        assert_eq!(home.read(".sonny/secrets/agents/a/token"), "s3cret");
         assert!(!new.join(SONNY).exists() && !new.join(MARKER).exists());
         let config = home.read(".sonny/config.toml");
         assert!(config.starts_with("# my settings\nprices = \"~/.sonny/prices.toml\" # mine\n"));
