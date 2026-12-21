@@ -2094,6 +2094,69 @@ class AutoApproverTests(ModelFixture):
                                                'answered': {'turn': answered, 'pick': 'Do it'}}])
         self.assertIn({'agent': 'Lead', 'text': 'Only the notes.'}, state['persons_words'])
 
+    def test_a_standing_yes_counts_behind_many_newer_answers_for_the_agent_and_the_agents_below(self):
+        daemon = self.daemon()
+        ask = {'name': 'ask', 'description': 'Ask the person.', 'parameters': {'type': 'object'},
+               'answered_by': 'sonny'}
+        lead = daemon.request('create', bot='Lead', workspace=str(self.path), declare=[ask], approve=['shell'],
+                              approver='auto', approve_expire_ms=15000)['result']
+        daemon.request('create', bot='Sub', workspace=str(self.path), created_by='Lead', created_by_id=lead['bot_id'],
+                       approve=['shell'], approver='auto', approve_expire_ms=15000)
+        self.approver(daemon)
+        # Each turn numbers its calls from 0, as a model reusing call IDs does.
+        self.model.script_ids_per_turn = True
+        requests = iter(range(1000))
+
+        def submit(bot, prompt, **fields):
+            turn = daemon.request('submit', bot=bot, request_id=f'r{next(requests)}', prompt=prompt,
+                                  **fields)['result']['message']
+            daemon.finished(turn)
+            return turn
+
+        def answered(question, covers=None):
+            """The lead asks and the person picks its yes: the ask's turn and the answer's."""
+            arguments = {'question': question, 'why': 'w', 'one_way': True,
+                         'options': [{'label': 'Yes, as a standing rule', 'explanation': 'e'},
+                                     {'label': 'No', 'explanation': 'e'}]}
+            line = ''
+            if covers:
+                arguments['covers'] = covers
+                line = f"\nCovers: {covers['action']} · {covers['target']}"
+            self.model.call_script = [('ask', arguments)]
+            turn = daemon.request('submit', bot='Lead', request_id=f'r{next(requests)}',
+                                  prompt='script')['result']['message']
+            deadline = time.monotonic() + 5
+            while 'error' in (result := daemon.request('tool_result', bot='Lead', turn=turn, call_id='script-0',
+                                                       output='asked')):
+                self.assertLess(time.monotonic(), deadline, result)
+                time.sleep(.02)
+            daemon.finished(turn)
+            nodes = daemon.request('history_nodes', bot='Lead', limit=20)['result']['nodes']
+            items = daemon.request('history_items', bot='Lead', nodes=[n['node'] for n in nodes])['result']['items']
+            node = next(e['node'] for e in items if e['item'].get('type') == 'function_call'
+                        and e['item'].get('name') == 'ask')
+            words = f'You asked (ask:{turn}/script-0): {question}{line}\n\nYes, as a standing rule'
+            return turn, submit('Lead', words, delivery='queue',
+                                relates_to={'kind': 'answer', 'body': {'words': 'Yes, as a standing rule'},
+                                            'target': {'node': node, 'call_id': 'script-0'}})
+
+        covers = {'action': 'publish', 'target': 'notes'}
+        publish, answer = answered('Publish the notes?', covers)
+        decision = {'id': f'ask:{publish}/script-0', 'question': 'Publish the notes?',
+                    'covers': {**covers, 'revision': None},
+                    'answered': {'turn': answer, 'pick': 'Yes, as a standing rule'}}
+        # Twenty answers after it, more than the 16 the agents above were read for.
+        for n in range(20):
+            answered(f'Which color, {n}?')
+        submit('Sub', 'shell:printf published', **{'from': {'bot': 'Lead', 'turn': answer}})
+        self.assertEqual(self.judge.requests.get(timeout=5)['state']['decisions'], [decision])
+        # The lead's own reviewer too, once 50 entries of other work are newer
+        # than the 40 its transcript shows.
+        self.model.call_script = [[('echo', {'text': str(n)}) for n in range(25)]]
+        submit('Lead', 'script')
+        submit('Lead', 'shell:printf published')
+        self.assertEqual(self.judge.requests.get(timeout=5)['state']['decisions'], [decision])
+
     def test_a_risky_or_unreviewed_call_is_denied_at_once_even_when_its_gate_does_not_lapse(self):
         daemon = self.daemon()
         daemon.request('create', bot='Carol', workspace=str(self.path), approve=['shell'], approver='auto')

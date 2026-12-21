@@ -534,13 +534,15 @@ class ServedToolTests(ServedFixture):
         self.host()
         fact = {'name': 'builds-with-make', 'type': 'project', 'description': 'make builds it.',
                 'source': 'the person, 2026-12-03', 'text': '-'}
-        code = (f'const saved = await tools.memory({{save: {json.dumps(fact)}, user: true}});\n'
-                'text(saved.isError ? saved.content[0].text : false);\n'
-                'const followed = JSON.parse((await tools.follows({})).content[0].text);\n'
+        # Each resolves to what the tool answers, the object a JSON answer
+        # holds, and one that fails rejects.
+        code = (f'await tools.memory({{save: {json.dumps(fact)}, user: true}});\n'
+                'text(false);\n'
+                'const followed = await tools.follows({});\n'
                 'text(JSON.stringify(followed.follows));\n'
                 'try { await tools.exec({}); } catch (e) { text(e.message); }\n'
                 'const waited = await tools.wait({handles: ["calc.lead/999"], timeout_ms: 0});\n'
-                'text(waited.isError ? waited.content[0].text : "waited");')
+                'text(typeof waited === "object" ? "waited" : waited);')
         said = self.call('calc.lead', 'exec', code, wait=30)
         self.assertTrue(said.startswith('Script completed\n'), said)
         out = said.split('Output:\n', 1)[1].splitlines()
@@ -829,8 +831,15 @@ class ServedToolTests(ServedFixture):
         self.host()
         said = self.call('calc.lead', 'exec',
                          'const r = await tools.shell({command: "echo hi > made && cat made"});\n'
-                         'text(`${JSON.parse(r.content[0].text).stdout.trim()} ${r.isError}`);')
-        self.assertTrue(said.endswith('Calls: shell 1\nOutput:\nhi false'), said)
+                         'text(`${r.stdout.trim()} ${r.exit_code}`);\n'
+                         'text((await tools.shell({command: "echo no >&2; exit 3"})).stderr.trim());\n'
+                         'await tools.shell({});\n'
+                         'text("never");')
+        # How a command ended resolves, read directly, any exit code; an
+        # error the tool answered rejects, and uncaught ends the script.
+        self.assertTrue(said.startswith('Script failed\n'), said)
+        self.assertIn('Calls: shell 3\nOutput:\nhi 0\nno\nScript error:\nError: tools.shell', said)
+        self.assertNotIn('never', said)
         self.assertEqual((self.path / 'made').read_text(), 'hi\n')
         # The model was shown the script tool alone.
         shown = [t['name'] for t in self.model.requests.get(timeout=3)['tools']]
@@ -853,7 +862,7 @@ class ServedToolTests(ServedFixture):
                          'const rs = await Promise.all([1, 2, 3, 4].map((n) =>\n'
                          '  tools.shell({command: `sleep 1; echo ${n}`})));\n'
                          'await tools.write({path: "made", content: "done"});\n'
-                         'text(rs.map((r) => JSON.parse(r.content[0].text).stdout.trim()).join(" "));')
+                         'text(rs.map((r) => r.stdout.trim()).join(" "));')
         self.assertTrue(said.endswith('Output:\n1 2 3 4'), said)
         self.assertLess(time.monotonic() - started, 3)
         self.assertEqual((self.path / 'made').read_text(), 'done')
@@ -871,7 +880,7 @@ class ServedToolTests(ServedFixture):
         if escalated:
             shell.update(sandbox_permissions='require_escalated', justification='outside')
         code = code or (f'const r = await tools.shell({json.dumps(shell)});\n'
-                        'text(JSON.parse(r.content[0].text).stdout.trim());')
+                        'text(r.stdout.trim());')
 
         def respond(request, user):
             if user.startswith('collect:'):
@@ -966,7 +975,7 @@ class ServedToolTests(ServedFixture):
 
     STEPS = ('for (let n = 0; n < 5; n++) {\n'
              '  const r = await tools.shell({command: `sleep 0.5; echo ${n} >> steps`});\n'
-             '  if (r.isError) { text(r.content[0].text); break; }\n'
+             '  if (r.exit_code !== 0) { text(JSON.stringify(r)); break; }\n'
              '  text(`step ${n}`);\n'
              '}\ntext("all");')
 
@@ -1052,7 +1061,7 @@ class ServedToolTests(ServedFixture):
         result."""
         code = ('// @exec: {"yield_time_ms": 300}\ntext("started");\n'
                 'const r = await tools.shell({command: "sleep 3; echo ran"});\n'
-                'text(JSON.parse(r.content[0].text).stdout.trim());')
+                'text(r.stdout.trim());')
         results, status = self.steered_script('', code=code, steer_after=1.5, sender=sender)
         self.assertEqual(status, 'completed')
         self.assertTrue(json.loads(results[0][1])['yielded'], results[0])
@@ -1075,7 +1084,7 @@ class ServedToolTests(ServedFixture):
         # the person's input would end it, as Codex's.
         code = ('// @exec: {"yield_time_ms": 300}\ntext("started");\n'
                 'const r = await tools.shell({command: "sleep $((1+3*CALL)); echo ran CALL"});\n'
-                'text(JSON.parse(r.content[0].text).stdout.trim());')
+                'text(r.stdout.trim());')
         results, status = self.steered_script('', code=code, calls=2, steer_after=2.5,
                                               sender={'origin': 'lookout'})
         self.assertEqual(status, 'completed')
@@ -1087,7 +1096,7 @@ class ServedToolTests(ServedFixture):
 
     def test_a_message_during_two_scripts_of_one_round_leaves_both_running(self):
         code = ('const r = await tools.shell({command: "sleep 2; echo CALL >> made; echo ran CALL"});\n'
-                'text(JSON.parse(r.content[0].text).stdout.trim());')
+                'text(r.stdout.trim());')
         results, status = self.steered_script('', code=code, calls=2)
         self.assertEqual(status, 'completed')
         self.assertEqual(sorted((self.path / 'made').read_text().split()), ['0', '1'])
@@ -1097,7 +1106,7 @@ class ServedToolTests(ServedFixture):
         # so it counts to spend its time.
         code = ('for (let n = 0; n < 5e7; n++) {}\n'
                 'const r = await tools.shell({command: "sleep 1; echo ran > made; echo ran"});\n'
-                'text(JSON.parse(r.content[0].text).stdout.trim());')
+                'text(r.stdout.trim());')
         results, status = self.steered_script('', code=code, steer_after=0.3)
         self.assertEqual(status, 'completed')
         self.assertIn('ran', results[-1][1])
@@ -1109,7 +1118,7 @@ class ServedToolTests(ServedFixture):
         code = ('for (let n = 0; n < 5e7; n++) {}\n'
                 'const r = await tools.shell({command: "sleep 1; echo ran > made; echo ran", '
                 'sandbox_permissions: "require_escalated", justification: "outside"});\n'
-                'text(JSON.parse(r.content[0].text).stdout.trim());')
+                'text(r.stdout.trim());')
         results, status = self.steered_script('', code=code, steer_after=0.3, settings={'sandbox': 'workspace-write'},
                                               approve=['shell', 'exec'], approver='manual',
                                               after=lambda turn: self.gate(turn))
@@ -1149,7 +1158,7 @@ class ServedToolTests(ServedFixture):
     def test_a_script_still_running_at_its_yield_time_hands_back_its_handle_and_wait_its_result(self):
         results = self.yielding_script('// @exec: {"yield_time_ms": 500}\ntext("started");\n'
                                        'const r = await tools.shell({command: "sleep 2; echo ran"});\n'
-                                       'text(JSON.parse(r.content[0].text).stdout.trim());')
+                                       'text(r.stdout.trim());')
         yielded = json.loads(results[0])
         self.assertTrue(yielded['yielded'], yielded)
         self.assertTrue(yielded['output'].startswith('Script running\n'), yielded)
@@ -1160,7 +1169,7 @@ class ServedToolTests(ServedFixture):
     def test_a_script_yields_at_once_on_yield_control(self):
         results = self.yielding_script('text("early"); yield_control();\n'
                                        'const r = await tools.shell({command: "sleep 1; echo late"});\n'
-                                       'text(JSON.parse(r.content[0].text).stdout.trim());')
+                                       'text(r.stdout.trim());')
         yielded = json.loads(results[0])
         self.assertTrue(yielded['yielded'] and yielded['output'].endswith('Output:\nearly'), yielded)
         whole = json.loads(results[1])['results'][yielded['handle']]['answer']
@@ -1168,7 +1177,7 @@ class ServedToolTests(ServedFixture):
 
     def test_a_script_that_ends_within_its_yield_time_is_answered_as_it_ends(self):
         results = self.yielding_script('const r = await tools.shell({command: "sleep 1; echo quick"});\n'
-                                       'text(JSON.parse(r.content[0].text).stdout.trim());')
+                                       'text(r.stdout.trim());')
         self.assertEqual(len(results), 1, results)
         self.assertTrue(results[0].startswith('Script completed\n') and results[0].endswith('quick'), results)
 
@@ -1181,7 +1190,7 @@ class ServedToolTests(ServedFixture):
                                            check=True, capture_output=True, text=True).stdout)
         code = ('// @exec: {"yield_time_ms": 300}\ntext("started");\n'
                 'const r = await tools.shell({command: "sleep 13; echo ran"});\n'
-                'text(JSON.parse(r.content[0].text).stdout.trim());')
+                'text(r.stdout.trim());')
         waits = [{'timeout_ms': 0}, {}, {'timeout_ms': 20000}]
         asked = []
 
@@ -1399,7 +1408,7 @@ class ServedToolTests(ServedFixture):
                                            check=True, capture_output=True, text=True).stdout)
         code = ('await tools.shell({command: "echo a >> ran"});\n'
                 'const r = await tools.shell({command: "echo partial; touch slow; sleep 30; echo b >> ran"});\n'
-                'text(r.content[0].text);\n'
+                'text(JSON.stringify(r));\n'
                 'await tools.shell({command: "echo c >> ran"});\n'
                 'text("done");')
 
@@ -2328,7 +2337,7 @@ for (let i = 0; ; i++) await agent(`say ${i}`)
 
         # A command there waits on the box agent's gate, which sees where it runs.
         turn = run('const r = await tools.shell({command: "touch seen && cat notes.txt", machine: "laptop"});\n'
-                   'text(JSON.parse(r.content[0].text).stdout.trim());')
+                   'text(r.stdout.trim());')
         asked = self.gate(turn, None)
         self.assertEqual((asked['name'], asked['arguments']), ('shell', {'command': 'touch seen && cat notes.txt',
                                                              'machine': 'laptop'}))
@@ -2338,7 +2347,7 @@ for (let i = 0; ; i++) await agent(`say ${i}`)
         self.assertTrue(self.output('calc.lead', turn).endswith('Output:\non the laptop'), self.output('calc.lead', turn))
         self.assertTrue((laptop / 'lent/seen').exists())
         # A file call no gate holds runs there at once.
-        turn = run('const r = await tools.read({path: "notes.txt", machine: "laptop"});\ntext(r.content[0].text);')
+        turn = run('const r = await tools.read({path: "notes.txt", machine: "laptop"});\ntext(r);')
         self.assertEqual(self.daemon.finished(turn, 30)['data']['status'], 'completed')
         self.assertIn('on the laptop', self.output('calc.lead', turn))
         # One its tool does not take is still refused before the gate, asking no one.

@@ -126,7 +126,7 @@ RAN = ('Projects reads the agents with a turn in the last week (bots `turn_since
 KIN = ('a lead attached with a changed `env` rewrites it on every agent it made, and theirs '
        '(daemon configure, INHERITED keys)')
 KNOWN = {
-    'lead start one run 721e246f': (3.99, WINDOW),
+    'lead start one run 050a38c6': (3.99, WINDOW),
     'agents lead one run 4dd443db': (4.02, KIN),
     'agents start requests bots': (2.14, FLEET),
     'agents start bytes per request': (2.75, FLEET),
