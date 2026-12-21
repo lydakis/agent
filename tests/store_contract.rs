@@ -1022,6 +1022,52 @@ fn gates_are_capped_before_a_bot_is_written() {
 /// stricter one, as Codex's subagents inherit their parent's; one asked
 /// for looser is refused, never made otherwise than asked.
 #[test]
+fn a_sandbox_change_keeps_the_folders_a_client_let_a_made_bot_read() {
+    use agent_runtime::sandbox::Mode;
+    let mut db = db();
+    let lead = Settings {
+        sandbox: Some(Mode::WorkspaceWrite),
+        readable: vec!["/kept/agents/lead".into()],
+        ..Settings::default()
+    };
+    let (ann, _) = db
+        .create(
+            "Ann",
+            Some("/work"),
+            Binding {
+                settings: lead,
+                ..binding()
+            },
+        )
+        .unwrap();
+    db.create(
+        "Bob",
+        Some("/work"),
+        Binding {
+            created_by: Some(ann.name.as_str()),
+            created_by_id: Some(ann.bot_id),
+            ..binding()
+        },
+    )
+    .unwrap();
+    let own = Settings {
+        readable: vec!["/kept/agents/bob".into()],
+        ..Settings::default()
+    };
+    db.set_settings("Bob", None, &["readable".into()], &own)
+        .unwrap();
+    let stricter = Settings {
+        sandbox: Some(Mode::ReadOnly),
+        ..Settings::default()
+    };
+    db.set_settings("Bob", None, &["sandbox".into()], &stricter)
+        .unwrap();
+    let bob = db.inspect("Bob").unwrap().settings;
+    assert_eq!(bob.sandbox, Some(Mode::ReadOnly));
+    assert_eq!(bob.readable, ["/kept/agents/bob"]);
+}
+
+#[test]
 fn a_bot_made_by_a_sandboxed_bot_is_no_less_sandboxed() {
     use agent_runtime::sandbox::Mode;
     let mut db = db();

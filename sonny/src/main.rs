@@ -12055,7 +12055,7 @@ impl App {
                     }
                 }
                 Wrote::TaskAnswered(answering, reply) => self.task_answered(*answering, reply),
-                Wrote::Secret(id, outcome, said) => self.secret_answered(id, outcome, said),
+                Wrote::Secret(id, said) => self.secret_answered(id, said),
                 // What it wrote stands; one refused is as before it was
                 // asked.
                 Wrote::Reacted(node, wanted, related, error) => {
@@ -13074,6 +13074,7 @@ impl App {
                         staged: self.staged.iter().map(|(message, _)| *message).collect(),
                         in_line: self.held_in_line(),
                         reviews: approvals::reviews(self.mode).then(|| self.model.clone()),
+                        secrets: self.secrets_open.clone(),
                     };
                     let woken = self.woken.clone();
                     self.reattaching = Some(tokio::spawn(async move {
@@ -13144,7 +13145,11 @@ impl App {
             began,
             approvals,
             notices,
+            secrets: answered,
         } = back;
+        for (id, outcome) in answered {
+            self.settle_secret(&id, outcome.into());
+        }
         self.paused = caught.paused(&client);
         self.catchup.reconnect(
             &self.options.store,
@@ -13301,9 +13306,9 @@ impl App {
         if !self.words() && name == workflow::NAME && !failed {
             self.set_going(name, arguments, output);
         }
-        // Words only, the agent's questions are all of its calls drawn,
-        // and its plan is the margin's alone.
-        let asking = name == asks::TOOL && !asks::lists(arguments);
+        // Words only, the agent's questions and its secret requests are
+        // all of its calls drawn, and its plan is the margin's alone.
+        let asking = (name == asks::TOOL && !asks::lists(arguments)) || name == secrets::TOOL;
         if self.words() && !asking && name != live::TOOL {
             if name == plan::TOOL
                 && !failed
@@ -25847,27 +25852,23 @@ impl App {
     fn answer_secret(&mut self, request: &secrets::Request, values: Option<Vec<String>>) {
         let scope = std::mem::take(&mut self.secret_typing).scope;
         self.secrets_open.retain(|open| *open != request.id);
-        let outcome = match values {
-            Some(_) => secrets::Outcome::Saved(scope),
-            None => secrets::Outcome::Declined,
-        };
         let Some(root) = self.secrets_root.clone() else {
             let why = "no folder to save it in".to_owned();
-            self.secret_answered(request.id.clone(), outcome, Err(why));
+            self.secret_answered(request.id.clone(), Err(why));
             return;
         };
         let (client, bot, request) = (self.client.clone(), self.bot.clone(), request.clone());
         self.write(async move {
-            let said = secrets::give(&client, &bot, &request, None, root, scope, values).await;
-            Wrote::Secret(request.id.clone(), outcome, said.map(|_| ()))
+            let said = secrets::give(&client, &bot, &request, root, scope, values).await;
+            Wrote::Secret(request.id.clone(), said)
         });
     }
 
     /// What came of the person's answer to request `id`: settled, or
     /// waiting again, first, with why not in the notice.
-    fn secret_answered(&mut self, id: String, outcome: secrets::Outcome, said: Result<(), String>) {
+    fn secret_answered(&mut self, id: String, said: Result<secrets::Outcome, String>) {
         match said {
-            Ok(()) => self.settle_secret(&id, outcome.into()),
+            Ok(outcome) => self.settle_secret(&id, outcome.into()),
             Err(error) => {
                 self.notice = Some(error);
                 if !self.secrets_settled.contains_key(&id) && !self.secrets_open.contains(&id) {
@@ -32093,6 +32094,8 @@ struct Reattaching {
     in_line: Vec<i64>,
     /// The model the approver serving `auto` reviews with, when it serves.
     reviews: Option<String>,
+    /// The secret requests it shows waiting.
+    secrets: Vec<String>,
 }
 
 /// A window's new connection and what happened while it was away
@@ -32121,6 +32124,9 @@ struct Reattached {
     approvals: Option<Value>,
     /// What went wrong starting Sonny's companions or the approver.
     notices: Vec<String>,
+    /// The secret requests another window answered while it was away,
+    /// and how.
+    secrets: Vec<(String, secrets::Outcome)>,
 }
 
 /// Connect again, starting the daemon if it stopped, follow the bot, and
@@ -32167,6 +32173,12 @@ async fn read_reattached(asked: Reattaching) -> Result<Reattached, String> {
         None => None,
     };
     let approvals = read_approvals(client.clone(), asked.bot.clone(), now).await;
+    let mut answered = Vec::new();
+    for id in asked.secrets {
+        if let Some(outcome) = secrets::answered_now(&client, &asked.bot, &id).await {
+            answered.push((id, outcome));
+        }
+    }
     // A daemon that restarted brings back its companions; one started
     // anew, as by another store's Sonny, gets them now.
     let mut notices = Vec::new();
@@ -32192,6 +32204,7 @@ async fn read_reattached(asked: Reattaching) -> Result<Reattached, String> {
         began,
         approvals,
         notices,
+        secrets: answered,
     })
 }
 
@@ -32417,9 +32430,9 @@ enum Wrote {
     Compacted(agent_client::Result<Value>),
     /// An answer to a task's question, and what the daemon said of it.
     TaskAnswered(Box<TaskAnswering>, Result<Value, String>),
-    /// The person's answer to a secret request, by its id, and whether it
-    /// was saved and told, or why not.
-    Secret(String, secrets::Outcome, Result<(), String>),
+    /// The person's answer to a secret request, by its id: the answer
+    /// that stands, or why none was saved and told.
+    Secret(String, Result<secrets::Outcome, String>),
 }
 
 /// An answer to a call that waits on the person ([`App::answer`]).
@@ -41693,6 +41706,7 @@ mod tests {
                 began: None,
                 approvals: None,
                 notices: Vec::new(),
+                secrets: Vec::new(),
             };
             let job = tokio::spawn(async move { Ok(back) });
             while !job.is_finished() {
@@ -55022,13 +55036,10 @@ mod tests {
             app.bot = "tally.halves".into();
             let root = std::env::temp_dir().join(unique("secret-leak"));
             app.secrets_root = Some(root.clone());
-            app.commit_secret(secrets::Request {
-                id: secrets::id(4, "c1"),
-                label: "Stripe test key".into(),
-                reason: "To charge in test mode.".into(),
-                url: None,
-                fields: Vec::new(),
-            });
+            // Asked as the agent asks, in the words-only view.
+            app.words_only = true;
+            let call = json!({"label": "Stripe test key", "reason": "To charge in test mode."});
+            app.commit_call("c1", Some(4), secrets::TOOL, &call, "{}", false);
             let (first, rest) = value.split_at(10);
             app.key(Event::Paste(first.into())).await;
             for c in rest.chars() {
@@ -55297,6 +55308,52 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A secret request another window answered first keeps that answer:
+    /// what is typed here is saved nowhere and sends nothing, and the card
+    /// settles as the other window answered it.
+    #[tokio::test]
+    async fn a_secret_another_window_answered_first_keeps_its_answer() {
+        let asked = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let heard = asked.clone();
+        let client = daemon_answering(move |request| {
+            heard.lock().unwrap().push(request.clone());
+            match request["op"].as_str().unwrap_or_default() {
+                "messages" => json!({"messages": [{"message": 4, "node": 7}]}),
+                "history_nodes" => json!({"nodes": [{"turn": 4, "node": 8}]}),
+                "history_items" => json!({"items": [{"node": 8,
+                    "item": {"type": "function_call", "call_id": "c1"},
+                    "relations": [{"kind": secrets::ANSWERED,
+                        "target": {"node": 8, "call_id": "c1"},
+                        "body": {"outcome": "declined"}}]}]}),
+                _ => json!({}),
+            }
+        })
+        .await;
+        let mut app = app(client);
+        app.bot = "tally.halves".into();
+        let root = std::env::temp_dir().join(unique("secret-answered"));
+        app.secrets_root = Some(root.clone());
+        let call = json!({"label": "Stripe test key", "reason": "To charge in test mode."});
+        app.commit_call("c1", Some(4), secrets::TOOL, &call, "{}", false);
+        app.key(Event::Paste("made-up value".into())).await;
+        app.key(Event::Key(KeyCode::Enter.into())).await;
+        app.beside_done().await;
+        assert!(app.secret_field().is_none(), "the composer is let go");
+        assert!(
+            drawn(&mut app)
+                .iter()
+                .any(|row| row.contains("✗ You declined Stripe test key"))
+        );
+        assert!(!root.exists(), "nothing saved");
+        assert!(
+            !asked
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|request| request["op"] == "submit")
+        );
     }
 
     /// `/secrets` lists what was given, grouped by project, and never a

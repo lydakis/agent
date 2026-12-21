@@ -514,30 +514,25 @@ pub fn outcome(relation: &Value) -> Option<Outcome> {
     }
 }
 
-/// Give `bot` the person's answer to `request`, made by the call at
-/// `node`: with `values`, saved for `scope` under `root` first, then the
-/// message saying where; with none, that they declined. Sent once,
-/// whichever window sends it, as an ask's answer is
-/// ([`crate::submit_once`]).
+/// Give `bot` the person's answer to `request`: with `values`, saved for
+/// `scope` under `root` first, then the message saying where; with none,
+/// that they declined. Sent once, whichever window sends it, as an ask's
+/// answer is ([`crate::submit_once`]). One another window answered first
+/// keeps that answer, and nothing here is saved: the outcome that stands.
 pub async fn give(
     client: &agent_client::Client,
     bot: &str,
     request: &Request,
-    node: Option<i64>,
     root: PathBuf,
     scope: Scope,
     values: Option<Vec<String>>,
-) -> Result<Value, String> {
-    // Heard live, the call's node is looked up, as an ask's is.
-    let node = match (node, named(&request.id)) {
-        (Some(node), _) => node,
-        (None, Some((turn, call))) => {
-            crate::asks::call_node(client, bot, &crate::asks::id(turn, call))
-                .await
-                .ok_or("could not find that request; nothing was saved")?
-        }
-        (None, None) => return Err("could not find that request; nothing was saved".into()),
-    };
+) -> Result<Outcome, String> {
+    const LOST: &str = "could not find that request; nothing was saved";
+    let entry = call_entry(client, bot, &request.id).await.ok_or(LOST)?;
+    if let Some(outcome) = answered(&entry) {
+        return Ok(outcome);
+    }
+    let node = entry["node"].as_i64().ok_or(LOST)?;
     let saved = match values {
         Some(values) => {
             let dir = place(&root, bot, scope).ok_or("no folder to save it in")?;
@@ -555,12 +550,32 @@ pub async fn give(
     };
     let submitted = json!({"bot": bot, "prompt": answer(request, saved.as_deref()),
         "delivery": "steer", "relates_to": relation(request, node, outcome)});
-    (crate::submit_once(client, &request.id, submitted).await).map_err(|error| {
-        match error.code.as_str() {
-            "idempotency_conflict" => "that request was answered already".to_owned(),
-            _ => error.to_string(),
+    match crate::submit_once(client, &request.id, submitted).await {
+        Ok(_) => Ok(outcome),
+        Err(error) if error.code == "idempotency_conflict" => {
+            answered_now(client, bot, &request.id)
+                .await
+                .ok_or_else(|| "that request was answered already".to_owned())
         }
-    })
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// The entry of `bot`'s history holding the call that made request `id`.
+async fn call_entry(client: &agent_client::Client, bot: &str, id: &str) -> Option<Value> {
+    let (turn, call) = named(id)?;
+    crate::asks::call_entry(client, bot, &crate::asks::id(turn, call)).await
+}
+
+/// The person's answer the call's `entry` carries, if one came.
+fn answered(entry: &Value) -> Option<Outcome> {
+    (entry["relations"].as_array()?.iter()).find_map(outcome)
+}
+
+/// The person's answer to request `id`, as `bot`'s history holds it now:
+/// for a window that was away while another answered it.
+pub async fn answered_now(client: &agent_client::Client, bot: &str, id: &str) -> Option<Outcome> {
+    answered(&call_entry(client, bot, id).await?)
 }
 
 /// Where a card stands, as it is drawn.

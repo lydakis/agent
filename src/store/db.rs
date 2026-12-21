@@ -7962,7 +7962,11 @@ impl Database {
                 .map(|text| serde_json::from_str::<Settings>(&text))
                 .transpose()?;
             if let Some(creator) = creator {
+                // What it reads again is its client's grant, made by no
+                // bot (a sandboxed one cannot configure): kept as it was.
+                let readable = std::mem::take(&mut settings.readable);
                 settings = settings.under(&creator);
+                settings.readable = readable;
             }
         }
         settings.validate()?;
