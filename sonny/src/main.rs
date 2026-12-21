@@ -25604,7 +25604,9 @@ impl App {
         }
         // A secret request answered, from here or another window.
         if let Some(outcome) = secrets::outcome(relation) {
-            let id = (self.secret_cards.keys())
+            // Of its call's requests, the one still open: a provider may
+            // name calls of another turn the same, and those were answered.
+            let id = (self.secrets_open.iter())
                 .find(|id| secrets::named(id).is_some_and(|(_, of)| of == call))
                 .cloned();
             if let Some(id) = id {
@@ -55423,6 +55425,30 @@ mod tests {
                 .iter()
                 .any(|request| request["op"] == "submit")
         );
+    }
+
+    /// An answer heard live settles the request of its call still open,
+    /// not an earlier one a provider gave the same call id.
+    #[tokio::test]
+    async fn a_live_answer_settles_the_open_request_of_its_call() {
+        let mut app = app(daemon_answering(|_| json!({})).await);
+        app.bot = "tally.halves".into();
+        let call = json!({"label": "Stripe test key", "reason": "To charge in test mode."});
+        for turn in 1..=5 {
+            app.commit_call("c1", Some(turn), secrets::TOOL, &call, "{}", false);
+            app.settle_secret(&secrets::id(turn, "c1"), secrets::Stands::Declined);
+        }
+        app.commit_call("c1", Some(6), secrets::TOOL, &call, "{}", false);
+        app.related(
+            &json!({"id": 2, "kind": secrets::ANSWERED, "node": 9, "call_id": "c1",
+            "at": 10, "body": {"outcome": "saved", "for": "agent"}}),
+        );
+        assert_eq!(app.secret_stands("secret:4/c1"), secrets::Stands::Declined);
+        assert_eq!(
+            app.secret_stands("secret:6/c1"),
+            secrets::Stands::Saved(secrets::Scope::Agent)
+        );
+        assert!(app.secret_field().is_none());
     }
 
     /// A request still waiting, asked further back than the first page
