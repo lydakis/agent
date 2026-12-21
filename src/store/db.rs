@@ -530,6 +530,13 @@ pub struct Settings {
     /// and the temporary directories, each by its real path.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub writable: Vec<String>,
+    /// Folders inside those the daemon keeps unreadable (`--unreadable`)
+    /// that a sandbox reads all the same, read-only, each an absolute
+    /// path, as Codex lets a narrower read entry win over a broader deny.
+    /// A bot made by another reads only what it asks of what its creator
+    /// reads: unasked, none of it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub readable: Vec<String>,
     /// Whether a workspace-write sandbox reaches the network.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub network: bool,
@@ -795,6 +802,7 @@ impl Settings {
         }
         self.unix_sockets
             .retain(|path| creator.unix_sockets.contains(path));
+        self.readable.retain(|path| creator.readable.contains(path));
         self.sandbox = Mode::stricter(self.sandbox, creator.sandbox);
         if self.sandbox != Some(Mode::WorkspaceWrite) {
             self.writable.clear();
@@ -838,6 +846,8 @@ impl Settings {
                 "writable: a bot made by another writes only within its creator's sandbox ({})",
                 creator_sandbox()
             )
+        } else if !self.readable.is_empty() && held.readable != self.readable {
+            "readable: a bot made by another reads only what its creator does".into()
         } else if !self.unix_sockets.is_empty() && held.unix_sockets != self.unix_sockets {
             "unix_sockets: a bot made by another reaches only the sockets its creator does".into()
         } else if !self.domains.is_empty() && held.domains != self.domains {
@@ -1013,6 +1023,18 @@ impl Settings {
         {
             return refuse("writable folders are absolute paths");
         }
+        if self.readable.len() > 64
+            || crate::output::encoded_len(&self.readable).unwrap_or(usize::MAX) > FOLDERS_JSON
+        {
+            return refuse("readable names at most 64 folders, 32 KiB in all");
+        }
+        if self
+            .readable
+            .iter()
+            .any(|path| !std::path::Path::new(path).is_absolute() || path.len() > 4096)
+        {
+            return refuse("readable folders are absolute paths");
+        }
         if self
             .outputs
             .as_ref()
@@ -1040,7 +1062,8 @@ impl Settings {
             // tell it from five minutes someone chose.
             "cache_ttl":self.cache_ttl,
             "speed":self.speed().map_or("standard", crate::provider::Speed::name),
-            "sandbox":self.sandbox,"writable":self.writable,"network":self.network,
+            "sandbox":self.sandbox,"writable":self.writable,"readable":self.readable,
+            "network":self.network,
             "outputs":self.outputs,
             "trailer":self.trailer(),"quiet_background":self.quiet_background,
             "include_permissions_instructions":self.include_permissions_instructions(),
@@ -1070,7 +1093,7 @@ pub fn web(name: &str) -> bool {
     matches!(name, "web_fetch" | "web_search")
 }
 /// Every setting's name, as `create` and `configure` take it.
-pub const SETTINGS: [&str; 34] = [
+pub const SETTINGS: [&str; 35] = [
     "context_bytes",
     "context_items",
     "note_turns",
@@ -1086,6 +1109,7 @@ pub const SETTINGS: [&str; 34] = [
     "speed",
     "sandbox",
     "writable",
+    "readable",
     "network",
     "outputs",
     "trailer",
@@ -7938,7 +7962,11 @@ impl Database {
                 .map(|text| serde_json::from_str::<Settings>(&text))
                 .transpose()?;
             if let Some(creator) = creator {
+                // What it reads again is its client's grant, made by no
+                // bot (a sandboxed one cannot configure): kept as it was.
+                let readable = std::mem::take(&mut settings.readable);
                 settings = settings.under(&creator);
+                settings.readable = readable;
             }
         }
         settings.validate()?;
@@ -14394,19 +14422,25 @@ impl Database {
         Ok(text.map(|text| serde_json::from_str(&text)).transpose()?)
     }
     /// Let go of the `configure` kept for the bot with identity `id`: it
-    /// was taken. With `rules_only`, a change of `rules` alone taken while
-    /// the turn runs, only the rules it kept go, which are older.
-    pub fn taken_configure(&mut self, id: i64, rules_only: bool) -> Result<()> {
-        let sql = match rules_only {
-            true => {
-                "UPDATE bots SET configure_pending=json_remove(configure_pending,'$.settings.rules')
-                 WHERE id=? AND configure_pending IS NOT NULL"
-            }
-            false => {
-                "UPDATE bots SET configure_pending=NULL WHERE id=? AND configure_pending IS NOT NULL"
-            }
+    /// was taken. With `only`, the settings of a change of rules or
+    /// folders alone taken while the turn runs, only those it kept go,
+    /// which are older.
+    pub fn taken_configure(&mut self, id: i64, only: Option<&[String]>) -> Result<()> {
+        let Some(keys) = only else {
+            self.conn
+                .prepare_cached(
+                    "UPDATE bots SET configure_pending=NULL WHERE id=? AND configure_pending IS NOT NULL",
+                )?
+                .execute([id])?;
+            return Ok(());
         };
-        self.conn.prepare_cached(sql)?.execute([id])?;
+        let mut remove = self.conn.prepare_cached(
+            "UPDATE bots SET configure_pending=json_remove(configure_pending,'$.settings.'||?2)
+             WHERE id=?1 AND configure_pending IS NOT NULL",
+        )?;
+        for key in keys {
+            remove.execute(params![id, key])?;
+        }
         Ok(())
     }
     /// A kept `configure` that could not be taken when its turn ended:
@@ -31356,6 +31390,32 @@ mod tests {
     }
 
     #[test]
+    fn a_bot_another_makes_reads_only_what_its_creator_reads() {
+        let table = |set: Value| serde_json::from_value::<Settings>(set).unwrap();
+        let creator = table(json!({"sandbox": "workspace-write",
+            "readable": ["/kept/agents/a", "/kept/projects/p"]}));
+        assert!(creator.validate().is_ok());
+        // Unasked, none of them; asking for some of them, those.
+        let child = table(json!({})).under(&creator);
+        assert!(child.readable.is_empty());
+        let some = table(json!({"sandbox": "read-only", "readable": ["/kept/projects/p"]}));
+        assert!(some.beyond(&creator).is_none());
+        assert_eq!(some.under(&creator).readable, ["/kept/projects/p"]);
+        // Another's is refused, not quietly dropped.
+        let other = table(json!({"sandbox": "workspace-write", "readable": ["/kept/agents/b"]}));
+        assert!(other.beyond(&creator).unwrap().starts_with("readable:"));
+        // An unconfined creator reads all, so leaves a bot its own.
+        let open = table(json!({}));
+        assert_eq!(other.clone().under(&open).readable, other.readable);
+        for wrong in [
+            json!({"sandbox": "workspace-write", "readable": ["kept"]}),
+            json!({"sandbox": "workspace-write", "readable": vec!["/k"; 65]}),
+        ] {
+            assert!(table(wrong.clone()).validate().is_err(), "{wrong}");
+        }
+    }
+
+    #[test]
     fn a_bot_another_makes_reaches_only_the_hosts_its_creator_does() {
         let table = |set: Value| serde_json::from_value::<Settings>(set).unwrap();
         let creator = table(json!({"sandbox": "workspace-write", "network": true,
@@ -31448,6 +31508,7 @@ mod tests {
             speed: Some(crate::provider::Speed::Fast),
             sandbox: Some(crate::sandbox::Mode::ReadOnly),
             writable: vec!["/".into()],
+            readable: vec!["/kept/open".into()],
             network: true,
             outputs: Some("/".into()),
             trailer: Some(vec![Trailer::Time]),

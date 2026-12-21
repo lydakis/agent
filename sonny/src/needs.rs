@@ -4,7 +4,9 @@
 //! (gated `manual`, or handed to them by a reviewer, [`person_call`]) or
 //! a question it put to them with the ask tool is open: put, as the
 //! relation its call's result wrote says, and neither answered nor closed,
-//! as no relation on that call says, however far back it was asked.
+//! as no relation on that call says, however far back it was asked. A
+//! secret request open is the same: flagged open by its call's relation,
+//! until the person's answer lowers the flag.
 //!
 //! The daemon keeps both. A surface reads them whole when it starts or
 //! comes back ([`listing`], [`scan`], every agent at once with
@@ -93,10 +95,13 @@ pub async fn listing(client: &Client, bot: Option<&str>) -> agent_client::Result
 }
 
 /// What an agent's history holds open for the person: the questions it
-/// put that nothing answered or closed, whole, oldest first.
+/// put that nothing answered or closed, whole, oldest first, and its
+/// secret requests not answered.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Seen {
     pub asks: Vec<crate::asks::Ask>,
+    /// The secret requests open, by node and call.
+    pub secrets: Vec<(i64, String)>,
 }
 
 /// A read of an agent's questions ([`scan`]) with the person's answers to
@@ -140,6 +145,11 @@ impl Read {
 }
 
 impl Seen {
+    /// Whether nothing is open: no question and no secret request.
+    pub fn is_empty(&self) -> bool {
+        self.asks.is_empty() && self.secrets.is_empty()
+    }
+
     /// The questions still open, oldest first, as every surface reads
     /// them: none for an agent done, `closed` as the daemon lists it while
     /// nothing `running`. A lead closed is done as a task is. One whose
@@ -391,34 +401,7 @@ async fn candidates(
     bot: &str,
     wanted: impl Fn(&str) -> bool,
 ) -> Option<Candidates> {
-    let mut by_bot: HashMap<String, Asked> = HashMap::new();
-    let mut after = Value::Null;
-    loop {
-        let page = client
-            .request(
-                "flagged",
-                json!({"bot": bot, "flag": crate::asks::FLAG, "after": after, "limit": 1024}),
-            )
-            .await
-            .ok()?;
-        for flagged in page["flagged"].as_array().into_iter().flatten() {
-            let of = flagged["bot"].as_str().unwrap_or(bot);
-            let (Some(node), Some(call), Some(turn)) = (
-                flagged["node"].as_i64(),
-                flagged["call_id"].as_str(),
-                flagged["relation"]["by"]["from"]["turn"].as_i64(),
-            ) else {
-                continue;
-            };
-            if wanted(of) {
-                (by_bot.entry(of.to_owned()).or_default()).push((node, call.to_owned(), turn));
-            }
-        }
-        after = page["next_after"].clone();
-        if after.is_null() {
-            break;
-        }
-    }
+    let mut by_bot = flags(client, bot, crate::asks::FLAG, &wanted).await?;
     // The flag nominates; each ask's own relations decide.
     let asked: Vec<(String, i64, String)> = (by_bot.iter())
         .flat_map(|(of, open)| {
@@ -451,6 +434,62 @@ async fn candidates(
     })
 }
 
+/// The secret requests open in the histories of the bots `bot` names, by
+/// bot, of those `wanted` keeps: each by its node and call. The answer
+/// lowers the flag its request raised ([`crate::secrets::FLAG`]), so the
+/// flag alone says. None unless every page came.
+async fn secrets_open(
+    client: &Client,
+    bot: &str,
+    wanted: impl Fn(&str) -> bool,
+) -> Option<HashMap<String, Vec<(i64, String)>>> {
+    let flagged = flags(client, bot, crate::secrets::FLAG, &wanted).await?;
+    Some(
+        (flagged.into_iter())
+            .map(|(of, open)| (of, open.into_iter().map(|(n, c, _)| (n, c)).collect()))
+            .collect(),
+    )
+}
+
+/// What `flag` marks in the histories of the bots `bot` names, by bot, of
+/// those `wanted` keeps: each by its node, call and turn. None unless
+/// every page came.
+async fn flags(
+    client: &Client,
+    bot: &str,
+    flag: &str,
+    wanted: &impl Fn(&str) -> bool,
+) -> Option<HashMap<String, Asked>> {
+    let mut by_bot: HashMap<String, Asked> = HashMap::new();
+    let mut after = Value::Null;
+    loop {
+        let page = client
+            .request(
+                "flagged",
+                json!({"bot": bot, "flag": flag, "after": after, "limit": 1024}),
+            )
+            .await
+            .ok()?;
+        for flagged in page["flagged"].as_array().into_iter().flatten() {
+            let of = flagged["bot"].as_str().unwrap_or(bot);
+            let (Some(node), Some(call), Some(turn)) = (
+                flagged["node"].as_i64(),
+                flagged["call_id"].as_str(),
+                flagged["relation"]["by"]["from"]["turn"].as_i64(),
+            ) else {
+                continue;
+            };
+            if wanted(of) {
+                (by_bot.entry(of.to_owned()).or_default()).push((node, call.to_owned(), turn));
+            }
+        }
+        after = page["next_after"].clone();
+        if after.is_null() {
+            return Some(by_bot);
+        }
+    }
+}
+
 /// `bot`'s questions open, oldest first, and the answers in its line to
 /// them: those flagged open, each question read whole at the call that
 /// put it, however far back. None unless every read it needed came back
@@ -479,6 +518,9 @@ pub async fn scan_whole(
     held: &[(String, Option<i64>)],
 ) -> Option<(Read, Settled)> {
     let open = (flagged(client, bot, |of| of == bot).await?)
+        .remove(bot)
+        .unwrap_or_default();
+    let secrets = (secrets_open(client, bot, |of| of == bot).await?)
         .remove(bot)
         .unwrap_or_default();
     let ids: HashSet<String> = (open.iter())
@@ -521,7 +563,7 @@ pub async fn scan_whole(
     let asks = asks_at(client, bot, open).await?;
     let in_line = in_line_of(client, bot, &asks).await?;
     let read = Read {
-        seen: Seen { asks },
+        seen: Seen { asks, secrets },
         in_line: Some(in_line),
     };
     Some((read, settled))
@@ -599,8 +641,20 @@ pub async fn scan_all(
     pattern: &str,
     wanted: impl Fn(&str) -> bool,
 ) -> Option<Batch> {
+    let mut secrets = secrets_open(client, pattern, &wanted).await?;
     let Candidates { open, unread } = candidates(client, pattern, wanted).await?;
     let mut by_bot: HashMap<_, _> = unread.into_iter().map(|bot| (bot, None)).collect();
+    // Those with no question open but a secret request.
+    for (bot, secrets) in secrets.extract_if(|bot, _| !open.contains_key(bot)) {
+        let seen = Seen {
+            secrets,
+            ..Seen::default()
+        };
+        by_bot.entry(bot).or_insert(Some(Read {
+            seen,
+            in_line: Some(Vec::new()),
+        }));
+    }
     if open.is_empty() {
         return Some(Batch(by_bot));
     }
@@ -619,10 +673,11 @@ pub async fn scan_all(
             .filter(|(of, answer)| *of == bot && asks.iter().any(|ask| answer.answers(ask)))
             .map(|(_, answer)| answer.clone())
             .collect();
+        let secrets = secrets.remove(&bot).unwrap_or_default();
         by_bot.insert(
             bot,
             Some(Read {
-                seen: Seen { asks },
+                seen: Seen { asks, secrets },
                 in_line: Some(in_line),
             }),
         );
@@ -673,6 +728,10 @@ pub fn flags_of_relations(asked: &Value, answer: &dyn Fn(&Value) -> Value) -> Va
     let listed = answer(asked);
     if listed.get("flagged").is_some() {
         return listed;
+    }
+    // Only the asks' flags are kept from their relations here.
+    if asked["flag"] != crate::asks::FLAG {
+        return json!({"flagged": [], "next_after": null});
     }
     let bot = asked["bot"].as_str().unwrap_or_default();
     let mut by_bot: BTreeMap<String, Opened> = BTreeMap::new();
@@ -1255,6 +1314,8 @@ pub struct Needs {
     steps: HashMap<String, HashMap<(i64, String), String>>,
     /// Each agent with a question open.
     asks: HashMap<String, Open>,
+    /// Each agent with a secret request open, by node and call.
+    secrets: HashMap<String, BTreeSet<(i64, String)>>,
     /// The person's answers to those questions waiting in each agent's
     /// line: each answers its question for every surface already.
     in_line: HashMap<String, Vec<crate::asks::InLine>>,
@@ -1347,6 +1408,7 @@ impl Needs {
     /// that no answer in its line answers, or one asked not read yet.
     pub fn waits(&self, bot: &str) -> bool {
         self.holds(bot)
+            || self.secrets.contains_key(bot)
             || self
                 .asks
                 .get(bot)
@@ -1489,7 +1551,12 @@ impl Needs {
     /// answer came or went is older than it ([`Needs::stirred`]).
     pub fn seen(&mut self, bot: &str, read: Read, closed: bool, running: bool) {
         self.recovered(bot);
-        let Read { seen, in_line } = read;
+        let Read { mut seen, in_line } = read;
+        let secrets = std::mem::take(&mut seen.secrets);
+        match secrets.is_empty() || crate::resolved::done(closed, running) {
+            true => self.secrets.remove(bot),
+            false => (self.secrets).insert(bot.to_owned(), secrets.into_iter().collect()),
+        };
         if let Some(in_line) = in_line {
             match in_line.is_empty() {
                 true => self.in_line.remove(bot),
@@ -1525,6 +1592,10 @@ impl Needs {
                 Some(asked) => self.asks.insert(bot.clone(), asked.clone()),
                 None => self.asks.remove(bot),
             };
+            match other.secrets.get(bot) {
+                Some(secrets) => self.secrets.insert(bot.clone(), secrets.clone()),
+                None => self.secrets.remove(bot),
+            };
             match other.in_line.get(bot) {
                 Some(in_line) => self.in_line.insert(bot.clone(), in_line.clone()),
                 None => self.in_line.remove(bot),
@@ -1549,7 +1620,7 @@ impl Needs {
         self.steps.remove(bot);
         self.script_asks.remove(bot);
         self.in_line.remove(bot);
-        if self.asks.remove(bot).is_some() {
+        if self.asks.remove(bot).is_some() | self.secrets.remove(bot).is_some() {
             self.version += 1;
         }
         self.unsure.remove(bot);
@@ -1561,7 +1632,7 @@ impl Needs {
     pub fn done(&mut self, bot: &str) -> bool {
         self.unsure.remove(bot);
         self.in_line.remove(bot);
-        let had = self.asks.remove(bot).is_some();
+        let had = self.asks.remove(bot).is_some() | self.secrets.remove(bot).is_some();
         if had {
             self.version += 1;
         }
@@ -1790,6 +1861,26 @@ impl Needs {
                     self.stir(bot);
                 }
             }
+            // A secret request put waits on the person until answered.
+            "related"
+                if data["kind"] == crate::secrets::ASKED
+                    || data["kind"] == crate::secrets::ANSWERED =>
+            {
+                if let (Some(node), Some(call)) = (data["node"].as_i64(), data["call_id"].as_str())
+                {
+                    let open = self.secrets.entry(bot.to_owned()).or_default();
+                    let key = (node, call.to_owned());
+                    match data["kind"] == crate::secrets::ASKED {
+                        true => open.insert(key),
+                        false => open.remove(&key),
+                    };
+                    if open.is_empty() {
+                        self.secrets.remove(bot);
+                    }
+                    self.version += 1;
+                    self.stir(bot);
+                }
+            }
             "related" if crate::asks::state_of(data).is_some() => {
                 if !self.related(bot, data) {
                     self.due.push((bot.to_owned(), event["turn"].as_i64()));
@@ -2015,6 +2106,42 @@ mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
 
+    /// A secret request open waits on the person, as a question does,
+    /// until its answer: read from its flag, kept by its relations, and
+    /// gone with its agent closed.
+    #[tokio::test]
+    async fn a_secret_request_open_needs_the_person_until_answered() {
+        let client = crate::tests::daemon_answering(|asked| {
+            match (asked["op"].as_str(), asked["flag"].as_str()) {
+                (Some("flagged"), Some(crate::secrets::FLAG)) => json!({"flagged": [
+                    {"bot": "p.fix", "node": 8, "call_id": "c1",
+                     "relation": {"by": {"from": {"turn": 4}}}}], "next_after": null}),
+                (Some("flagged"), _) => json!({"flagged": [], "next_after": null}),
+                _ => json!({"messages": [], "next_after": null}),
+            }
+        })
+        .await;
+        let mut needs = Needs::default();
+        let mut batch = scan_all(&client, "p.*", |_| true).await.unwrap();
+        needs.seen("p.fix", batch.take("p.fix").unwrap(), false, false);
+        assert!(needs.waits("p.fix") && !needs.waits("p.lead"));
+        let mut closed = Needs::default();
+        closed.seen("p.fix", scan(&client, "p.fix").await.unwrap(), true, false);
+        assert!(!closed.waits("p.fix"), "closed at rest, it went away");
+        let related = |kind: &str, node: i64| {
+            json!({"bot": "p.fix", "turn": 5, "event": "related",
+                "data": {"kind": kind, "node": node, "call_id": "c1"}})
+        };
+        // Another put, the same call named in a later turn: each waits
+        // until its own answer.
+        assert!(!needs.event(&related(crate::secrets::ASKED, 9)));
+        assert!(!needs.event(&related(crate::secrets::ANSWERED, 8)));
+        assert!(needs.event(&related(crate::secrets::ANSWERED, 9)));
+        assert!(!needs.waits("p.fix"));
+        needs.event(&related(crate::secrets::ASKED, 10));
+        assert!(needs.done("p.fix") && !needs.waits("p.fix"));
+    }
+
     /// A page's items are read with the rest of every entry's relations
     /// in one read and every script's steps in one more, each step before
     /// the answer of the call that ran it.
@@ -2127,6 +2254,7 @@ mod tests {
         let stale = || {
             Some(Read::from(Seen {
                 asks: vec![whole("Ship?")],
+                ..Default::default()
             }))
         };
         view.failed("p.a");
@@ -2924,6 +3052,7 @@ mod tests {
         let seen = |asks: &[&str]| Read {
             seen: Seen {
                 asks: asks.iter().map(|question| whole(question)).collect(),
+                ..Default::default()
             },
             in_line: None,
         };
@@ -3088,6 +3217,7 @@ mod tests {
         let seen = Read {
             seen: Seen {
                 asks: vec![whole_at("Ship it?", 7, "c2")],
+                ..Default::default()
             },
             in_line: None,
         };

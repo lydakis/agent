@@ -694,6 +694,28 @@ class ApprovalTests(ModelFixture):
         self.assertNotIn('configure_pending', bob)
 
     @unittest.skipUnless(shutil.which('bwrap') or sys.platform == 'darwin', 'sandboxes need bubblewrap')
+    def test_folders_given_readable_while_a_turn_runs_open_to_its_next_round(self):
+        # A client gives a bot its own folder of a kept one as its first
+        # turn starts: the turn reads it from its next round on.
+        kept = self.path / 'kept'
+        own = kept / 'agents' / 'Bob'
+        own.mkdir(parents=True)
+        (own / 'token').write_text('made-up-token\n')
+        rules = {'prefix_rules': [{'pattern': ['cp'], 'decision': 'prompt', 'source': 'default.rules:1'}]}
+        client = self.gated(extra=('--unreadable', str(kept)), tools='echo,shell,read,wait',
+                            settings={'sandbox': 'workspace-write', 'rules': rules})
+        self.model.call_script = [('shell', {'command': f'cp /dev/null {self.path}/asked'}),
+                                  ('read', {'path': str(own / 'token')})]
+        turn = client.request('submit', bot='Bob', request_id='script', prompt='script')['result']['message']
+        self.assertEqual([call['call_id'] for call in self.announced(client, turn)], ['script-0'])
+        given = client.request('configure', bot='Bob', settings={'readable': [str(own)]})['result']
+        self.assertEqual(given['changed'], ['readable'], given)
+        self.assertNotIn('configure_pending', given)
+        self.answer(client, turn, 'script-0')
+        self.assertEqual(client.finished(turn)['data']['status'], 'completed')
+        self.assertIn('made-up-token', self.read_output(client, 'script-1'))
+
+    @unittest.skipUnless(shutil.which('bwrap') or sys.platform == 'darwin', 'sandboxes need bubblewrap')
     def test_rules_given_reach_the_running_turns_of_the_bots_it_made_and_theirs(self):
         rules = {'prefix_rules': [{'pattern': ['cp'], 'decision': 'prompt', 'source': 'default.rules:1'}]}
         client = self.gated(settings={'sandbox': 'workspace-write', 'rules': rules})

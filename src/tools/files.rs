@@ -14,10 +14,16 @@ use std::{
 use tokio::io::AsyncWriteExt;
 
 /// Open `path`, a regular file, refused when what was opened is, or is
-/// under, one of `hidden`: the paths a sandboxed bot may not read
-/// ([`Policy::unreadable`]). The file opened is checked, not the path, so a
-/// link swapped between a check and the open can't reach one.
-async fn open_regular(path: &Path, write: bool, hidden: &[PathBuf]) -> Result<tokio::fs::File> {
+/// under, one of `hidden` and none of `seen`: the paths a sandboxed bot
+/// may not read ([`Policy::unreadable`]), and those inside it reads all the
+/// same ([`Policy::readable`]). The file opened is checked, not the path,
+/// so a link swapped between a check and the open can't reach one.
+async fn open_regular(
+    path: &Path,
+    write: bool,
+    hidden: &[PathBuf],
+    seen: &[PathBuf],
+) -> Result<tokio::fs::File> {
     let open_error = |error: std::io::Error| {
         if write {
             Error::with("io_error", format!("{}: {error}", path.display()))
@@ -44,10 +50,12 @@ async fn open_regular(path: &Path, write: bool, hidden: &[PathBuf]) -> Result<to
     }
     // Opened, and where it is looked up, in one job on the blocking pool,
     // as Tokio's own open would be: the lookup is filesystem work too.
-    let (target, hidden) = (path.to_owned(), hidden.to_vec());
+    let (target, hidden, seen) = (path.to_owned(), hidden.to_vec(), seen.to_vec());
     let (file, denied) = tokio::task::spawn_blocking(move || {
         let file = options.open(&target)?;
-        let denied = agent_client::hidden::holds(&hidden, &file);
+        let denied = agent_client::hidden::holds(&hidden, &file)
+            && !agent_client::hidden::opened(&file)
+                .is_some_and(|opened| seen.iter().any(|folder| opened.starts_with(folder)));
         Ok::<_, std::io::Error>((file, denied))
     })
     .await
@@ -70,19 +78,30 @@ async fn open_regular(path: &Path, write: bool, hidden: &[PathBuf]) -> Result<to
 }
 
 /// A file's bytes, whole, as Codex's `apply_patch` and Pi's `edit` read
-/// one; `hidden` as [`open_regular`] takes it. Read in one job on the
-/// blocking pool, as [`read_std`] reads it.
-pub(super) async fn read_whole(path: &Path, hidden: &[PathBuf]) -> Result<Vec<u8>> {
-    let mut file = open_std(path, hidden).await?;
+/// one; `hidden` and `seen` as [`open_regular`] takes them. Read in one
+/// job on the blocking pool, as [`read_std`] reads it.
+pub(super) async fn read_whole(
+    path: &Path,
+    hidden: &[PathBuf],
+    seen: &[PathBuf],
+) -> Result<Vec<u8>> {
+    let mut file = open_std(path, hidden, seen).await?;
     tokio::task::spawn_blocking(move || read_std(&mut file))
         .await
         .map_err(|_| Error::new("io_error"))?
 }
 
 /// `path`, a regular file, opened to read on a blocking worker; `hidden`
-/// as [`open_regular`] takes it.
-pub(super) async fn open_std(path: &Path, hidden: &[PathBuf]) -> Result<std::fs::File> {
-    Ok(open_regular(path, false, hidden).await?.into_std().await)
+/// and `seen` as [`open_regular`] takes them.
+pub(super) async fn open_std(
+    path: &Path,
+    hidden: &[PathBuf],
+    seen: &[PathBuf],
+) -> Result<std::fs::File> {
+    Ok(open_regular(path, false, hidden, seen)
+        .await?
+        .into_std()
+        .await)
 }
 
 /// What is left of an open file, read on the calling thread, which is a
@@ -118,7 +137,7 @@ pub(super) async fn write(
     if let Some(parent) = path.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
-    let mut file = open_regular(path, true, &[]).await?;
+    let mut file = open_regular(path, true, &[], &[]).await?;
     file.set_len(0).await?;
     file.write_all(content).await?;
     // Tokio buffers writes in its blocking pool. Await their completion before

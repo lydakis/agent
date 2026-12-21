@@ -1022,6 +1022,52 @@ fn gates_are_capped_before_a_bot_is_written() {
 /// stricter one, as Codex's subagents inherit their parent's; one asked
 /// for looser is refused, never made otherwise than asked.
 #[test]
+fn a_sandbox_change_keeps_the_folders_a_client_let_a_made_bot_read() {
+    use agent_runtime::sandbox::Mode;
+    let mut db = db();
+    let lead = Settings {
+        sandbox: Some(Mode::WorkspaceWrite),
+        readable: vec!["/kept/agents/lead".into()],
+        ..Settings::default()
+    };
+    let (ann, _) = db
+        .create(
+            "Ann",
+            Some("/work"),
+            Binding {
+                settings: lead,
+                ..binding()
+            },
+        )
+        .unwrap();
+    db.create(
+        "Bob",
+        Some("/work"),
+        Binding {
+            created_by: Some(ann.name.as_str()),
+            created_by_id: Some(ann.bot_id),
+            ..binding()
+        },
+    )
+    .unwrap();
+    let own = Settings {
+        readable: vec!["/kept/agents/bob".into()],
+        ..Settings::default()
+    };
+    db.set_settings("Bob", None, &["readable".into()], &own)
+        .unwrap();
+    let stricter = Settings {
+        sandbox: Some(Mode::ReadOnly),
+        ..Settings::default()
+    };
+    db.set_settings("Bob", None, &["sandbox".into()], &stricter)
+        .unwrap();
+    let bob = db.inspect("Bob").unwrap().settings;
+    assert_eq!(bob.sandbox, Some(Mode::ReadOnly));
+    assert_eq!(bob.readable, ["/kept/agents/bob"]);
+}
+
+#[test]
 fn a_bot_made_by_a_sandboxed_bot_is_no_less_sandboxed() {
     use agent_runtime::sandbox::Mode;
     let mut db = db();
@@ -6209,7 +6255,7 @@ fn schema_42_backfills_absorbed_effort_or_rolls_back_when_history_is_missing() {
             // The daemon takes what the steer kept at the turn's end; let
             // go here, the bot's default stays.
             let id = db.inspect("Bob").unwrap().bot_id;
-            db.taken_configure(id, false).unwrap();
+            db.taken_configure(id, None).unwrap();
             // A source without an override is known too: its bot's default applies.
             let default = db
                 .begin(
@@ -6328,7 +6374,7 @@ fn a_bot_keeps_its_settings_and_a_fork_copies_them() {
         serde_json::to_value(&bob).unwrap()["settings"],
         json!({"context_bytes":4096,"context_items":4096,"note_turns":48,"compact_at":75,
             "compact_keep":25,"compact_tokens":null,"post_turn_compact_percent":70,"usable_window_percent":95,"keep_turns":1,"max_rounds":null,"max_drops":3,"max_restarts":null,"approval_hold_ms":2000,"max_output_tokens":null,
-            "cache_ttl":"1h","speed":"fast","sandbox":null,"writable":[],"network":false,"outputs":null,"trailer":["sender"],
+            "cache_ttl":"1h","speed":"fast","sandbox":null,"writable":[],"readable":[],"network":false,"outputs":null,"trailer":["sender"],
             "quiet_background":false,"include_permissions_instructions":true,"hold_ms":432000000,"unix_sockets":[],"domains":{},"rules":null,"env":{},
             "approval_policy":null,"steps_only":null,"speeds":{},"context_windows":{},"long_context":{},
             "namespace":null})
@@ -26357,7 +26403,8 @@ fn a_configure_kept_for_a_turns_end_is_kept_once_and_let_go_when_taken() {
     let mut db = db();
     let (bot, _) = db.create("Bob", Some("/synthetic"), binding()).unwrap();
     let id = bot.bot_id;
-    let kept = json!({"instructions": "new", "settings": {"rules": {}, "speed": null}});
+    let kept = json!({"instructions": "new",
+        "settings": {"rules": {}, "readable": ["/s/a"], "speed": null}});
     let answer = db.keep_configure("Bob", id, 7, &kept).unwrap();
     assert_eq!(
         answer,
@@ -26379,13 +26426,19 @@ fn a_configure_kept_for_a_turns_end_is_kept_once_and_let_go_when_taken() {
     );
     assert_eq!(db.configures_kept().unwrap(), ["Bob"]);
     // A change of rules alone taken while the turn runs lets go of the
-    // older rules kept, and nothing else.
-    db.taken_configure(id, true).unwrap();
+    // older rules kept, and nothing else; one of folders, of the folders.
+    db.taken_configure(id, Some(&["rules".to_owned()])).unwrap();
+    assert_eq!(
+        db.kept_configure(id).unwrap(),
+        Some(json!({"instructions": "new", "settings": {"readable": ["/s/a"], "speed": null}}))
+    );
+    db.taken_configure(id, Some(&["readable".to_owned()]))
+        .unwrap();
     assert_eq!(
         db.kept_configure(id).unwrap(),
         Some(json!({"instructions": "new", "settings": {"speed": null}}))
     );
-    db.taken_configure(id, false).unwrap();
+    db.taken_configure(id, None).unwrap();
     assert_eq!(db.kept_configure(id).unwrap(), None);
     assert!(db.configures_kept().unwrap().is_empty());
     // One that cannot be taken is let go, and said with why.
