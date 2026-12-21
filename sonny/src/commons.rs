@@ -2530,10 +2530,12 @@ struct Candidate {
 struct DirIndex {
     by_name: HashMap<String, u32>,
     threads: Vec<Option<Indexed>>,
-    free_docs: Vec<u32>,
     /// Interned vocabulary and per-term posting lists, kept in ascending `doc`
-    /// order so cold builds append in O(1) with one lookup per word and zero
-    /// per-document string clones, while updates/removals take O(log df).
+    /// order so cold builds and newly created threads append in O(1) amortized
+    /// with one lookup per word and zero per-document string clones. Batched
+    /// prunes scan each affected term once in O(df); single-thread middle
+    /// insertions (new words appended to an older thread) and single-thread
+    /// truncations shift at most O(df) postings in that term's list.
     word_to_id: HashMap<std::sync::Arc<str>, u32>,
     terms: Vec<(Option<std::sync::Arc<str>>, Vec<Posting>)>,
     free_words: Vec<u32>,
@@ -2555,22 +2557,46 @@ impl DirIndex {
     }
 
     fn alloc_thread(&mut self, name: &str, current_gen: u64) -> u32 {
-        let indexed = Indexed {
+        let doc = self.threads.len() as u32;
+        self.threads.push(Some(Indexed {
             name: name.to_owned(),
             seen_gen: current_gen,
             ..Indexed::default()
-        };
-        let doc = if let Some(doc) = self.free_docs.pop() {
-            self.threads[doc as usize] = Some(indexed);
-            doc
-        } else {
-            let doc = self.threads.len() as u32;
-            self.threads.push(Some(indexed));
-            self.hit_pos.push(u32::MAX);
-            doc
-        };
+        }));
+        self.hit_pos.push(u32::MAX);
         self.by_name.insert(name.to_owned(), doc);
         doc
+    }
+
+    fn clear_all(&mut self) {
+        let generation = self.generation;
+        *self = Self {
+            generation,
+            ..Self::default()
+        };
+    }
+
+    fn compact_docs(&mut self) {
+        let mut remap = vec![u32::MAX; self.threads.len()];
+        let mut next = 0u32;
+        for old in 0..self.threads.len() {
+            if let Some(thread) = self.threads[old].take() {
+                remap[old] = next;
+                *self.by_name.get_mut(&thread.name).unwrap() = next;
+                self.threads[next as usize] = Some(thread);
+                next += 1;
+            }
+        }
+        self.threads.truncate(next as usize);
+        self.hit_pos.clear();
+        self.hit_pos.resize(next as usize, u32::MAX);
+        for (_, list) in &mut self.terms {
+            for p in list {
+                let mapped = remap[p.doc as usize];
+                debug_assert_ne!(mapped, u32::MAX);
+                p.doc = mapped;
+            }
+        }
     }
 
     fn clear_thread_contents(&mut self, doc: u32) {
@@ -2602,7 +2628,13 @@ impl DirIndex {
         }
     }
 
-    fn prune_unseen(&mut self, current_gen: u64) {
+    fn prune_unseen(&mut self, current_gen: u64, seen: usize) {
+        if seen == 0 {
+            self.clear_all();
+            return;
+        }
+        let mut dirty = vec![false; self.terms.len()];
+        let mut dirty_words = Vec::new();
         for doc in 0..self.threads.len() {
             if self.threads[doc]
                 .as_ref()
@@ -2610,20 +2642,35 @@ impl DirIndex {
             {
                 continue;
             }
-            self.clear_thread_contents(doc as u32);
-            if let Some(thread) = self.threads[doc].take() {
-                self.by_name.remove(&thread.name);
+            let thread = self.threads[doc].take().unwrap();
+            if thread.posts > 0 {
+                self.active_threads -= 1;
             }
-            self.free_docs.push(doc as u32);
+            self.total_length -= thread.length;
+            self.by_name.remove(&thread.name);
+            for word_id in thread.words {
+                let slot = word_id as usize;
+                if !dirty[slot] {
+                    dirty[slot] = true;
+                    dirty_words.push(word_id);
+                }
+            }
+        }
+        for word_id in dirty_words {
+            let (slot, list) = &mut self.terms[word_id as usize];
+            list.retain(|p| self.threads[p.doc as usize].is_some());
+            if list.is_empty() {
+                if let Some(word) = slot.take() {
+                    self.word_to_id.remove(word.as_ref());
+                }
+                *list = Vec::new();
+                self.free_words.push(word_id);
+            }
         }
         if self.by_name.is_empty() {
-            self.threads.clear();
-            self.free_docs.clear();
-            self.hit_pos.clear();
-            self.word_to_id.clear();
-            self.terms.clear();
-            self.free_words.clear();
-            self.candidates.clear();
+            self.clear_all();
+        } else if self.threads.len() > self.by_name.len().saturating_mul(2).max(64) {
+            self.compact_docs();
         }
     }
 
@@ -2787,7 +2834,7 @@ impl DirIndex {
             }
         }
         if seen < self.by_name.len() {
-            self.prune_unseen(current_gen);
+            self.prune_unseen(current_gen, seen);
         }
         true
     }
@@ -5877,6 +5924,125 @@ mod tests {
         // Top-3 ranked threads are identical at N, 2N, and 4N.
         assert_eq!(results[0], results[1]);
         assert_eq!(results[1], results[2]);
+    }
+
+    #[test]
+    fn bulk_half_and_full_deletion_compacts_and_matches_reference() {
+        let home = home("pointer-bulk-delete");
+        let dir = dir(&home);
+        std::fs::create_dir_all(&dir).unwrap();
+        let shared = (0..20)
+            .map(|i| format!("sharedterm{i:02}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let write_one = |name: &str, unique: &str, at: i64| {
+            let line = json!({
+                "by": "a.x",
+                "at": at,
+                "title": format!("Thread {unique}"),
+                "text": format!("{shared} {unique} commonalpha commonbeta"),
+            });
+            std::fs::write(dir.join(format!("{name}.jsonl")), format!("{line}\n")).unwrap();
+        };
+        let assert_invariants = |idx: &DirIndex| {
+            for (slot, list) in &idx.terms {
+                assert_eq!(slot.is_some(), !list.is_empty());
+                let mut prev = None;
+                for p in list {
+                    assert!(
+                        idx.threads[p.doc as usize].is_some(),
+                        "stale posting doc={}",
+                        p.doc
+                    );
+                    if let Some(last) = prev {
+                        assert!(last < p.doc, "postings not strictly ascending");
+                    }
+                    prev = Some(p.doc);
+                }
+            }
+        };
+
+        for i in 0..200 {
+            write_one(
+                &format!("t-{i:03}"),
+                &format!("uniq{i:03}"),
+                1_700_000_000 + i,
+            );
+        }
+        let mut idx = DirIndex::default();
+        assert!(idx.refresh(&dir));
+        assert_eq!((idx.active_threads, idx.by_name.len()), (200, 200));
+        assert_invariants(&idx);
+
+        // Remove alternate files (50% bulk delete).
+        for i in (0..200).step_by(2) {
+            std::fs::remove_file(dir.join(format!("t-{i:03}.jsonl"))).unwrap();
+        }
+        assert!(idx.refresh(&dir));
+        assert_eq!((idx.active_threads, idx.by_name.len()), (100, 100));
+        assert_eq!(idx.df("sharedterm00"), 100);
+        assert_eq!(idx.df("uniq000"), 0);
+        assert_eq!(idx.df("uniq001"), 1);
+        assert_invariants(&idx);
+        let q1 = "sharedterm00 sharedterm01 uniq001 commonalpha";
+        assert_eq!(pointer(&dir, q1), reference_pointer(&dir, q1));
+
+        // Re-add 100 new threads (monotonic doc IDs), then remove >50% to trigger compact_docs.
+        for i in 200..300 {
+            write_one(
+                &format!("t-{i:03}"),
+                &format!("uniq{i:03}"),
+                1_700_000_000 + i,
+            );
+        }
+        assert!(idx.refresh(&dir));
+        assert_eq!((idx.active_threads, idx.by_name.len()), (200, 200));
+        assert_eq!(idx.threads.len(), 300);
+        assert_invariants(&idx);
+
+        for i in (1..200).step_by(2) {
+            std::fs::remove_file(dir.join(format!("t-{i:03}.jsonl"))).unwrap();
+        }
+        for i in 200..210 {
+            std::fs::remove_file(dir.join(format!("t-{i:03}.jsonl"))).unwrap();
+        }
+        assert!(idx.refresh(&dir));
+        assert_eq!((idx.active_threads, idx.by_name.len()), (90, 90));
+        assert_eq!(idx.threads.len(), 90);
+        assert_eq!(idx.hit_pos.len(), 90);
+        assert_eq!(idx.df("sharedterm00"), 90);
+        assert_eq!(idx.df("uniq250"), 1);
+        assert_invariants(&idx);
+        let q2 = "sharedterm00 sharedterm05 uniq250 commonbeta";
+        assert_eq!(pointer(&dir, q2), reference_pointer(&dir, q2));
+
+        // Full deletion: empty-directory short-circuit resets everything cleanly.
+        for i in 210..300 {
+            std::fs::remove_file(dir.join(format!("t-{i:03}.jsonl"))).unwrap();
+        }
+        assert!(idx.refresh(&dir));
+        assert!(idx.by_name.is_empty());
+        assert!(idx.threads.is_empty());
+        assert!(idx.terms.is_empty());
+        assert!(idx.word_to_id.is_empty());
+        assert_eq!((idx.active_threads, idx.total_length), (0, 0));
+        assert_eq!(pointer(&dir, q2), None);
+
+        // Repopulate after full clear.
+        for i in 0..10 {
+            write_one(
+                &format!("fresh-{i}"),
+                &format!("fresh{i}"),
+                1_700_001_000 + i,
+            );
+        }
+        assert!(idx.refresh(&dir));
+        assert_eq!((idx.active_threads, idx.by_name.len()), (10, 10));
+        assert_invariants(&idx);
+        let q3 = "sharedterm00 sharedterm02 fresh3 commonalpha";
+        assert_eq!(pointer(&dir, q3), reference_pointer(&dir, q3));
+
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
