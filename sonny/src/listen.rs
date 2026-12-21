@@ -33,11 +33,9 @@ pub struct Listen {
     pub helper: Option<Voice>,
     /// Whether each turn's final answer is read as the turn ends.
     pub auto: bool,
-    /// The replies sent to be read, by node, oldest first: the first
-    /// plays once the helper says it started.
+    /// The replies sent to be read, by node, oldest first: the first is
+    /// the one read, the rest wait.
     pub line: VecDeque<i64>,
-    /// Whether the first in line is playing.
-    pub playing: bool,
     /// The speech's level as it plays, for the footer.
     pub meter: Meter,
     /// The running turn's latest reply, by node, read as the turn ends
@@ -84,7 +82,11 @@ impl Listen {
     /// Every reading stopped: the line emptied.
     pub fn cleared(&mut self) {
         self.line.clear();
-        self.playing = false;
+    }
+
+    /// The reply being read, whose listen mark is lit.
+    pub fn read(&self) -> Option<i64> {
+        self.line.front().copied()
     }
 
     /// The helper says reading `id` is `state`: what the line is now.
@@ -93,18 +95,8 @@ impl Listen {
             return;
         };
         match state {
-            "started" => {
-                self.playing = self.line.front() == Some(&node);
-                self.meter = Meter::default();
-            }
-            "ended" | "stopped" | "failed" => {
-                if let Some(at) = self.line.iter().position(|queued| *queued == node) {
-                    self.line.remove(at);
-                    if at == 0 {
-                        self.playing = false;
-                    }
-                }
-            }
+            "started" => self.meter = Meter::default(),
+            "ended" | "stopped" | "failed" => self.line.retain(|queued| *queued != node),
             _ => {}
         }
     }
@@ -115,20 +107,33 @@ impl Listen {
         self.helper.is_some() && !self.auto && self.line.is_empty()
     }
 
-    /// The footer's part, after voice's: `reading` and the speech's meter
-    /// while a reading plays (just the word with voice on, whose meter
-    /// shows it), `listen auto` while auto is on and quiet; none
-    /// otherwise.
-    pub fn footer(&self, voice: bool) -> Option<Vec<Span<'static>>> {
-        if self.playing {
-            let mut spans = vec![Span::raw("reading").dim()];
-            if !voice {
-                spans.push(Span::raw(" "));
-                spans.extend(self.meter.spans());
-            }
-            return Some(spans);
+    /// The footer's part, where voice's goes, in its forms from long to
+    /// short: `listen` and the speech's meter while a reply is read, and
+    /// `+N` after it for the answers that wait, which goes first when the
+    /// row is short; `listen auto` while auto is on and nothing is read;
+    /// none otherwise, or with voice on, whose own meter has the reading.
+    pub fn footer(&self, voice: bool) -> Option<Vec<Vec<Span<'static>>>> {
+        if voice {
+            return None;
         }
-        self.auto.then(|| vec![Span::raw("listen auto").dim()])
+        if self.busy() {
+            let mut meter = vec![Span::raw("listen").dim(), Span::raw(" ")];
+            // A cell with no sound is the lowest bar, muted: a hue in a
+            // meter's silence is an open microphone's.
+            meter.extend(self.meter.cells.iter().map(|cell| match cell.height {
+                0 => Span::raw("▁").dim(),
+                _ => cell.span(),
+            }));
+            let waiting = self.line.len() - 1;
+            if waiting == 0 {
+                return Some(vec![meter]);
+            }
+            let mut counted = meter.clone();
+            counted.push(Span::raw(format!(" +{waiting}")).dim());
+            return Some(vec![counted, meter]);
+        }
+        self.auto
+            .then(|| vec![vec![Span::raw("listen auto").dim()]])
     }
 
     /// What the helper started for readings said: `None` once it can say
@@ -142,27 +147,47 @@ impl Listen {
 }
 
 /// What the window says of an error the helper names while reading: a
-/// red `✗` and plain words that say what to do. Polly's own failures
-/// name what to add or change; the helper's others read as voice's do.
-pub fn error_notice(code: &str, detail: &str, host: &str) -> String {
-    let detail = detail.trim();
-    let why = match code {
-        "polly_denied" => {
-            "this AWS account can't use Polly: add polly:StartSpeechSynthesisStream".to_owned()
-        }
-        "polly_unavailable" if detail.is_empty() => {
-            "Polly has no generative voice by that name in this region; set [sonny.listen] voice or region".to_owned()
-        }
-        "polly_unavailable" => format!(
-            "Polly has no generative voice by that name in this region ({detail}); set [sonny.listen] voice or region"
+/// red `✗`, `listen stopped: `, why in plain words, then ` · ` and what
+/// to do. Never a code, and never what the service wrote.
+pub fn error_notice(code: &str, host: &str) -> String {
+    let (why, todo) = match code {
+        "polly_denied" => (
+            "this AWS account can't use Polly".to_owned(),
+            "add polly:StartSpeechSynthesisStream".to_owned(),
         ),
-        "polly_throttled" => "Polly is busy; try again shortly".to_owned(),
-        "polly_no_credentials" => "no AWS credentials here; Polly signs in as Bedrock does".to_owned(),
-        "polly_failed" if detail.is_empty() => "Polly failed".to_owned(),
-        "polly_failed" => format!("Polly failed: {detail}"),
-        _ => return crate::voice::stopped("listen", code, detail, host, false),
+        "polly_unavailable" => (
+            "Polly has no generative voice by that name in this region".to_owned(),
+            "set listen voice or listen region in /config".to_owned(),
+        ),
+        "polly_throttled" => ("Polly is busy".to_owned(), "try again shortly".to_owned()),
+        "polly_no_credentials" => (
+            "no AWS credentials here".to_owned(),
+            "set them up as for Bedrock".to_owned(),
+        ),
+        "no_speaker" => (
+            "no speaker here".to_owned(),
+            format!("run sonny link {host} on the machine you type from"),
+        ),
+        "link" => (
+            "the linked machine stopped lending its speaker".to_owned(),
+            format!("run sonny link {host} on the machine you type from"),
+        ),
+        "no_device" => (
+            "the speaker named isn't here".to_owned(),
+            "pick another in /config".to_owned(),
+        ),
+        "device_lost" => ("the speaker went away".to_owned(), "try again".to_owned()),
+        "protocol" => (
+            format!("this {} doesn't match this sonny", crate::voice::HELPER),
+            "install both from one release".to_owned(),
+        ),
+        "gone" => (
+            format!("{} quit", crate::voice::HELPER),
+            "try again".to_owned(),
+        ),
+        _ => ("the reading failed".to_owned(), "try again".to_owned()),
     };
-    format!("✗ listen stopped: {why}")
+    format!("✗ listen stopped: {why} · {todo}")
 }
 
 /// Whether the helper's error `code` is one of a reading's, which stops
@@ -284,60 +309,90 @@ mod tests {
         for node in [4, 7, 9] {
             listen.queued(node);
         }
+        // The first in line is the one read, from the moment it is sent.
+        assert_eq!(listen.read(), Some(4));
         listen.reading("4", "started");
-        assert!(listen.playing && listen.has(4));
         listen.reading("4", "ended");
-        assert!(!listen.playing && !listen.has(4));
-        listen.reading("7", "started");
-        assert!(listen.playing);
-        // One stopped before it played leaves the one playing playing.
+        assert_eq!(listen.read(), Some(7));
+        // One stopped before it was read leaves the one read alone.
         listen.reading("9", "stopped");
         assert_eq!(Vec::from(listen.line.clone()), [7]);
-        assert!(listen.playing);
         listen.reading("7", "failed");
-        assert!(!listen.busy() && !listen.playing);
+        assert!(!listen.busy() && listen.read().is_none());
+    }
+
+    /// Each form of the footer's part, as text.
+    fn forms(listen: &Listen, voice: bool) -> Option<Vec<String>> {
+        listen.footer(voice).map(|forms| {
+            (forms.iter())
+                .map(|spans| spans.iter().map(|span| span.content.to_string()).collect())
+                .collect()
+        })
     }
 
     #[test]
-    fn the_footer_says_reading_while_one_plays_and_listen_auto_while_quiet() {
-        let text = |spans: Option<Vec<Span>>| {
-            spans.map(|spans| {
-                spans
-                    .iter()
-                    .map(|span| span.content.to_string())
-                    .collect::<String>()
-            })
-        };
+    fn the_footer_says_listen_and_the_meter_while_it_reads_and_listen_auto_while_quiet() {
+        use ratatui::style::{Color, Modifier};
         let mut listen = Listen::default();
-        assert_eq!(text(listen.footer(false)), None);
+        // Auto off and nothing read: no part.
+        assert_eq!(forms(&listen, false), None);
+        // Auto on and nothing read.
         listen.auto = true;
-        assert_eq!(text(listen.footer(false)).as_deref(), Some("listen auto"));
+        assert_eq!(forms(&listen, false), Some(vec!["listen auto".into()]));
+        assert!(
+            listen.footer(false).unwrap()[0][0]
+                .style
+                .add_modifier
+                .contains(Modifier::DIM)
+        );
+        // It reads: the word, never `reading`, and the meter.
         listen.queued(3);
         listen.reading("3", "started");
-        assert_eq!(
-            text(listen.footer(false)).as_deref(),
-            Some("reading ▁▁▁▁▁▁")
+        assert_eq!(forms(&listen, false), Some(vec!["listen ▁▁▁▁▁▁".into()]));
+        let now = std::time::Instant::now();
+        listen
+            .meter
+            .told(crate::voice::Levels { mic: 0, voice: 5 }, now);
+        let part = &listen.footer(false).unwrap()[0];
+        // A sound is in the agents hue; a cell with no sound is the
+        // lowest bar, muted, never the you hue.
+        assert_eq!(part[7].content, "▆");
+        assert_eq!(part[7].style.fg, Some(crate::voice::AGENTS));
+        assert_eq!(part[2].content, "▁");
+        assert_eq!(part[2].style.fg, None);
+        assert!(part[2].style.add_modifier.contains(Modifier::DIM));
+        assert!(
+            part.iter()
+                .all(|span| span.style.fg != Some(Color::Magenta))
         );
-        assert_eq!(text(listen.footer(true)).as_deref(), Some("reading"));
+        // Answers waiting: `+N` after the meter, the first to go.
+        listen.queued(5);
+        listen.queued(8);
+        assert_eq!(
+            forms(&listen, false),
+            Some(vec!["listen ▁▁▁▁▁▆ +2".into(), "listen ▁▁▁▁▁▆".into()])
+        );
+        // With voice on, no part: voice's meter has the reading.
+        assert_eq!(forms(&listen, true), None);
     }
 
     #[test]
-    fn polly_failures_say_what_to_add_and_others_read_as_voice_s() {
+    fn a_failure_says_why_then_what_to_do_and_never_a_code() {
         assert_eq!(
-            error_notice("polly_denied", "User is not authorized", "box"),
-            "✗ listen stopped: this AWS account can't use Polly: add polly:StartSpeechSynthesisStream"
+            error_notice("polly_denied", "box"),
+            "✗ listen stopped: this AWS account can't use Polly · add polly:StartSpeechSynthesisStream"
         );
         assert_eq!(
-            error_notice("polly_failed", "ServiceFailureException", "box"),
-            "✗ listen stopped: Polly failed: ServiceFailureException"
+            error_notice("polly_failed", "box"),
+            "✗ listen stopped: the reading failed · try again"
         );
         assert_eq!(
-            error_notice("no_speaker", "", "box"),
-            "✗ listen stopped: no speaker found"
+            error_notice("no_speaker", "box"),
+            "✗ listen stopped: no speaker here · run sonny link box on the machine you type from"
         );
         assert_eq!(
-            error_notice("polly_no_credentials", "", "box"),
-            "✗ listen stopped: no AWS credentials here; Polly signs in as Bedrock does"
+            error_notice("polly_no_credentials", "box"),
+            "✗ listen stopped: no AWS credentials here · set them up as for Bedrock"
         );
         assert!(reading_error("polly_throttled") && !reading_error("no_speaker"));
     }

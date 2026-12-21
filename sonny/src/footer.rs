@@ -16,7 +16,7 @@ pub enum Slot {
     /// microphone is always said.
     Voice,
     /// `/listen`'s reading, or auto on: never goes, as what is heard is
-    /// always said.
+    /// always said; only its count of answers waiting goes, first.
     Listen,
     /// The permissions mode, when not Auto.
     Access,
@@ -57,7 +57,8 @@ impl Slot {
 
 /// The order things give way: each step takes that item to its next
 /// form, and a step for an item absent or at its last form is passed.
-const LADDER: [Slot; 15] = [
+const LADDER: [Slot; 16] = [
+    Slot::Listen,
     Slot::Idle,
     Slot::Update,
     Slot::Folded,

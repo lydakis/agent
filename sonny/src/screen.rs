@@ -385,9 +385,12 @@ pub struct Screen {
     react: Option<(u16, u16, i64)>,
     /// Whether listen is set up: only then is the listen mark drawn.
     pub listen: bool,
-    /// The listen mark drawn last, beside the react mark: its row and
-    /// column, and the node.
-    listen_mark: Option<(u16, u16, i64)>,
+    /// The agent's message being read aloud, by node: its listen mark is
+    /// drawn lit without the mouse.
+    pub lit: Option<i64>,
+    /// The listen marks drawn last, under the mouse and lit: each one's
+    /// row and column, and the node.
+    listen_marks: Vec<(u16, u16, i64)>,
     /// Each message's handle and when it was written, by its node: shown
     /// over the message under the mouse.
     dates: HashMap<i64, Stamp>,
@@ -431,10 +434,15 @@ pub const REPLY: &str = "↩";
 /// go: a click picks it for the emoji the person sends next.
 pub const REACT: &str = "☺";
 
-/// The mark beside the react mark, while listen is set up: a click reads
-/// the message aloud, and again stops it. A stand-in until the design
-/// says its glyph and place.
+/// The mark two cells after the react mark, while listen is set up: a
+/// click reads the message aloud. Lit on the message being read, where a
+/// click stops it. The eighth note, one cell in every terminal: it has
+/// no emoji form.
 pub const LISTEN: &str = "♪";
+
+/// The listen mark's column past the react mark's: two spaces between,
+/// so the cell either side of each is its own click.
+const LISTEN_PAST_REACT: u16 = 3;
 
 /// The message under the mouse.
 struct Hovered {
@@ -2447,7 +2455,7 @@ impl Screen {
         // bullet, muted as the gutter's marks are.
         self.reply = None;
         self.react = None;
-        self.listen_mark = None;
+        self.listen_marks.clear();
         let hovered = self.hovered();
         if let Some(Hovered {
             first: at,
@@ -2515,27 +2523,49 @@ impl Screen {
         // The row under the last drawn is the screen's while there is
         // room for it in the area, or it is the spare row under the area.
         let under = bottom - top < height || self.spare;
-        if let Some(hovered) = hovered.filter(|hovered| !hovered.mine)
-            && let Some((at, x)) = self.react_spot(&hovered)
-            && at >= top
-            && (at < bottom || (at == self.shown.len() && at == bottom && under))
-            && x < area.width as usize
-            && buf
-                .area
-                .contains((area.x + x as u16, area.y + (at - top) as u16).into())
-        {
+        // Where a message's react mark goes on screen, if it is on screen.
+        let drawn = buf.area;
+        let on_screen = |screen: &Self, end: usize, node: i64| {
+            let (at, x) = screen.react_spot(end, node)?;
+            let on = at >= top
+                && (at < bottom || (at == screen.shown.len() && at == bottom && under))
+                && x < area.width as usize;
             let (y, x) = (area.y + (at - top) as u16, area.x + x as u16);
+            (on && drawn.contains((x, y).into())).then_some((y, x))
+        };
+        if let Some(hovered) = hovered.filter(|hovered| !hovered.mine)
+            && let Some((y, x)) = on_screen(self, hovered.end, hovered.node)
+        {
             buf[(x, y)]
                 .set_symbol(REACT)
                 .set_style(Style::new().add_modifier(Modifier::DIM));
             self.react = Some((y, x, hovered.node));
-            // The listen mark, a space after it, where there is room.
-            if self.listen && x + 2 < area.x + area.width {
-                buf[(x + 2, y)]
+            // The listen mark, muted as the react mark is, where there is
+            // room; lit instead on the message being read, below.
+            let x = x + LISTEN_PAST_REACT;
+            if self.listen && self.lit != Some(hovered.node) && x < area.right() {
+                buf[(x, y)]
                     .set_symbol(LISTEN)
                     .set_style(Style::new().add_modifier(Modifier::DIM));
-                self.listen_mark = Some((y, x + 2, hovered.node));
+                self.listen_marks.push((y, x, hovered.node));
             }
+        }
+        // The message being read keeps its listen mark without the mouse,
+        // in the hue of the voice's bars, in the cell it has under the
+        // mouse: the react mark's cells before it stay empty.
+        if self.listen
+            && let Some(node) = self.lit
+            && let Some(end) = (0..self.shown.len().min(bottom))
+                .rev()
+                .find(|&at| self.shown[at].role == Role::End(node))
+            && let Some((y, x)) = on_screen(self, end, node)
+            && x + LISTEN_PAST_REACT < area.right()
+        {
+            let x = x + LISTEN_PAST_REACT;
+            buf[(x, y)]
+                .set_symbol(LISTEN)
+                .set_style(Style::new().fg(crate::voice::AGENTS));
+            self.listen_marks.push((y, x, node));
         }
         if let Some(selection) = &self.selection {
             let (start, end) = self.extent(selection);
@@ -2693,13 +2723,13 @@ impl Screen {
     /// takes inside its pill; else, with no row under it in the
     /// conversation yet, on the row under the conversation's last
     /// (`shown.len()`), which is drawn only where there is room for it.
-    fn react_spot(&self, hovered: &Hovered) -> Option<(usize, usize)> {
-        let mut row = self.next_row(hovered.end);
+    fn react_spot(&self, end: usize, node: i64) -> Option<(usize, usize)> {
+        let mut row = self.next_row(end);
         let mut pill = None;
         while let Some(at) = row
             && matches!(self.shown[at].role, Role::Reactions(_) | Role::Hangs)
         {
-            if self.shown[at].role == Role::Reactions(hovered.node) {
+            if self.shown[at].role == Role::Reactions(node) {
                 pill = Some(at);
             }
             row = self.next_row(at);
@@ -2732,11 +2762,11 @@ impl Screen {
     }
 
     /// The node of the agent's message whose listen mark is at a cell, if
-    /// one is: only the mark's own cell, as the react mark takes the
-    /// cell between them.
+    /// one is: the cell either side of the mark too, as the react mark's.
     fn listen_at(&self, column: u16, row: u16) -> Option<i64> {
-        let (y, x, node) = self.listen_mark?;
-        (row == y && column == x).then_some(node)
+        (self.listen_marks.iter())
+            .find(|(y, x, _)| row == *y && (x - 1..x + 2).contains(&column))
+            .map(|(_, _, node)| *node)
     }
 
     /// The cells of the links drawn last, from `buf` they were drawn in,
@@ -2969,8 +2999,6 @@ impl Screen {
             MouseEventKind::ScrollUp => self.scroll(WHEEL as isize),
             MouseEventKind::ScrollDown => self.scroll(-(WHEEL as isize)),
             MouseEventKind::Moved => self.hover = Some((event.column, event.row)),
-            // The react mark, on the spare row under the rows too: the
-            // message picked for the emoji sent next.
             // The listen mark: the message read aloud, or stopped.
             MouseEventKind::Down(MouseButton::Left)
                 if let Some(node) = self.listen_at(event.column, event.row) =>
@@ -2978,6 +3006,8 @@ impl Screen {
                 self.selection = None;
                 return Some(Action::Open(format!("{BUTTON}listen/{node}")));
             }
+            // The react mark, on the spare row under the rows too: the
+            // message picked for the emoji sent next.
             MouseEventKind::Down(MouseButton::Left)
                 if let Some(node) = self.react_at(event.column, event.row) =>
             {
@@ -3807,33 +3837,137 @@ mod tests {
     }
 
     #[test]
-    fn with_listen_set_up_the_listen_mark_sits_beside_the_react_mark_and_reads() {
+    fn with_listen_set_up_the_listen_mark_sits_two_spaces_after_the_react_mark_and_reads() {
         let mut screen = Screen::default();
         screen.push(vec![Line::from("• Merged it.")]);
         screen.mark_last(Mark::Tag(Tag::End(5)));
         screen.push(vec![Line::default(), Line::from("› thanks")]);
-        let area = Rect::new(0, 0, 30, 4);
+        screen.mark_last(Mark::Tag(Tag::End(6)));
+        screen.push(vec![Line::default(), Line::from("• Tagged it.")]);
+        screen.mark_last(Mark::Tag(Tag::End(7)));
+        let area = Rect::new(0, 0, 30, 7);
         let draw = |screen: &mut Screen| {
             let mut buf = Buffer::empty(area);
             screen.render(area, &mut buf, |_| None);
             buf
         };
-        // Not set up: the react mark alone.
+        let click = |screen: &mut Screen, x| {
+            draw(screen);
+            screen.mouse(mouse(MouseEventKind::Down(MouseButton::Left), x, 1))
+        };
+        // Listen off in /config: the react mark alone, and no mark even on
+        // a reply being read.
+        screen.lit = Some(5);
         screen.mouse(mouse(MouseEventKind::Moved, 6, 0));
         assert_eq!(row(&draw(&mut screen), 1).trim_end(), format!("   {REACT}"));
+        screen.lit = None;
+        // Set up: under the mouse it is muted, two spaces after the react
+        // mark, which does not move.
         screen.listen = true;
         let buf = draw(&mut screen);
-        assert_eq!(row(&buf, 1).trim_end(), format!("   {REACT} {LISTEN}"));
+        assert_eq!(row(&buf, 1).trim_end(), format!("   {REACT}  {LISTEN}"));
+        assert_eq!(buf[(3, 1)].symbol(), REACT);
+        assert!(buf[(6, 1)].modifier.contains(Modifier::DIM));
+        assert_eq!(buf[(6, 1)].fg, Color::Reset);
+        // A click on it, or on the cell either side, reads the reply; the
+        // react mark's three cells are its own.
+        for x in [5, 6, 7] {
+            assert_eq!(
+                click(&mut screen, x),
+                Some(Action::Open(format!("{BUTTON}listen/5"))),
+                "{x}"
+            );
+        }
+        for x in [2, 3, 4] {
+            assert_eq!(
+                click(&mut screen, x),
+                Some(Action::Open(format!("{BUTTON}react/5"))),
+                "{x}"
+            );
+        }
+        // Away from the mouse, nothing.
+        screen.mouse(mouse(MouseEventKind::Moved, 20, 3));
+        let buf = draw(&mut screen);
+        assert!((0..7).all(|y| !row(&buf, y).contains(LISTEN)));
+        // The reply being read keeps its mark without the mouse, in the
+        // agents hue, in the same cell; the react mark's cells before it
+        // are empty, and a click there stops the reading.
+        screen.lit = Some(5);
+        let buf = draw(&mut screen);
+        assert_eq!(row(&buf, 1).trim_end(), format!("      {LISTEN}"));
+        assert_eq!(buf[(6, 1)].fg, crate::voice::AGENTS);
+        assert!(!buf[(6, 1)].modifier.contains(Modifier::DIM));
+        assert_eq!(row(&buf, 0).trim_end(), "• Merged it.");
         assert_eq!(
-            screen.mouse(mouse(MouseEventKind::Down(MouseButton::Left), 5, 1)),
+            click(&mut screen, 6),
             Some(Action::Open(format!("{BUTTON}listen/5")))
         );
-        // The cell between them is still the react mark's.
+        // Another reply under the mouse shows its muted mark; one mark is
+        // lit, and each click goes to its own reply.
+        screen.mouse(mouse(MouseEventKind::Moved, 6, 4));
+        let buf = draw(&mut screen);
+        let lit = |buf: &Buffer| {
+            (0..7)
+                .flat_map(|y| (0..30).map(move |x| (x, y)))
+                .filter(|&(x, y)| {
+                    buf[(x, y)].symbol() == LISTEN && buf[(x, y)].fg == crate::voice::AGENTS
+                })
+                .count()
+        };
+        assert_eq!(lit(&buf), 1);
+        assert_eq!(row(&buf, 5).trim_end(), format!("   {REACT}  {LISTEN}"));
+        assert!(buf[(6, 5)].modifier.contains(Modifier::DIM));
+        assert_eq!(
+            screen.mouse(mouse(MouseEventKind::Down(MouseButton::Left), 6, 5)),
+            Some(Action::Open(format!("{BUTTON}listen/7")))
+        );
         draw(&mut screen);
         assert_eq!(
-            screen.mouse(mouse(MouseEventKind::Down(MouseButton::Left), 4, 1)),
-            Some(Action::Open(format!("{BUTTON}react/5")))
+            click(&mut screen, 6),
+            Some(Action::Open(format!("{BUTTON}listen/5")))
         );
+        // Under the mouse, the reply being read keeps its mark lit.
+        screen.mouse(mouse(MouseEventKind::Moved, 6, 0));
+        let buf = draw(&mut screen);
+        assert_eq!(row(&buf, 1).trim_end(), format!("   {REACT}  {LISTEN}"));
+        assert_eq!(lit(&buf), 1);
+        // With NO_COLOR, the lit mark is in the text's own weight and the
+        // one under the mouse muted.
+        screen.mouse(mouse(MouseEventKind::Moved, 6, 4));
+        let mut buf = draw(&mut screen);
+        crate::look::Look::Plain.finish(&mut buf);
+        assert_eq!(
+            (buf[(6, 1)].fg, buf[(6, 1)].modifier),
+            (Color::Reset, Modifier::empty())
+        );
+        assert!(buf[(6, 5)].modifier.contains(Modifier::DIM));
+    }
+
+    #[test]
+    fn after_reactions_the_listen_mark_follows_the_react_mark() {
+        let mut screen = Screen {
+            listen: true,
+            ..Default::default()
+        };
+        screen.push(vec![Line::from("• Merged it.")]);
+        screen.mark_last(Mark::Tag(Tag::End(5)));
+        screen.push(vec![Line::default(), Line::from("› thanks")]);
+        let pill = Line::from(vec![Span::raw("  "), Span::raw(" 👍 ")]);
+        assert!(screen.put_under(Tag::End(5), Tag::Reactions(5), Some(pill)));
+        let area = Rect::new(0, 0, 30, 4);
+        let mut buf = Buffer::empty(area);
+        screen.mouse(mouse(MouseEventKind::Moved, 6, 0));
+        screen.render(area, &mut buf, |_| None);
+        // A space past the pill, then two more.
+        assert_eq!(buf[(7, 1)].symbol(), REACT);
+        assert_eq!(buf[(10, 1)].symbol(), LISTEN);
+        // Read, without the mouse, the cells before it stay empty.
+        screen.lit = Some(5);
+        screen.mouse(mouse(MouseEventKind::Moved, 20, 3));
+        let mut buf = Buffer::empty(area);
+        screen.render(area, &mut buf, |_| None);
+        assert_eq!(buf[(7, 1)].symbol(), " ");
+        assert_eq!(buf[(10, 1)].symbol(), LISTEN);
     }
 
     #[test]
@@ -5811,7 +5945,9 @@ mod tests {
         screen.hover = Some((5, area.height - 2));
         let h = screen.hovered().expect("hovered last agent reply");
         assert!(!h.mine);
-        let (rx_row, rx_col) = screen.react_spot(&h).expect("react spot on pill");
+        let (rx_row, rx_col) = screen
+            .react_spot(h.end, h.node)
+            .expect("react spot on pill");
         assert!(screen.shown[rx_row].line.to_string().contains("👍"));
         assert_eq!(rx_col, screen.shown[rx_row].line.width() + 1);
     }

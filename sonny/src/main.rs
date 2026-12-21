@@ -9060,6 +9060,22 @@ fn seat_profile(made: Option<&str>, lead: bool, folder: &std::path::Path) -> Opt
     }
 }
 
+/// A notice `width` wide that ends in a door, the words after its last
+/// ` · `: too long, the words before it are cut at a word with `…` and
+/// the door stays, as a way on is what the notice is for.
+fn keep_door(notice: &str, width: usize) -> String {
+    match notice.rsplit_once(" · ") {
+        Some((why, door)) if notice.width() > width && door.width() + 3 < width => {
+            let cut = cut_at_word(why, width - door.width() - 3);
+            let cut = cut.strip_suffix('…').map_or(cut.clone(), |kept| {
+                format!("{}…", kept.trim_end_matches([':', ';', ',']))
+            });
+            format!("{cut} · {door}")
+        }
+        _ => notice.to_owned(),
+    }
+}
+
 /// A notice as its row draws it: a failure's `✗` red, the rest as is.
 fn notice_spans(notice: &str) -> Vec<Span<'static>> {
     match notice.strip_prefix("✗ ") {
@@ -21840,12 +21856,9 @@ impl App {
             }
             // The footer's voice: what f9 does.
             "voice" => self.voice_mute(),
-            "listen" if self.listen.busy() => self.listen_stop(),
-            "listen" => {
-                self.listen.auto = false;
-                self.notice = Some("listen auto off".into());
-                self.listen_release();
-            }
+            // The footer's listen: what reads and what waits stopped; auto
+            // stays on, and with nothing read it does nothing.
+            "listen" => self.listen_stop(),
             "status" if self.options.side.is_none() => self.status().await,
             "projects" if self.projects_here() => self.open_projects().await,
             "projects" => {}
@@ -25141,8 +25154,8 @@ impl App {
             }
             voice::Came::Reading { id, state } => self.listen.reading(&id, &state),
             // A reading's failure stops that reading, not voice.
-            voice::Came::Error { code, detail } if listen::reading_error(&code) => {
-                self.notice = Some(listen::error_notice(&code, &detail, &link::this_machine()));
+            voice::Came::Error { code, .. } if listen::reading_error(&code) => {
+                self.notice = Some(listen::error_notice(&code, &link::this_machine()));
             }
             voice::Came::Error { code, detail } => {
                 let host = link::this_machine();
@@ -25278,9 +25291,9 @@ impl App {
         }
     }
 
-    /// The reply at `node` read aloud after any reading before it, its
-    /// words read from the daemon beside the window; stopped, with every
-    /// reading, when it is already reading or waiting to.
+    /// The reply at `node` read aloud in place of what reads and waits,
+    /// its words read from the daemon beside the window; stopped, with
+    /// every reading, when it is already reading or waiting to.
     fn listen_node(&mut self, node: i64) {
         if self.listen.has(node) || self.listen_reads.iter().any(|(asked, _)| *asked == node) {
             self.listen_stop();
@@ -25289,6 +25302,7 @@ impl App {
         if !self.listen_set_up() {
             return;
         }
+        self.listen_halt();
         let (send, receive) = tokio::sync::oneshot::channel();
         let (client, woken, bot) = (self.client.clone(), self.woken.clone(), self.bot.clone());
         tokio::spawn(async move {
@@ -25317,7 +25331,10 @@ impl App {
             self.listen_reads.pop_front();
             match said {
                 Ok(said) => self.listen_send(node, &said),
-                Err(error) => self.notice = Some(error),
+                Err(_) => {
+                    self.notice =
+                        Some("✗ listen stopped: the reply could not be read · try again".into())
+                }
             }
         }
     }
@@ -25357,9 +25374,16 @@ impl App {
         }
     }
 
-    /// Every reading stopped, the one playing and those waiting, and the
-    /// replies still being read for one let go.
+    /// Every reading stopped, the one read and those waiting, the
+    /// replies still being read for one let go, and the helper with them
+    /// unless auto keeps it.
     fn listen_stop(&mut self) {
+        self.listen_halt();
+        self.listen_release();
+    }
+
+    /// Every reading stopped, the helper kept for one to come.
+    fn listen_halt(&mut self) {
         self.listen_reads.clear();
         if !self.listen.busy() {
             return;
@@ -25370,7 +25394,6 @@ impl App {
             (None, None) => {}
         }
         self.listen.cleared();
-        self.listen_release();
     }
 
     /// The helper started for reading let go once nothing waits on it.
@@ -25389,14 +25412,14 @@ impl App {
                 self.listen_release();
             }
             voice::Came::Levels(levels) => self.listen.meter.told(levels, Instant::now()),
-            voice::Came::Error { code, detail } => {
-                self.notice = Some(listen::error_notice(&code, &detail, &link::this_machine()));
+            voice::Came::Error { code, .. } => {
+                self.notice = Some(listen::error_notice(&code, &link::this_machine()));
             }
             voice::Came::Ended(reason, _) => {
                 self.listen.helper = None;
                 self.listen.cleared();
                 if reason == "gone" {
-                    self.notice = Some(format!("✗ listen stopped: {} quit", voice::HELPER));
+                    self.notice = Some(listen::error_notice("gone", &link::this_machine()));
                 }
             }
             _ => {}
@@ -28504,6 +28527,7 @@ impl App {
         // A question open here holds this window's place in its lead's
         // multiplexer, as the person still has it to answer.
         used::asking(&self.bot, !self.asks.is_empty());
+        self.screen.lit = self.listen.read();
         self.tell_status();
         self.fold_written();
         self.show_asked();
@@ -30303,7 +30327,7 @@ impl App {
             return Line::from(aside);
         }
         match &self.notice {
-            Some(notice) => Line::from(notice_spans(notice)),
+            Some(notice) => Line::from(notice_spans(&keep_door(notice, width))),
             None => Line::default(),
         }
     }
@@ -30498,10 +30522,10 @@ impl App {
         if let Some(voice) = &self.voice {
             items.push(Item::new(Slot::Voice, vec![voice.footer()]).opens("voice"));
         }
-        // Listen next, while a reading plays or auto is on: a click stops
-        // what reads, else turns auto off.
-        if let Some(part) = self.listen.footer(self.voice.is_some()) {
-            items.push(Item::new(Slot::Listen, vec![part]).opens("listen"));
+        // Listen in voice's place while voice is off, while a reply is
+        // read or auto is on: a click stops what reads and what waits.
+        if let Some(forms) = self.listen.footer(self.voice.is_some()) {
+            items.push(Item::new(Slot::Listen, forms).opens("listen"));
         }
         // The mode it runs in, unless it is Auto:
         // full access's mark in the text's own weight, as nothing holds
@@ -59751,6 +59775,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_listen_failure_is_one_row_that_keeps_what_to_do_when_short() {
+        let mut app = app(replying("unused").await);
+        app.notice = Some(listen::error_notice("polly_denied", "box"));
+        assert_eq!(
+            app.status_row(100).to_string(),
+            "✗ listen stopped: this AWS account can't use Polly · add polly:StartSpeechSynthesisStream"
+        );
+        let short = app.status_row(60);
+        assert_eq!(
+            short.to_string(),
+            "✗ listen stopped… · add polly:StartSpeechSynthesisStream"
+        );
+        assert_eq!(short.spans[0], Span::raw("✗ ").fg(Color::Red));
+        // A little more room, more of the why, cut at a word.
+        assert_eq!(
+            keep_door(&listen::error_notice("polly_denied", "box"), 80),
+            "✗ listen stopped: this AWS account can't… · add polly:StartSpeechSynthesisStream"
+        );
+    }
+
+    #[tokio::test]
     async fn listen_says_how_to_set_it_up_until_it_is_and_draws_no_mark_till_then() {
         let mut app = app(replying("unused").await);
         for command in ["/listen", "/listen auto"] {
@@ -59769,21 +59814,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_reply_clicked_is_read_aloud_in_line_and_sending_stops_every_reading() {
+    async fn a_click_on_another_reply_reads_it_in_place_of_the_first_and_sending_stops_it() {
         let mut app = app(replying("I **merged** [it](https://example.com/pr/1).").await);
         app.width = 80;
         app.screen.listen = true;
         let (helper, mut hears, mut says) = mock_voice();
         app.listen.helper = Some(helper);
+        // Two clicks before the first reply's words came: the second wins.
+        app.press_row("listen/2").await;
         app.press_row("listen/4").await;
-        app.press_row("listen/7").await;
         app.beside_done().await;
-        // Each goes in the order clicked, as Sonny draws its words.
+        // Read as Sonny draws its words; its mark lit from the click.
         assert_eq!(
             told(&mut hears).await,
             json!({"type": "read", "id": "4", "text": "I merged it."})
         );
-        assert_eq!(told(&mut hears).await["id"], "7");
+        assert_eq!(app.listen.read(), Some(4));
         reader_says(
             &mut app,
             &mut says,
@@ -59794,14 +59840,22 @@ mod tests {
         )
         .await;
         let footer = app.footer_line(80).to_string();
-        assert!(footer.starts_with("reading ▁▁▁▁▁▆ · "), "{footer}");
+        assert!(footer.starts_with("listen ▁▁▁▁▁▆ · "), "{footer}");
+        // Another reply's mark while one is read: the first stops, and
+        // the second is read on the same helper.
+        app.press_row("listen/7").await;
+        app.beside_done().await;
+        assert_eq!(told(&mut hears).await, json!({"type": "stop_reading"}));
+        assert_eq!(told(&mut hears).await["id"], "7");
+        assert_eq!(Vec::from(app.listen.line.clone()), [7]);
+        // The first's late `stopped` leaves the second read.
         reader_says(
             &mut app,
             &mut says,
-            &[json!({"type": "reading", "id": "4", "state": "ended"})],
+            &[json!({"type": "reading", "id": "4", "state": "stopped"})],
         )
         .await;
-        assert_eq!(Vec::from(app.listen.line.clone()), [7]);
+        assert_eq!(app.listen.read(), Some(7));
         // Sending a message stops what reads and lets the helper go, as
         // auto is off.
         app.input.set("Thanks.");
@@ -59811,23 +59865,48 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_second_click_on_a_reading_reply_stops_it() {
+    async fn the_lit_mark_and_the_footer_s_part_stop_what_reads_and_what_waits() {
         let mut app = app(replying("Merged.").await);
+        app.width = 80;
         app.screen.listen = true;
         let (helper, mut hears, _says) = mock_voice();
         app.listen.helper = Some(helper);
         app.listen.auto = true;
+        // A click on the lit mark stops it; auto keeps the helper.
         app.press_row("listen/4").await;
         app.beside_done().await;
         assert_eq!(told(&mut hears).await["type"], "read");
         app.press_row("listen/4").await;
         assert_eq!(told(&mut hears).await, json!({"type": "stop_reading"}));
-        // Auto keeps the helper.
         assert!(!app.listen.busy() && app.listen.helper.is_some());
-        assert_eq!(
-            app.footer_line(80).to_string().split(" · ").next(),
-            Some("listen auto")
+        assert!(
+            app.footer_line(80)
+                .to_string()
+                .starts_with("listen auto · ")
         );
+        // While nothing is read a click on the part does nothing.
+        app.press("listen").await;
+        assert!(app.listen.auto && app.notice.is_none());
+        // Auto reads with two answers waiting: `+2`, which goes first
+        // when the row is short.
+        for node in [4, 6, 9] {
+            app.listen.queued(node);
+        }
+        assert!(
+            app.footer_line(80)
+                .to_string()
+                .starts_with("listen ▁▁▁▁▁▁ +2 · ")
+        );
+        let narrow = app.footer_line(24).to_string();
+        assert!(
+            narrow.starts_with("listen ▁▁▁▁▁▁") && !narrow.contains("+2"),
+            "{narrow}"
+        );
+        // A click on the part stops the reading and drops what waits;
+        // auto stays on.
+        app.press("listen").await;
+        assert_eq!(told(&mut hears).await, json!({"type": "stop_reading"}));
+        assert!(!app.listen.busy() && app.listen.auto && app.listen.helper.is_some());
     }
 
     #[tokio::test]
@@ -59876,7 +59955,10 @@ mod tests {
             told(&mut hears).await,
             json!({"type": "read", "id": "4", "text": "Merged."})
         );
-        assert!(app.listen.helper.is_none() && app.listen.has(4));
+        assert!(app.listen.helper.is_none() && app.listen.read() == Some(4));
+        // Voice's part alone: its own meter has the reading.
+        assert!(app.footer_line(80).to_string().starts_with("voice "));
+        assert!(!app.footer_line(80).to_string().contains("listen"));
         helper_says(
             &mut app,
             &mut says,
@@ -59889,7 +59971,7 @@ mod tests {
         assert_eq!(
             app.notice.as_deref(),
             Some(
-                "✗ listen stopped: this AWS account can't use Polly: add polly:StartSpeechSynthesisStream"
+                "✗ listen stopped: this AWS account can't use Polly · add polly:StartSpeechSynthesisStream"
             )
         );
         // Voice goes on; only the reading stopped.

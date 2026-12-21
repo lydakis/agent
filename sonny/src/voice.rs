@@ -289,6 +289,10 @@ impl State {
 pub const CELLS: usize = 6;
 pub const SLICE: std::time::Duration = std::time::Duration::from_millis(100);
 
+/// The hue of the voice that reads to the person, in the meter and on
+/// the listen mark of the reply being read.
+pub const AGENTS: Color = Color::Blue;
+
 /// The bars, by height.
 const BARS: [&str; 8] = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
 
@@ -337,7 +341,7 @@ impl Cell {
         let bar = Span::raw(BARS[usize::from(self.height.min(7))]);
         match self.yours {
             true => bar.fg(Color::Magenta),
-            false => bar.fg(Color::Blue),
+            false => bar.fg(AGENTS),
         }
     }
 }
@@ -1154,18 +1158,13 @@ pub fn approval_text(what: &str, from: Option<&str>) -> String {
 /// link`; `live`, whether the voice model is GPT-Live, on OpenAI, else
 /// Nova Sonic, on Bedrock.
 pub fn error_notice(code: &str, detail: &str, host: &str, live: bool) -> String {
-    stopped("voice", code, detail, host, live)
-}
-
-/// [`error_notice`] for what stopped, `voice` or `listen`.
-pub fn stopped(what: &str, code: &str, detail: &str, host: &str, live: bool) -> String {
     let detail = detail.trim();
     let model = match live {
         true => "GPT-Live",
         false => "Nova Sonic",
     };
     let why = match code {
-        "skipped" => return format!("✗ {what} passed over {detail}"),
+        "skipped" => return format!("✗ voice passed over {detail}"),
         "no_mic" => return format!("✗ no microphone here: run sonny link {host} on the machine you type from"),
         "no_credentials" if live => "no OPENAI_API_KEY here; put it in ~/.agent/keys/env".into(),
         "access_denied" if live => "OpenAI refused the key for GPT-Live".into(),
@@ -1196,7 +1195,7 @@ pub fn stopped(what: &str, code: &str, detail: &str, host: &str, live: bool) -> 
         "link" => "the linked machine stopped lending its microphone".into(),
         _ => "the voice model failed".into(),
     };
-    format!("✗ {what} stopped: {why}")
+    format!("✗ voice stopped: {why}")
 }
 
 /// The helper: beside this Sonny's own program, as the release ships it,
