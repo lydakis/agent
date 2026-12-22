@@ -12,6 +12,10 @@ import unittest
 from bench.targets import clean_env
 from tests.test_runtime import ModelFixture
 
+# A start of Sonny that opens no window and changes nothing but the move:
+# it reads the command rules from the home.
+START = ('rules', 'check', 'true')
+
 
 @unittest.skipUnless(os.environ.get('AGENT_TEST_RUNTIME') == '1', 'set AGENT_TEST_RUNTIME=1 after a Rust release build')
 class SonnyHomeMoveTests(ModelFixture):
@@ -66,8 +70,13 @@ class SonnyHomeMoveTests(ModelFixture):
                        cwd=worktree)
         inode = store.stat().st_ino
 
+        # Asking the version or for help moves nothing.
+        for asking in (['--version'], ['upgrade', '--help']):
+            self.run_('sonny', *asking)
+            self.assertTrue(self.old.exists(), asking)
+
         started = time.monotonic()
-        moved = self.run_('sonny', 'upgrade', '--help')
+        moved = self.run_('sonny', *START)
         took = time.monotonic() - started
         print(f'\nmoved a shared install with its daemon running in {took:.2f} s')
 
@@ -100,7 +109,7 @@ class SonnyHomeMoveTests(ModelFixture):
         self.assertIn(str(new_worktree), json.dumps(fork))
 
         # Once moved, a start does nothing more.
-        self.run_('sonny', 'upgrade', '--help')
+        self.run_('sonny', *START)
         self.assertFalse(self.old.exists())
 
     def test_a_standalone_agent_s_home_is_left_alone(self):
@@ -110,13 +119,13 @@ class SonnyHomeMoveTests(ModelFixture):
         self.agent_run(store, 'hello', '--model', 'openai/synthetic-model', '--new')
         # Where a daemon of an earlier release walled Sonny's programs off.
         (self.old / 'sonny' / 'programs').mkdir(parents=True)
-        self.run_('sonny', 'upgrade', '--help')
+        self.run_('sonny', *START)
         self.assertTrue(store.exists())
         self.assertFalse(self.new.exists())
 
     def test_a_start_that_cannot_move_says_why_and_fails(self):
         self.new.mkdir()
-        refused = self.run_('sonny', 'upgrade', '--help', check=False)
+        refused = self.run_('sonny', *START, check=False)
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn('both are there', refused.stderr)
         self.assertTrue((self.old / 'sonny').exists())
