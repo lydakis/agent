@@ -41,6 +41,12 @@ pub fn unpack(packed: &[u8], len: usize) -> Result<Vec<u8>> {
     Ok(item)
 }
 
+/// A packed node's stored length as a size: a negative one is a corrupt row,
+/// unreadable as SQL `unpack` finds it, not a length to allocate.
+pub fn stored_len(len: i64) -> Result<usize> {
+    usize::try_from(len).map_err(|_| Error::new("store_item_unreadable"))
+}
+
 /// The item `packed` holds, `len` bytes long, unpacked into `into` through
 /// `unpacker`, made on first use, so a batch of reads makes one zstd context.
 pub fn unpack_into<'a>(
@@ -54,7 +60,8 @@ pub fn unpack_into<'a>(
         None => unpacker.insert(zstd::bulk::Decompressor::new()?),
     };
     into.clear();
-    into.reserve(len);
+    into.try_reserve(len)
+        .map_err(|_| Error::new("store_item_unreadable"))?;
     if unpacker.decompress_to_buffer(packed, into)? != len {
         return Err(Error::new("store_item_unreadable"));
     }
