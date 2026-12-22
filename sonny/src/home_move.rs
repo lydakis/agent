@@ -44,8 +44,8 @@ const FIRES: std::time::Duration = std::time::Duration::from_secs(180);
 /// A (from, to) of paths.
 type Pair<'a> = (&'a Path, &'a Path);
 
-/// The detached commands of a store's daemon on a socket.
-type Detached<'a> = dyn Fn(&Path, &Path) -> Result<Vec<String>, String> + 'a;
+/// The detached commands running on a store.
+type Detached<'a> = dyn Fn(&Path) -> Result<Vec<String>, String> + 'a;
 
 /// `agent store rehome` on a store, for each pair.
 type Rehome<'a> = dyn Fn(&Path, &[Pair]) -> Result<(), String> + 'a;
@@ -56,8 +56,8 @@ type Rehome<'a> = dyn Fn(&Path, &[Pair]) -> Result<(), String> + 'a;
 pub(crate) struct Outside<'a> {
     /// Shut down the daemon holding `store`, which listens on `socket`.
     pub stop: &'a dyn Fn(&Path, &Path) -> Result<(), String>,
-    /// The detached commands the daemon of `store` on `socket` runs, each
-    /// as `agent ps` names it.
+    /// The detached commands running on `store`, each as `agent ps`
+    /// names it.
     pub detached: &'a Detached<'a>,
     /// Start the daemon of `store` on `socket` again.
     pub start: &'a dyn Fn(&Path, &Path) -> Result<(), String>,
@@ -328,23 +328,20 @@ pub(crate) fn move_in(
     let lock = std::fs::File::open(home).map_err(|e| format!("{}: {e}", home.display()))?;
     lock.lock()
         .map_err(|e| format!("{}: {e}", home.display()))?;
-    let moved = found(home, &homes).and_then(|found| match found {
+    // A move refused before anything changed leaves the automations
+    // running on the home as it is. Once the move has begun they stop
+    // until a start finishes it: none could run on a home half moved.
+    found(home, &homes).and_then(|found| match found {
         Found::Nothing => Ok(()),
         Found::Resume => {
-            finish(&homes, outside, &[])?;
+            finish(&homes, outside, &[]).inspect_err(|_| (outside.let_go)())?;
             // What it stopped before it was cut short is started by
             // whatever needs it; the scheduler is this start's to bring back.
             (outside.schedule)();
             Ok(())
         }
         Found::Move => move_now(&homes, outside, mine),
-    });
-    // Automations stop until a start moves the home: each fire would try
-    // the move again, and none could run on the home not moved.
-    if moved.is_err() {
-        (outside.let_go)();
-    }
-    moved
+    })
 }
 
 fn found(home: &Path, homes: &Homes) -> Result<Found, String> {
@@ -443,9 +440,9 @@ fn move_now(homes: &Homes, outside: &Outside, mine: Option<(u64, u64)>) -> Resul
     }
     // A detached command outlives its daemon, walled off by the old
     // paths alone: it would reach the daemon started again at the new.
-    for (store, socket) in &listed {
+    for (store, _) in &listed {
         if within(store) && held(store) {
-            let detached = (outside.detached)(store, socket).map_err(&not_moved)?;
+            let detached = (outside.detached)(store).map_err(&not_moved)?;
             if let Some(first) = detached.first() {
                 return Err(not_moved(format!(
                     "{} detached command{} still run{} on {} ({first}); stop {} (agent ps --store \
@@ -868,6 +865,26 @@ fn repair(worktrees: &Path, pairs: &[(String, String)]) -> Result<(), String> {
         repositories.entry(common.to_owned()).or_default().push(dir);
         admins.push(admin);
     }
+    // A worktree made inside a task's folder, deeper than its own: found
+    // by its repository's folder for it, which names where it is.
+    for (common, listed) in repositories.iter_mut() {
+        let folders = std::fs::read_dir(common.join("worktrees"))
+            .into_iter()
+            .flatten();
+        for admin in folders.flatten().map(|entry| entry.path()) {
+            let Ok(text) = std::fs::read_to_string(admin.join("gitdir")) else {
+                continue;
+            };
+            let Some(dir) = relocated(&admin.join(text.trim()), pairs)
+                .and_then(|git| Some(git.parent()?.to_owned()))
+                .filter(|dir| dir.is_dir() && !listed.contains(dir))
+            else {
+                continue;
+            };
+            listed.push(dir);
+            admins.push(admin);
+        }
+    }
     // Repaired from the repository's side, which mends both ends.
     for (common, worktrees) in &repositories {
         let out = agent_client::process::output(
@@ -1149,35 +1166,45 @@ fn stop(store: &Path, socket: &Path) -> Result<(), String> {
     )
 }
 
-/// The detached commands of the daemon of `store` on `socket`, by `agent
-/// ps`: those with a process of their own, which outlives the daemon.
-fn detached(store: &Path, socket: &Path) -> Result<Vec<String>, String> {
-    let agent = crate::agent_bin_or_missing()?;
-    let out = agent_client::process::output(
-        std::process::Command::new(&agent)
-            .args(["ps", "--no-spawn", "--store"])
-            .arg(store)
-            .arg("--socket")
-            .arg(socket),
-    )
-    .map_err(|e| e.to_string())?;
-    if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
+/// The detached commands running on `store`, as its daemon records them
+/// there: read from the store rather than asked of the daemon, which may be
+/// of an earlier release that this one's agent does not speak to. Read
+/// only of a store a daemon holds, which records each one's end as it
+/// comes.
+fn detached(store: &Path) -> Result<Vec<String>, String> {
+    let failed = |e: rusqlite::Error| format!("reading {}: {e}", store.display());
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY;
+    let db = rusqlite::Connection::open_with_flags(store, flags).map_err(failed)?;
+    db.busy_timeout(std::time::Duration::from_secs(5))
+        .map_err(failed)?;
+    // A store from before detached commands has none.
+    let kept: i64 = db
+        .query_row(
+            "SELECT count(*) FROM pragma_table_info('processes') WHERE name='detached'",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(failed)?;
+    if kept == 0 {
+        return Ok(Vec::new());
     }
-    let listed: serde_json::Value =
-        serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())?;
-    let processes = listed["processes"].as_array().into_iter().flatten();
-    Ok(processes
-        .filter(|process| !process["pid"].is_null())
-        .map(|process| {
-            format!(
-                "{} of {}: {}",
-                process["handle"].as_str().unwrap_or_default(),
-                process["bot"].as_str().unwrap_or_default(),
-                process["command"].as_str().unwrap_or_default()
-            )
+    let mut rows = db
+        .prepare(
+            "SELECT id,ifnull(bot,''),ifnull(command,'') FROM processes
+             WHERE status='running' AND detached IS NOT NULL ORDER BY bot,id",
+        )
+        .map_err(failed)?;
+    let listed = rows
+        .query_map([], |r| {
+            Ok(format!(
+                "proc:{} of {}: {}",
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?
+            ))
         })
-        .collect())
+        .map_err(failed)?;
+    listed.collect::<rusqlite::Result<_>>().map_err(failed)
 }
 
 /// `agent store rehome` on `store`, every pair in one pass.
@@ -1195,8 +1222,21 @@ fn agent_run(command: &mut std::process::Command) -> Result<(), String> {
     let out = agent_client::process::output(command).map_err(|e| e.to_string())?;
     match out.status.success() {
         true => Ok(()),
-        false => Err(String::from_utf8_lossy(&out.stderr).trim().to_owned()),
+        false => Err(agent_error(&out.stderr)),
     }
+}
+
+/// What agent wrote on failure, in the words of its error's `detail` (or
+/// its code) rather than the whole of the JSON it writes.
+fn agent_error(stderr: &[u8]) -> String {
+    let text = String::from_utf8_lossy(stderr).trim().to_owned();
+    let error = (std::iter::once(text.as_str()).chain(text.lines().rev()))
+        .find_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .and_then(|error| {
+            let said = error.get("detail").or_else(|| error.get("error"))?;
+            Some(said.as_str()?.to_owned())
+        });
+    error.unwrap_or(text)
 }
 
 #[cfg(test)]
@@ -1306,6 +1346,20 @@ mod tests {
                 &["worktree", "add", "-q", worktree.to_str().unwrap()],
             );
             std::fs::write(worktree.join("a"), "2").unwrap();
+            // A worktree made inside the task's folder, which the task's
+            // repository ignores.
+            std::fs::write(repo.join(".git/info/exclude"), ".local/\n").unwrap();
+            let nested = worktree.join(".local/voice");
+            self.git(
+                &repo,
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    "--detach",
+                    nested.to_str().unwrap(),
+                ],
+            );
             // The task checks out a submodule, kept in the repository's
             // folder for the worktree.
             let sub = self.0.join("sub");
@@ -1352,7 +1406,7 @@ mod tests {
     fn moved(home: &Home, asked: &Asked) -> Result<(), String> {
         let say = |line: String| asked.said.borrow_mut().push(line);
         let outside = Outside {
-            detached: &|_, _| Ok(asked.detached.borrow().clone()),
+            detached: &|_| Ok(asked.detached.borrow().clone()),
             stop: &|store, _| {
                 say(format!("stop {}", store.display()));
                 Ok(())
@@ -1449,10 +1503,14 @@ mod tests {
             "A  .gitmodules\n M a\nA  sub\n"
         );
         let listed = home.git(&home.0.join("repo"), &["worktree", "list", "--porcelain"]);
-        assert!(
-            listed.contains(&format!("worktree {}\n", worktree.display())),
-            "{listed}"
-        );
+        let nested = worktree.join(".local/voice");
+        for dir in [&worktree, &nested] {
+            assert!(
+                listed.contains(&format!("worktree {}\n", dir.display())),
+                "{listed}"
+            );
+        }
+        assert_eq!(home.git(&nested, &["status", "--porcelain"]), "");
         let task = new.join("worktrees/own.fix");
         assert_eq!(home.git(&task, &["status", "--porcelain"]), "");
         let own = new.join("worktrees/own").display().to_string();
@@ -1540,8 +1598,8 @@ mod tests {
         let link = moved(&home, &asked).unwrap_err();
         assert!(link.contains("is a link"), "{link}");
         assert!(!home.new_home().exists());
-        // Each time the automations stop, rather than each fire try again.
-        assert_eq!(*asked.said.borrow(), ["let go", "let go"]);
+        // Nothing changed, so the automations go on as they were.
+        assert!(asked.said.borrow().is_empty());
     }
 
     #[test]
@@ -1558,7 +1616,7 @@ mod tests {
         let asked = Asked::default();
         let say = |line: String| asked.said.borrow_mut().push(line);
         let outside = Outside {
-            detached: &|_, _| Ok(Vec::new()),
+            detached: &|_| Ok(Vec::new()),
             stop: &|store, socket| {
                 lock.unlock().unwrap();
                 say(format!("stop {} {}", store.display(), socket.display()));
@@ -1601,7 +1659,7 @@ mod tests {
         let asked = Asked::default();
         let say = |line: String| asked.said.borrow_mut().push(line);
         let outside = Outside {
-            detached: &|_, _| Ok(Vec::new()),
+            detached: &|_| Ok(Vec::new()),
             stop: &|store, _| {
                 lock.unlock().unwrap();
                 say(format!("stop {}", store.display()));
@@ -1648,9 +1706,37 @@ mod tests {
                 && error.contains("proc:3 of calc.lead"),
             "{error}"
         );
-        // Nothing stopped, nothing moved; the automations wait.
-        assert_eq!(*asked.said.borrow(), ["let go"]);
+        // Nothing stopped, nothing moved; the automations go on.
+        assert!(asked.said.borrow().is_empty());
         assert!(home.old().join("sonny").exists() && !home.new_home().exists());
+    }
+
+    #[test]
+    fn detached_commands_are_read_from_the_store_whatever_its_daemon_speaks() {
+        let home = Home::new("detached-store");
+        let store = home.0.join("state.sqlite");
+        // A store from before detached commands has none.
+        let db = rusqlite::Connection::open(&store).unwrap();
+        db.execute_batch("CREATE TABLE processes(id INTEGER PRIMARY KEY, status TEXT, bot TEXT);")
+            .unwrap();
+        assert_eq!(detached(&store).unwrap(), Vec::<String>::new());
+        db.execute_batch(
+            "ALTER TABLE processes ADD COLUMN command TEXT;
+             ALTER TABLE processes ADD COLUMN detached TEXT;
+             INSERT INTO processes VALUES
+               (3,'running','calc.lead','serve','{\"pid\":9}'),
+               (4,'running','calc.lead','sleep 9',NULL),
+               (5,'done','calc.lead','serve','{\"pid\":8}');",
+        )
+        .unwrap();
+        assert_eq!(detached(&store).unwrap(), ["proc:3 of calc.lead: serve"]);
+        // What agent says on failure, as a sentence.
+        let mismatch = br#"{"detail":"the daemon speaks protocol 136, this agent 148","error":"daemon_protocol_mismatch","daemon":{"bots":[]}}"#;
+        assert_eq!(
+            agent_error(mismatch),
+            "the daemon speaks protocol 136, this agent 148"
+        );
+        assert_eq!(agent_error(b"killed\n"), "killed");
     }
 
     #[test]
@@ -1667,8 +1753,8 @@ mod tests {
         let error = moved(&home, &asked).unwrap_err();
         assert!(error.contains(&other.display().to_string()), "{error}");
         assert!(home.old().join("sonny").exists() && !home.new_home().exists());
-        // Nothing was stopped for it.
-        assert_eq!(*asked.said.borrow(), ["let go"]);
+        // Nothing was stopped for it, the automations included.
+        assert!(asked.said.borrow().is_empty());
         // Once it stops, the move goes on, and that store's paths are
         // rewritten too.
         drop(lock);
@@ -1708,7 +1794,7 @@ mod tests {
         );
         // The automations stay stopped, and nothing is started again.
         let said = asked.said.take();
-        assert_eq!(said.iter().filter(|line| *line == "let go").count(), 2);
+        assert_eq!(said.iter().filter(|line| *line == "let go").count(), 1);
         assert!(
             !said
                 .iter()
@@ -1728,6 +1814,12 @@ mod tests {
         assert_eq!(
             home.git(&worktree, &["status", "--porcelain"]),
             "A  .gitmodules\n M a\nA  sub\n"
+        );
+        let listed = home.git(&home.0.join("repo"), &["worktree", "list", "--porcelain"]);
+        let nested = worktree.join(".local/voice");
+        assert!(
+            listed.contains(&format!("worktree {}\n", nested.display())),
+            "{listed}"
         );
         for kept in [format!("answered/{key}/1.json"), format!("zen/{key}")] {
             assert!(home.old().join("sonny").join(&kept).exists(), "{kept}");
