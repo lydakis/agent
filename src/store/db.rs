@@ -2228,6 +2228,11 @@ pub struct Waiting {
     /// round was announced, by call id: read from them as the park resumes.
     #[serde(skip)]
     pub rulings: BTreeMap<String, String>,
+    /// Set by `resume` when `answer_call` already committed `tool_finish` for
+    /// `call_id` while the turn was parked, so the resumed turn skips
+    /// `answer_take` and `tool_finish`.
+    #[serde(skip)]
+    pub answer_done: bool,
 }
 /// A declined request's fallback model, as `provider/model`, and the credit
 /// its retry redeems.
@@ -2494,13 +2499,14 @@ struct Live {
     /// that writes the verdicts deletes the entries, so a crash loses
     /// neither.
     answered: HashMap<i64, Vec<String>>,
-    /// Answers to the turn's answered calls, by call: the call's result,
-    /// which its `tool_finish` writes. A park writes none: it parks only
-    /// on a call with no answer held.
-    answers: HashMap<String, Outcome>,
-    /// The calls whose held answer the turn took and has not yet written:
-    /// answered, though nothing stored says so yet.
+    /// The calls whose answer was already committed by `answer_call` (their
+    /// `answers` row is gone): duplicate answers still report
+    /// `call_already_answered`.
     taken: std::collections::HashSet<String>,
+    /// Per-call completion flag registered at `tool_start`, set once
+    /// `answer_call` commits `tool_finish` so `await_answer` skips
+    /// `answer_take` and `tool_finish`.
+    waiting: HashMap<String, Arc<std::sync::atomic::AtomicBool>>,
 }
 /// One page of `approvals` as it fills.
 struct ApprovalPage {
@@ -2702,6 +2708,17 @@ pub enum CallAnswer {
     /// Its client yielded it: its handle answers it, recorded by the
     /// yield, and the call waits on as that command.
     Yielded,
+    /// Its client's answer already committed `tool_finish`, so the turn
+    /// proceeds without calling `tool_finish` again.
+    Finished,
+}
+/// In-memory handle registered when an answered call starts, so `await_answer`
+/// can wait without an initial `answer_take` and skip `answer_take` +
+/// `tool_finish` once `answer_call` commits the result directly.
+pub struct AnswerWait {
+    pub notify: Arc<Notify>,
+    pub done: Arc<std::sync::atomic::AtomicBool>,
+    pub expires_ms: u64,
 }
 /// What a call a message lifted comes to, as [`Database::lifted_check`]
 /// finds it.
@@ -2755,6 +2772,9 @@ pub struct Decision<'a> {
 pub struct Answered {
     pub reply: Value,
     pub notify: Option<Arc<Notify>>,
+    /// Set once the commit lands so a live turn's `await_answer` knows
+    /// `tool_finish` already committed and skips `answer_take` + `tool_finish`.
+    pub done: Option<Arc<std::sync::atomic::AtomicBool>>,
     pub resume: bool,
     /// The background command of a call a message lifted that this may
     /// have decided or answered: its caller checks it.
@@ -4059,9 +4079,6 @@ pub struct Shared {
 struct Held {
     answered: HashMap<i64, Vec<String>>,
     verdicts: HashMap<String, Vec<Verdict>>,
-    /// Its answered calls whose answer the worker holds or the turn took,
-    /// not yet written: answered, though no row says so.
-    answers: std::collections::HashSet<String>,
 }
 const NO_SLOT: u32 = u32::MAX;
 
@@ -4238,18 +4255,12 @@ impl Shared {
         let held = Arc::make_mut(&mut shared);
         for turn in turns {
             match live.get(turn) {
-                Some(live)
-                    if !live.answered.is_empty()
-                        || !live.verdicts.is_empty()
-                        || !live.answers.is_empty()
-                        || !live.taken.is_empty() =>
-                {
+                Some(live) if !live.answered.is_empty() || !live.verdicts.is_empty() => {
                     held.insert(
                         *turn,
                         Held {
                             answered: live.answered.clone(),
                             verdicts: live.verdicts.clone(),
-                            answers: (live.answers.keys()).chain(&live.taken).cloned().collect(),
                         },
                     );
                 }
@@ -4418,18 +4429,6 @@ enum HeldView<'a> {
     Shared(Arc<HashMap<i64, Held>>),
 }
 impl HeldView<'_> {
-    /// Whether call `call_id` of `turn` is answered with an answer not yet
-    /// written: held by the worker, or taken by its turn.
-    fn answer_held(&self, turn: i64, call_id: &str) -> bool {
-        match self {
-            HeldView::Live(live) => live.get(&turn).is_some_and(|live| {
-                live.answers.contains_key(call_id) || live.taken.contains(call_id)
-            }),
-            HeldView::Shared(held) => held
-                .get(&turn)
-                .is_some_and(|held| held.answers.contains(call_id)),
-        }
-    }
     fn answered(&self, turn: i64, approval: i64) -> Option<&[String]> {
         match self {
             HeldView::Live(live) => live.get(&turn)?.answered.get(&approval),
@@ -15249,6 +15248,7 @@ impl Database {
             refused: None,
             unproven: None,
             rulings: BTreeMap::new(),
+            answer_done: false,
         };
         let tx = self.conn.savepoint()?;
         flush(&tx, turn, self.live.get(&turn))?;
@@ -15323,6 +15323,7 @@ impl Database {
             refused: None,
             unproven: None,
             rulings: BTreeMap::new(),
+            answer_done: false,
         };
         let tx = self.conn.savepoint()?;
         flush(&tx, turn, self.live.get(&turn))?;
@@ -15347,6 +15348,31 @@ impl Database {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
     /// An answered call's answer, held or stored, `tool_unserved` once its
+    /// Register a per-call completion handle when an answered call starts, so
+    /// `await_answer` can sleep directly on `notify` without an initial
+    /// `answer_take` and skip `answer_take` + `tool_finish` once `answer_call`
+    /// commits `tool_finish`.
+    pub fn answer_wait(&mut self, turn: i64, call_id: &str, expires_ms: u64) -> AnswerWait {
+        self.keep_live(turn);
+        let live = self.live.entry(turn).or_default();
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        live.waiting.insert(call_id.to_owned(), done.clone());
+        AnswerWait {
+            notify: live.notify.clone(),
+            done,
+            expires_ms,
+        }
+    }
+    /// Whether `call_id` of `turn` already reached `completed` in `tools`
+    /// (for instance because `answer_call` committed `tool_finish` directly).
+    fn tool_completed(&self, turn: i64, call_id: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .prepare_cached("SELECT status='completed' FROM tools WHERE turn=? AND call_id=?")?
+            .query_row(params![turn, call_id], |r| r.get(0))
+            .optional()?
+            .unwrap_or(false))
+    }
     /// time ran out, or how long it may still wait.
     pub fn answer_take(&mut self, turn: i64, call_id: &str, now_ms: u64) -> Result<CallAnswer> {
         let taken = self.take_answer(turn, call_id, now_ms)?;
@@ -15356,12 +15382,6 @@ impl Database {
         Ok(taken)
     }
     fn take_answer(&mut self, turn: i64, call_id: &str, now_ms: u64) -> Result<CallAnswer> {
-        if let Some(live) = self.live_changed(turn)
-            && let Some(given) = live.answers.remove(call_id)
-        {
-            live.taken.insert(call_id.to_owned());
-            return Ok(CallAnswer::Given(given));
-        }
         #[allow(clippy::type_complexity)]
         let Some((tag, expires_ms, output, failed, paused, parts, yielded)): Option<(
             String,
@@ -15392,10 +15412,13 @@ impl Database {
         else {
             // Yielded, then answered and collected before the turn
             // looked: its handle answers it still.
-            return match self.moved_to_background(turn, call_id)? {
-                true => Ok(CallAnswer::Yielded),
-                false => fail("invalid_tool_state"),
-            };
+            if self.moved_to_background(turn, call_id)? {
+                return Ok(CallAnswer::Yielded);
+            }
+            if self.tool_completed(turn, call_id)? {
+                return Ok(CallAnswer::Finished);
+            }
+            return fail("invalid_tool_state");
         };
         // Its answer, when it comes, is its command's.
         if yielded {
@@ -15475,13 +15498,6 @@ impl Database {
         if bot.status != "running" {
             return fail("invalid_tool_state");
         }
-        if self
-            .live
-            .get(&turn)
-            .is_some_and(|live| live.answers.contains_key(call_id))
-        {
-            return Ok(None);
-        }
         let Some((tag, expires_ms, paused, yielded)): Option<(String, i64, bool, bool)> = self
             .conn
             .prepare_cached(
@@ -15493,9 +15509,11 @@ impl Database {
             })
             .optional()?
         else {
-            // Yielded, then answered before the hold ran out: the turn
-            // goes on, its handle answering the call.
-            return match self.moved_to_background(turn, call_id)? {
+            // Answered (already finished by `answer_call`), or yielded, right
+            // as the hold ran out: the turn goes on.
+            return match self.tool_completed(turn, call_id)?
+                || self.moved_to_background(turn, call_id)?
+            {
                 true => Ok(None),
                 false => fail("invalid_tool_state"),
             };
@@ -15546,6 +15564,7 @@ impl Database {
             refused: None,
             unproven: None,
             rulings: BTreeMap::new(),
+            answer_done: false,
         };
         let tx = self.conn.savepoint()?;
         flush(&tx, turn, self.live.get(&turn))?;
@@ -15560,9 +15579,9 @@ impl Database {
         self.forget_live(turn);
         Ok(Some(wake_at))
     }
-    /// Record a client's answer to an answered call. A running turn's is
-    /// held by the worker and wakes its task, so its `tool_finish` is the
-    /// one commit; a parked turn's is committed now and resumes the turn.
+    /// Record a client's answer to an answered call. Commits `tool_finish`
+    /// directly in the same transaction for both running and parked turns,
+    /// waking a running turn's task or marking a parked one ready to resume.
     pub fn answer_call(
         &mut self,
         bot: &str,
@@ -15648,6 +15667,7 @@ impl Database {
             reply: json!({"bot":bot,"turn":turn,"call_id":call_id,
                 "handle":format!("proc:{process}")}),
             notify,
+            done: None,
             resume,
             lifted: None,
             called: None,
@@ -15758,11 +15778,7 @@ impl Database {
             }
             return fail("no_pending_call");
         };
-        let held = self
-            .live
-            .get(&turn)
-            .is_some_and(|live| live.answers.contains_key(call_id));
-        if stored || held {
+        if stored {
             return fail("call_already_answered");
         }
         // A call a message lifted is answered with its handle, and waits on.
@@ -15774,14 +15790,13 @@ impl Database {
         if !paused && !yielded && now_ms >= expires_ms.max(0) as u64 {
             return fail_with("no_pending_call", "the call ran out of time");
         }
-        // The answer ends the call, and with it any step still waiting.
-        if paused {
-            self.end_steps(turn, call_id)?;
-        }
         let reply = json!({"bot":bot,"turn":turn,"call_id":call_id});
         // A lifted call's answer is its command's, which the caller's check
         // records.
         if process.is_some() {
+            if paused {
+                self.end_steps(turn, call_id)?;
+            }
             self.conn
                 .prepare_cached(
                     "UPDATE answers SET output=?,failed=?,parts=? WHERE turn=? AND call_id=?",
@@ -15796,42 +15811,39 @@ impl Database {
             return Ok(Answered {
                 reply,
                 notify: None,
+                done: None,
                 resume: false,
                 lifted: process,
                 called: None,
             });
         }
         match status.as_str() {
-            "running" => {
+            "running" | "waiting" => {
+                let running = status == "running";
+                // Commit the tool result directly into nodes/tools/audit/events
+                // and drop the waiting `answers` row in this one commit.
+                self.atomic(|db| {
+                    if paused {
+                        db.end_steps(turn, call_id)?;
+                    }
+                    db.tool_finish(turn, call_id, &outcome)?;
+                    Ok(())
+                })?;
                 self.keep_live(turn);
                 let live = self.live.entry(turn).or_default();
-                live.answers.insert(call_id.to_owned(), outcome);
+                live.taken.insert(call_id.to_owned());
+                let (notify, done) = match running {
+                    true => (Some(live.notify.clone()), live.waiting.remove(call_id)),
+                    false => (None, None),
+                };
+                let resume = !running
+                    && self
+                        .waiting(turn)?
+                        .is_some_and(|w| w.answer.is_some() && w.call_id == call_id);
                 Ok(Answered {
                     reply,
-                    notify: Some(live.notify.clone()),
-                    resume: false,
-                    lifted: None,
-                    called: None,
-                })
-            }
-            "waiting" => {
-                self.conn
-                    .prepare_cached(
-                        "UPDATE answers SET output=?,failed=?,parts=? WHERE turn=? AND call_id=?",
-                    )?
-                    .execute(params![
-                        outcome.output,
-                        outcome.failed,
-                        stored_parts(&outcome.parts)?,
-                        turn,
-                        call_id
-                    ])?;
-                let resume = self
-                    .waiting(turn)?
-                    .is_some_and(|w| w.answer.is_some() && w.call_id == call_id);
-                Ok(Answered {
-                    reply,
-                    notify: None,
+                    notify,
+                    done,
                     resume,
                     lifted: None,
                     called: None,
@@ -15919,7 +15931,7 @@ impl Database {
         let held = self
             .live
             .get(&turn)
-            .is_some_and(|live| live.answers.contains_key(call_id) || live.taken.contains(call_id));
+            .is_some_and(|live| live.taken.contains(call_id));
         if answered || held {
             return fail("call_already_answered");
         }
@@ -16469,7 +16481,7 @@ impl Database {
         let held = self
             .live
             .get(&turn)
-            .is_some_and(|live| live.answers.contains_key(call_id) || live.taken.contains(call_id));
+            .is_some_and(|live| live.taken.contains(call_id));
         if answered || held {
             return fail("call_already_answered");
         }
@@ -17127,11 +17139,7 @@ impl Database {
             }
             return fail("no_pending_call");
         };
-        let held = self
-            .live
-            .get(&turn)
-            .is_some_and(|live| live.answers.contains_key(call_id));
-        if stored || held {
+        if stored {
             return fail("call_already_answered");
         }
         if tool.as_deref() != Some("executing")
@@ -17346,6 +17354,7 @@ impl Database {
         Ok(Answered {
             reply: json!({"bot":bot,"turn":turn,"call_id":call_id}),
             notify: None,
+            done: None,
             resume: false,
             lifted: None,
             called: Some((call_id.to_owned(), result)),
@@ -17431,9 +17440,6 @@ impl Database {
         if !(1..=256).contains(&limit) || after < 0 {
             return fail_with("invalid_page", "limit must be 1 to 256 and after 0 or more");
         }
-        // Taken before the rows are read: an answer held now is in it, and
-        // one written since is in the rows.
-        let held = self.held_view();
         let mut statement = self.conn.prepare_cached(
             "SELECT a.id,t.bot,a.turn,a.call_id,a.name,a.arguments,a.expires_ms,a.taken_ms,a.process,a.parent,
                     a.process IS NULL AND EXISTS(SELECT 1 FROM events e WHERE e.turn=a.turn
@@ -17451,11 +17457,6 @@ impl Database {
         while let Some(r) = rows.next()? {
             scanned += 1;
             let (id, turn, call_id): (i64, i64, String) = (r.get(0)?, r.get(2)?, r.get(3)?);
-            // An answer the worker holds is given already.
-            if held.answer_held(turn, &call_id) {
-                last = id;
-                continue;
-            }
             let arguments: String = r.get(5)?;
             let mut entry = json!({"bot":r.get::<_, String>(1)?,"turn":turn,"call_id":call_id,
                 "name":r.get::<_, String>(4)?,
@@ -17664,6 +17665,7 @@ impl Database {
             reply: json!({"bot":answer.bot,"turn":answer.turn,"call_id":answer.call_id,
                 "request":request.request,"tag":tag,"decision":"ask","pending":[tag]}),
             notify: None,
+            done: None,
             resume: false,
             lifted: None,
             called: None,
@@ -17710,6 +17712,7 @@ impl Database {
             return Ok(Answered {
                 reply,
                 notify: None,
+                done: None,
                 resume: false,
                 lifted: None,
                 called: None,
@@ -17732,6 +17735,7 @@ impl Database {
             return Ok(Answered {
                 reply,
                 notify: Some(live.notify.clone()),
+                done: None,
                 resume: false,
                 lifted: None,
                 called: None,
@@ -17761,6 +17765,7 @@ impl Database {
         Ok(Answered {
             reply,
             notify: None,
+            done: None,
             resume,
             lifted: request.process.filter(|_| request.decided()),
             called: None,
@@ -19485,6 +19490,7 @@ impl Database {
             refused: None,
             unproven: None,
             rulings: BTreeMap::new(),
+            answer_done: false,
         };
         let tx = self.conn.savepoint()?;
         // A verdict for a later call of the round waits in the store.
@@ -19569,6 +19575,7 @@ impl Database {
             refused,
             unproven,
             rulings: BTreeMap::new(),
+            answer_done: false,
         };
         let tx = self.conn.savepoint()?;
         flush(&tx, turn, self.live.get(&turn))?;
@@ -19663,27 +19670,10 @@ impl Database {
             refused,
             unproven,
             rulings: BTreeMap::new(),
+            answer_done: false,
         };
-        // An answer the worker holds for a call a client answered is the
-        // call's, kept with it.
-        let held: Vec<(String, Outcome)> = (self.live.get(&turn).into_iter())
-            .flat_map(|live| live.answers.iter())
-            .map(|(call_id, outcome)| (call_id.clone(), outcome.clone()))
-            .collect();
         let tx = self.conn.savepoint()?;
         flush(&tx, turn, self.live.get(&turn))?;
-        for (call_id, outcome) in held {
-            tx.prepare_cached(
-                "UPDATE answers SET output=?,failed=?,parts=? WHERE turn=? AND call_id=?",
-            )?
-            .execute(params![
-                outcome.output,
-                outcome.failed,
-                stored_parts(&outcome.parts)?,
-                turn,
-                call_id
-            ])?;
-        }
         let mut kept = kept(&tx, &bot, turn)?;
         // The model reads these only once its turn continues, after the
         // resume or the next start, so they say the halt is over; read as
@@ -19972,6 +19962,7 @@ impl Database {
             ends: None,
             load: false,
             rulings: BTreeMap::new(),
+            answer_done: false,
         };
         tx.execute(
             "UPDATE turns SET status='paced',waiting=?,restarts=?,restart_head=? WHERE id=?",
@@ -20185,6 +20176,9 @@ impl Database {
         tx.commit()?;
         let steers = self.steers_waiting(&bot.name)?;
         waiting.rulings = self.rulings(turn)?;
+        if waiting.answer.is_some() {
+            waiting.answer_done = self.tool_completed(turn, &waiting.call_id)?;
+        }
         Ok((
             waiting,
             entry(cursor, &bot.name, Some(turn), "turn_resumed", data),
@@ -21172,9 +21166,6 @@ impl Database {
         now_ms: u64,
     ) -> Result<Option<(i64, Option<u64>)>> {
         let bot = self.active(turn)?;
-        if (self.live.get(&turn)).is_some_and(|live| live.answers.contains_key(call_id)) {
-            return Ok(None);
-        }
         let request = self.request(turn, call_id)?;
         let (waits_for, lapse) = match &request {
             // Only a call its client holds is its client's to yield.
@@ -25629,6 +25620,7 @@ fn kept_answer(
         refused: None,
         unproven: None,
         rulings: BTreeMap::new(),
+        answer_done: false,
     };
     let data = json!({"call_id":call_id,"answer":tag,"deadline_ms":deadline_ms});
     Ok((waiting, data))
@@ -31654,7 +31646,6 @@ mod tests {
             Held {
                 answered: HashMap::from([(1, vec!["manual".to_owned()])]),
                 verdicts: HashMap::from([("call".to_owned(), vec![verdict])]),
-                answers: Default::default(),
             },
         )])));
         assert_eq!(held.verdicts(7, 1, "call").map(<[_]>::len), Some(1));

@@ -4219,69 +4219,73 @@ impl Turn {
                 // started; an answer park first records the answer, and a
                 // wait park the wait's result.
                 if waiting.answer.is_some() {
-                    let take = || {
-                        let id = waiting.call_id.clone();
-                        self.store
-                            .op("answer_take", move |db| db.answer_take(turn, &id, now_ms()))
-                    };
-                    let outcome = match take().await? {
-                        CallAnswer::Given(outcome) => Some(outcome),
-                        // Woken by its client's yield: the handle answers it.
-                        CallAnswer::Yielded => None,
-                        // Woken by a message for the turn while a step of
-                        // the call waits on a gate: the call is lifted to
-                        // the background, unless its answer came or its
-                        // time ran out meanwhile, or its client is asked to
-                        // yield it, which the wait below takes.
-                        CallAnswer::Pending { gated: true, .. }
-                            if self.lift.is_armed(Steerer::Anyone)
-                                && matches!(
-                                    self.lift_call(&waiting.call_id, None, Vec::new()).await?,
-                                    Lifting::Lifted(..)
-                                ) =>
-                        {
-                            None
-                        }
-                        // A message for the turn with no later gated call
-                        // lapsed: the wait below has the call's client asked
-                        // to yield it, or the call runs, its step past its
-                        // gate by now, so the turn waits on for its answer
-                        // and takes the message after.
-                        CallAnswer::Pending { .. }
-                            if self.lift.is_armed(Steerer::Anyone) && !self.lapsed().await? =>
-                        {
-                            let mut rest = waiting.pending.clone().into_iter();
-                            let (route, retry) =
-                                (accounting.route.get(), accounting.summary_retry());
-                            match self
-                                .await_answer(
-                                    &waiting.call_id,
-                                    &mut rest,
-                                    route.map(String::as_str),
-                                    retry,
-                                )
-                                .await?
-                            {
-                                ControlFlow::Continue(outcome) => outcome,
-                                ControlFlow::Break(stop) => return Ok(stop.round()),
-                            }
-                        }
-                        // Woken by a later gated call's lapse, which ends
-                        // the turn: the call ends unanswered, unless its
-                        // answer came meanwhile.
-                        CallAnswer::Pending { .. } => match take().await? {
+                    if !waiting.answer_done {
+                        let take = || {
+                            let id = waiting.call_id.clone();
+                            self.store
+                                .op("answer_take", move |db| db.answer_take(turn, &id, now_ms()))
+                        };
+                        let outcome = match take().await? {
                             CallAnswer::Given(outcome) => Some(outcome),
-                            CallAnswer::Yielded => None,
-                            CallAnswer::Pending { .. } => Some(unserved(
-                                "a later call's gate lapsed before the answer".into(),
-                            )),
-                        },
-                    };
-                    if let Some(outcome) = outcome {
-                        let id = waiting.call_id.clone();
-                        self.store
-                            .op("tool_finish", move |db| db.tool_finish(turn, &id, &outcome))
-                            .await?;
+                            // Woken by its client's yield or direct tool_finish in answer_call.
+                            CallAnswer::Yielded | CallAnswer::Finished => None,
+                            // Woken by a message for the turn while a step of
+                            // the call waits on a gate: the call is lifted to
+                            // the background, unless its answer came or its
+                            // time ran out meanwhile, or its client is asked to
+                            // yield it, which the wait below takes.
+                            CallAnswer::Pending { gated: true, .. }
+                                if self.lift.is_armed(Steerer::Anyone)
+                                    && matches!(
+                                        self.lift_call(&waiting.call_id, None, Vec::new()).await?,
+                                        Lifting::Lifted(..)
+                                    ) =>
+                            {
+                                None
+                            }
+                            // A message for the turn with no later gated call
+                            // lapsed: the wait below has the call's client asked
+                            // to yield it, or the call runs, its step past its
+                            // gate by now, so the turn waits on for its answer
+                            // and takes the message after.
+                            CallAnswer::Pending { .. }
+                                if self.lift.is_armed(Steerer::Anyone)
+                                    && !self.lapsed().await? =>
+                            {
+                                let mut rest = waiting.pending.clone().into_iter();
+                                let (route, retry) =
+                                    (accounting.route.get(), accounting.summary_retry());
+                                match self
+                                    .await_answer(
+                                        &waiting.call_id,
+                                        &mut rest,
+                                        route.map(String::as_str),
+                                        retry,
+                                        None,
+                                    )
+                                    .await?
+                                {
+                                    ControlFlow::Continue(outcome) => outcome,
+                                    ControlFlow::Break(stop) => return Ok(stop.round()),
+                                }
+                            }
+                            // Woken by a later gated call's lapse, which ends
+                            // the turn: the call ends unanswered, unless its
+                            // answer came meanwhile.
+                            CallAnswer::Pending { .. } => match take().await? {
+                                CallAnswer::Given(outcome) => Some(outcome),
+                                CallAnswer::Yielded | CallAnswer::Finished => None,
+                                CallAnswer::Pending { .. } => Some(unserved(
+                                    "a later call's gate lapsed before the answer".into(),
+                                )),
+                            },
+                        };
+                        if let Some(outcome) = outcome {
+                            let id = waiting.call_id.clone();
+                            self.store
+                                .op("tool_finish", move |db| db.tool_finish(turn, &id, &outcome))
+                                .await?;
+                        }
                     }
                 } else if waiting.poll {
                     // A terminal poll reads what the terminal wrote while
@@ -6374,6 +6378,7 @@ impl Turn {
                     .await?;
                 continue;
             }
+            let mut answer_wait = None;
             if approved {
                 match self
                     .approve(
@@ -6395,9 +6400,13 @@ impl Turn {
             } else {
                 let started = call.clone();
                 let ruled = plan.ruled();
-                self.store
+                answer_wait = self
+                    .store
                     .op("tool_start", move |db| {
-                        db.tool_start(turn, &started, in_sandbox, ruled)
+                        let ev = db.tool_start(turn, &started, in_sandbox, ruled)?;
+                        Ok(ev["data"]["expires_ms"]
+                            .as_u64()
+                            .map(|ms| db.answer_wait(turn, &started.call_id, ms)))
                     })
                     .await?;
             }
@@ -6446,11 +6455,17 @@ impl Turn {
                 // A declared tool runs nothing: its meaning is its client's,
                 // and so is its answer, when its client gives one.
                 Ok(Prepared::Declared(_)) if answered => match self
-                    .await_answer(&call.call_id, &mut calls, route, summary_retry_ms)
+                    .await_answer(
+                        &call.call_id,
+                        &mut calls,
+                        route,
+                        summary_retry_ms,
+                        answer_wait,
+                    )
                     .await?
                 {
                     ControlFlow::Continue(Some(outcome)) => outcome,
-                    // Lifted: its handle answers it, recorded already.
+                    // Lifted, yielded, or already finished by `answer_call`.
                     ControlFlow::Continue(None) => continue,
                     ControlFlow::Break(stop) => return Ok(Some(stop)),
                 },
@@ -7399,6 +7414,7 @@ impl Turn {
         calls: &mut std::vec::IntoIter<ToolCall>,
         route: Option<&str>,
         summary_retry_ms: Option<u64>,
+        mut initial: Option<agent_runtime::store::AnswerWait>,
     ) -> Result<ControlFlow<Stop, Option<Outcome>>> {
         let turn = self.turn;
         // A client that answers is a program, near at hand: a short hold
@@ -7411,22 +7427,51 @@ impl Turn {
         // its client yields waits for a person's message.
         let (mut yield_asked, mut runs_on, mut by) = (false, false, Steerer::Anyone);
         loop {
-            let id = call_id.to_owned();
-            let (notify, expires_ms, gated) = match self
-                .store
-                .op("answer_take", move |db| db.answer_take(turn, &id, now_ms()))
-                .await?
-            {
-                // Answered or out of time: the store told its daemon
-                // steps as it gave the answer.
-                CallAnswer::Given(outcome) => return Ok(ControlFlow::Continue(Some(outcome))),
-                // Its client yielded it: the handle answers it already.
-                CallAnswer::Yielded => return Ok(ControlFlow::Continue(None)),
-                CallAnswer::Pending {
-                    notify,
-                    expires_ms,
-                    gated,
-                } => (notify, expires_ms, gated),
+            let (notify, expires_ms, gated) = if let Some(wait) = initial.take() {
+                if wait.done.load(std::sync::atomic::Ordering::Acquire) {
+                    return Ok(ControlFlow::Continue(None));
+                }
+                if !self.lift.is_armed(by) {
+                    let lapse = tokio::time::Instant::now()
+                        + Duration::from_millis(wait.expires_ms.saturating_sub(now_ms()));
+                    let wake = lapse.min(hold);
+                    if tokio::time::Instant::now() < wake {
+                        tokio::select! {
+                            () = wait.notify.notified() => {
+                                if wait.done.load(std::sync::atomic::Ordering::Acquire) {
+                                    return Ok(ControlFlow::Continue(None));
+                                }
+                                continue;
+                            }
+                            () = tokio::time::sleep_until(wake) => {}
+                            () = self.lift.armed(by) => continue,
+                        }
+                    }
+                    if wait.done.load(std::sync::atomic::Ordering::Acquire) {
+                        return Ok(ControlFlow::Continue(None));
+                    }
+                }
+                (wait.notify, Some(wait.expires_ms), false)
+            } else {
+                let id = call_id.to_owned();
+                match self
+                    .store
+                    .op("answer_take", move |db| db.answer_take(turn, &id, now_ms()))
+                    .await?
+                {
+                    // Answered or out of time: the store told its daemon
+                    // steps as it gave the answer.
+                    CallAnswer::Given(outcome) => return Ok(ControlFlow::Continue(Some(outcome))),
+                    // Its client yielded it, or `answer_call` already committed `tool_finish`.
+                    CallAnswer::Yielded | CallAnswer::Finished => {
+                        return Ok(ControlFlow::Continue(None));
+                    }
+                    CallAnswer::Pending {
+                        notify,
+                        expires_ms,
+                        gated,
+                    } => (notify, expires_ms, gated),
+                }
             };
             // A person's message for the turn has its client asked to
             // yield the call; any message lifts one its client does not

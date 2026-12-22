@@ -6841,16 +6841,13 @@ fn waiting_calls_page_past_held_answers_and_an_answer_out_of_time_is_refused() {
             .as_u64()
             .unwrap();
     }
-    // The first two are answered and held by the worker: a page of one
-    // that reads only them still goes on to the third.
+    // The first two are completed directly by answer_call (their answers rows
+    // are deleted), so a page of one returns the third immediately.
     for id in ["c1", "c2"] {
         db.answer_call("Lead", turn, id, result("started"), 0)
             .unwrap();
     }
     let page = db.tool_calls("sonny", 0, 1).unwrap();
-    assert_eq!(page["calls"], json!([]));
-    let after = page["next_after"].as_i64().unwrap();
-    let page = db.tool_calls("sonny", after, 1).unwrap();
     assert_eq!(page["calls"][0]["call_id"], "c3");
     assert_eq!(page["next_after"], Value::Null);
     // Out of time, an answer is refused, however late the turn learns it.
@@ -6940,11 +6937,12 @@ fn a_reader_lists_waiting_calls_past_the_answers_the_writer_held_at_its_last_com
     (writer.answer_call("Lead", turn, "c2", result("started"), 0)).unwrap();
     writer.abandon_group().unwrap();
     assert_eq!(listed(&reader), ["c2", "c3"]);
-    // Taken by its turn and not yet written, it is still answered.
+    // Already finished by answer_call, answer_take reports Finished and
+    // listings still exclude it.
     writer.begin_group().unwrap();
     assert!(matches!(
         writer.answer_take(turn, "c1", 0).unwrap(),
-        agent_runtime::store::CallAnswer::Given(_)
+        agent_runtime::store::CallAnswer::Finished
     ));
     writer.commit_group().unwrap();
     assert_eq!(listed(&writer), ["c2", "c3"]);
@@ -7018,8 +7016,10 @@ fn a_parked_answer_s_pictures_are_stored_once_its_result_is() {
         )],
         ..result("a page")
     };
-    db.answer_call("Lead", turn, "c1", pictured.clone(), 0)
+    let answered = db
+        .answer_call("Lead", turn, "c1", pictured.clone(), 0)
         .unwrap();
+    assert!(answered.resume);
     let kept = |path: &std::path::Path| -> Option<String> {
         use rusqlite::OptionalExtension;
         Connection::open(path)
@@ -7031,15 +7031,28 @@ fn a_parked_answer_s_pictures_are_stored_once_its_result_is() {
             .unwrap()
             .flatten()
     };
-    assert!(kept(&path).is_some());
-    db.resume(turn).unwrap();
-    let agent_runtime::store::CallAnswer::Given(answer) = db.answer_take(turn, "c1", 0).unwrap()
-    else {
-        panic!("the parked answer was not taken");
-    };
-    assert_eq!(answer.parts, pictured.parts);
-    db.tool_finish(turn, "c1", &answer).unwrap();
+    // answer_call commits tool_finish directly: the picture lives once in the
+    // turn's history and no copy lingers in answers.
     assert_eq!(kept(&path), None);
+    let resumed = db.resume(turn).unwrap();
+    assert!(resumed.0.answer_done);
+    assert!(matches!(
+        db.answer_take(turn, "c1", 0).unwrap(),
+        agent_runtime::store::CallAnswer::Finished
+    ));
+    let ids = db.window("Lead", 1_000_000, 32).unwrap().unwrap().ids;
+    let raw = db.items_by_ids(&ids, 0, 0).unwrap();
+    let json_text = format!("[{}]", String::from_utf8(raw).unwrap());
+    let items: Vec<Value> = serde_json::from_str(&json_text).unwrap();
+    assert!(
+        items.iter().any(|item| item["call_id"] == "c1"
+            && item["output"]
+                .as_array()
+                .is_some_and(|parts| parts.iter().any(|p| p["image_url"]
+                    .as_str()
+                    .is_some_and(|u| u.contains(&"A".repeat(4096)))))),
+        "committed tool result must hold the image directly: {items:?}"
+    );
     drop(db);
     std::fs::remove_file(path).unwrap();
 }
@@ -7101,21 +7114,21 @@ fn completed_non_lifted_answers_leave_answers_table_and_preserve_invariants() {
         links: Default::default(),
     };
 
-    // 1. Running-turn answered call: tool_finish deletes its answers row while
-    //    duplicate answer_call / take_call / step_announce / step_open still
-    //    return call_already_answered while the turn runs.
+    // 1. Running-turn answered call: answer_call commits tool_finish directly
+    //    and deletes its answers row while duplicate answer_call / take_call /
+    //    step_announce / step_open still return call_already_answered while the
+    //    turn runs.
     let c1 = make_call("c1");
     db.append(turn, vec![], std::slice::from_ref(&c1), None)
         .unwrap();
     db.tool_start(turn, &c1, false, false).unwrap();
     assert_eq!(count_answers(&path), 1);
     db.answer_call("Lead", turn, "c1", result("ok"), 0).unwrap();
-    let agent_runtime::store::CallAnswer::Given(ans1) = db.answer_take(turn, "c1", 0).unwrap()
-    else {
-        panic!("running answer was not taken");
-    };
-    db.tool_finish(turn, "c1", &ans1).unwrap();
     assert_eq!(count_answers(&path), 0);
+    assert!(matches!(
+        db.answer_take(turn, "c1", 0).unwrap(),
+        agent_runtime::store::CallAnswer::Finished
+    ));
     assert_eq!(
         db.answer_call("Lead", turn, "c1", result("dup"), 0)
             .err()
@@ -7159,8 +7172,9 @@ fn completed_non_lifted_answers_leave_answers_table_and_preserve_invariants() {
         "call_already_answered"
     );
 
-    // 2. Parked-turn answered call: resume -> answer_take -> tool_finish deletes
-    //    its answers row AND still returns call_already_answered on duplicate.
+    // 2. Parked-turn answered call: answer_call commits tool_finish directly
+    //    and deletes its answers row, resume sets answer_done, and duplicate
+    //    answer_call / take_call still return call_already_answered.
     let c2 = make_call("c2");
     db.append(turn, vec![], std::slice::from_ref(&c2), None)
         .unwrap();
@@ -7172,13 +7186,13 @@ fn completed_non_lifted_answers_leave_answers_table_and_preserve_invariants() {
     );
     db.answer_call("Lead", turn, "c2", result("parked"), 0)
         .unwrap();
-    db.resume(turn).unwrap();
-    let agent_runtime::store::CallAnswer::Given(ans2) = db.answer_take(turn, "c2", 0).unwrap()
-    else {
-        panic!("parked answer was not taken");
-    };
-    db.tool_finish(turn, "c2", &ans2).unwrap();
     assert_eq!(count_answers(&path), 0);
+    let resumed = db.resume(turn).unwrap();
+    assert!(resumed.0.answer_done);
+    assert!(matches!(
+        db.answer_take(turn, "c2", 0).unwrap(),
+        agent_runtime::store::CallAnswer::Finished
+    ));
     assert_eq!(
         db.answer_call("Lead", turn, "c2", result("twice"), 0)
             .err()
@@ -7396,12 +7410,6 @@ fn tool_calls_vm_steps_stay_constant_across_completed_calls_in_active_turn() {
                 writer
                     .answer_call("Lead", turn, &call.call_id, result("ok"), 0)
                     .unwrap();
-                let agent_runtime::store::CallAnswer::Given(ans) =
-                    writer.answer_take(turn, &call.call_id, 0).unwrap()
-                else {
-                    panic!("answer not taken");
-                };
-                writer.tool_finish(turn, &call.call_id, &ans).unwrap();
             }
             writer.commit_group().unwrap();
             completed = batch_end;
@@ -7421,6 +7429,132 @@ fn tool_calls_vm_steps_stay_constant_across_completed_calls_in_active_turn() {
         "tool_calls VM ticks grew with completed calls: {samples:?}"
     );
     drop((reader, writer));
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn answer_call_direct_finish_rollback_park_race_and_restart_recovery() {
+    use std::sync::atomic::Ordering;
+    let (_root, path) = store_path();
+    let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+    let start = Declared {
+        name: "start".into(),
+        description: "Start.".into(),
+        parameters: json!({"type":"object"}),
+        result: "ok".into(),
+        answered_by: Some("sonny".into()),
+        expire_ms: Some(5_000),
+        grammar: None,
+        steps: true,
+        gate_daemon_steps: false,
+        yields: false,
+        inherit: Inherit::All,
+        kind: None,
+        description_sandboxed: None,
+        ends_turn: false,
+    };
+    db.create(
+        "Lead",
+        Some("/synthetic"),
+        Binding {
+            declared: Some(&ToolList::new(vec![start]).unwrap()),
+            sets: None,
+            select: None,
+            ..binding()
+        },
+    )
+    .unwrap();
+    let turn = db
+        .begin(
+            "Lead",
+            "req-1",
+            "work",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    let make_call = |id: &str| ToolCall {
+        name: "start".into(),
+        call_id: id.into(),
+        arguments: "{}".into(),
+        custom: false,
+        links: Default::default(),
+    };
+
+    // 1. Live answer_wait + abandon_group rollback: answer_call returns the
+    //    registered AtomicBool without setting it prematurely, and abandoning
+    //    the group restores both live.waiting and the answers row so the retry
+    //    still receives the same completion handle and commits cleanly.
+    let c1 = make_call("c1");
+    db.append(turn, vec![], std::slice::from_ref(&c1), None)
+        .unwrap();
+    let expires = db.tool_start(turn, &c1, false, false).unwrap()["data"]["expires_ms"]
+        .as_u64()
+        .unwrap();
+    let wait = db.answer_wait(turn, "c1", expires);
+    db.begin_group().unwrap();
+    let rolled = db
+        .answer_call("Lead", turn, "c1", result("rolled"), 0)
+        .unwrap();
+    let rolled_done = rolled.done.expect("live answer_wait handle");
+    assert!(std::sync::Arc::ptr_eq(&wait.done, &rolled_done));
+    assert!(!wait.done.load(Ordering::Acquire));
+    db.abandon_group().unwrap();
+    // Retry commits cleanly and still gets the restored wait handle.
+    db.begin_group().unwrap();
+    let committed = db
+        .answer_call("Lead", turn, "c1", result("kept"), 0)
+        .unwrap();
+    let committed_done = committed.done.expect("restored live answer_wait handle");
+    assert!(std::sync::Arc::ptr_eq(&wait.done, &committed_done));
+    db.commit_group().unwrap();
+    // 2. Race: suspend_answer arriving after answer_call already committed
+    //    must return Ok(None) so the turn does not park on a finished call.
+    assert_eq!(
+        db.suspend_answer(turn, "c1", &[], 0, None, None).unwrap(),
+        None
+    );
+
+    // 3. Crash/restart recovery between parked answer_call and resume: after
+    //    reopening a fresh Database (empty in-memory live map), wake() still
+    //    returns Wake::Resume, resume() sets waiting.answer_done = true, and
+    //    history contains exactly one ToolResult for c2.
+    let c2 = make_call("c2");
+    db.append(turn, vec![], std::slice::from_ref(&c2), None)
+        .unwrap();
+    db.tool_start(turn, &c2, false, false).unwrap();
+    assert!(
+        db.suspend_answer(turn, "c2", &[], 0, None, None)
+            .unwrap()
+            .is_some()
+    );
+    let answered = db
+        .answer_call("Lead", turn, "c2", result("after-park"), 0)
+        .unwrap();
+    assert!(answered.resume);
+    drop(db);
+
+    let mut reopened = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+    assert!(matches!(
+        reopened.wake("Lead", turn, false).unwrap(),
+        agent_runtime::store::Wake::Resume
+    ));
+    let resumed = reopened.resume(turn).unwrap();
+    assert!(resumed.0.answer_done);
+    assert_eq!(resumed.0.call_id, "c2");
+    let ids = reopened.window("Lead", 1_000_000, 32).unwrap().unwrap().ids;
+    let raw = reopened.items_by_ids(&ids, 0, 0).unwrap();
+    let json_text = format!("[{}]", String::from_utf8(raw).unwrap());
+    let items: Vec<Value> = serde_json::from_str(&json_text).unwrap();
+    let c2_results: Vec<&str> = items
+        .iter()
+        .filter(|item| item["type"] == "function_call_output" && item["call_id"] == "c2")
+        .filter_map(|item| item["output"].as_str())
+        .collect();
+    assert_eq!(c2_results, vec!["after-park"]);
+    drop(reopened);
     std::fs::remove_file(path).unwrap();
 }
 
@@ -28291,10 +28425,11 @@ fn an_answered_call_s_end_is_told_once_its_group_commits() {
         .unwrap();
     db.commit_group().unwrap();
     assert_eq!(heard(&mut db), vec![(turn, "c1".to_owned())]);
-    // Taken by the turn, it is told again: either may come first.
+    // Already finished by answer_call: answer_take reports Finished and does
+    // not notify on_call_end a second time.
     let taken = db.answer_take(turn, "c1", 0).unwrap();
-    assert!(matches!(taken, agent_runtime::store::CallAnswer::Given(_)));
-    assert_eq!(heard(&mut db), vec![(turn, "c1".to_owned())]);
+    assert!(matches!(taken, agent_runtime::store::CallAnswer::Finished));
+    assert_eq!(heard(&mut db), vec![]);
     // Still waiting, nothing ends; an answer refused ends nothing either.
     let pending = db.answer_take(turn, "c2", 0).unwrap();
     assert!(matches!(

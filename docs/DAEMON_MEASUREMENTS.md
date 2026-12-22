@@ -20800,3 +20800,79 @@ over the daemon Unix socket:
 
 Zero store-work-per-turn increases, zero failures, and zero warnings
 (`bench.perf_gate` daemon checks: 0 failed, 0 warned).
+
+## Direct `tool_finish` commit inside `answer_call` (2026-12-22, PR #2099)
+
+Measured on Linux x86_64 against `main` (`33f8d65`, after `#2108`), matched
+release builds (`CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 cargo build --release --locked --bin agent`).
+
+Previously, a client's `tool_result` (`Database::answer_call`) wrote into
+in-memory `Live::answers` (for running turns) or `UPDATE answers SET output=...`
+(for parked turns), requiring the turn to run two more serialized writer-queue
+ops (`answer_take`, plus an initial empty `answer_take` on unparked calls, and
+`tool_finish`) — adding an extra `fsync` on parked calls and 2–3 writer-queue
+barriers per answered call. Now `Database::record_answer` commits `end_steps`
+(when paused) + `tool_finish` atomically for both `"running"` and `"waiting"`
+turns, deleting `Live::answers` / `Held::answers`, waking live turns with a
+per-call `AtomicBool` completion handle registered at `tool_start`, and setting
+`Waiting::answer_done` on `resume` so turns skip `answer_take` and `tool_finish`.
+
+### Real `sonny tool-host` fleet (`zz_toolhost.py`, 3 alternating ABBA rounds)
+
+N agents × TURNS back-to-back turns, each executing a 3-`tools.read` `exec`
+script served by `sonny tool-host` (`slow_sync.so` shimming `fsync`/`fdatasync`
+where shown; `errors = 0` on all rounds):
+
+| Workload | Measure | Base (`33f8d65`) | Head | Change |
+| --- | --- | ---: | ---: | ---: |
+| `120×3`, `SYNC_MS=1` | wall, s | 4.57–4.89 | 4.22–4.29 | **-9.3% median (no overlap)** |
+| `120×3`, `SYNC_MS=1` | calls/s | 73.59–78.74 | 84.01–85.29 | **+9.7% median (no overlap)** |
+| `120×3`, `SYNC_MS=1` | turn p50, ms | 1,406–1,502 | 1,261–1,315 | **-11.0% median (no overlap)** |
+| `120×3`, `SYNC_MS=1` | turn p95, ms | 1,748–1,890 | 1,628–1,805 | -4.2% median |
+| `120×3`, `SYNC_MS=4` | wall, s | 4.94–5.50 | 4.59–4.94 | -8.8% median |
+| `120×3`, `SYNC_MS=4` | calls/s | 65.45–72.94 | 72.85–78.42 | +9.7% median |
+| `120×3`, `SYNC_MS=4` | turn p50, ms | 1,628–1,724 | 1,391–1,490 | **-13.5% median (no overlap)** |
+| `120×3`, `SYNC_MS=4` | turn p95, ms | 1,800–2,269 | 1,792–1,996 | -1.0% median |
+| `120×3`, fast disk | wall, s | 4.13–4.50 | 3.97–4.39 | -2.8% median |
+| `120×3`, fast disk | turn p50, ms | 1,330–1,360 | 1,207–1,294 | **-7.9% median (no overlap)** |
+| `1×10`, `SYNC_MS=4` | wall, s / p50, ms | 1.91–1.93 / 193–201 | 1.86–1.96 / 195–198 | even (`strace` fsync: 176 vs 177) |
+| `1×10`, fast disk | wall, s / p50, ms | 1.30–1.37 / 132–138 | 1.27–1.35 / 129–136 | even |
+
+Daemon `stats` on `120×3`, `SYNC_MS=4` (`4.86 s -> 4.52 s`, `p50 1,545 -> 1,408 ms`):
+`answer_take` `720 -> 0`, `tool_finish` `360 -> 0`, writer `groups.jobs`
+`7,715 -> 6,631` (-14.1%), full 32-job batches `204 -> 164` (-19.6%), total
+`queued_ms` `216,451 -> 169,407 ms` (-21.7%), total `answered_ms`
+`342,994 -> 280,737 ms` (-18.2%).
+
+### `bench.ends --end high` (10k stored agents, 3 alternating ABBA rounds each)
+
+| Workload | Measure | Base (`33f8d65`) | Head | Change |
+| --- | --- | ---: | ---: | ---: |
+| `--windows 1 --busy 0 --scripts 120` | `scripts_finished` | 2,550–2,651 (plus one 1,219 stall) | 2,806–2,826 | **+8.4% (no overlap)** |
+| `--windows 1 --busy 0 --scripts 120` | `writes_behind_ms` | 484,168–591,695 | 452,899–476,906 | **-9.4% (no overlap)** |
+| `--windows 16 --layout spread --scripts 48` | `scripts_finished` | 1,350–1,365 | 1,388–1,463 | **+5.7% mean (no overlap)** |
+| `--windows 16 --layout spread --scripts 48` | `turns_finished` | 3,469–3,505 | 3,414–3,488 | even |
+| `--windows 16 --layout spread --scripts 48` | daemon CPU / RSS | 78.9–81.6% / 45.7–47.0 MiB | 80.0–81.5% / 46.8–47.6 MiB | even |
+
+### Matched daemon `bench.perf_gate` screen
+
+2 alternating rounds per side (`base/head`, `head/base`), same binaries
+(`sonny` screen omitted as no Sonny code changed):
+
+| Bench | Measure | Base (`33f8d65`) | Head | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 73.977 | 73.193 | -1.1% |
+| admission | burst submit p99, ms | 23.678 | 24.633 | +4.0% |
+| completion | release to terminal p99, ms | 33.686 | 34.173 | +1.4% |
+| footprint | idle RSS, MiB | 21.678 | 23.725 | +9.4% |
+| footprint | per idle bot, KiB | 2.764 | 2.492 | -9.8% |
+| footprint | RSS after a turn each, MiB | 35.443 | 38.115 | +7.5% |
+| footprint | CPU per turn, ms | 1.437 | 1.360 | -5.3% |
+| footprint | written to disk per turn, KiB | 30.952 | 30.832 | -0.4% |
+| lifecycle | CPU, s | 1.275 | 1.205 | -5.5% |
+| lifecycle | p95 turn, ms | 649.988 | 641.770 | -1.3% |
+| lifecycle | peak RSS, MiB | 33.633 | 35.127 | +4.4% |
+
+Zero daemon warnings and zero store-work-per-turn increases across the 4 screens
+(one `footprint` repeat logged `note_pacing: 0 -> 1` from local synthetic server
+jitter; `footprint` uses no answered tools).

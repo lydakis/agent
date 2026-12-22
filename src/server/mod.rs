@@ -7703,6 +7703,9 @@ impl Service {
             // look for it.
             (Then::Answered { bot, turn, .. }, Some(Written::Answered(result))) => {
                 Some(result.map(|answered| {
+                    if let Some(done) = answered.done {
+                        done.store(true, std::sync::atomic::Ordering::Release);
+                    }
                     if let Some(notify) = answered.notify {
                         notify.notify_one();
                     }
