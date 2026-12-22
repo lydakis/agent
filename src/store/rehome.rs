@@ -1,5 +1,5 @@
 //! `agent store rehome`: the store's paths follow a folder that moved.
-use super::{Database, owner_lock, single_link};
+use super::{Database, Upgrade, owner_lock, single_link};
 use crate::{Error, Result, fail_with};
 use rusqlite::{Connection, TransactionBehavior};
 use serde_json::Value;
@@ -81,7 +81,7 @@ pub fn rehome(store: &Path, moves: &[(PathBuf, PathBuf)]) -> Result<Rehomed> {
             "start a daemon on this store once, then rehome it",
         );
     }
-    Database::upgrade(&conn)?;
+    Database::upgrade(&mut conn, &Upgrade::default())?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let mut rehomed = Rehomed::default();
     for (table, column, count) in [
@@ -226,8 +226,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("state.sqlite");
-        let conn = Connection::open(&path).unwrap();
-        Database::upgrade(&conn).unwrap();
+        let mut conn = Connection::open(&path).unwrap();
+        Database::upgrade(&mut conn, &Upgrade::default()).unwrap();
         for (id, workspace) in [
             (1, "/h/.agent/worktrees/a"),
             (2, "/h/.agentx/b"),

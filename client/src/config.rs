@@ -41,7 +41,7 @@
 //! model = "openai/gpt-6-luna"   # the model that reviews calls in auto, `sonny reviewer`
 //! effort = "low"                # the reviewer's effort
 //! speed = "fast"                # the reviewer's speed where its model serves it; standard by default
-//! timeout_ms = 90000            # how long a round waits for its verdict, every attempt included; 0 for as long as it takes
+//! timeout_ms = 90000            # how long a round's evidence may take to read, and again how long judging it may take, every attempt included; 0 for as long as it takes
 //!
 //! [shell_environment_policy]    # what tool shells leave out, as in Codex
 //! ignore_default_excludes = false  # also *KEY*, *SECRET* and *TOKEN*; true, the default, keeps them
@@ -599,8 +599,8 @@ pub struct ReviewerModel {
     pub effort: Option<String>,
     /// `standard`, `fast` or `ultrafast`; unset, standard.
     pub speed: Option<String>,
-    /// How long a round may wait for its verdict; unset, 90 s; 0, as long
-    /// as it takes.
+    /// How long a round's evidence may take to read, and again how long
+    /// judging it may take; unset, 90 s each; 0, as long as it takes.
     pub timeout_ms: Option<u64>,
 }
 

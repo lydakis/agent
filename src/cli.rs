@@ -155,8 +155,8 @@ const COMMANDS: &[Command] = &[
     },
     Command {
         name: "store",
-        about: "Shrink the store now, losslessly: pack every agent idle a week, then rewrite the file without its empty room; first says how long and how much disk. Or, with no daemon on it, point the paths it keeps at a folder that moved",
-        usage: "store shrink [--dry-run] | store rehome (--from PATH --to PATH)...",
+        about: "Shrink the store now, losslessly: pack every agent idle a week, then rewrite the file without its empty room; first says how long and how much disk. `upgrade --dry-run` says about how long this build would take to upgrade the store as its daemon starts. `rehome`, with no daemon on it, points the paths it keeps at folders that moved",
+        usage: "store shrink [--dry-run] | store upgrade --dry-run | store rehome (--from PATH --to PATH)...",
         flags: "--dry-run --from --to --pretty --no-spawn",
         settings: "",
         startup: true,
@@ -1055,8 +1055,8 @@ pub fn prepare(args: Vec<String>) -> Result<Option<Vec<String>>> {
         }
     } else if c.name == "store" {
         let rehome = word.as_deref() == Some("rehome");
-        if positional != 1 || !(rehome || word.as_deref() == Some("shrink")) {
-            return fail_with("usage", "store needs one word: shrink or rehome");
+        if positional != 1 {
+            return fail_with("usage", "store needs one word: shrink, upgrade or rehome");
         }
         // `rehome` runs with no daemon, so it takes nothing for one.
         let count = |f: &str| flags.iter().filter(|seen| *seen == f).count();

@@ -669,7 +669,8 @@ fn run_in(
             None => Some(agent_runtime::sandbox::hold(policy).await),
         };
         let status = match agent_runtime::sandbox::command(policy, program, rest, false) {
-            Ok((mut child, ended, handed)) => {
+            Ok((mut child, mut ended, handed)) => {
+                let begun = ended.started();
                 given(&mut child);
                 let status = match handed.spawn(&mut child) {
                     Ok(mut running) => running.wait().await.map_err(Error::from),
@@ -681,7 +682,16 @@ fn run_in(
                 if let Some(held) = &mut held {
                     held.waits_for(ended);
                 }
-                status
+                // Bubblewrap exits 1 when it can't make the sandbox or start
+                // the command in it, which is not the command's 1; it said
+                // why on stderr.
+                match status {
+                    Ok(status) if status.code() == Some(1) && begun.never() => Err(Error::with(
+                        "sandbox_unavailable",
+                        "bubblewrap could not start the command",
+                    )),
+                    status => status,
+                }
             }
             Err(e) => Err(e),
         };
@@ -709,6 +719,33 @@ fn daemon_uses_a_single_thread_scheduler() {
         runtime().unwrap().handle().runtime_flavor(),
         tokio::runtime::RuntimeFlavor::CurrentThread
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_sandbox_that_could_not_be_made_is_not_its_commands_exit() {
+    use agent_runtime::sandbox::{Daemon, Mode, Policy, available};
+    if available().is_err() && std::env::var_os("AGENT_TEST_SANDBOX").is_none() {
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("agent-sandbox-unmade-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let root = std::fs::canonicalize(root).unwrap();
+    let writable = [root.to_str().unwrap().to_owned()];
+    let policy = Policy::new(
+        Some(Mode::WorkspaceWrite),
+        None,
+        &writable,
+        false,
+        &Daemon::default(),
+    )
+    .unwrap();
+    let run = || run_in(policy.as_ref(), "/bin/sh", &["-c", "exit 1"], None);
+    // The command's own 1 stays its own.
+    assert_eq!(run().unwrap(), 1);
+    // A folder it binds went away since: nothing ran.
+    std::fs::remove_dir_all(&root).unwrap();
+    assert_eq!(run().unwrap_err().code, "sandbox_unavailable");
 }
 
 fn configuration(args: &[String]) -> Result<server::Configuration> {

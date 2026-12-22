@@ -1609,6 +1609,7 @@ REJECTED = 'This action was rejected due to unacceptable risk'
 # Codex's guardian does.
 LOOKING = ['shell', 'read'] if shutil.which('bwrap') or sys.platform == 'darwin' else []
 FAILED = 'Automatic approval review failed: '
+LATE = 'The automatic permission approval review did not finish before its deadline.'
 
 
 @unittest.skipUnless(os.environ.get('AGENT_TEST_RUNTIME') == '1', 'set AGENT_TEST_RUNTIME=1 after a Rust release build')
@@ -1628,12 +1629,12 @@ class AutoApproverTests(ModelFixture):
                        approve_expire_ms=15000)
         return daemon
 
-    def approver(self, daemon, env=None, judge=None):
+    def approver(self, daemon, env=None, judge=None, socket=None):
         """The stand-in judge, unless `judge` names another model the
         daemon serves."""
         process = subprocess.Popen(
             [str(self.binary.parent / 'sonny'), 'reviewer', '--store', str(self.path / 'state.sqlite'),
-             '--socket', str(daemon.socket_path), '--model', judge or f'openai/{Judge.model}'],
+             '--socket', str(socket or daemon.socket_path), '--model', judge or f'openai/{Judge.model}'],
             env={**clean_env(), **(env or {})},
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
         self.addCleanup(lambda: (process.kill(), process.wait(), process.stdout.close()))
@@ -1791,6 +1792,60 @@ class AutoApproverTests(ModelFixture):
         self.assertIn('model_rounds', hung)
         release.set()
         daemon.request('interrupt', bot='Bob', turn=turn)
+
+    def timed_round(self, limit_ms, store_s=0, judge_s=0):
+        """One call's review with `timeout_ms` at `limit_ms`, a store whose
+        every reply takes `store_s` and a judge whose every reply takes
+        `judge_s`: its `reviewed` line."""
+        def reply(request, user):
+            if request['model'] == Judge.model:
+                time.sleep(judge_s)
+            return self.judge.reply(request, user)
+        self.model.reply_for = reply
+        daemon = self.daemon()
+        slow = SlowSocket(daemon.socket_path, self.path / 'slow.sock', delay_s=0)
+        self.addCleanup(slow.close)
+        home = self.path / 'home'
+        (home / '.agent').mkdir(parents=True)
+        (home / '.agent/config.toml').write_text(f'[reviewer]\ntimeout_ms = {limit_ms}\n')
+        _, lines = self.approver(daemon, env={'HOME': str(home)}, socket=slow.path)
+        slow.delay_s = store_s
+        turn = daemon.request('submit', bot='Bob', request_id='a', prompt='shell:printf safe')['result']['message']
+        while (line := lines.get(timeout=30))['event'] != 'reviewed':
+            self.assertEqual(line['event'], 'review_failed', line)
+        self.assertEqual(daemon.finished(turn)['data']['status'], 'completed')
+        return line
+
+    def assert_out_of_time(self, reviewed):
+        [call] = reviewed['calls']
+        self.assertEqual(call['decision'], 'deny', reviewed)
+        self.assertTrue(call['reason'].startswith(LATE), reviewed)
+
+    def test_slow_evidence_leaves_the_judge_its_own_time(self):
+        # The evidence takes four replies, one after another.
+        reviewed = self.timed_round(4000, store_s=.6, judge_s=2.5)
+        self.assertEqual(reviewed['calls'][0]['decision'], 'allow', reviewed)
+        # Neither took its limit; one limit over both would have run out.
+        self.assertLess(reviewed['evidence_ms'], 4000)
+        self.assertGreater(reviewed['review_ms'], 4000)
+
+    def test_evidence_past_its_limit_is_out_of_time_unjudged(self):
+        reviewed = self.timed_round(2000, store_s=1.5)
+        self.assert_out_of_time(reviewed)
+        self.assertTrue(self.judge.requests.empty())
+
+    def test_retries_share_the_time_to_judge(self):
+        # Each reply takes most of the limit and does not parse.
+        self.judge.failures = 3
+        reviewed = self.timed_round(3000, judge_s=1.8)
+        self.assert_out_of_time(reviewed)
+        self.assertEqual(reviewed['attempts'], 2)
+
+    def test_retries_share_the_time_to_read(self):
+        self.judge.failures = 3
+        reviewed = self.timed_round(4000, store_s=.6)
+        self.assert_out_of_time(reviewed)
+        self.assertEqual((reviewed['attempts'], self.judge.requests.qsize()), (2, 1))
 
     def test_a_round_with_no_time_limit_waits_for_its_verdict(self):
         def reply(request, user):
@@ -2179,6 +2234,65 @@ class AutoApproverTests(ModelFixture):
         submit('Lead', 'shell:printf published')
         self.assertEqual(self.judge.requests.get(timeout=5)['state']['decisions'], [decision])
 
+    def test_the_persons_answers_to_asks_a_script_put_count_for_the_agent_and_the_agents_below(self):
+        daemon = self.daemon()
+        ask = {'name': 'ask', 'description': 'Ask the person.', 'parameters': {'type': 'object'},
+               'answered_by': 'sonny'}
+        script = {'name': 'exec', 'description': 'Run a script.', 'parameters': {'type': 'object'},
+                  'answered_by': 'sonny', 'steps': True}
+        lead = daemon.request('create', bot='Lead', workspace=str(self.path), declare=[ask, script],
+                              approve=['shell'], approver='auto', approve_expire_ms=15000)['result']
+        daemon.request('create', bot='Sub', workspace=str(self.path), created_by='Lead',
+                       created_by_id=lead['bot_id'], approve=['shell'], approver='auto', approve_expire_ms=15000)
+        self.approver(daemon)
+        covers = {'action': 'publish', 'target': 'notes'}
+        # One script puts three asks: a yes that covers an action, one that
+        # covers none, and one left open.
+        asks = {'1': ('Publish the notes?', covers), '2': ('Which color?', None), '3': ('Tag it?', None)}
+        self.model.call_script = [('exec', {'code': 'run()'})]
+        turn = daemon.request('submit', bot='Lead', request_id='a', prompt='script')['result']['message']
+        for step, (question, yes) in asks.items():
+            arguments = {'question': question, 'why': 'w', 'one_way': True,
+                         'options': [{'label': 'Do it', 'explanation': 'e'}, {'label': 'No', 'explanation': 'e'}],
+                         **({'covers': yes} if yes else {})}
+            put = dict(bot='Lead', turn=turn, call_id='script-0', step=step)
+            # The first waits for the script's call to start.
+            deadline = time.monotonic() + 5
+            while 'error' in (allowed := daemon.request('approve_step', **put, name='ask', arguments=arguments)):
+                self.assertEqual(allowed['error'], 'no_pending_call', allowed)
+                self.assertLess(time.monotonic(), deadline, 'the script never started')
+                time.sleep(.02)
+            self.assertEqual(allowed['result']['decision'], 'allow')
+            self.assertIn('result', daemon.request('step_result', **put, output='asked'))
+        self.assertIn('result', daemon.request('tool_result', bot='Lead', turn=turn, call_id='script-0',
+                                               output='done'))
+        daemon.finished(turn)
+        nodes = daemon.request('history_nodes', bot='Lead', limit=20)['result']['nodes']
+        items = daemon.request('history_items', bot='Lead', nodes=[n['node'] for n in nodes])['result']['items']
+        node = next(e['node'] for e in items if e['item'].get('type') == 'function_call')
+        picked = {}
+        for step, line in (('1', '\nCovers: publish · notes'), ('2', '')):
+            words = f'You asked (ask:{turn}/script-0/{step}): {asks[step][0]}{line}\n\nDo it'
+            answer = daemon.request('submit', bot='Lead', request_id=f'pick-{step}', prompt=words, delivery='queue',
+                                    relates_to={'kind': 'answer', 'body': {'words': 'Do it'},
+                                                'target': {'node': node, 'call_id': f'script-0/{step}'}})
+            picked[step] = {'turn': answer['result']['message'], 'pick': 'Do it'}
+            daemon.finished(picked[step]['turn'])
+        shown = [{'id': f'ask:{turn}/script-0/{step}', 'question': question,
+                  'covers': {**yes, 'revision': None} if yes else None, 'answered': picked.get(step)}
+                 for step, (question, yes) in asks.items()]
+        # An agent below counts the yes that covers an action.
+        sub = daemon.request('submit', bot='Sub', request_id='b', prompt='shell:printf published',
+                             **{'from': {'bot': 'Lead', 'turn': turn}})['result']['message']
+        daemon.finished(sub)
+        self.assertEqual(self.judge.requests.get(timeout=5)['state']['decisions'], shown[:1])
+        # The agent's own reviewer reads all three in its history, as it
+        # reads those the model put itself.
+        own = daemon.request('submit', bot='Lead', request_id='c', prompt='shell:printf published')
+        daemon.finished(own['result']['message'])
+        decisions = self.judge.requests.get(timeout=5)['state']['decisions']
+        self.assertEqual(sorted(decisions, key=lambda d: d['id']), shown)
+
     def test_a_risky_or_unreviewed_call_is_denied_at_once_even_when_its_gate_does_not_lapse(self):
         daemon = self.daemon()
         daemon.request('create', bot='Carol', workspace=str(self.path), approve=['shell'], approver='auto')
@@ -2516,7 +2630,7 @@ class AutoApproverTests(ModelFixture):
         self.assertEqual((self.path / 'hi').read_text(), 'hi')
         bots = {b['name']: b for b in json.loads(agent('ls', '--store', str(store)).stdout)}
         # Reads run unjudged in auto.
-        self.assertEqual(bots['Bob']['gates'], [{'tag': 'auto', 'tools': ['shell'], 'expire_ms': 105000}])
+        self.assertEqual(bots['Bob']['gates'], [{'tag': 'auto', 'tools': ['shell'], 'expire_ms': 195000}])
         self.assertEqual((bots['.reviewer.auto']['model'], bots['.reviewer.auto']['tools']), ('synthetic-model', LOOKING))
         stats = json.loads(agent('stats', '--store', str(store)).stdout)
         self.assertEqual(stats['approvers'], ['auto'])

@@ -5606,7 +5606,25 @@ impl Database {
     }
 
     pub fn initialize(conn: Connection) -> Result<Self> {
-        let version = Self::upgrade(&conn)?;
+        Self::initialize_told(conn, &super::Upgrade::default())
+    }
+
+    /// Every index of a new store: its name, its table, and what follows
+    /// the table's name in the statement that makes it.
+    pub(super) fn indexes() -> Result<Vec<[String; 3]>> {
+        let new = Self::initialize(Connection::open_in_memory()?)?;
+        let mut indexes = new.conn.prepare(
+            "SELECT name,tbl_name,substr(sql,instr(sql,'(')) FROM sqlite_master
+             WHERE type='index' AND sql IS NOT NULL",
+        )?;
+        let indexes = indexes.query_map([], |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?]))?;
+        Ok(indexes.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// [`Database::initialize`], an older store's upgrade told in
+    /// `upgrade` as it goes.
+    pub fn initialize_told(mut conn: Connection, upgrade: &super::Upgrade) -> Result<Self> {
+        let version = Self::upgrade(&mut conn, upgrade)?;
         // Background command ownership is lost across daemon restart. This
         // does not prove the OS process stopped; never reuse its handle. A
         // call a message lifted, still waiting on its verdict or answer, is
@@ -5789,10 +5807,12 @@ impl Database {
         *db.shared.pins.lock().unwrap_or_else(|e| e.into_inner()) = db.pins.clone();
         Ok(db)
     }
-    /// Make the store at `conn` this binary's: a new one created, an older
-    /// one migrated forward, as every open does before anything else.
-    /// Returns the schema it found, 0 for a new store.
-    pub fn upgrade(conn: &Connection) -> Result<i32> {
+
+    /// Make the store at `conn` this binary's, as every open does before
+    /// anything else: a new one created, an older one migrated forward,
+    /// its progress told in `upgrade`. Returns the schema it found, 0 for
+    /// a new store.
+    pub fn upgrade(conn: &mut Connection, upgrade: &super::Upgrade) -> Result<i32> {
         // FULL, the default `Durability`, syncs the WAL before a commit is
         // answered; `durability` can trade it for NORMAL. An answer survives
         // a daemon crash, but on macOS plain fsync can leave writes in the
@@ -5835,7 +5855,9 @@ impl Database {
         // so a release can go back to the store as it was, unless every
         // step it takes only adds ([`ADDS_ONLY`]): release/store_down.py
         // takes those back with nothing lost.
-        if version != 0 && version < Self::SCHEMA {
+        let older = version != 0 && version < Self::SCHEMA;
+        if older {
+            upgrade.begin(conn, version)?;
             if !only_adds(version) {
                 back_up(conn, version)?;
             }
@@ -5863,7 +5885,10 @@ impl Database {
                     format!("store schema {v}, binary supports {}", Self::SCHEMA),
                 );
             }
-            v if v != 0 && v < Self::SCHEMA => migrate(&tx, v)?,
+            _ if older => {
+                migrate(&tx, version)?;
+                upgrade.indexing(&tx)?;
+            }
             _ => {}
         }
         tx.execute_batch("
@@ -6166,10 +6191,14 @@ impl Database {
             tx.pragma_update(None, "user_version", Self::SCHEMA)?;
         }
         tx.commit()?;
+        upgrade.indexed();
         conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA temp_store=MEMORY;")?;
         // A new store is INCREMENTAL from its first byte (above).
         if version != 0 {
             incremental(conn)?;
+        }
+        if older {
+            upgrade.end(conn)?;
         }
         Ok(version)
     }
@@ -11065,56 +11094,66 @@ impl Database {
         anchor: Option<(i64, &[u8])>,
         joined: &mut Joined,
     ) -> Result<Vec<u8>> {
-        let mut statement = self.conn.prepare_cached(concat!(
-            "SELECT ",
-            unpacked!(),
-            ",thinking FROM nodes WHERE id=?"
-        ))?;
+        let mut statement = self
+            .conn
+            .prepare_cached("SELECT item,packed,thinking FROM nodes WHERE id=?")?;
         // A stub replaces its result without the result's row being read.
         let mut stubs = self
             .conn
             .prepare_cached("SELECT item FROM stubs WHERE node=?")?;
+        // Packed items unpack through one zstd context for the batch.
+        let (mut unpacker, mut unpacked) = (None, Vec::new());
         let mut out = Vec::new();
-        for &id in ids {
-            if let Ok(at) = marks.binary_search_by_key(&id, |(id, _)| *id) {
-                joined.send(&mut out, &marks[at].1);
-            }
-            // The anchor's mark goes into its item, or as spaces when the
-            // item can't take it, so the item's length counts it either way.
-            let mark = anchor.and_then(|(at, mark)| (at == id).then_some(mark));
-            let send = |joined: &mut Joined, out: &mut Vec<u8>, item: &[u8]| match mark {
-                Some(mark) => joined.send(out, &super::context::anchored(item, mark)),
-                None => joined.send(out, item),
-            };
-            // A digest replaces its result as a stub does
-            // ([`CompactionPlan::digests`]).
-            if let Some((_, item)) = replaced.iter().find(|(node, _)| *node == id) {
-                send(joined, &mut out, item);
-                continue;
-            }
-            if id <= elided
-                && let Some(stub) = stubs
-                    .query_row([id], |r| Ok(r.get_ref(0)?.as_blob()?.to_vec()))
-                    .optional()?
-            {
-                send(joined, &mut out, &stub);
-                continue;
-            }
-            let padding = mark.map_or(0, <[u8]>::len);
-            statement.query_row([id], |r| {
-                let item = r.get_ref(0)?.as_blob()?;
+        // One read transaction for the batch, not one per item.
+        self.snapshot(|| {
+            for &id in ids {
+                if let Ok(at) = marks.binary_search_by_key(&id, |(id, _)| *id) {
+                    joined.send(&mut out, &marks[at].1);
+                }
+                // The anchor's mark goes into its item, or as spaces when the
+                // item can't take it, so the item's length counts it either way.
+                let mark = anchor.and_then(|(at, mark)| (at == id).then_some(mark));
+                let send = |joined: &mut Joined, out: &mut Vec<u8>, item: &[u8]| match mark {
+                    Some(mark) => joined.send(out, &super::context::anchored(item, mark)),
+                    None => joined.send(out, item),
+                };
+                // A digest replaces its result as a stub does
+                // ([`CompactionPlan::digests`]).
+                if let Some((_, item)) = replaced.iter().find(|(node, _)| *node == id) {
+                    send(joined, &mut out, item);
+                    continue;
+                }
+                if id <= elided
+                    && let Some(stub) = stubs
+                        .query_row([id], |r| Ok(r.get_ref(0)?.as_blob()?.to_vec()))
+                        .optional()?
+                {
+                    send(joined, &mut out, &stub);
+                    continue;
+                }
+                let padding = mark.map_or(0, <[u8]>::len);
+                let mut rows = statement.query([id])?;
+                let r = rows.next()?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+                let item = r.get_ref(0)?.as_blob().map_err(rusqlite::Error::from)?;
+                let item = match r.get::<_, Option<i64>>(1)? {
+                    Some(len) => {
+                        let len = len as usize;
+                        super::pack::unpack_into(&mut unpacker, item, len, &mut unpacked)?
+                    }
+                    None => item,
+                };
                 if reasoning && strip.strips(id) && super::context::reasoning(item) {
                     out.resize(out.len() + padding, b' ');
-                    return Ok(());
+                    continue;
                 }
-                let item = match (strip.strips(id) && r.get::<_, i64>(1)? > 0)
+                let item = match (strip.strips(id) && r.get::<_, i64>(2)? > 0)
                     .then(|| super::without_thinking(item))
                     .flatten()
                 {
                     // Thinking was all it held: left out.
                     Some(kept) if kept.is_empty() => {
                         out.resize(out.len() + padding, b' ');
-                        return Ok(());
+                        continue;
                     }
                     Some(kept) => std::borrow::Cow::Owned(kept),
                     None => std::borrow::Cow::Borrowed(item),
@@ -11124,9 +11163,9 @@ impl Database {
                     Some(kept) => send(joined, &mut out, &kept),
                     None => send(joined, &mut out, &item),
                 }
-                Ok(())
-            })?;
-        }
+            }
+            Ok(())
+        })?;
         Ok(out)
     }
     /// Every companion, by name, as `put_companion` kept it.
@@ -19030,20 +19069,23 @@ impl Database {
         let mut started: Option<i64> = None;
         let mut cut: i64 = 0;
         // A turn that completed on a round whose every result carried the
-        // end mark ended on those calls: it has no final message, whatever
-        // the model wrote beside them, as Codex drops the commentary
-        // around a worker's stop.
+        // end mark ended on those calls: it has no reply, whatever the model
+        // wrote beside them. One that closed its own bot has: the bot is done
+        // with, so the last text it wrote in the turn is what it hands back.
         let by_call = status == "completed" && ended_by_call(&tx, &bot.name)?;
+        let unsaid = by_call && bot.closed_ms.is_none();
+        let mut reply: Option<i64> = None;
         let limit: Option<String> = tx
             .prepare_cached(&format!(
                 "UPDATE turns SET status=?1,finished_ms=?2,
                     reply_node=CASE WHEN ?5 THEN NULL ELSE {REPLY_NODE} END,
                     limited=CASE WHEN ?1='completed' THEN limited END,error=?4
-                  WHERE id=?3 RETURNING limited,started_ms,cut"
+                  WHERE id=?3 RETURNING limited,started_ms,cut,reply_node"
             ))?
-            .query_row(params![status, finished, turn, failure, by_call], |r| {
+            .query_row(params![status, finished, turn, failure, unsaid], |r| {
                 started = r.get(1)?;
                 cut = r.get(2)?;
+                reply = r.get(3)?;
                 r.get(0)
             })?;
         // An expiring bot's clock starts again from this turn's end. It
@@ -19093,6 +19135,9 @@ impl Database {
         }
         if by_call {
             data["ended_by_call"] = json!(true);
+            if let Some(reply) = reply {
+                data["reply_node"] = json!(reply);
+            }
         }
         // The turn's last summary did not apply: why, as it was recorded.
         let failed: Option<String> = tx
@@ -20198,9 +20243,13 @@ impl Database {
             .optional()?
             .and_then(|data| serde_json::from_str::<Value>(&data).ok())
             .and_then(|data| data["node"].as_i64());
-        // One that ended on calls carrying the end mark has no final text,
-        // whatever its model wrote beside them.
-        let text = match last.filter(|_| outcome["ended_by_call"] != true) {
+        // One that ended on calls carrying the end mark ends on no message:
+        // its end names its reply, if it has one.
+        let last = match outcome["ended_by_call"] == true {
+            true => outcome["reply_node"].as_i64(),
+            false => last,
+        };
+        let text = match last {
             Some(node) => {
                 let item: Vec<u8> = self.conn.query_row(
                     concat!("SELECT ", unpacked!(), " FROM nodes WHERE id=?"),

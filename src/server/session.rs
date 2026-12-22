@@ -599,21 +599,24 @@ async fn open(
 pub const STARTING_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Until `ready` fires, tell each connection to `listener` that the daemon
-/// starts (`line`, a `starting` event), as it comes and every
-/// [`STARTING_EVERY`] after, so a client waits for the daemon's `ready`
-/// rather than taking a store being opened (upgraded, perhaps, for
-/// minutes) for no daemon and starting another, which could only lose the
-/// store to this one. Each write is one non-blocking call; a connection
-/// that cannot take a whole line has stopped reading or gone, and is
-/// dropped. What it kept goes back, in order, with the listener, for
-/// [`accept_after`].
+/// starts (`line`, a `starting` event, saying how far an upgrade has come
+/// by then), as it comes and every [`STARTING_EVERY`] after, so a client
+/// waits for the daemon's `ready` rather than taking a store being opened
+/// (upgraded, perhaps, for minutes) for no daemon and starting another,
+/// which could only lose the store to this one. Each write is one
+/// non-blocking call; a connection that cannot take a whole line has
+/// stopped reading or gone, and is dropped. What it kept goes back, in
+/// order, with the listener, for [`accept_after`].
 pub async fn starting(
     listener: tokio::net::UnixListener,
-    line: Vec<u8>,
+    line: impl Fn() -> Vec<u8>,
     ready: tokio::sync::oneshot::Receiver<()>,
 ) -> (tokio::net::UnixListener, Vec<tokio::net::UnixStream>) {
     use std::io::Write;
-    let tell = |stream: &mut std::os::unix::net::UnixStream| matches!(stream.write(&line), Ok(written) if written == line.len());
+    let tell = |stream: &mut std::os::unix::net::UnixStream| {
+        let line = line();
+        matches!(stream.write(&line), Ok(written) if written == line.len())
+    };
     let mut waiting: Vec<std::os::unix::net::UnixStream> = Vec::new();
     let mut again =
         tokio::time::interval_at(tokio::time::Instant::now() + STARTING_EVERY, STARTING_EVERY);
