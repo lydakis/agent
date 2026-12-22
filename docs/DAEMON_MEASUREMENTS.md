@@ -20800,3 +20800,60 @@ over the daemon Unix socket:
 
 Zero store-work-per-turn increases, zero failures, and zero warnings
 (`bench.perf_gate` daemon checks: 0 failed, 0 warned).
+
+## Lightweight `bot_head` and `active_brief` lookups (2026-12-22, PR #2100)
+
+Measured on Linux x86_64 against `main` (`33f8d65`), matched release builds
+(`CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 cargo build --release --locked --bin agent`).
+
+Replaces full 57-column `Database::inspect()` / `Database::active()` calls
+(which join `bot_instructions` and `texts`, decode JSON settings/gates/denials,
+and resolve tool lists/sets) with lightweight scalar projections where full
+`Bot` metadata is unused:
+- `bot_head(name)` for read-only history/step/message/turn/event lookups.
+- `active_brief(turn)` (single `turns JOIN bots` query) for `context`,
+  `append_under` (ungated/non-shell/no-`long_context` fast path), `finish_noting`
+  (normal path without declined/pending tools), `suspend_answer`, `suspend_wait`,
+  `suspend_approval`, `suspend_load`, `suspend_paced`, `resume`, `cut_note`,
+  `retried`, and `failed_usage` (no `long_context`).
+- `LazyLock` static SQL for `inspect` / `inspect_id`, keeping `inspect_held`
+  delegating through `identity()`.
+
+### `bench.ends --end high --windows 16 --layout spread --scripts 48` (3 alternating ABBA rounds)
+
+| Measure | Base (`33f8d65`) | Head | Change |
+| --- | ---: | ---: | ---: |
+| `agent-storage` writer thread CPU, % | 30.76–31.71 | 29.47–30.15 | **-4.9% mean (no overlap)** |
+| Daemon total CPU, % | 81.64–84.56 | 80.66–81.66 | -1.7% mean |
+| `agent-storage-r` reader thread CPU, % | 26.72–28.17 | 27.17–27.58 | even |
+| `scripts_finished` | 1,375–1,420 | 1,379–1,416 | even |
+| `turns_finished` | 3,537–3,614 | 3,554–3,612 | even |
+| Daemon RSS, MiB | 45.9–47.0 | 47.4–47.9 | even |
+
+Store execution breakdown on `zz_toolhost.py` (`120×3`, fast disk, `errors = 0`):
+non-commit store `ran_ms` fell `2,670 -> 2,226 ms` (-16.6%), with `finish`
+`285 -> 204 ms` (-28.4%), `suspend_answer` `99 -> 59 ms` (-40.4%), `resume`
+`131 -> 89 ms` (-32.1%), `context` `98 -> 70 ms` (-28.6%), `append`
+`299 -> 266 ms` (-11.0%), and `history_nodes` `33 -> 22 ms` (-33.3%).
+
+### Matched daemon `bench.perf_gate` screen
+
+2 alternating rounds per side (`base/head`, `head/base`), same binaries
+(`sonny` screen omitted as no Sonny code changed):
+
+| Bench | Measure | Base (`33f8d65`) | Head | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 72.390 | 77.542 | +7.1% |
+| admission | burst submit p99, ms | 17.181 | 18.908 | +10.1% |
+| completion | release to terminal p99, ms | 34.892 | 34.046 | -2.4% |
+| footprint | idle RSS, MiB | 21.766 | 22.713 | +4.4% |
+| footprint | per idle bot, KiB | 2.758 | 2.462 | -10.7% |
+| footprint | RSS after a turn each, MiB | 36.566 | 36.234 | -0.9% |
+| footprint | CPU per turn, ms | 1.443 | 1.430 | -0.9% |
+| footprint | written to disk per turn, KiB | 30.610 | 31.668 | +3.5% |
+| lifecycle | CPU, s | 1.300 | 1.240 | -4.6% |
+| lifecycle | p95 turn, ms | 650.632 | 641.483 | -1.4% |
+| lifecycle | peak RSS, MiB | 33.850 | 34.232 | +1.1% |
+
+Zero daemon failures, zero warnings, and zero store-work-per-turn increases
+across the 4 daemon screens.

@@ -1155,6 +1155,30 @@ fn resolved_settings<S: serde::Serializer>(
 /// attempt is charged as a call, its output not joining the history, so the
 /// retry re-reads what it sent for free. Kept on the bot and its turns, so a
 /// park or a restart counts on.
+struct ActiveBot {
+    name: String,
+    bot_id: i64,
+    head: Option<i64>,
+    status: String,
+    family: String,
+    workspace: Option<String>,
+    provider: String,
+    model: String,
+    effort: Option<String>,
+    created_by: Option<String>,
+    created_by_id: Option<i64>,
+    closed_ms: Option<i64>,
+    tokens_used: u64,
+    work: Work,
+    has_gates: bool,
+    has_declared: bool,
+    has_long_context: bool,
+}
+impl ActiveBot {
+    fn family(&self) -> Result<Family> {
+        Family::parse(&self.family).ok_or(Error::new("store_family_unsupported"))
+    }
+}
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Work {
     /// The bot's work in all its turns.
@@ -7039,25 +7063,15 @@ impl Database {
                 .and_then(|read| self.with_tools(read))
         })
     }
-    /// `inspect`, checking that `name` still holds identity `bot_id` from the
-    /// same row without a second query or extra transaction.
+    /// `inspect`, first checking that `name` still holds identity
+    /// `bot_id`, both in one snapshot.
     pub fn inspect_held(&self, name: &str, bot_id: Option<i64>) -> Result<Bot> {
-        let bot = self.inspect(name)?;
-        if let Some(expected) = bot_id {
-            if bot.status == "deleting" {
-                return fail_with("bot_not_found", format!("{name} is being deleted"));
-            }
-            if bot.bot_id != expected {
-                return fail_with(
-                    "bot_not_found",
-                    format!(
-                        "{name} is identity {}; identity {expected} no longer exists",
-                        bot.bot_id
-                    ),
-                );
-            }
+        // Read only; dropping it ends it.
+        let _snapshot = self.conn.unchecked_transaction()?;
+        if bot_id.is_some() {
+            self.identity(name, bot_id)?;
         }
-        Ok(bot)
+        self.inspect(name)
     }
     pub fn inspect(&self, name: &str) -> Result<Bot> {
         self.with_snapshot(|| {
@@ -14225,25 +14239,35 @@ impl Database {
         added: u64,
         cut: Option<&Value>,
     ) -> Result<Vec<Value>> {
-        let bot = self.active(turn)?;
+        let brief = self.active_brief(turn)?;
+        let need_full = (usage.is_some() && brief.has_long_context)
+            || (!calls.is_empty()
+                && ((cut.is_none() && brief.has_gates)
+                    || calls.iter().any(|call| call.name == "shell")));
+        let full = match need_full {
+            true => Some(self.active(turn)?),
+            false => None,
+        };
         // A gated round notes which item plans each call. Whether a
         // sandboxed bot's call is gated can turn on the folder it runs in.
-        let workspace: Option<String> = match calls.is_empty() || !bot.sandboxed() || cut.is_some()
-        {
-            true => None,
-            false => self
+        let workspace: Option<String> = match full.as_ref() {
+            Some(bot) if !calls.is_empty() && bot.sandboxed() && cut.is_none() => self
                 .conn
                 .prepare_cached(
                     "SELECT COALESCE(t.workspace,b.workspace) FROM turns t
                      JOIN bots b ON b.name=t.bot WHERE t.id=?",
                 )?
                 .query_row([turn], |r| r.get(0))?,
+            _ => None,
         };
         let workspace = std::path::Path::new(workspace.as_deref().unwrap_or("/"));
         let tx = self.conn.savepoint()?;
-        let mut head = bot.head;
+        let mut head = brief.head;
         let mut entries = Vec::new();
-        let gated = cut.is_none() && calls.iter().any(|call| bot.gated(call, workspace, rules));
+        let gated = cut.is_none()
+            && full
+                .as_ref()
+                .is_some_and(|bot| calls.iter().any(|call| bot.gated(call, workspace, rules)));
         let mut planned = HashMap::new();
         let last_reasoning = items.last().is_some_and(|item| {
             serde_json::from_slice::<Kind>(item).is_ok_and(|k| k.kind == "reasoning")
@@ -14257,11 +14281,22 @@ impl Database {
                 }
             }
             let data = json!({"node":id});
-            let cursor = event(&tx, &bot.name, Some(turn), "message", data.clone())?;
-            entries.push(entry(cursor, &bot.name, Some(turn), "message", data));
+            let cursor = event(&tx, &brief.name, Some(turn), "message", data.clone())?;
+            entries.push(entry(cursor, &brief.name, Some(turn), "message", data));
         }
         if let Some(usage) = usage {
-            entries.push(record_usage(&tx, &bot, turn, usage, added, head)?);
+            let thresholds = full.as_ref().map(|bot| &bot.settings.long_context);
+            entries.push(record_usage_parts(
+                &tx,
+                &brief.name,
+                &brief.work,
+                thresholds,
+                turn,
+                usage,
+                None,
+                Charge::Round { added },
+                head,
+            )?);
         }
         // A cut reply's last item carries its mark, and the facts kept
         // beside it whole; the event says it with them, less what was kept
@@ -14272,13 +14307,13 @@ impl Database {
                 data.remove("arguments");
                 data.remove("thinking");
             }
-            if let Some(node) = head.filter(|_| head != bot.head) {
+            if let Some(node) = head.filter(|_| head != brief.head) {
                 tx.prepare_cached("INSERT INTO cut_replies(node,facts) VALUES (?,?)")?
                     .execute(params![node, facts.to_string()])?;
                 data["node"] = json!(node);
             }
-            let cursor = event(&tx, &bot.name, Some(turn), "reply_cut", data.clone())?;
-            entries.push(entry(cursor, &bot.name, Some(turn), "reply_cut", data));
+            let cursor = event(&tx, &brief.name, Some(turn), "reply_cut", data.clone())?;
+            entries.push(entry(cursor, &brief.name, Some(turn), "reply_cut", data));
         }
         // A turn keys its calls by id. The provider checks one response's ids;
         // one that reuses an id from an earlier round of the turn is refused
@@ -14286,7 +14321,10 @@ impl Database {
         // Each keeps what the command rules made of it, which its run reads:
         // the rules may change before it runs.
         for call in calls {
-            let ruling = Ruling::stored(&bot.ruling(call, rules));
+            let ruling = match full.as_ref() {
+                Some(bot) => Ruling::stored(&bot.ruling(call, rules)),
+                None => Ruling::stored(&Ok(Ruling::None)),
+            };
             let planned = tx
                 .prepare_cached(
                     "INSERT INTO tools(turn,call_id,status,custom,ruling) VALUES (?,?,'planned',?,?)
@@ -14299,7 +14337,7 @@ impl Database {
         }
         // A cut reply's calls are answered here, each never run.
         if cut.is_some() {
-            let family = bot.family()?;
+            let family = brief.family()?;
             for call in calls {
                 let output = json!({"error":CUT_CALL,"detail":CUT_CALL_DETAIL}).to_string();
                 let item = family.tool_result_item(&call.call_id, call.custom, &output)?;
@@ -14313,8 +14351,14 @@ impl Database {
                 data["node"] = json!(id);
                 data["artifacts"] = json!([]);
                 data["cut"] = json!(true);
-                let cursor = event(&tx, &bot.name, Some(turn), "tool_completed", data.clone())?;
-                entries.push(entry(cursor, &bot.name, Some(turn), "tool_completed", data));
+                let cursor = event(&tx, &brief.name, Some(turn), "tool_completed", data.clone())?;
+                entries.push(entry(
+                    cursor,
+                    &brief.name,
+                    Some(turn),
+                    "tool_completed",
+                    data,
+                ));
             }
         }
         // Every gated call of the round is announced in the commit that
@@ -14322,6 +14366,7 @@ impl Database {
         let mut announced_calls = 0;
         let mut served = None;
         if gated {
+            let bot = full.as_ref().expect("gated round loaded full bot");
             let announced_ms = epoch_ms();
             let mut announced = Vec::new();
             let mut judged = Vec::new();
@@ -14415,7 +14460,7 @@ impl Database {
         let closed = match (calls.len(), last_reasoning) {
             (0, false) => head,
             _ if open == 0 && !calls.is_empty() => head,
-            _ => bot.head,
+            _ => brief.head,
         };
         tx.prepare_cached(
             "UPDATE bots SET head=?,closed=CASE WHEN ?3 THEN closed ELSE ?2 END,open_calls=?4,
@@ -14426,7 +14471,7 @@ impl Database {
             closed,
             calls.is_empty() && last_reasoning,
             open as i64,
-            bot.name
+            brief.name
         ])?;
         // A successful response consumes a round in the same durable commit
         // as its messages and tool plans. Failed requests end the turn.
@@ -14590,7 +14635,7 @@ impl Database {
     /// whose words are `{"cut":facts}`, which the next boundary takes, so
     /// the turn goes on.
     pub fn cut_note(&mut self, turn: i64, facts: &Value) -> Result<()> {
-        let bot = self.active(turn)?;
+        let bot = self.active_brief(turn)?;
         let rounds: i64 =
             self.conn
                 .query_row("SELECT model_rounds FROM turns WHERE id=?", [turn], |r| {
@@ -14620,7 +14665,7 @@ impl Database {
     /// Record a model call's retry: its attempt, the error it answers and
     /// how long it waits.
     pub fn retried(&mut self, turn: i64, data: Value) -> Result<()> {
-        let bot = self.active(turn)?;
+        let bot = self.active_brief(turn)?;
         event(&self.conn, &bot.name, Some(turn), "retry", data)?;
         Ok(())
     }
@@ -14706,10 +14751,25 @@ impl Database {
         added: u64,
         read: Option<i64>,
     ) -> Result<Value> {
-        let bot = self.active(turn)?;
+        let brief = self.active_brief(turn)?;
+        let full = match brief.has_long_context {
+            true => Some(self.active(turn)?),
+            false => None,
+        };
         let tx = self.conn.savepoint()?;
         let charge = Charge::Failed { added, read };
-        let entry = record_usage_for(&tx, &bot, turn, usage, None, charge, None)?;
+        let thresholds = full.as_ref().map(|bot| &bot.settings.long_context);
+        let entry = record_usage_parts(
+            &tx,
+            &brief.name,
+            &brief.work,
+            thresholds,
+            turn,
+            usage,
+            None,
+            charge,
+            None,
+        )?;
         tx.execute(
             "UPDATE turns SET model_rounds=model_rounds+1 WHERE id=?",
             [turn],
@@ -15228,7 +15288,7 @@ impl Database {
         summary_retry_ms: Option<u64>,
         served: &[String],
     ) -> Result<Option<Option<u64>>> {
-        let bot = self.active(turn)?;
+        let bot = self.active_brief(turn)?;
         let call = pending.first().ok_or(Error::new("invalid_tool_state"))?;
         if bot.status != "running" {
             return fail("invalid_tool_state");
@@ -15311,7 +15371,7 @@ impl Database {
         route: Option<&str>,
         summary_retry_ms: Option<u64>,
     ) -> Result<Option<Option<u64>>> {
-        let bot = self.active(turn)?;
+        let bot = self.active_brief(turn)?;
         let call = (pending.iter())
             .find(|call| call.call_id == held)
             .ok_or(Error::new("invalid_tool_state"))?;
@@ -15503,7 +15563,7 @@ impl Database {
         route: Option<&str>,
         summary_retry_ms: Option<u64>,
     ) -> Result<Option<Option<u64>>> {
-        let bot = self.active(turn)?;
+        let bot = self.active_brief(turn)?;
         if bot.status != "running" {
             return fail("invalid_tool_state");
         }
@@ -18731,8 +18791,8 @@ impl Database {
     }
     /// The workspace and model reference a running turn must use.
     pub fn context(&self, turn: i64) -> Result<TurnContext> {
-        let bot = self.active(turn)?;
-        self.context_for(turn, &bot)
+        let bot = self.active_brief(turn)?;
+        self.context_for_brief(turn, &bot)
     }
     /// The running bot and its turn's overrides, from one snapshot.
     /// Reuse the bot read here rather than inspecting it again for context.
@@ -18747,6 +18807,50 @@ impl Database {
         })
     }
     fn context_for(&self, turn: i64, bot: &Bot) -> Result<TurnContext> {
+        self.context_for_fields(
+            turn,
+            &bot.name,
+            bot.bot_id,
+            bot.workspace.as_deref(),
+            &bot.provider,
+            &bot.model,
+            bot.effort.as_deref(),
+            bot.created_by.as_deref(),
+            bot.created_by_id,
+            bot.spent(),
+        )
+    }
+    fn context_for_brief(&self, turn: i64, bot: &ActiveBot) -> Result<TurnContext> {
+        self.context_for_fields(
+            turn,
+            &bot.name,
+            bot.bot_id,
+            bot.workspace.as_deref(),
+            &bot.provider,
+            &bot.model,
+            bot.effort.as_deref(),
+            bot.created_by.as_deref(),
+            bot.created_by_id,
+            Spend {
+                tokens: bot.tokens_used,
+                work: bot.work.used,
+            },
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn context_for_fields(
+        &self,
+        turn: i64,
+        bot_name: &str,
+        bot_id: i64,
+        bot_workspace: Option<&str>,
+        bot_provider: &str,
+        bot_model: &str,
+        bot_effort: Option<&str>,
+        bot_created_by: Option<&str>,
+        bot_created_by_id: Option<i64>,
+        spent_now: Spend,
+    ) -> Result<TurnContext> {
         // Workspace, model, rounds, view sent, effort, cap, what it spent,
         // what the cap counts, and the schema its reply follows.
         type Row = (
@@ -18781,7 +18885,7 @@ impl Database {
                         input_tokens+output_tokens,work,budget_counts,output_schema,drops,speed
                FROM turns WHERE id=?1 AND bot=?2",
             )?
-            .query_row(params![turn, bot.name], |r| {
+            .query_row(params![turn, bot_name], |r| {
                 Ok((
                     r.get(0)?,
                     r.get(1)?,
@@ -18799,8 +18903,7 @@ impl Database {
                     stored_speed(r.get(11)?),
                 ))
             })?;
-        let spent_now = bot.spent();
-        let default = format!("{}/{}", bot.provider, bot.model);
+        let default = format!("{bot_provider}/{bot_model}");
         // A turn that started stored its prompt node then; steers absorbed
         // elsewhere and refusals never start, and the partial index skips
         // them in one probe. One that stored its prompt and failed before a
@@ -18816,7 +18919,7 @@ impl Database {
 
                   ORDER BY t.id DESC LIMIT 1",
             )?
-            .query_row(params![bot.name, turn, default, bot.effort], |r| {
+            .query_row(params![bot_name, turn, default, bot_effort], |r| {
                 r.get::<_, bool>(1)?
                     .then(|| Ok((r.get(0)?, r.get(2)?)))
                     .transpose()
@@ -18828,10 +18931,10 @@ impl Database {
             drops,
             view_sent,
             workspace: workspace
-                .or_else(|| bot.workspace.clone())
+                .or_else(|| bot_workspace.map(str::to_owned))
                 .ok_or(Error::new("workspace_required"))?,
             model: model.unwrap_or(default),
-            effort: reasoning.or_else(|| bot.effort.clone()),
+            effort: reasoning.or_else(|| bot_effort.map(str::to_owned)),
             speed,
             // Every token the turn counts counts toward the bot's too, so
             // the cap is where the bot's count will stand once the turn
@@ -18845,10 +18948,10 @@ impl Database {
             }),
             previous_call,
             output_schema,
-            created_by: bot.created_by.clone(),
-            created_by_id: bot.created_by_id,
-            bot: bot.name.clone(),
-            bot_id: bot.bot_id,
+            created_by: bot_created_by.map(str::to_owned),
+            created_by_id: bot_created_by_id,
+            bot: bot_name.to_owned(),
+            bot_id,
         })
     }
     /// The bot of a turn that has ended, for what a summary made after it
@@ -18872,6 +18975,67 @@ impl Database {
             return fail("stale_turn");
         }
         self.pinned(turn, bot)
+    }
+    /// Scalar fields of an active turn's bot in one query without joining
+    /// `bot_instructions`/`texts`, decoding JSON columns, or resolving tool
+    /// lists and sets. Matches `active(turn)`'s missing-turn and `stale_turn`
+    /// errors.
+    fn active_brief(&self, turn: i64) -> Result<ActiveBot> {
+        let row: Option<(ActiveBot, Option<i64>)> = self
+            .conn
+            .prepare_cached(
+                "SELECT b.name,b.id,b.head,b.status,b.family,b.workspace,b.provider,b.model,
+                        b.reasoning,b.created_by,b.created_by_id,b.closed_ms,
+                        b.tokens_used,b.work,b.work_read,
+                        b.gates IS NOT NULL,
+                        b.declared IS NOT NULL OR b.tool_choice IS NOT NULL,
+                        b.settings IS NOT NULL AND instr(b.settings,'long_context')>0,
+                        b.running_turn
+                 FROM turns t JOIN bots b ON b.name=t.bot
+                 WHERE t.id=?",
+            )?
+            .query_row([turn], |r| {
+                Ok((
+                    ActiveBot {
+                        name: r.get(0)?,
+                        bot_id: r.get(1)?,
+                        head: r.get(2)?,
+                        status: r.get(3)?,
+                        family: r.get(4)?,
+                        workspace: r.get(5)?,
+                        provider: r.get(6)?,
+                        model: r.get(7)?,
+                        effort: r.get(8)?,
+                        created_by: r.get(9)?,
+                        created_by_id: r.get(10)?,
+                        closed_ms: r.get(11)?,
+                        tokens_used: r.get::<_, i64>(12)?.max(0) as u64,
+                        work: Work {
+                            used: r.get::<_, i64>(13)?.max(0) as u64,
+                            read: r.get(14)?,
+                        },
+                        has_gates: r.get(15)?,
+                        has_declared: r.get(16)?,
+                        has_long_context: r.get(17)?,
+                    },
+                    r.get(18)?,
+                ))
+            })
+            .optional()?;
+        let Some((bot, running_turn)) = row else {
+            let exists: bool = self
+                .conn
+                .prepare_cached("SELECT EXISTS(SELECT 1 FROM turns WHERE id=?)")?
+                .query_row([turn], |r| r.get(0))?;
+            if exists {
+                return fail("bot_not_found");
+            }
+            return Err(rusqlite::Error::QueryReturnedNoRows.into());
+        };
+        if running_turn != Some(turn) {
+            return fail("stale_turn");
+        }
+        Ok(bot)
     }
     /// `bot`, read for its running `turn`, with the tools that turn was
     /// shown if a set changed while it ran.
@@ -18899,7 +19063,7 @@ impl Database {
         error: Option<&Error>,
         summary_after: bool,
     ) -> Result<Vec<Value>> {
-        let bot = self.active(turn)?;
+        let bot = self.active_brief(turn)?;
         let waiting = self.waiting(turn)?;
         let code = error.map(|e| e.code.as_str());
         // A request declined before the model wrote anything was declined
@@ -18910,8 +19074,20 @@ impl Database {
         // Messages that joined a request a safety classifier declined go
         // back in line, before the turn ends, so the next one takes them.
         let requeued = match declined {
-            true => self.requeue_declined(&bot, turn, error)?,
+            true => {
+                let full = self.active(turn)?;
+                self.requeue_declined(&full, turn, error)?
+            }
             false => Vec::new(),
+        };
+        let pending: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tools WHERE turn=? AND status IN ('planned','executing'))",
+            [turn],
+            |r| r.get(0),
+        )?;
+        let full_pending = match pending {
+            true => Some(self.active(turn)?),
+            false => None,
         };
         let tx = self.conn.savepoint()?;
         let mut head = bot.head;
@@ -18920,17 +19096,12 @@ impl Database {
         // I/O and background commands can outlive cancellation or a crash.
         // Report missing outcomes honestly and leave the bot usable; never
         // automatically repeat a tool whose result was not committed.
-        let pending: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM tools WHERE turn=? AND status IN ('planned','executing'))",
-            [turn],
-            |r| r.get(0),
-        )?;
-        if pending {
+        if let Some(full) = full_pending.as_ref() {
             let parked = waiting.is_some();
             (head, entries) = close_unanswered(
                 &tx,
                 &self.held_steps,
-                &bot,
+                full,
                 turn,
                 head,
                 &Unfinished::default(),
@@ -18992,9 +19163,9 @@ impl Database {
                 .query_map([turn], |r| r.get(0))?
                 .collect::<rusqlite::Result<_>>()?,
         };
-        let unstarted = match bot.gates.is_empty() {
-                true => 0,
-                false => tx.execute(
+        let unstarted = match bot.has_gates {
+                false => 0,
+                true => tx.execute(
                     "DELETE FROM approvals WHERE turn=?1 AND process IS NULL AND (step_of IS NULL
                      OR step_of NOT IN (SELECT call_id FROM answers WHERE turn=?1 AND process IS NOT NULL))",
                     [turn],
@@ -19023,7 +19194,7 @@ impl Database {
         }
         let mut outputs_gone = Vec::new();
         let mut calls: Vec<String> = Vec::new();
-        if bot.declared.iter().any(|tool| tool.answered_by.is_some()) {
+        if bot.has_declared {
             // What the daemon steps of a call ending unanswered with its
             // turn kept goes with it; a lifted call keeps its steps'.
             calls = tx
@@ -19475,7 +19646,7 @@ impl Database {
         poll: bool,
         ends: Option<WaitEnd>,
     ) -> Result<Value> {
-        let bot = self.active(turn)?;
+        let bot = self.active_brief(turn)?;
         let executing: bool = self.conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM tools WHERE turn=? AND call_id=? AND status='executing')",
             params![turn, call_id],
@@ -19558,7 +19729,7 @@ impl Database {
         (refilled, refused, unproven): (bool, Option<String>, Option<Unproven>),
         standard: bool,
     ) -> Result<Value> {
-        let bot = self.active(turn)?;
+        let bot = self.active_brief(turn)?;
         if bot.status != "running" {
             return fail("invalid_tool_state");
         }
@@ -20199,7 +20370,7 @@ impl Database {
     /// result. Also answers whether a steer queued while it was parked.
     pub fn resume(&mut self, turn: i64) -> Result<(Waiting, Value, bool)> {
         let mut waiting = self.waiting(turn)?.ok_or(Error::new("turn_not_waiting"))?;
-        let bot = self.active(turn)?;
+        let bot = self.active_brief(turn)?;
         if bot.status != "waiting" && bot.status != "paced" {
             return fail("turn_not_waiting");
         }
@@ -24498,17 +24669,6 @@ fn assistant_text(item: &Value) -> String {
     text
 }
 
-/// A round's usage, its items ending at `head`.
-fn record_usage(
-    conn: &Connection,
-    bot: &Bot,
-    turn: i64,
-    usage: &Usage,
-    added: u64,
-    head: Option<i64>,
-) -> Result<Value> {
-    record_usage_for(conn, bot, turn, usage, None, Charge::Round { added }, head)
-}
 /// Record a call's usage, and its work, from the measure as `bot` holds it.
 #[allow(clippy::too_many_arguments)]
 fn record_usage_for(
@@ -24520,15 +24680,42 @@ fn record_usage_for(
     charge: Charge,
     head: Option<i64>,
 ) -> Result<Value> {
-    let tiered = tiered(conn, bot, turn, usage)?;
+    record_usage_parts(
+        conn,
+        &bot.name,
+        &bot.work,
+        Some(&bot.settings.long_context),
+        turn,
+        usage,
+        purpose,
+        charge,
+        head,
+    )
+}
+#[allow(clippy::too_many_arguments)]
+fn record_usage_parts(
+    conn: &Connection,
+    bot_name: &str,
+    bot_work: &Work,
+    long_context: Option<&crate::provider::LongContext>,
+    turn: i64,
+    usage: &Usage,
+    purpose: Option<&str>,
+    charge: Charge,
+    head: Option<i64>,
+) -> Result<Value> {
+    let tiered = match long_context {
+        Some(thresholds) => tiered_with(conn, thresholds, turn, usage)?,
+        None => None,
+    };
     let usage = tiered.as_ref().unwrap_or(usage);
-    let (work, read) = bot.work.charged(usage, charge, head);
+    let (work, read) = bot_work.charged(usage, charge, head);
     let mut data = serde_json::to_value(usage)?;
     data["work_tokens"] = json!(work);
     if let Some(purpose) = purpose {
         data["purpose"] = json!(purpose);
     }
-    let cursor = event(conn, &bot.name, Some(turn), "usage", data.clone())?;
+    let cursor = event(conn, bot_name, Some(turn), "usage", data.clone())?;
     spent_by_model(conn, turn, usage)?;
     // The turn's own timed rounds are its model time. A summary is not: one
     // the turn waited on is its `summary_ms`, one that ran beside a round
@@ -24562,7 +24749,7 @@ fn record_usage_for(
         usage.cached_input_tokens as i64,
         work as i64,
         read,
-        bot.name
+        bot_name
     ])?;
     // The conversation's own round says how full its context is now, kept
     // on the bot so a client reads it without its events.
@@ -24574,10 +24761,10 @@ fn record_usage_for(
         .execute(params![
             usage.context_after() as i64,
             usage.context_window as i64,
-            bot.name
+            bot_name
         ])?;
     }
-    Ok(entry(cursor, &bot.name, Some(turn), "usage", data))
+    Ok(entry(cursor, bot_name, Some(turn), "usage", data))
 }
 
 /// `usage` with the tier its bot's `long_context` puts each of its calls
@@ -24585,8 +24772,12 @@ fn record_usage_for(
 /// [`spent_by_model`] files them: none when the bot sets no thresholds or
 /// every call stays standard. The turn's model is read only when the bot
 /// sets some.
-fn tiered(conn: &Connection, bot: &Bot, turn: i64, usage: &Usage) -> Result<Option<Usage>> {
-    let thresholds = &bot.settings.long_context;
+fn tiered_with(
+    conn: &Connection,
+    thresholds: &crate::provider::LongContext,
+    turn: i64,
+    usage: &Usage,
+) -> Result<Option<Usage>> {
     if thresholds.is_empty() {
         return Ok(None);
     }
@@ -34734,16 +34925,10 @@ mod tests {
             "bot_not_found"
         );
 
-        // `inspect_held` does not execute the separate `identity` query and preserves
-        // exact `bot_not_found` / identity-mismatch / deleting errors.
-        let ident_before = vm_steps("SELECT id,status FROM bots WHERE name=?");
+        // `inspect_held` delegates to `identity()` and preserves exact
+        // `bot_not_found` / identity-mismatch / deleting errors.
         let held = db.inspect_held("Lead", Some(bot.bot_id)).unwrap();
         assert_eq!(held.bot_id, bot.bot_id);
-        assert_eq!(
-            vm_steps("SELECT id,status FROM bots WHERE name=?"),
-            ident_before,
-            "inspect_held must not issue a separate identity() query"
-        );
         let mismatch = db.inspect_held("Lead", Some(tiny.bot_id)).unwrap_err();
         assert_eq!(mismatch.code, "bot_not_found");
         assert!(mismatch.detail.unwrap().contains("no longer exists"));
@@ -34754,6 +34939,34 @@ mod tests {
             "bot_not_found"
         );
 
+        // `context`, `append`, and `finish_noting` use `active_brief` and do
+        // not execute the full `inspect` query joining `bot_instructions`/`texts`.
+        let steps_of = |db: &Database| -> i32 {
+            db.conn
+                .prepare_cached(Database::inspect_by_name_sql())
+                .unwrap()
+                .get_status(rusqlite::StatementStatus::VmStep)
+        };
+        let inspect_before = steps_of(&db);
+        let ctx = db.context(turn).unwrap();
+        assert_eq!(ctx.bot, "Lead");
+        db.append(
+            turn,
+            vec![bytes::Bytes::from_static(
+                br#"{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}"#,
+            )],
+            &[],
+            None,
+        )
+        .unwrap();
+        db.finish(turn, None).unwrap();
+        assert_eq!(
+            steps_of(&db),
+            inspect_before,
+            "context, append (no calls), and finish must not execute full inspect"
+        );
+        assert_eq!(db.context(turn).err().unwrap().code, "stale_turn");
+
         // Deleting status: `bot_id = None` still returns the row, `bot_id = Some(id)` rejects.
         db.conn
             .execute("UPDATE bots SET status='deleting' WHERE name='Tiny'", [])
@@ -34762,6 +34975,5 @@ mod tests {
         let del_err = db.inspect_held("Tiny", Some(tiny.bot_id)).unwrap_err();
         assert_eq!(del_err.code, "bot_not_found");
         assert!(del_err.detail.unwrap().contains("is being deleted"));
-        let _ = turn;
     }
 }
