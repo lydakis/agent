@@ -560,9 +560,8 @@ async fn a_pass_giving_what_the_last_one_did_looks_only_at_those_run_since_and_o
     })
     .await;
     let mut config = agent_client::config::Config::default();
-    let begins = |config: &agent_client::config::Config| {
-        Passed::begins(&client, config, Some(&[]), None).unwrap()
-    };
+    let begins =
+        |config: &agent_client::config::Config| Passed::begins(&client, config, Some(&[]), None);
     let mut last = begins(&config);
     assert_eq!(last.since(&file), None);
     last.at = 77;
@@ -591,6 +590,11 @@ async fn a_pass_giving_what_the_last_one_did_looks_only_at_those_run_since_and_o
     assert_eq!(begins(&config).since(&file), None);
     config.hold_ms = None;
     assert_eq!(begins(&config).since(&file), None);
-    // With no price sheet read, agents keep what they had: no pass to go by.
-    assert!(Passed::begins(&client, &config, None, None).is_none());
+    // A pass with no price sheet read gave all but its thresholds: the last
+    // one is no longer what the agents have.
+    last.keep(&file);
+    assert_eq!(begins(&config).since(&file), Some(77));
+    let unpriced = Passed::begins(&client, &config, None, None);
+    assert_eq!(unpriced.since(&file), None);
+    assert_eq!(begins(&config).since(&file), None);
 }

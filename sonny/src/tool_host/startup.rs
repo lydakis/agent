@@ -183,23 +183,23 @@ pub(super) struct Passed {
 pub(super) const PASSED: u32 = 1;
 
 impl Passed {
-    /// A pass that begins now; none with no price sheet read, which leaves
-    /// each agent the thresholds it has.
+    /// A pass that begins now. With no price sheet read it leaves each
+    /// agent the thresholds it has, so it is told from one that read any.
     pub(super) fn begins(
         client: &Client,
         config: &agent_client::config::Config,
         prices: Option<&[(String, agent_client::config::Prices)]>,
         rules: Option<&agent_client::rules::Policy>,
-    ) -> Option<Self> {
-        prices?;
-        Some(Self {
+    ) -> Self {
+        Self {
             given: json!({"version": PASSED, "store": client.identity(),
                 "trailer": crate::stamp::trailer(config),
                 "tables": agent_client::config::model_tables(config, prices),
+                "priced": prices.is_some(),
                 "steps_only": crate::exec::steps_only(config),
                 "hold_ms": config.hold_ms, "rules": rules}),
             at: crate::fuzzy::now_ms(),
-        })
+        }
     }
 
     /// When the last pass in `file` began, had it given what this one

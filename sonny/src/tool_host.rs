@@ -563,8 +563,11 @@ async fn watch(
                 let sweep = changed || pending.rescan;
                 let since = match sweep {
                     true => {
-                        pass = Passed::begins(client, config, prices.as_deref(), rules.as_ref());
-                        pass.as_ref().and_then(|pass| pass.since(passed))
+                        let begun =
+                            Passed::begins(client, config, prices.as_deref(), rules.as_ref());
+                        let since = begun.since(passed);
+                        pass = Some(begun);
+                        since
                     }
                     false => None,
                 };
@@ -582,6 +585,7 @@ async fn watch(
                 // started again, which so looks at every agent.
                 if tally.failed > 0 && !pending.rescan {
                     pass = None;
+                    let _ = std::fs::remove_file(passed);
                 }
                 if pending.busy.is_empty()
                     && !pending.rescan
