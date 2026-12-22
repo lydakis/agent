@@ -955,7 +955,15 @@ fn own_home_in(home: PathBuf, given: &[String]) -> policy::Home {
     let places: Vec<(PathBuf, Option<PathBuf>, policy::Kept)> = (policy::KEPT.iter())
         .flat_map(|(name, kept)| {
             let places = match kept {
-                policy::Kept::Agent => agent_client::config::homes_in(&home),
+                policy::Kept::Agent => {
+                    let mut homes = vec![agent_client::config::home_in(&home)];
+                    for other in [".agent", ".sonny"].map(|name| home.join(name)) {
+                        if !homes.contains(&other) && other.is_dir() {
+                            homes.push(other);
+                        }
+                    }
+                    homes
+                }
                 policy::Kept::Agents => vec![home.join(name)],
             };
             places.into_iter().map(|place| (place, *kept))

@@ -5,12 +5,12 @@
 //! with and the ChatGPT sign-ins, is always one, and so are `programs`, the
 //! programs Sonny's tool host runs as the person, and `secrets`, the
 //! secrets the person gives agents, each of which reads its own again by
-//! its `readable` setting; so are all three in the other home
-//! ([`crate::config::homes`]) where they are there. The person adds more as
-//! `[sandbox] unreadable`.
+//! its `readable` setting; so are all three in agent's own default home
+//! where another is the agent's ([`crate::config::homes`]) and they are
+//! there. The person adds more as `[sandbox] unreadable`.
 use std::path::PathBuf;
 
-/// The keys, programs and secrets of both homes and the folders `config`
+/// The keys, programs and secrets of the homes and the folders `config`
 /// lists, as named: the agent CLI starts the daemon with each as
 /// `--unreadable`, which makes the missing.
 pub fn folders(config: &crate::config::Config) -> Vec<PathBuf> {
@@ -20,18 +20,21 @@ pub fn folders(config: &crate::config::Config) -> Vec<PathBuf> {
         .collect()
 }
 
-/// `keys`, `programs` and `secrets` in the agent's home, and in the other
-/// home where each is there, so none is made in another program's home.
+/// `keys`, `programs` and `secrets` in the agent's home, and in each other
+/// of [`crate::config::homes`] where each is there, so none is made in
+/// another program's home.
 fn own() -> Vec<PathBuf> {
-    let mut own: Vec<PathBuf> = (crate::env_file::folder().into_iter())
-        .chain(crate::config::programs())
-        .chain(crate::config::secrets())
-        .collect();
-    for home in crate::config::homes().into_iter().skip(1) {
-        let there = ["keys", "programs", "secrets"].map(|name| home.join(name));
-        own.extend(there.into_iter().filter(|folder| folder.is_dir()));
-    }
-    own
+    own_in(&crate::config::homes())
+}
+
+/// [`own`] for `homes`, the agent's own first.
+fn own_in(homes: &[PathBuf]) -> Vec<PathBuf> {
+    let names = ["keys", "programs", "secrets"];
+    (homes.iter().enumerate())
+        .flat_map(|(at, home)| names.map(|name| (at, home.join(name))))
+        .filter(|(at, folder)| *at == 0 || folder.is_dir())
+        .map(|(_, folder)| folder)
+        .collect()
 }
 
 /// [`folders`] for the person's config as it reads now, each by its real
@@ -82,22 +85,21 @@ pub fn opened(_: &impl std::os::fd::AsRawFd) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn the_other_homes_keys_programs_and_secrets_are_kept_from_agents_once_there() {
+    fn agents_default_homes_keys_programs_and_secrets_are_kept_once_there() {
         // This test binary's own home, never the person's.
         let home = crate::test_home::made().unwrap();
         let names = ["keys", "programs", "secrets"];
         let mine = names.map(|name| home.join(".agent").join(name));
+        assert_eq!(crate::config::homes(), [home.join(".agent")]);
         assert_eq!(super::own(), mine);
-        // A home with none: nothing in it is named, so nothing made.
-        std::fs::create_dir(home.join(".sonny")).unwrap();
-        let homes = [home.join(".agent"), home.join(".sonny")];
-        assert_eq!(crate::config::homes(), homes);
-        assert_eq!(super::own(), mine);
-        let other = names.map(|name| home.join(".sonny").join(name));
-        for folder in &other {
-            std::fs::create_dir(folder).unwrap();
-        }
-        assert_eq!(super::own(), [mine, other].concat());
-        std::fs::remove_dir_all(home.join(".sonny")).unwrap();
+        // A client's home with agent's beside it: agent's is named only
+        // where each is there, so nothing is made in it.
+        let client = home.join(".client");
+        let homes = [client.clone(), home.join(".agent")];
+        let its = names.map(|name| client.join(name));
+        std::fs::create_dir_all(home.join(".agent/keys")).unwrap();
+        assert_eq!(super::own_in(&homes), [its.as_slice(), &mine[..1]].concat());
+        std::fs::remove_dir_all(home.join(".agent/keys")).unwrap();
+        assert_eq!(super::own_in(&homes), its);
     }
 }
