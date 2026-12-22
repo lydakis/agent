@@ -1806,8 +1806,8 @@ class AutoApproverTests(ModelFixture):
         slow = SlowSocket(daemon.socket_path, self.path / 'slow.sock', delay_s=0)
         self.addCleanup(slow.close)
         home = self.path / 'home'
-        (home / '.agent').mkdir(parents=True)
-        (home / '.agent/config.toml').write_text(f'[reviewer]\ntimeout_ms = {limit_ms}\n')
+        (home / '.sonny').mkdir(parents=True)
+        (home / '.sonny/config.toml').write_text(f'[reviewer]\ntimeout_ms = {limit_ms}\n')
         _, lines = self.approver(daemon, env={'HOME': str(home)}, socket=slow.path)
         slow.delay_s = store_s
         turn = daemon.request('submit', bot='Bob', request_id='a', prompt='shell:printf safe')['result']['message']
