@@ -20800,3 +20800,55 @@ over the daemon Unix socket:
 
 Zero store-work-per-turn increases, zero failures, and zero warnings
 (`bench.perf_gate` daemon checks: 0 failed, 0 warned).
+
+## Reuse lazy per-connection zstd `Decompressor` in SQLite `unpack()` UDF (`pack::unpacking`)
+
+Observed 2026-12-22 on Linux x86_64 (4 cores), matched release builds
+(`CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16`)
+comparing `main` (`33f8d65` / `9f2b1e1`, same `agent` tree) against
+`perf/daemon-unpack-reuse`.
+
+Every `unpacked!()` SQL query (`history_items`, `history_search`, `step_calls`,
+`messages`, `prompts`, `call_node`) previously called `zstd::bulk::decompress()`
+inside SQLite's `unpack()` UDF, allocating and freeing a fresh ~128 KiB
+`ZSTD_DCtx` on every packed cell. Reusing one lazily allocated
+`zstd::bulk::Decompressor` per SQLite connection via `pack::unpack_into`
+eliminates per-row decompressor allocation churn across all packed queries while
+allocating 0 bytes on connections that never read packed rows.
+
+### End-to-end daemon Unix-socket packed reads (3 alternating ABBA rounds)
+
+Measured over the real daemon Unix socket (`base, head, head, base, base, head`),
+bit-for-bit identical decoded output checksums on every workload:
+
+| Workload | Measure | Base (`33f8d65`) | Head | Change | Ranges |
+| --- | --- | ---: | ---: | ---: | --- |
+| `history_items_100_packed` (100 × 8 KB zstd-packed nodes) | e2e, ms | 31.55 | 15.74 | -50.1% (2.00x) | 30.87–32.12 vs 15.46–16.79 (no overlap) |
+| `history_items_100_packed` | store `ran_ms/call` | 25.00 | 9.43 | -62.3% (2.65x) | 24.23–25.07 vs 9.10–9.63 (no overlap) |
+| `history_search_300_packed` (300 × 8 KB zstd-packed nodes) | e2e, ms | 1.95 | 1.38 | -29.2% (1.41x) | 1.71–1.96 vs 1.14–1.38 (no overlap) |
+| `history_search_300_packed` | store `ran_ms/call` | 1.40 | 0.85 | -39.3% (1.65x) | 1.35–1.45 vs 0.80–0.85 (no overlap) |
+| `step_calls_100_packed` (100 × 4 KB zstd-packed steps) | e2e, ms | 28.50 | 7.96 | -72.1% (3.58x) | 27.46–28.74 vs 7.94–8.46 (no overlap) |
+| `step_calls_100_packed` | store `ran_ms/call` | 23.60 | 3.73 | -84.2% (6.32x) | 22.60–23.87 vs 3.67–3.80 (no overlap) |
+| Counter: `history_items_100_plain` (100 × 8 KB uncompressed) | e2e, ms | 14.46 | 12.75 | -11.8% (1.13x) | 13.06–14.59 vs 12.13–13.81 (overlap) |
+| Counter: `history_items_100_plain` | store `ran_ms/call` | 6.83 | 6.60 | -3.4% (1.04x) | 6.80–6.90 vs 6.40–7.03 (overlap) |
+
+### Matched daemon `bench.perf_gate` screen
+
+2 alternating rounds per side (`base/head`, `head/base`), same binaries
+(`sonny` screen omitted as no Sonny code changed):
+
+| Bench | Measure | Base (`33f8d65`) | Head | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 75.646 | 77.476 | +2.4% |
+| admission | burst submit p99, ms | 24.002 | 23.656 | -1.4% |
+| completion | release to terminal p99, ms | 35.778 | 34.961 | -2.3% |
+| footprint | idle RSS, MiB | 21.688 | 23.059 | +6.3% |
+| footprint | per idle bot, KiB | 2.642 | 2.456 | -7.0% |
+| footprint | RSS after a turn each, MiB | 36.416 | 36.461 | +0.1% |
+| footprint | CPU per turn, ms | 1.450 | 1.398 | -3.6% |
+| footprint | written to disk per turn, KiB | 31.226 | 30.832 | -1.3% |
+| lifecycle | CPU, s | 1.220 | 1.190 | -2.5% |
+| lifecycle | p95 turn, ms | 648.462 | 637.807 | -1.6% |
+| lifecycle | peak RSS, MiB | 33.742 | 34.268 | +1.6% |
+
+Zero store-work-per-turn increases, zero daemon failures, and zero warnings.
