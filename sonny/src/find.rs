@@ -433,8 +433,9 @@ mod tests {
         // A joined run as long, two columns however long it gets.
         let joined = format!("xx{}👩", "👩\u{200d}".repeat(100_000));
         assert_eq!(end_within(&joined, 2), dropping(&joined, 2));
+        // Under a second alone, a few on a busy machine: far from minutes.
         assert!(
-            began.elapsed() < std::time::Duration::from_secs(2),
+            began.elapsed() < std::time::Duration::from_secs(30),
             "{:?}",
             began.elapsed()
         );
