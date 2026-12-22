@@ -20454,84 +20454,91 @@ configure that changes nothing sends no event.
 `bench.store_growth` (N, grown, lead, agents, store) passes locally on the
 later head, with the host giving each agent its folders one at a time.
 
-## Batched `items_by_ids` / `items_sent`, Rust-side zstd unpack, and byte-level fast-reject, 2026-12-21
+## Release 0.12.18 against 0.12.17
 
-Anchored to `bench/load_profile.json`, where `items_by_ids` was the #1 store
-read operation (`361.5 s` across `186,907` calls, `387 ms` slowest). Four
-targeted changes (zero schema changes, zero `unsafe`, zero new dependencies):
+0.12.18 is a patch release, cut on 12-21. It holds every pull request merged since 0.12.17 up to #2077, the release commit eb95d394. The protocol moves from 143 to 146 (#2055, #2059, #2077), and the schema from 136 to 138 (#2055, #2059).
 
-- **Fixed-arity `IN` buckets (`1/4/16/64`) + conditional snapshot (`src/store/db.rs`)**:
-  Strictly ascending batches (all `Window` and `CompactionPlan` chunks) probe
-  `stubs` first via `WHERE node IN (...) ORDER BY node` for `id <= elided`
-  (never reading `nodes` overflow pages for stubbed results; a `LEFT JOIN` on
-  `nodes.elided > 0` was rejected after measuring 1.8x slower on dense 64 KiB
-  stubs because `nodes.elided` sits after `nodes.item` in the SQLite record),
-  then stream remaining rows via `WHERE id IN (...) ORDER BY id` directly into
-  `out`. All 8 statements plan as `SEARCH ... USING INTEGER PRIMARY KEY (rowid=?)`
-  under `SQLITE_DBCONFIG_ENABLE_QPSG`. Single-query batches (`<= 64` ids, no
-  `elided` lookup) skip `BEGIN`/`ROLLBACK`; multi-query batches and unsorted
-  fallbacks share one `snapshot` so the reader page cache survives concurrent
-  commits.
-- **Rust-side `zstd` unpack (`src/store/pack.rs`, `src/store/db.rs`)**:
-  Reads raw `(item, packed)` instead of the SQLite `unpack()` UDF, reusing one
-  lazy `zstd::bulk::Decompressor` and scratch buffer per call instead of
-  creating a `ZSTD_DCtx` and copying through SQLite's `SQLITE_TRANSIENT` blob
-  per row.
-- **SWAR byte-level fast-reject (`src/store/context.rs`)**:
-  `without_blank_text`, `without_thinking`, and `reasoning` scan raw bytes
-  8 bytes at a time before UTF-8 validation and JSON parsing; `anchored_into`
-  appends directly into `out`.
-- **Pre-sized batch output buffer (`src/server/turn.rs`, `src/store/db.rs`)**:
-  `batches` retains each chunk's expected byte size so `item_chunks` allocates
-  `out` once via `items_sent_into`; `Joined::send` reserves before pushing the
-  separator byte.
+The full set measures v0.12.17 (e7dad63) against the release commit eb95d39 (benched as e581f39, the same tree). Ends, conversation opens and lead switches at 50 and 5,000 agents were also run earlier in the night against 9ea5c59 (main after #2076, before #2043 and #2077). The setup is the same as "Release 0.12.17 against 0.12.16", on a 4-CPU Linux cloud container.
 
-### Matched release ABBA (`eb95d39` vs head)
+### Low end
 
-Eight alternating rounds (`ABBAABBA`, 4 per side) on a 101.6 MiB WAL store
-(30,000 interleaved nodes + 1,000 background stubs) over Unix socket against a
-local synthetic Responses provider, Linux x86_64, release `--locked` builds
-(base `eb95d39` SHA-256 `3429e78c200ef51a5e669ee27382763aa81f551440ca6af2bbf78bd9d8940643`,
-head SHA-256 `24c8eff9b5950d575660282a7927ea811468996cbe56ce0f424db0bf5e0b7d95`).
-Exact byte-for-byte HTTP request-body SHA-256 parity verified across all 6
-workloads. Medians per turn:
+`bench.ends --end low`, twenty-four rounds a side:
 
-| Workload | Base `items_by_ids` `ran_ms` | Head `items_by_ids` `ran_ms` | `ran_ms` delta | Base wall ms (range) | Head wall ms (range) | Wall delta | Base CPU ms | Head CPU ms | CPU delta |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `tiny_2_items` (counter-workload) | 0.16 | 0.08 | -50.0% | 65.51 (64.18–67.11) | 64.97 (64.36–66.99) | -0.8% | 68.80 | 68.80 | +0.0% |
-| `large_window_elided0` (256 mixed, ~480 KiB) | 3.03 | 1.73 | -43.0% | 73.22 (73.14–73.92) | 71.59 (69.81–73.84) | -2.2% | 82.50 | 79.25 | -3.9% |
-| `big_tool_outputs` (16 × 64 KiB, ~1.0 MiB) | 3.47 | 1.17 | -66.3% | 75.38 (73.20–78.43) | 71.86 (69.98–73.52) | -4.7% | 80.33 | 74.67 | -7.1% |
-| `elided_sparse_stubs` (256 items, 5% stubs) | 3.97 | 1.85 | -53.5% | 74.90 (73.51–75.14) | 72.28 (70.51–81.51) | -3.5% | 39.75 | 41.75 | +5.0% |
-| `elided_dense_stubs` (200 items, 50% 64 KiB stubs) | 2.42 | 1.42 | -41.2% | 71.32 (70.54–72.60) | 69.71 (68.83–70.56) | -2.3% | 9.50 | 8.50 | -10.5% |
-| `packed_resumed_bot` (128 zstd-packed, ~600 KiB) | 7.17 | 1.27 | -82.3% | 74.09 (73.34–75.10) | 68.13 (67.27–68.85) | -8.1% | 13.67 | 7.67 | -43.9% |
+| Measure | 0.12.17 median | 0.12.18 median | 0.12.17 range | 0.12.18 range |
+| --- | ---: | ---: | ---: | ---: |
+| window start, s | 0.05 | 0.04 | 0.04 to 0.06 | 0.04 to 0.06 |
+| key p99, ms | 1.33 | 1.25 | 0.88 to 3.76 | 0.87 to 6.81 |
+| turn p50, ms | 2.88 | 3.05 | 2.45 to 3.64 | 2.26 to 4.22 |
+| turn p99, ms | 13.65 | 14.11 | 10.18 to 18.98 | 11.41 to 21.24 |
+| idle daemon PSS, MiB | 22.1 | 22.9 | 21.9 to 22.9 | 22.2 to 23.5 |
+| idle window PSS, MiB | 16.8 | 17.2 | 16.5 to 17.4 | 17 to 17.8 |
+| idle window wakeups, /s | 5.6 | 5.85 | 5.5 to 5.7 | 5.7 to 6.1 |
 
-Direct `Database::items_by_ids` release micro-benchmark on a 50k-node WAL store
-(warm cache, per-call mean): `small_2_items` `12.2 -> 10.1 us` (-17.2%),
-`batch_64_mixed (elided=0)` `810.8 -> 186.8 us` (-77.0%, 4.34x),
-`batch_4_big_64k` `627.2 -> 161.1 us` (-74.3%, 3.89x),
-`batch_64_elided_sparse` `791.3 -> 125.1 us` (-84.2%, 6.33x),
-`batch_64_elided_dense` `550.5 -> 93.4 us` (-83.0%, 5.89x),
-`batch_64_packed` `3233.7 -> 361.6 us` (-88.8%, 8.94x),
-`batch_64_strip_marks_anchor` `775.2 -> 144.9 us` (-81.3%, 5.35x).
+- Even on time: turn p50 3.05 against 2.88 ms with the ranges laid over each other (on 9ea5c59, twelve rounds: 2.94 against 2.81). The idle window uses 0.4 MiB more (2%) and wakes 0.25 times a second more, as #2073 measured; the idle daemon 0.8 MiB more.
 
-### Daemon hot-path screen (`bench.perf_gate`, 2 alternating rounds)
+### High end
 
-Matched daemon screen (`base/head`, `head/base`), same release binaries, quiet
-CPU (Sonny screen omitted as no Sonny code changed):
+`bench.ends --end high --windows 32 --layout spread`. `bench.ends` copies the seed store into each run but not Sonny's record of its upgrade steps beside it (`STORE.sonny-migrated`), so in every run Sonny's tool host did 0.12.18's one-time `secrets-readable` pass: a `configure` for each of the 3,017 open agents, about 2 ms of the daemon's loop each, during the measured window. Eight rounds a side as the bench stands, a person's first start after the upgrade:
 
-| Bench | Measure | Base (`eb95d39`) | Head | Change |
-| --- | --- | ---: | ---: | ---: |
-| admission | lone submit CPU, ms | 76.835 | 72.035 | -6.2% |
-| admission | burst submit p99, ms | 24.168 | 16.066 | -33.5% |
-| completion | release to terminal p99, ms | 39.380 | 36.535 | -7.2% |
-| footprint | idle RSS, MiB | 18.752 | 20.115 | +7.3% |
-| footprint | per idle bot, KiB | 2.600 | 2.564 | -1.4% |
-| footprint | RSS after a turn each, MiB | 31.447 | 32.234 | +2.5% |
-| footprint | CPU per turn, ms | 1.271 | 1.289 | +1.4% |
-| footprint | written to disk per turn, KiB | 31.642 | 31.444 | -0.6% |
-| lifecycle | CPU, s | 1.135 | 1.190 | +4.8% |
-| lifecycle | p95 turn, ms | 645.309 | 652.446 | +1.1% |
-| lifecycle | peak RSS, MiB | 29.832 | 30.852 | +3.4% |
+| Measure | 0.12.17 median | 0.12.18 median | 0.12.17 range | 0.12.18 range |
+| --- | ---: | ---: | ---: | ---: |
+| turns finished | 9111.5 | 8987.5 | 8620 to 9532 | 8793 to 9303 |
+| scripts finished | 1876 | 1688.5 | 1751 to 2087 | 1590 to 1800 |
+| windows CPU, % | 5.14 | 3.56 | 4.58 to 5.79 | 3.33 to 3.66 |
+| windows wakeups, /s | 1473.4 | 516.5 | 1423.5 to 1534.9 | 508.5 to 519.3 |
+| windows PSS, MiB | 149.05 | 151.6 | 148.8 to 149.3 | 151.3 to 151.7 |
+| daemon CPU, % | 171.81 | 175.12 | 170.23 to 174.1 | 173.35 to 178.09 |
+| daemon PSS, MiB | 43.65 | 42.6 | 43.1 to 44.2 | 41.7 to 42.9 |
+| key p50, ms | 3.17 | 2.59 | 2.19 to 4.41 | 1.95 to 3.26 |
+| key p99, ms | 17.36 | 17.41 | 10.97 to 26.1 | 12.16 to 21.42 |
+| window start p50, ms | 13.59 | 12.97 | 10.21 to 15.24 | 12.23 to 15.33 |
+| window start p99, ms | 50.34 | 51.34 | 43.54 to 53.23 | 49.85 to 57.29 |
 
-Zero store-work-per-turn increases, zero failures, and zero warnings.
+Six rounds a side with the record copied beside the seed (the step already done, as every start after the first):
 
+| Measure | 0.12.17 median | 0.12.18 median | 0.12.17 range | 0.12.18 range |
+| --- | ---: | ---: | ---: | ---: |
+| turns finished | 9080.5 | 9042.5 | 8854 to 9261 | 8438 to 9537 |
+| scripts finished | 1887 | 1877.5 | 1831 to 2026 | 1537 to 2044 |
+| windows CPU, % | 5.04 | 3.6 | 4.97 to 5.24 | 3.24 to 4.3 |
+| windows wakeups, /s | 1472.65 | 513.25 | 1442.6 to 1481.1 | 500.9 to 524.4 |
+| windows PSS, MiB | 149.15 | 151.7 | 148.9 to 149.2 | 151.3 to 152.1 |
+| daemon CPU, % | 172.78 | 173.75 | 169.92 to 174.73 | 170.53 to 176.18 |
+| daemon PSS, MiB | 43.8 | 42.6 | 43.7 to 44.1 | 41.8 to 43 |
+| key p50, ms | 2.89 | 3.22 | 2.69 to 3.55 | 2.16 to 3.49 |
+| key p99, ms | 15.95 | 18.89 | 14.26 to 20.74 | 13.09 to 28.41 |
+| window start p50, ms | 11.04 | 12.45 | 10.41 to 11.73 | 10.52 to 13.97 |
+| window start p99, ms | 52.38 | 50.73 | 50.96 to 55.28 | 48.79 to 54.2 |
+
+
+- Even on work done once the one-time pass is behind it (scripts 1,877.5 against 1,887, turns 9,042.5 against 9,080.5). During the pass, script agents finish about 10% fewer scripts.
+- The windows use 30% less CPU and wake a third as often (#2073), and 2.5 MiB more PSS in all (1.7%). The daemon uses about 1 MiB less.
+
+### Opening a busy lead's conversation
+
+`bench.conversation_open`, milliseconds to the conversation's first frame (warm, then cold after setup), two rounds each:
+
+| Load | 0.12.17 | 0.12.18 | 0.12.17 (earlier) | 9ea5c59 |
+| --- | ---: | ---: | ---: | ---: |
+| idle, warm | 25.25 | 24.75 | 23.75 | 25.65 |
+| idle, cold | 30.8 | 28.2 | 30.95 | 33.65 |
+| `--busy 4 --busy-people 4`, warm | 53.7 | 52.8 | 54.25 | 46.7 |
+| `--busy 4 --busy-people 4`, cold | 67.45 | 57.55 | 65.0 | 57.55 |
+| `--delay-ms 20`, warm | 107.25 | 105.9 | 109.7 | 111.1 |
+| `--delay-ms 20`, cold | 117.65 | 113.7 | 119.5 | 120.25 |
+
+The busy runs' history readers served 1,650 to 1,830 a second on 0.12.18 against 1,650 to 1,800 on 0.12.17 (p99 7.0 to 7.6 against 6.9 to 7.9 ms).
+
+- Even.
+
+### Lead switch
+
+`bench.lead_switch`, two rounds at 50, 5,000 and 10,000 agents on the release commit. The median, in milliseconds, of every step until the conversation shows:
+
+| Agents | 0.12.17 | 0.12.18 |
+| ---: | ---: | ---: |
+| 50 | 15.1 | 15.9 |
+| 5,000 | 17.4 | 19.2 |
+| 10,000 | 24.6 | 22.4 |
+
+- Even: the steps' ranges lie over each other at every size, and the earlier run on 9ea5c59 was even at 50 and 5,000 too.
