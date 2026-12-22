@@ -25808,15 +25808,6 @@ fn release_unanswered(
             released.ended.push(call_id);
         }
     }
-    // Any command call whose foreground command ended with the halt or
-    // cut-off has no tools row of its own and no longer waits on a client.
-    let commands: Vec<String> = tx
-        .prepare_cached(
-            "DELETE FROM answers WHERE turn=? AND parent IS NOT NULL AND output IS NULL RETURNING call_id",
-        )?
-        .query_map([turn], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
-    released.ended.extend(commands);
     Ok((entries, released))
 }
 /// Answer each call of `turn` that has no result yet, in the order they
