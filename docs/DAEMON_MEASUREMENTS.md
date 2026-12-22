@@ -20716,6 +20716,27 @@ through.
 Sonny asks past a minute, so an upgrade that would take 45 s or more may be
 asked about.
 
+Those stores' new indexes hold few of the rows they read. For one that holds
+every row, `events_kind_bot_cursor` built anew over 4 million synthetic
+events, reading the table told only part of it: sorting and writing the rows
+was left out. The estimate now builds the index over the 10,000 IDs it read
+too, in memory, and scales that by the rows and, as a sort does, by the
+logarithm of their number. One round a row; "old" is the lowest and highest of
+three answers asked apart:
+
+| Store | Page cache | Old said, s | Says now, s | Took, s |
+| --- | --- | ---: | ---: | ---: |
+| 0.9 GB, every row in the index | warm | 0.5 to 0.7 | 4.5 | 4.1 |
+| 0.9 GB, every row in the index | dropped | 1.7 to 4.5 | 6.4 | 4.6 |
+| 4.9 GB, every row in the index | warm | 1.5 to 2.0 | 5.3 | 4.6 |
+| 4.9 GB, every row in the index | dropped | 5.8 to 11.3 | 8.8 | 7.8 |
+| 1.4 GB, few rows in the indexes | warm | not asked | 0.7 | 0.5 |
+| 1.4 GB, few rows in the indexes | dropped | not asked | 1.9 | 1.4 |
+
+The answer still takes under 0.1 s here; it took 0.2 s once with a slower
+disk. The disk's own speed varied several times over between rounds, so only
+the two numbers of one row compare.
+
 ## Drop completed non-lifted `answers` rows in `tool_finish` (`perf/daemon-tool-calls`), 2026-12-22
 
 Observed 2026-12-22 on Linux x86_64 (`perf/daemon-tool-calls`, based on

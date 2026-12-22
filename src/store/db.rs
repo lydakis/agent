@@ -5609,15 +5609,19 @@ impl Database {
         Self::initialize_told(conn, &super::Upgrade::default())
     }
 
-    /// Every index of a new store: its name, its table, and what follows
-    /// the table's name in the statement that makes it.
-    pub(super) fn indexes() -> Result<Vec<[String; 3]>> {
+    /// Every index of a new store: its name, its table, what follows the
+    /// table's name in the statement that makes it, and the columns of the
+    /// table named there, with commas between.
+    pub(super) fn indexes() -> Result<Vec<[String; 4]>> {
         let new = Self::initialize(Connection::open_in_memory()?)?;
         let mut indexes = new.conn.prepare(
-            "SELECT name,tbl_name,substr(sql,instr(sql,'(')) FROM sqlite_master
-             WHERE type='index' AND sql IS NOT NULL",
+            "SELECT name,tbl_name,of,(SELECT group_concat(name) FROM pragma_table_info(tbl_name)
+                WHERE instr(of,name))
+             FROM (SELECT name,tbl_name,substr(sql,instr(sql,'(')) AS of FROM sqlite_master
+                WHERE type='index' AND sql IS NOT NULL)",
         )?;
-        let indexes = indexes.query_map([], |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?]))?;
+        let indexes =
+            indexes.query_map([], |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?]))?;
         Ok(indexes.collect::<rusqlite::Result<_>>()?)
     }
 
