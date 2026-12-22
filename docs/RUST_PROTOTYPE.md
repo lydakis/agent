@@ -5607,8 +5607,9 @@ The CLI turns a mode into a gate. `run --new --approval manual`, or
 `AGENT_APPROVAL=manual`, gates every tool of the new bot but `history`,
 `wait`, `echo` and `web_search`, tagged `manual`; `--approve LIST` picks the
 tools instead, and `fork` takes both. `full`, the default, gates nothing.
-`auto` gates the same tools but `read`, tagged `auto`, with a 105 s
-expiry (the approver's 90 s review budget plus margin), and refuses with
+`auto` gates the same tools but `read`, tagged `auto`, with a 195 s
+expiry (the approver's 90 s to read the evidence and 90 s to judge it,
+plus margin), and refuses with
 `approver_not_serving`, before any bot is made, when no session serves
 `auto`: the CLI decides nothing. The approver is a client of its own,
 Sonny's reviewer, `sonny reviewer [--tag TAG] [--model PROVIDER/MODEL]
