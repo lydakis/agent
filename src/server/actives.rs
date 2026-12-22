@@ -5,18 +5,19 @@
 //! run loop, and a daemon may host thousands of bots.
 
 use super::Active;
+use agent_runtime::provider;
 use std::{
     collections::HashMap,
     ops::Deref,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
 /// Each live turn's [`Active::progress`], by bot, for a reader off the
 /// runtime thread to look up the bots it lists.
-pub(super) type Progress = Arc<Mutex<HashMap<String, Arc<AtomicU64>>>>;
+pub(super) type Progress = Arc<Mutex<HashMap<String, Arc<provider::Progress>>>>;
 
 /// One turn's claim on an active slot. It is released once, by whichever
 /// comes first: the task submitting its end, or the turn leaving the map.
@@ -185,16 +186,13 @@ mod tests {
             bots.sort();
             bots
         };
-        active
-            .start("A".into(), turn(1))
-            .progress
-            .store(7, Ordering::Relaxed);
+        let first = active.start("A".into(), turn(1)).progress.clone();
         active.start("B".into(), turn(2));
         assert_eq!(bots(), ["A", "B"]);
-        assert_eq!(progress.lock().unwrap()["A"].load(Ordering::Relaxed), 7);
+        assert!(Arc::ptr_eq(&progress.lock().unwrap()["A"], &first));
         // A turn that replaces A's is the one read.
         active.start("A".into(), turn(3));
-        assert_eq!(progress.lock().unwrap()["A"].load(Ordering::Relaxed), 0);
+        assert!(!Arc::ptr_eq(&progress.lock().unwrap()["A"], &first));
         active.remove("B");
         assert_eq!(bots(), ["A"]);
         active.drain().for_each(drop);
