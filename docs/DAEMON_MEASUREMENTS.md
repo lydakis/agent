@@ -15954,6 +15954,40 @@ Turn path at 5,000 agents: `bench.fleet_screen --bots 5000 --max-active 32
 | store after drain, MiB | 37.89, 37.76 | 37.85, 37.79 |
 | restart ready / settled, s | 0.013/0.371, 0.013/0.365 | 0.013/0.375, 0.017/0.376 |
 
+## A closed bot's turn keeps its last text (protocol 147), 2026-12-22
+
+A turn that ends on calls carrying the end mark has no reply, unless its
+bot is closed as it ends: then the last text it wrote in the turn is its
+reply. The end's one update of the turn's row returns `reply_node` too, and
+such a turn runs the search for its last text that every ordinary end runs.
+
+### Hot-path screen (daemon benches of `bench.perf_gate`, this container)
+
+Main `e26897f` against the head, both built with `cargo build --release`,
+alternating which side ran first. Medians of 12 rounds a side for admission
+and completion, 4 for the others. Store operation counts were equal on
+every screen.
+
+| Bench | Measure | Base | Head | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 36.579 | 39.402 | +7.7% |
+| admission | burst submit p99, ms | 4.694 | 5.069 | +8.0% |
+| completion | release to terminal p99, ms | 10.228 | 10.929 | +6.9% |
+| footprint | idle RSS, MiB | 21.998 | 21.869 | -0.6% |
+| footprint | per idle bot, KiB | 2.296 | 2.42 | +5.4% |
+| footprint | RSS after a turn each, MiB | 41.764 | 40.186 | -3.8% |
+| footprint | CPU per turn, ms | 1.01 | 0.875 | -13.4% |
+| footprint | written to disk per turn, KiB | 48.236 | 43.392 | -10.0% |
+| lifecycle | CPU, s | 0.72 | 0.57 | -20.8% |
+| lifecycle | p95 turn, ms | 593.57 | 578.934 | -2.5% |
+| lifecycle | peak RSS, MiB | 33.945 | 32.654 | -3.8% |
+
+The timing rows are container noise either way: runs of one side spread
+over 27 to 62 ms on the first row, and admission never reaches the changed
+code. The first four rounds had the head 18 to 24% slower on the first
+three rows; the eight run after to check that had it at -1.8%, +0.6% and
+-6.8%.
+
 ## A gate may name a set (tool ownership, part 2)
 
 A gate may name sets (`approve_sets`) as well as tools, and a declared tool
@@ -20543,36 +20577,36 @@ The busy runs' history readers served 1,650 to 1,830 a second on 0.12.18 against
 
 - Even: the steps' ranges lie over each other at every size, and the earlier run on 9ea5c59 was even at 50 and 5,000 too.
 
-## A closed bot's turn keeps its last text (protocol 147), 2026-12-22
+## Window reads: one read transaction and one zstd context per batch, byte search, 2026-12-22
 
-A turn that ends on calls carrying the end mark has no reply, unless its
-bot is closed as it ends: then the last text it wrote in the turn is its
-reply. The end's one update of the turn's row returns `reply_node` too, and
-such a turn runs the search for its last text that every ordinary end runs.
+`items_sent` reads a window batch by batch (64 items or 256 KiB) on every
+model call. It now reads each batch inside one read transaction instead of
+one per item (each autocommit statement took and dropped SQLite's read
+locks), unpacks packed items through one zstd context for the batch instead
+of one per row, and looks for `"text":"`, `thinking"` and `"reasoning"`
+with `memchr::memmem` on the raw bytes before any UTF-8 check or parse. A
+slimmed form of #2081 (Gemini), which also batched the queries into
+fixed-arity `IN` lists; its parity tests are kept.
 
-### Hot-path screen (daemon benches of `bench.perf_gate`, this container)
+The window: a 3,000-turn lead's last 1,500 items resized to
+`bench/load_profile.json`'s item sizes (p50 1 KB, p90 7.8 KB, mean 3.3 KB,
+4.9 MB), read as `item_chunks` reads it (25 batches), `Database::items_by_ids`
+timed over the whole window; release builds (lto off, 16 codegen units), 4
+alternating rounds, warm cache. Output bytes identical on every side.
 
-Main `e26897f` against the head, both built with `cargo build --release`,
-alternating which side ran first. Medians of 12 rounds a side for admission
-and completion, 4 for the others. Store operation counts were equal on
-every screen.
+| Window of 1,500 items | main (`e26897fd`) | #2081 | this |
+| --- | ---: | ---: | ---: |
+| plain | 7.6–9.8 ms | 2.6–3.7 ms | 3.0–4.6 ms |
+| packed (1,403 items packed) | 36.5–40.5 ms | 9.5–12.1 ms | 9.9–14.8 ms |
+| stubs (132 outputs stubbed) | 8.9–10.7 ms | 2.9–4.7 ms | 3.0–4.0 ms |
 
-| Bench | Measure | Base | Head | Change |
-| --- | --- | ---: | ---: | ---: |
-| admission | lone submit CPU, ms | 36.579 | 39.402 | +7.7% |
-| admission | burst submit p99, ms | 4.694 | 5.069 | +8.0% |
-| completion | release to terminal p99, ms | 10.228 | 10.929 | +6.9% |
-| footprint | idle RSS, MiB | 21.998 | 21.869 | -0.6% |
-| footprint | per idle bot, KiB | 2.296 | 2.42 | +5.4% |
-| footprint | RSS after a turn each, MiB | 41.764 | 40.186 | -3.8% |
-| footprint | CPU per turn, ms | 1.01 | 0.875 | -13.4% |
-| footprint | written to disk per turn, KiB | 48.236 | 43.392 | -10.0% |
-| lifecycle | CPU, s | 0.72 | 0.57 | -20.8% |
-| lifecycle | p95 turn, ms | 593.57 | 578.934 | -2.5% |
-| lifecycle | peak RSS, MiB | 33.945 | 32.654 | -3.8% |
+One change at a time on main: one read transaction per batch, plain
+7.1–11.4 -> 5.4–9.4 ms; one zstd context, packed 33–35 -> 11–16 ms; the
+byte search brings plain to 3.0–4.6 ms. #2081's `IN` lists bought the last
+~0.5 µs per item on plain windows.
 
-The timing rows are container noise either way: runs of one side spread
-over 27 to 62 ms on the first row, and admission never reaches the changed
-code. The first four rounds had the head 18 to 24% slower on the first
-three rows; the eight run after to check that had it at -1.8%, +0.6% and
--6.8%.
+`bench.perf_gate`, matched, 2 rounds, main against this: no store work
+added; one completion run in ten counted a pacing note, none in ten more.
+`bench.footprint`: idle RSS 24.6–25.4 MiB for main, #2081 and this in one
+session (3 rounds of 2 runs), and 27.9–28.7 (main) against 21.4–22.0 (this)
+in another; CPU per turn overlapping.

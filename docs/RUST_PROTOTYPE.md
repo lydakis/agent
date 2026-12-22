@@ -4348,8 +4348,8 @@ commands with it, and it fails `stopped`. Sonny runs it on a linked machine
 for the host's agents, held, as Codex's exec server runs an environment's
 calls.
 
-`agent sandbox` exits as its command does, or 125 when it
-could not run it (a usage error, no sandbox here, the bot not found), as
+`agent sandbox` exits as its command does, or 125 when it could not run it
+(a usage error, a sandbox that could not be made, the bot not found), as
 `env` and `timeout` do, with the error on stderr.
 
 ### Domains

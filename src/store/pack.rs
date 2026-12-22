@@ -41,6 +41,26 @@ pub fn unpack(packed: &[u8], len: usize) -> Result<Vec<u8>> {
     Ok(item)
 }
 
+/// The item `packed` holds, `len` bytes long, unpacked into `into` through
+/// `unpacker`, made on first use, so a batch of reads makes one zstd context.
+pub fn unpack_into<'a>(
+    unpacker: &mut Option<zstd::bulk::Decompressor<'static>>,
+    packed: &[u8],
+    len: usize,
+    into: &'a mut Vec<u8>,
+) -> Result<&'a [u8]> {
+    let unpacker = match unpacker {
+        Some(unpacker) => unpacker,
+        None => unpacker.insert(zstd::bulk::Decompressor::new()?),
+    };
+    into.clear();
+    into.reserve(len);
+    if unpacker.decompress_to_buffer(packed, into)? != len {
+        return Err(Error::new("store_item_unreadable"));
+    }
+    Ok(into)
+}
+
 /// `plain`, a file, packed into `into` as one zstd frame at Codex's level,
 /// with its checksum and length, streamed on a worker per core as `zstd
 /// -T0` does: what is held stays a few buffers' worth for each worker

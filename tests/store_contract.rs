@@ -32570,3 +32570,254 @@ fn batched_lineage_checks_preserve_errors_order_and_duplicate_calls() {
         "item_not_in_bot_history"
     );
 }
+
+#[test]
+fn items_sent_batches_stubs_packed_and_edge_cases_match_item_by_item() {
+    let (_root, path) = store_path();
+    let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+    db.create("Bob", Some("/synthetic"), binding()).unwrap();
+    // Build a 130-node lineage, past one 64-item batch, with gapped ids
+    // holding regular items, stubbed tool results, thinking blocks, blank text, and zstd-packed rows.
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch("PRAGMA foreign_keys=OFF;").unwrap();
+    let mut ids = Vec::new();
+    let mut stub_ids = Vec::new();
+    let mut packed_ids = Vec::new();
+    let mut parent: Option<i64> = None;
+    let mut total = 0i64;
+    for i in 1..=130i64 {
+        let id = i * 3; // gapped ids like interleaved bots
+        let (item, thinking, stub, packed): (Vec<u8>, i64, Option<Vec<u8>>, Option<i64>) = if i % 19
+            == 0
+        {
+            // Thinking-only assistant message (left out when stripped)
+            let raw = br#"{"role":"assistant","content":[{"type":"thinking","thinking":"secret","signature":"s"}]}"#.to_vec();
+            let t = agent_runtime::store::thinking_bytes(&raw) as i64;
+            (raw, t, None, None)
+        } else if i % 17 == 0 {
+            // Assistant message with thinking + text
+            let raw = format!(
+                    r#"{{"role":"assistant","content":[{{"type":"thinking","thinking":"plan {i}","signature":"s"}},{{"type":"text","text":"ans {i}"}}]}}"#
+                )
+                .into_bytes();
+            let t = agent_runtime::store::thinking_bytes(&raw) as i64;
+            (raw, t, None, None)
+        } else if i % 13 == 0 {
+            // Blank-only text message (skipped as spaces)
+            (
+                br#"{"role":"assistant","content":[{"type":"text","text":"  \n\t"}]}"#.to_vec(),
+                0,
+                None,
+                None,
+            )
+        } else if i % 11 == 0 {
+            // Stubbed large tool result
+            let raw = format!(
+                    r#"{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"c{i}","content":"{}"}}]}}"#,
+                    "L".repeat(4096)
+                )
+                .into_bytes();
+            let st = format!(
+                    r#"{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"c{i}","content":"[stub {i}]"}}]}}"#
+                )
+                .into_bytes();
+            stub_ids.push(id);
+            (raw, 0, Some(st), None)
+        } else if i % 7 == 0 {
+            // Zstd-packed item
+            let plain = format!(
+                r#"{{"role":"user","content":[{{"type":"text","text":"packed payload {i} {}"}}]}}"#,
+                "hello world ".repeat(40)
+            )
+            .into_bytes();
+            let compressed = zstd::bulk::compress(&plain, 3).unwrap();
+            packed_ids.push(id);
+            (compressed, 0, None, Some(plain.len() as i64))
+        } else if i % 23 == 0 {
+            // Responses reasoning item
+            (
+                format!(r#"{{"type":"reasoning","id":"rs_{i}","summary":[]}}"#).into_bytes(),
+                0,
+                None,
+                None,
+            )
+        } else {
+            (
+                format!(r#"{{"role":"user","content":[{{"type":"text","text":"msg {i}"}}]}}"#)
+                    .into_bytes(),
+                0,
+                None,
+                None,
+            )
+        };
+        let elided = stub.as_ref().map_or(0, |s| (item.len() - s.len()) as i64);
+        total += item.len() as i64;
+        conn.execute(
+            "INSERT INTO nodes(id,parent,item,total_bytes,depth,thinking,elided,total_elided,total_thinking,pictured,pictures,packed)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,0,0,0,0,?8)",
+            rusqlite::params![id, parent, item, total, i, thinking, elided, packed],
+        )
+        .unwrap();
+        if let Some(st) = stub {
+            conn.execute(
+                "INSERT INTO stubs(node,item) VALUES (?1,?2)",
+                rusqlite::params![id, st],
+            )
+            .unwrap();
+        }
+        parent = Some(id);
+        ids.push(id);
+    }
+    drop(conn);
+    assert!(!stub_ids.is_empty() && !packed_ids.is_empty());
+
+    // Reference: single-item calls chained with `Joined`.
+    let marks = vec![
+        (
+            ids[0],
+            bytes::Bytes::from_static(
+                br#"{"role":"user","content":[{"type":"text","text":"m0"}]}"#,
+            ),
+        ),
+        (
+            ids[64],
+            bytes::Bytes::from_static(
+                br#"{"role":"user","content":[{"type":"text","text":"m64"}]}"#,
+            ),
+        ),
+    ];
+    // Unsorted `replaced`, including one that overlaps a stubbed node.
+    let replaced = vec![
+        (
+            ids[70],
+            bytes::Bytes::from_static(
+                br#"{"role":"user","content":[{"type":"text","text":"r70"}]}"#,
+            ),
+        ),
+        (
+            stub_ids[0],
+            bytes::Bytes::from_static(
+                br#"{"role":"user","content":[{"type":"text","text":"r_stub"}]}"#,
+            ),
+        ),
+        (
+            ids[3],
+            bytes::Bytes::from_static(
+                br#"{"role":"user","content":[{"type":"text","text":"r3"}]}"#,
+            ),
+        ),
+    ];
+    let anchor_mark = br#","cache_control":{"type":"ephemeral"}"#;
+
+    let single_ref = |slice: &[i64],
+                      strip: Strip,
+                      reasoning: bool,
+                      elided: i64,
+                      anchor: Option<(i64, &[u8])>| {
+        let mut joined = Joined::default();
+        let mut expected = Vec::new();
+        for &id in slice {
+            expected.extend(
+                db.items_sent(
+                    &[id],
+                    strip,
+                    reasoning,
+                    elided,
+                    &marks,
+                    &replaced,
+                    anchor,
+                    &mut joined,
+                )
+                .unwrap(),
+            );
+        }
+        expected
+    };
+
+    // Byte for byte as item by item, at every length and elision floor.
+    for len in [0usize, 1, 2, 4, 5, 16, 17, 64, 65, 130] {
+        let slice = &ids[..len];
+        for elided in [0, ids[40], i64::MAX] {
+            for (strip, reasoning) in [(Strip::default(), false), (Strip::from(i64::MAX), true)] {
+                let anchor = slice.last().map(|&id| (id, &anchor_mark[..]));
+                let expected = single_ref(slice, strip, reasoning, elided, anchor);
+                let got = db
+                    .items_sent(
+                        slice,
+                        strip,
+                        reasoning,
+                        elided,
+                        &marks,
+                        &replaced,
+                        anchor,
+                        &mut Joined::default(),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    got, expected,
+                    "len={len} elided={elided} strip={strip:?} reasoning={reasoning}"
+                );
+                // Also as a window streams it, batch after batch.
+                let mut joined = Joined::default();
+                let mut streamed = Vec::with_capacity(expected.len());
+                for part in slice.chunks(17) {
+                    streamed.extend(
+                        db.items_sent(
+                            part,
+                            strip,
+                            reasoning,
+                            elided,
+                            &marks,
+                            &replaced,
+                            anchor,
+                            &mut joined,
+                        )
+                        .unwrap(),
+                    );
+                }
+                assert_eq!(streamed, expected, "streamed len={len} elided={elided}");
+            }
+        }
+    }
+
+    // Unsorted and duplicate ids fall back cleanly with exact parity.
+    let unsorted = vec![ids[20], ids[5], stub_ids[0], ids[5], packed_ids[0], ids[0]];
+    let expected = single_ref(&unsorted, Strip::from(i64::MAX), true, i64::MAX, None);
+    let got = db
+        .items_sent(
+            &unsorted,
+            Strip::from(i64::MAX),
+            true,
+            i64::MAX,
+            &marks,
+            &replaced,
+            None,
+            &mut Joined::default(),
+        )
+        .unwrap();
+    assert_eq!(got, expected);
+
+    // Missing node ID at start, middle, and end of ascending batch errors cleanly.
+    let missing = 999_999i64;
+    for bad in [
+        vec![1, ids[0], ids[1]],
+        vec![ids[0], ids[0] + 1, ids[1]],
+        vec![ids[0], ids[1], missing],
+    ] {
+        assert!(db.items_by_ids(&bad, 0, 0).is_err(), "{bad:?}");
+        assert!(db.items_by_ids(&bad, 0, i64::MAX).is_err(), "{bad:?}");
+    }
+
+    // Corrupt packed length fails cleanly with `store_item_unreadable`.
+    let conn = Connection::open(&path).unwrap();
+    conn.execute(
+        "UPDATE nodes SET packed=packed+1 WHERE id=?1",
+        [packed_ids[0]],
+    )
+    .unwrap();
+    drop(conn);
+    let err = db
+        .items_by_ids(&[ids[0], packed_ids[0], ids[20]], 0, 0)
+        .unwrap_err();
+    assert_eq!(err.code, "store_item_unreadable");
+}
