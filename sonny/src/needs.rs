@@ -1820,7 +1820,11 @@ impl Needs {
                         self.due.push((bot.to_owned(), None));
                     }
                     self.stir(bot);
-                    self.in_line.entry(bot.to_owned()).or_default().push(answer);
+                    // Kept once: a read of its line may have had it first.
+                    let in_line = self.in_line.entry(bot.to_owned()).or_default();
+                    if !in_line.contains(&answer) {
+                        in_line.push(answer);
+                    }
                     self.version += 1;
                 }
             }
