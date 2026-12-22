@@ -17,7 +17,7 @@ When an agent runs in **Auto** mode (`/permissions`), commands and edits inside 
   - **Read-only inspection:** When sandboxing is available, the reviewer runs as a forked read-only bot (`.reviewer.TAG`) with `read` and read-only `shell` (no writes, no network) so it can inspect targets before deciding.
   - **Shown as it is:** The reviewer sees calls, words and outputs exactly as the agent did, as Codex's guardian does; nothing is masked (until 2026-11-29 a detector replaced secrets with `[secret: KIND]` placeholders).
 - **Failures, timeouts, and circuit breaker:**
-  - Review rounds retry up to 3 times within `timeout_ms` (default 90s). Unassessed or timed-out calls fail closed and are returned to the agent labeled `unreviewed` (not counted toward the breaker) rather than hanging overnight. Only calls too large to fit the reviewer's input budget fall back to asking you directly.
+  - Review rounds retry up to 3 times within `timeout_ms` (default 90s) for reading the evidence and as long again for judging it. Unassessed or timed-out calls fail closed and are returned to the agent labeled `unreviewed` (not counted toward the breaker) rather than hanging overnight. Only calls too large to fit the reviewer's input budget fall back to asking you directly.
   - **Circuit breaker:** **3 denials in a row** or **10 among the last 50** decided calls in a turn interrupt the turn so a looping agent stops and reports back.
 
 ## Configuration
@@ -28,16 +28,16 @@ Set reviewer options in `~/.agent/config.toml` (or via `/config`):
 [reviewer]
 model = "anthropic/claude-sonnet-5"   # defaults to the agent's own model
 effort = "low"                        # defaults to the model's own effort
-timeout_ms = 90000                    # 90s default; 0 = unlimited
+timeout_ms = 90000                    # to read, and again to judge; 90s default; 0 = unlimited
 ```
 
-- `timeout_ms` covers a round's every attempt, as Codex's `auto_review.timeout_ms`. A check that gives up on a turn still running logs where that turn was (`review_failed` with `hung`: its status, rounds, retries, time held back, and how long since it last wrote) before its fork is removed.
+- `timeout_ms` is two limits of the same length: one for reading the evidence (the turn, the history, the files), from when the call was announced, so a wait for the reviewer counts, and one for judging, from when the evidence is read. A round's attempts share both, so a retry starts neither afresh, and a call waits about twice `timeout_ms` at most. A check that gives up on a turn still running logs where that turn was (`review_failed` with `hung`: its status, rounds, retries, time held back, and how long since it last wrote) before its fork is removed.
 - Pass `--model`, `--effort`, or `--note FILE` (or `AGENT_REVIEWER_NOTE`, a file it always sees) to `sonny reviewer` to override.
 - Each round asks a fork of one base bot, `.reviewer.TAG`, whose leading dot marks it as one of Sonny's own: no folder's agents share the name, and the sky and the agent picker leave it out.
 - Put standing permissions or boundaries (e.g., "never push to main") in `~/.agents/AGENTS.md` or your project's `AGENTS.md`—the reviewer trusts unmodified `AGENTS.md` files as your standing instructions.
 - To allow a denied call once in Sonny, run `/retry` and confirm; your reply authorizes that exact retry.
 
-![/config with the reviewer's timeout_ms picked: 90000 unset, and what it sets](../docs/sonny/config-reviewer-timeout.png)
+![/config narrowed to the reviewer, its wait picked: 90000 unset, to read the evidence, and again to judge it](../docs/sonny/config-reviewer-timeout.png)
 
 ---
 
@@ -104,8 +104,10 @@ this replaced:
   authorizes the retry, as before and as in Codex.
 - **A review that fails is denied back to the agent, and labeled.** A
   round is sent up to 3 times within a 90 s budget (Codex's attempts and
-  timeout). Still unassessed, its calls are denied at once, as Codex fails
-  closed (openai/codex main 885a1df,
+  timeout; since 2026-12-21 reading the evidence and judging it have 90 s
+  each, as a busy disk could take all of the one budget before the judge,
+  which answers in seconds, was asked). Still unassessed, its calls are
+  denied at once, as Codex fails closed (openai/codex main 885a1df,
   `ext/guardian-reviewer/src/completion.rs`), with Codex's words: a
   failure as "Automatic approval review failed: WHY", then "The action
   was not executed because automatic approval review could not be
@@ -137,8 +139,7 @@ this replaced:
   about 280K tokens. A provider that refuses an input as too long anyway
   fails the review, which is denied back to the agent and not retried,
   as Codex's guardian treats a context-window refusal it did not
-  foresee. The CLI's `auto` gate lapses at 105 s to fit the longer
-  budget.
+  foresee. The CLI's `auto` gate lapses at 195 s to fit both limits.
 - **The breaker is Codex's:** 3 denials in a row, or 10 among the turn's
   last 50 decided calls, where it was 20 a turn.
 - **The reviewer reads the agent's history, outputs included** (2026-10-28).
