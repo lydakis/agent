@@ -42,8 +42,9 @@ pub struct Settings {
     pub speed: Option<String>,
     /// The environment note the reviewer always sees.
     pub note: Option<String>,
-    /// `[reviewer] timeout_ms`: how long a round may wait for its verdict,
-    /// every attempt included; unset, Codex's 90 s; 0, as long as it takes.
+    /// `[reviewer] timeout_ms`: how long a round's evidence may take to
+    /// read, and again how long the judge may take, every attempt included;
+    /// unset, Codex's 90 s each; 0, as long as it takes.
     pub timeout_ms: Option<u64>,
     /// `[context_windows]`: the windows the person says models have, the
     /// judge's among them.
@@ -209,8 +210,8 @@ const VERDICT: judge::Reply = judge::Reply {
 
 struct Judge {
     base: judge::Base,
-    /// How long a round may wait for its verdict, from its announcement;
-    /// 0 for as long as it takes.
+    /// How long a round's evidence may take to read, from its announcement,
+    /// and again how long the judge may take; 0 for as long as it takes.
     deadline_ms: u64,
     /// What the state may take, in bytes, for the judge model's window
     /// ([`policy::state_bytes`]).
@@ -605,12 +606,16 @@ async fn round(shared: Arc<Shared>, bot: String, turn: i64, calls: Vec<Value>) {
         .filter_map(|call| call["announced_ms"].as_i64())
         .min()
         .unwrap_or_else(epoch_ms);
-    // No deadline is a year's: no round waits that long.
-    let left = match shared.judge.deadline_ms {
+    // No limit is a year's: no round waits that long.
+    let limit = Duration::from_millis(match shared.judge.deadline_ms {
         0 => 365 * 24 * 3600 * 1000,
-        ms => (announced + ms as i64 - epoch_ms()).max(0) as u64,
+        ms => ms,
+    });
+    let waited = Duration::from_millis((epoch_ms() - announced).max(0) as u64);
+    let mut left = Left {
+        reading: limit.saturating_sub(waited),
+        judging: limit,
     };
-    let deadline = started + Duration::from_millis(left);
     let counts = &calls[0]["denials"][&shared.tag];
     let (in_row, recent) = (
         counts["in_row"].as_u64().unwrap_or(0),
@@ -646,23 +651,22 @@ async fn round(shared: Arc<Shared>, bot: String, turn: i64, calls: Vec<Value>) {
         vec![stop; calls.len()]
     } else if forbidden.iter().all(Option::is_some) {
         forbidden.iter().flatten().cloned().collect()
-    } else if left == 0 {
+    } else if left.none() {
         vec![policy::timed_out(); calls.len()]
     } else {
         // A check that failed is tried again while the round has time, up
         // to Codex's attempts: a failure is the approver's, not the call's.
         loop {
             attempts += 1;
-            match judge(&shared, &bot, turn, &calls, deadline, &mut spent).await {
+            match judge(&shared, &bot, turn, &calls, &mut left, &mut spent).await {
                 Ok((verdicts, used)) => {
                     usage = used;
                     break verdicts;
                 }
-                Err(Unreviewed::Failed(_))
-                    if attempts < policy::ATTEMPTS && Instant::now() < deadline => {}
-                Err(Unreviewed::Failed(_)) if Instant::now() >= deadline => {
+                Err(Unreviewed::Failed(_)) if left.none() => {
                     break vec![policy::timed_out(); calls.len()];
                 }
+                Err(Unreviewed::Failed(_)) if attempts < policy::ATTEMPTS => {}
                 Err(Unreviewed::Failed(why)) => {
                     break vec![policy::not_reviewed(&why); calls.len()];
                 }
@@ -758,6 +762,20 @@ async fn interrupt(shared: &Shared, bot: &str, turn: i64) {
         .await;
 }
 
+/// What is left of a round's two limits, which its attempts share: the time
+/// to read the evidence, and the time to judge it.
+struct Left {
+    reading: Duration,
+    judging: Duration,
+}
+
+impl Left {
+    /// Whether either has run out, so no attempt can end in a verdict.
+    fn none(&self) -> bool {
+        self.reading.is_zero() || self.judging.is_zero()
+    }
+}
+
 /// Where one check's attempts spent their time: reading the turn for the
 /// evidence, and the judge turns that ended, `timed` of them.
 #[derive(Default)]
@@ -791,14 +809,16 @@ async fn judge(
     bot: &str,
     turn: i64,
     calls: &[Value],
-    deadline: Instant,
+    left: &mut Left,
     spent: &mut Spent,
 ) -> std::result::Result<(Vec<Verdict>, Usage), Unreviewed> {
     let late = || Unreviewed::Not(policy::timed_out());
     let long = |why: &str| Unreviewed::Not(policy::too_long(why));
     let reading = Instant::now();
-    let read = tokio::time::timeout_at(deadline.into(), intent(shared, bot, turn, calls)).await;
-    spent.evidence += reading.elapsed();
+    let read = tokio::time::timeout(left.reading, intent(shared, bot, turn, calls)).await;
+    let took = reading.elapsed();
+    left.reading = left.reading.saturating_sub(took);
+    spent.evidence += took;
     let intent = match read {
         Err(_) => return Err(late()),
         Ok(Err(Unjudged::TooLong)) => return Err(long("the call is too long to show")),
@@ -812,7 +832,8 @@ async fn judge(
         State::Built(state) => state,
     };
     let ids: Vec<&str> = intent.planned.iter().map(|call| call.id.as_str()).collect();
-    match shared
+    let deadline = Instant::now() + left.judging;
+    let judged = shared
         .judge
         .ask(
             &shared.client,
@@ -821,8 +842,9 @@ async fn judge(
             intent.workspace.as_deref(),
             deadline,
         )
-        .await
-    {
+        .await;
+    left.judging = deadline.saturating_duration_since(Instant::now());
+    match judged {
         Judged::Failed {
             why,
             reply,

@@ -20454,6 +20454,95 @@ configure that changes nothing sends no event.
 `bench.store_growth` (N, grown, lead, agents, store) passes locally on the
 later head, with the host giving each agent its folders one at a time.
 
+## Release 0.12.18 against 0.12.17
+
+0.12.18 is a patch release, cut on 12-21. It holds every pull request merged since 0.12.17 up to #2077, the release commit eb95d394. The protocol moves from 143 to 146 (#2055, #2059, #2077), and the schema from 136 to 138 (#2055, #2059).
+
+The full set measures v0.12.17 (e7dad63) against the release commit eb95d39 (benched as e581f39, the same tree). Ends, conversation opens and lead switches at 50 and 5,000 agents were also run earlier in the night against 9ea5c59 (main after #2076, before #2043 and #2077). The setup is the same as "Release 0.12.17 against 0.12.16", on a 4-CPU Linux cloud container.
+
+### Low end
+
+`bench.ends --end low`, twenty-four rounds a side:
+
+| Measure | 0.12.17 median | 0.12.18 median | 0.12.17 range | 0.12.18 range |
+| --- | ---: | ---: | ---: | ---: |
+| window start, s | 0.05 | 0.04 | 0.04 to 0.06 | 0.04 to 0.06 |
+| key p99, ms | 1.33 | 1.25 | 0.88 to 3.76 | 0.87 to 6.81 |
+| turn p50, ms | 2.88 | 3.05 | 2.45 to 3.64 | 2.26 to 4.22 |
+| turn p99, ms | 13.65 | 14.11 | 10.18 to 18.98 | 11.41 to 21.24 |
+| idle daemon PSS, MiB | 22.1 | 22.9 | 21.9 to 22.9 | 22.2 to 23.5 |
+| idle window PSS, MiB | 16.8 | 17.2 | 16.5 to 17.4 | 17 to 17.8 |
+| idle window wakeups, /s | 5.6 | 5.85 | 5.5 to 5.7 | 5.7 to 6.1 |
+
+- Even on time: turn p50 3.05 against 2.88 ms with the ranges laid over each other (on 9ea5c59, twelve rounds: 2.94 against 2.81). The idle window uses 0.4 MiB more (2%) and wakes 0.25 times a second more, as #2073 measured; the idle daemon 0.8 MiB more.
+
+### High end
+
+`bench.ends --end high --windows 32 --layout spread`. `bench.ends` copies the seed store into each run but not Sonny's record of its upgrade steps beside it (`STORE.sonny-migrated`), so in every run Sonny's tool host did 0.12.18's one-time `secrets-readable` pass: a `configure` for each of the 3,017 open agents, about 2 ms of the daemon's loop each, during the measured window. Eight rounds a side as the bench stands, a person's first start after the upgrade:
+
+| Measure | 0.12.17 median | 0.12.18 median | 0.12.17 range | 0.12.18 range |
+| --- | ---: | ---: | ---: | ---: |
+| turns finished | 9111.5 | 8987.5 | 8620 to 9532 | 8793 to 9303 |
+| scripts finished | 1876 | 1688.5 | 1751 to 2087 | 1590 to 1800 |
+| windows CPU, % | 5.14 | 3.56 | 4.58 to 5.79 | 3.33 to 3.66 |
+| windows wakeups, /s | 1473.4 | 516.5 | 1423.5 to 1534.9 | 508.5 to 519.3 |
+| windows PSS, MiB | 149.05 | 151.6 | 148.8 to 149.3 | 151.3 to 151.7 |
+| daemon CPU, % | 171.81 | 175.12 | 170.23 to 174.1 | 173.35 to 178.09 |
+| daemon PSS, MiB | 43.65 | 42.6 | 43.1 to 44.2 | 41.7 to 42.9 |
+| key p50, ms | 3.17 | 2.59 | 2.19 to 4.41 | 1.95 to 3.26 |
+| key p99, ms | 17.36 | 17.41 | 10.97 to 26.1 | 12.16 to 21.42 |
+| window start p50, ms | 13.59 | 12.97 | 10.21 to 15.24 | 12.23 to 15.33 |
+| window start p99, ms | 50.34 | 51.34 | 43.54 to 53.23 | 49.85 to 57.29 |
+
+Six rounds a side with the record copied beside the seed (the step already done, as every start after the first):
+
+| Measure | 0.12.17 median | 0.12.18 median | 0.12.17 range | 0.12.18 range |
+| --- | ---: | ---: | ---: | ---: |
+| turns finished | 9080.5 | 9042.5 | 8854 to 9261 | 8438 to 9537 |
+| scripts finished | 1887 | 1877.5 | 1831 to 2026 | 1537 to 2044 |
+| windows CPU, % | 5.04 | 3.6 | 4.97 to 5.24 | 3.24 to 4.3 |
+| windows wakeups, /s | 1472.65 | 513.25 | 1442.6 to 1481.1 | 500.9 to 524.4 |
+| windows PSS, MiB | 149.15 | 151.7 | 148.9 to 149.2 | 151.3 to 152.1 |
+| daemon CPU, % | 172.78 | 173.75 | 169.92 to 174.73 | 170.53 to 176.18 |
+| daemon PSS, MiB | 43.8 | 42.6 | 43.7 to 44.1 | 41.8 to 43 |
+| key p50, ms | 2.89 | 3.22 | 2.69 to 3.55 | 2.16 to 3.49 |
+| key p99, ms | 15.95 | 18.89 | 14.26 to 20.74 | 13.09 to 28.41 |
+| window start p50, ms | 11.04 | 12.45 | 10.41 to 11.73 | 10.52 to 13.97 |
+| window start p99, ms | 52.38 | 50.73 | 50.96 to 55.28 | 48.79 to 54.2 |
+
+
+- Even on work done once the one-time pass is behind it (scripts 1,877.5 against 1,887, turns 9,042.5 against 9,080.5). During the pass, script agents finish about 10% fewer scripts.
+- The windows use 30% less CPU and wake a third as often (#2073), and 2.5 MiB more PSS in all (1.7%). The daemon uses about 1 MiB less.
+
+### Opening a busy lead's conversation
+
+`bench.conversation_open`, milliseconds to the conversation's first frame (warm, then cold after setup), two rounds each:
+
+| Load | 0.12.17 | 0.12.18 | 0.12.17 (earlier) | 9ea5c59 |
+| --- | ---: | ---: | ---: | ---: |
+| idle, warm | 25.25 | 24.75 | 23.75 | 25.65 |
+| idle, cold | 30.8 | 28.2 | 30.95 | 33.65 |
+| `--busy 4 --busy-people 4`, warm | 53.7 | 52.8 | 54.25 | 46.7 |
+| `--busy 4 --busy-people 4`, cold | 67.45 | 57.55 | 65.0 | 57.55 |
+| `--delay-ms 20`, warm | 107.25 | 105.9 | 109.7 | 111.1 |
+| `--delay-ms 20`, cold | 117.65 | 113.7 | 119.5 | 120.25 |
+
+The busy runs' history readers served 1,650 to 1,830 a second on 0.12.18 against 1,650 to 1,800 on 0.12.17 (p99 7.0 to 7.6 against 6.9 to 7.9 ms).
+
+- Even.
+
+### Lead switch
+
+`bench.lead_switch`, two rounds at 50, 5,000 and 10,000 agents on the release commit. The median, in milliseconds, of every step until the conversation shows:
+
+| Agents | 0.12.17 | 0.12.18 |
+| ---: | ---: | ---: |
+| 50 | 15.1 | 15.9 |
+| 5,000 | 17.4 | 19.2 |
+| 10,000 | 24.6 | 22.4 |
+
+- Even: the steps' ranges lie over each other at every size, and the earlier run on 9ea5c59 was even at 50 and 5,000 too.
+
 ## Rehoming the store
 
 2026-12-17, Linux container (4 cores, 15 GiB RAM), release build on main
