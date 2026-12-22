@@ -346,6 +346,39 @@ class QueryPlanTests(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_tool_calls_and_answers_cleanup_use_indexes(self):
+        # tool_calls must pin the partial answers_waiting index, and both
+        # release_unanswered and startup answers cleanup must stay indexed.
+        root = Path(__file__).resolve().parent.parent
+        source = (root / 'src/store/db.rs').read_text().split('#[cfg(test)]', 1)[0]
+        ddl = source.split('tx.execute_batch("', 1)[1].split('")?;', 1)[0]
+        all_queries = list(statements(source))
+        conn = connect(':memory:')
+        try:
+            conn.executescript(ddl)
+            [tool_calls] = [q for q in all_queries
+                            if 'FROM answers a INDEXED BY answers_waiting' in q
+                            and "e.kind='yield_asked'" in q]
+            steps = [row[3] for row in conn.execute('EXPLAIN QUERY PLAN ' + tool_calls, ('sonny', 0, 65))]
+            self.assertIn('SEARCH a USING INDEX answers_waiting (tag=? AND id>?)', steps)
+            self.assertIn('SEARCH t USING INTEGER PRIMARY KEY (rowid=?)', steps)
+            self.assertIn('SEARCH l USING INDEX sqlite_autoindex_tools_1 (turn=? AND call_id=?) LEFT-JOIN', steps)
+            self.assertFalse(any('SCAN ' in s or 'TEMP B-TREE' in s for s in steps), steps)
+
+            [cmd_cleanup] = [q for q in all_queries
+                             if q == 'DELETE FROM answers WHERE turn=? AND parent IS NOT NULL AND output IS NULL RETURNING call_id']
+            steps = [row[3] for row in conn.execute('EXPLAIN QUERY PLAN ' + cmd_cleanup, (1,))]
+            self.assertEqual(steps, ['SEARCH answers USING INDEX answers_call (turn=?)'])
+
+            [open_purge] = [q for q in all_queries
+                            if 'DELETE FROM answers WHERE id IN ( SELECT a.id FROM answers a INDEXED BY answers_waiting' in q]
+            steps = [row[3] for row in conn.execute('EXPLAIN QUERY PLAN ' + open_purge)]
+            self.assertIn('SCAN a USING INDEX answers_waiting', steps)
+            self.assertIn('SEARCH t USING INDEX sqlite_autoindex_tools_1 (turn=? AND call_id=?)', steps)
+            self.assertFalse(any(s == 'SCAN answers' or 'TEMP B-TREE' in s for s in steps), steps)
+        finally:
+            conn.close()
+
 
 if __name__ == '__main__':
     unittest.main()

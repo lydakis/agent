@@ -6033,6 +6033,18 @@ impl Database {
             [epoch_ms()],
         )?;
         conn.execute("DELETE FROM approvals WHERE step_of IS NOT NULL", [])?;
+        // Completed non-lifted calls (from an earlier binary) and command
+        // calls whose foreground command ended with the daemon no longer wait.
+        conn.execute(
+            "DELETE FROM answers WHERE id IN (
+                 SELECT a.id FROM answers a INDEXED BY answers_waiting
+                 WHERE a.output IS NULL AND a.process IS NULL
+                   AND (a.parent IS NOT NULL
+                        OR EXISTS(SELECT 1 FROM tools t
+                                  WHERE t.turn=a.turn AND t.call_id=a.call_id AND t.status='completed'))
+             )",
+            [],
+        )?;
         // A daemon step the daemon stopped running when it stopped ended
         // with no outcome known: it may have had effects.
         let started: Vec<(i64, String)> = conn
@@ -14770,9 +14782,14 @@ impl Database {
             true => drop_step_outputs(&tx, &mut self.held_steps, turn, call_id)?,
             false => Vec::new(),
         };
-        // A parked answer's pictures were kept for the result, which now
-        // holds them: stored once.
-        if !outcome.parts.is_empty() {
+        // A completed call that was not lifted no longer waits for a client;
+        // dropping its row keeps `answers_waiting` bounded to live calls.
+        if !lifted && name.is_some() {
+            tx.prepare_cached("DELETE FROM answers WHERE turn=? AND call_id=?")?
+                .execute(params![turn, call_id])?;
+        } else if !outcome.parts.is_empty() {
+            // A parked answer's pictures were kept for the result, which now
+            // holds them: stored once.
             tx.prepare_cached(
                 "UPDATE answers SET parts=NULL WHERE turn=? AND call_id=? AND parts IS NOT NULL",
             )?
@@ -15344,14 +15361,22 @@ impl Database {
         // A step waiting on a gate stops the call's time.
         let expires_ms = (!paused).then_some(expires_ms.max(0) as u64);
         Ok(match output {
-            Some(output) => CallAnswer::Given(Outcome {
-                parts: parts
-                    .map(|json| serde_json::from_str(&json))
-                    .transpose()?
-                    .unwrap_or_default(),
-                failed,
-                ..Outcome::text(output)
-            }),
+            Some(output) => {
+                self.keep_live(turn);
+                self.live
+                    .entry(turn)
+                    .or_default()
+                    .taken
+                    .insert(call_id.to_owned());
+                CallAnswer::Given(Outcome {
+                    parts: parts
+                        .map(|json| serde_json::from_str(&json))
+                        .transpose()?
+                        .unwrap_or_default(),
+                    failed,
+                    ..Outcome::text(output)
+                })
+            }
             None if expires_ms.is_some_and(|at| now_ms >= at) => {
                 CallAnswer::Given(unserved(format!("no answer from {tag} in time")))
             }
@@ -15640,6 +15665,11 @@ impl Database {
             .query_row(params![turn, call_id], |r| r.get(0))?;
         Ok(Some((bot.name, asked)))
     }
+    fn answer_taken(&self, turn: i64, call_id: &str) -> bool {
+        self.live
+            .get(&turn)
+            .is_some_and(|live| live.taken.contains(call_id))
+    }
     fn record_answer(
         &mut self,
         bot: &str,
@@ -15679,6 +15709,9 @@ impl Database {
                     "stale_turn",
                     format!("turn {turn} is {status}"),
                 ));
+            }
+            if self.answer_taken(turn, call_id) {
+                return fail("call_already_answered");
             }
             return fail("no_pending_call");
         };
@@ -15833,6 +15866,9 @@ impl Database {
             })
             .optional()?;
         let Some((parent, answered, status, expires_ms, untimed, lifted)) = call else {
+            if self.answer_taken(turn, call_id) {
+                return fail("call_already_answered");
+            }
             return fail("no_pending_call");
         };
         // A running turn's answer is held, or taken by the turn, and not
@@ -16375,6 +16411,9 @@ impl Database {
             })
             .optional()?;
         let Some((parent, answered, status, expires_ms, untimed, lifted)) = call else {
+            if self.answer_taken(turn, call_id) {
+                return fail("call_already_answered");
+            }
             return fail("no_pending_call");
         };
         // A command's call runs no step of the bot's own tools, so it
@@ -17040,6 +17079,9 @@ impl Database {
                     format!("turn {turn} is {status}"),
                 ));
             }
+            if self.answer_taken(turn, call_id) {
+                return fail("call_already_answered");
+            }
             return fail("no_pending_call");
         };
         let held = self
@@ -17353,7 +17395,7 @@ impl Database {
             "SELECT a.id,t.bot,a.turn,a.call_id,a.name,a.arguments,a.expires_ms,a.taken_ms,a.process,a.parent,
                     a.process IS NULL AND EXISTS(SELECT 1 FROM events e WHERE e.turn=a.turn
                       AND e.kind='yield_asked' AND json_extract(e.data,'$.call_id')=a.call_id)
-             FROM answers a
+             FROM answers a INDEXED BY answers_waiting
              JOIN turns t ON t.id=a.turn LEFT JOIN tools l ON l.turn=a.turn AND l.call_id=a.call_id
              WHERE a.tag=? AND a.id>? AND a.output IS NULL
                AND (a.process IS NOT NULL
@@ -25713,6 +25755,15 @@ fn release_unanswered(
             released.ended.push(call_id);
         }
     }
+    // Any command call whose foreground command ended with the halt or
+    // cut-off has no tools row of its own and no longer waits on a client.
+    let commands: Vec<String> = tx
+        .prepare_cached(
+            "DELETE FROM answers WHERE turn=? AND parent IS NOT NULL AND output IS NULL RETURNING call_id",
+        )?
+        .query_map([turn], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    released.ended.extend(commands);
     Ok((entries, released))
 }
 /// Answer each call of `turn` that has no result yet, in the order they
