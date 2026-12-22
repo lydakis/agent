@@ -3567,7 +3567,9 @@ impl Session {
             };
             next += items.len();
             // The plans its scripts made, as the same calls made directly.
-            let (mut steps, _) = crate::needs::read_entries_steps(&client, &bot, items).await;
+            let (mut steps, _) =
+                crate::needs::read_entries_steps(&client, &bot, items, &crate::needs::DRAWN_STEPS)
+                    .await;
             for entry in items {
                 let Some(node) = entry["node"].as_i64() else {
                     continue;

@@ -3317,16 +3317,34 @@ fn whole_arguments(connection: &mut Connection, calls: &mut [Value]) -> Result<(
 /// the store keeps in each `--from` pointed under its `--to`, with no
 /// daemon on it, and the rows rewritten by table.
 fn store(options: &Options) -> Result<i32> {
-    if options.positional.iter().map(String::as_str).eq(["rehome"]) {
-        let moves: Vec<_> = options
-            .from
-            .iter()
-            .zip(&options.to)
-            .map(|(from, to)| (PathBuf::from(from), PathBuf::from(to)))
-            .collect();
-        let rehomed = agent_runtime::store::rehome(&options.store, &moves)?;
-        print_json(&json!({ "rows": rehomed }), options.pretty)?;
-        return Ok(0);
+    let asked: Vec<&str> = options.positional.iter().map(String::as_str).collect();
+    match (&asked[..], options.dry_run) {
+        (["shrink"], _) => {}
+        (["rehome"], _) => {
+            let moves: Vec<_> = options
+                .from
+                .iter()
+                .zip(&options.to)
+                .map(|(from, to)| (PathBuf::from(from), PathBuf::from(to)))
+                .collect();
+            let rehomed = agent_runtime::store::rehome(&options.store, &moves)?;
+            print_json(&json!({ "rows": rehomed }), options.pretty)?;
+            return Ok(0);
+        }
+        // Asked of a build before its daemon runs, so of no daemon.
+        (["upgrade"], true) => {
+            let (from, takes) = agent_runtime::store::estimate_upgrade(&options.store)?;
+            let told = json!({"from": from, "to": agent_runtime::store::Database::SCHEMA,
+                "estimate_ms": takes.as_millis() as u64});
+            print_json(&told, options.pretty)?;
+            return Ok(0);
+        }
+        _ => {
+            return fail_with(
+                "usage",
+                "store needs shrink, upgrade --dry-run or rehome: a daemon upgrades its store as it starts",
+            );
+        }
     }
     let mut connection = ensure_existing_daemon(options)?;
     let plan = connection.request("store_shrink", json!({"dry_run": true}))?;

@@ -8,12 +8,13 @@
 //! on, so of several indexes each counts by the size of its table.
 use super::db::Database;
 use crate::Result;
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags};
+use std::path::Path;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicU64, Ordering::Relaxed},
 };
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// The rows of a table one build is measured on.
 const SAMPLE: i64 = 1000;
@@ -148,6 +149,74 @@ impl Upgrade {
     }
 }
 
+/// How many places of a table its reading is timed at, and the IDs read in
+/// a row at each.
+const PLACES: u32 = 10;
+const RUN: i64 = 1000;
+
+/// About how long a daemon of this build would take to upgrade the store
+/// at `path`, told from the store as it is with nothing written: its
+/// schema, and none for one that needs no upgrade.
+///
+/// Reading is what an upgrade waits on, so it is what is timed, at random
+/// places: a table once for each index new to it, and the whole store
+/// three times for the copy taken before a step that does more than add
+/// (copied, checked and packed) or for a rewrite of the file.
+pub fn estimate(path: &Path) -> Result<(i32, Duration)> {
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let from: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if from == 0 || from >= Database::SCHEMA {
+        return Ok((from, Duration::ZERO));
+    }
+    let mut takes = Duration::ZERO;
+    for index in missing(&conn)? {
+        takes += reading(&conn, &index.table, "COUNT(*)")?;
+    }
+    let rewritten = conn.query_row("PRAGMA auto_vacuum", [], |r| r.get::<_, i64>(0))? != 2;
+    let passes = 3 * (u32::from(!Database::only_adds(from)) + u32::from(rewritten));
+    if passes > 0 {
+        let mut tables = conn.prepare(
+            "SELECT t.name,(SELECT group_concat('MAX(\"'||name||'\")') FROM pragma_table_info(t.name))
+             FROM pragma_table_list t
+             WHERE t.schema='main' AND t.type='table' AND NOT t.wr AND t.name NOT LIKE 'sqlite_%'",
+        )?;
+        let tables = tables.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        for table in tables {
+            let (table, every): (String, String) = table?;
+            takes += reading(&conn, &table, &every)? * passes;
+        }
+    }
+    Ok((from, takes))
+}
+
+/// About how long reading `what` of every row of `table` takes.
+fn reading(conn: &Connection, table: &str, what: &str) -> Result<Duration> {
+    let (first, last): (Option<i64>, Option<i64>) = conn.query_row(
+        &format!("SELECT (SELECT MIN(rowid) FROM {table}),(SELECT MAX(rowid) FROM {table})"),
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let (Some(first), Some(last)) = (first, last) else {
+        return Ok(Duration::ZERO);
+    };
+    let ids = last - first + 1;
+    let mut place = conn.prepare(&format!(
+        "SELECT rowid FROM {table} WHERE rowid>=?1+abs(random()%?2) ORDER BY rowid LIMIT 1"
+    ))?;
+    let mut run = conn.prepare(&format!(
+        "SELECT {what} FROM {table} NOT INDEXED WHERE rowid BETWEEN ?1 AND ?1+{RUN}-1"
+    ))?;
+    let mut took = Duration::ZERO;
+    for _ in 0..PLACES {
+        // Found first: a build finds its way into the table only once.
+        let at: i64 = place.query_row([first, (ids - RUN).max(1)], |r| r.get(0))?;
+        let began = Instant::now();
+        run.query_row([at], |_| Ok(()))?;
+        took += began.elapsed();
+    }
+    Ok(took.mul_f64(ids.max(RUN) as f64 / (RUN * i64::from(PLACES)) as f64))
+}
+
 /// An index this schema has: its table, and what follows the table's name
 /// in the statement that makes it.
 struct Index {
@@ -217,6 +286,31 @@ mod tests {
             (&136.into(), &Database::SCHEMA.into())
         );
         assert!(told.get("percent").is_none());
+    }
+
+    /// A store of this schema needs no upgrade; an older one's is told with
+    /// nothing written, more for a step that needs a copy.
+    #[test]
+    fn an_upgrade_is_estimated_from_the_store_as_it_is() {
+        let path = std::env::temp_dir().join(format!("agent-estimate-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+        let conn = db.connection();
+        assert_eq!(estimate(&path).unwrap(), (Database::SCHEMA, Duration::ZERO));
+        conn.execute_batch(
+            "PRAGMA foreign_keys=OFF;
+             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<30000)
+             INSERT INTO events(id,bot,turn,kind,data) SELECT i,'a',i/9,'text','{}' FROM n;
+             DROP INDEX events_kind_bot_cursor; PRAGMA user_version=136;",
+        )
+        .unwrap();
+        let (from, adds) = estimate(&path).unwrap();
+        assert_eq!(from, 136);
+        assert!(adds > Duration::ZERO);
+        conn.execute_batch("PRAGMA user_version=113;").unwrap();
+        assert!(estimate(&path).unwrap().1 > adds);
+        drop(db);
+        let _ = std::fs::remove_file(&path);
     }
 
     /// Every index of a store is one whose build can be told ahead.

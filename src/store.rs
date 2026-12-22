@@ -39,7 +39,7 @@ pub use db::{
     metadata, share, unserved,
 };
 pub use rehome::{Rehomed, rehome};
-pub use upgrade::Upgrade;
+pub use upgrade::{Upgrade, estimate as estimate_upgrade};
 
 /// A read on a reader's connection, given what counts its reader free
 /// again: called before the read hands back its answer, a read asked next
