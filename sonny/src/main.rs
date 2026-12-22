@@ -1127,14 +1127,19 @@ impl App {
     /// other projects, and a workflow's workers): what waits in them waits
     /// here, so the footer counts them beside `/status`'s own. The fleet's,
     /// and those the store's one follow has below it ([`elsewhere::Shared::is_below`]).
+    /// Not its own project's while its counts are still the row picked in
+    /// **Projects** ([`App::open_on_picked`]), which has them.
     fn waiting_past_status_of(&self) -> Vec<String> {
         let mut past = (self.fleet.as_ref())
             .map(|fleet| fleet.waiting_past_status_of(&self.status_bots))
             .unwrap_or_default();
         if let Some((open, _)) = &self.other_projects {
             let shared = open.waiting.borrow();
+            let picked = self.counts.is_some() && self.status_bots.is_empty();
+            let project = self.scope().project;
             past.extend(
                 (shared.agents.iter())
+                    .filter(|(_, of, _)| !picked || *of != project)
                     .map(|(_, _, bot)| bot)
                     .filter(|bot| !self.status_bots.contains(*bot))
                     .filter(|bot| shared.is_below(bot, &self.bot, &self.follows.leads))
@@ -1273,7 +1278,9 @@ impl App {
                 // Each under the lead a read counts it under: its line of
                 // makers is the agents above it.
                 let is = |lead: &str| open.base.iter().any(|project| project.lead == lead);
-                let told: Vec<_> = (waiting.iter())
+                let mut told: Vec<_> = (waiting.iter())
+                    // A workflow's worker is in no row a read counts.
+                    .filter(|(bot, _)| !workflow::is_worker(bot))
                     .map(|(bot, asks)| {
                         let above = shared.above.get(bot).map_or(&[][..], Vec::as_slice);
                         let maker = |at: &str| {
@@ -1282,9 +1289,15 @@ impl App {
                             line.skip_while(|one| *one != at).nth(1)
                         };
                         let lead = lead_through(bot, maker, is, above.len());
-                        (bot.clone(), asks.len(), lead)
+                        projects::Waiting {
+                            bot: bot.clone(),
+                            open: asks.len(),
+                            lead,
+                            helper: above.first().is_some_and(|by| !project::is_lead(by)),
+                        }
                     })
                     .collect();
+                told.sort_unstable_by(|a, b| a.bot.cmp(&b.bot));
                 open.view.told(&open.base, &told, now_ms());
                 open.told = Some(waiting.clone());
                 set = true;
@@ -40081,6 +40094,49 @@ mod tests {
         other.open_on_picked();
         assert_eq!(other.counts, None);
         assert!(other.projects_kept.as_ref().unwrap().picked.is_none());
+    }
+
+    /// A lead picked in **Projects** opens on its row's counts: its task's
+    /// question, which the store's one follow tells before the window's
+    /// own count lands, is counted once, and one below a lead it follows
+    /// in another project, which its row leaves out, beside it.
+    #[tokio::test]
+    async fn a_picked_lead_counts_each_question_once_before_its_own_count_lands() {
+        let mut app = app(daemon_answering(|_| json!({})).await);
+        app.bot = "calc.lead".into();
+        app.project = Some("calc".into());
+        app.projects_kept = Some(Box::new(ProjectsKept {
+            picked: Some(projects::Project {
+                lead: "calc.lead".into(),
+                counts: status::Counts {
+                    needs_you: 1,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+            ..Default::default()
+        }));
+        app.open_on_picked();
+        let (open, tell) = elsewhere::Elsewhere::told("calc");
+        app.other_projects = Some((open, Instant::now()));
+        let ask = asks::call("w1", &two_options("Ship it?")).unwrap();
+        let waits = |shared: &mut elsewhere::Shared, project: &str, bot: &str, lead: &str| {
+            let at = shared.order.len();
+            shared.order.insert(project.to_owned(), at);
+            shared.agents.push((at, project.into(), bot.into()));
+            shared.asks.insert(bot.into(), vec![ask.clone()]);
+            shared.above.insert(bot.into(), vec![lead.into()]);
+        };
+        let footer = |app: &App| app.footer(100).0.to_string();
+        tell.send_modify(|shared| waits(shared, "calc", "calc.web", "calc.lead"));
+        assert!(footer(&app).contains("? 1"), "{}", footer(&app));
+        app.follows.leads = vec!["shop.lead".into()];
+        tell.send_modify(|shared| waits(shared, "shop", "shop.web", "shop.lead"));
+        assert!(footer(&app).contains("? 2"), "{}", footer(&app));
+        // Its own count lands: the same.
+        app.status_bots = ["calc.lead", "calc.web"].map(str::to_owned).into();
+        app.status_open = [("calc.web".to_owned(), 1)].into();
+        assert!(footer(&app).contains("? 2"), "{}", footer(&app));
     }
 
     /// Rows kept from a read show what the store's one follow says waits

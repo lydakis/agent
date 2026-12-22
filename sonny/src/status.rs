@@ -1205,7 +1205,7 @@ pub fn found(rows: &[Row], query: &str) -> (Vec<Row>, Vec<String>) {
 /// One of the project's agents as the pane lists it above the margin: the
 /// lead, a task that needs the person, failed or works, or a workflow
 /// that runs.
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Listed {
     pub bot: String,
     pub name: String,
