@@ -759,9 +759,12 @@ impl Connection {
     /// The daemon's `ready` line, by `deadline`, or later for as long as
     /// the daemon keeps saying it starts: a `starting` line, which a daemon
     /// sends while it opens (and perhaps upgrades) its store, each one
-    /// giving it `STARTUP_TIMEOUT` more.
+    /// giving it `STARTUP_TIMEOUT` more. An upgrade can take minutes: the
+    /// lines that tell one are said on stderr as they come, one each time
+    /// its percentage moves.
     fn read_ready(&mut self, mut deadline: Instant) -> Result<Value> {
         let mut line = Vec::new();
+        let mut said = None;
         loop {
             // Recompute the remaining budget before each read, so partial
             // lines cannot turn this into an indefinitely renewed idle timeout.
@@ -792,6 +795,12 @@ impl Connection {
                 let greeting: Value = serde_json::from_slice(&line)?;
                 if greeting["event"] == "starting" {
                     deadline = deadline.max(Instant::now() + STARTUP_TIMEOUT);
+                    if let Some(upgrade) = greeting.get("upgrade")
+                        && said.as_ref() != Some(&upgrade["percent"])
+                    {
+                        eprintln!("{greeting}");
+                        said = Some(upgrade["percent"].clone());
+                    }
                     line.clear();
                     continue;
                 }

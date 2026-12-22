@@ -15954,6 +15954,40 @@ Turn path at 5,000 agents: `bench.fleet_screen --bots 5000 --max-active 32
 | store after drain, MiB | 37.89, 37.76 | 37.85, 37.79 |
 | restart ready / settled, s | 0.013/0.371, 0.013/0.365 | 0.013/0.375, 0.017/0.376 |
 
+## A closed bot's turn keeps its last text (protocol 147), 2026-12-22
+
+A turn that ends on calls carrying the end mark has no reply, unless its
+bot is closed as it ends: then the last text it wrote in the turn is its
+reply. The end's one update of the turn's row returns `reply_node` too, and
+such a turn runs the search for its last text that every ordinary end runs.
+
+### Hot-path screen (daemon benches of `bench.perf_gate`, this container)
+
+Main `e26897f` against the head, both built with `cargo build --release`,
+alternating which side ran first. Medians of 12 rounds a side for admission
+and completion, 4 for the others. Store operation counts were equal on
+every screen.
+
+| Bench | Measure | Base | Head | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 36.579 | 39.402 | +7.7% |
+| admission | burst submit p99, ms | 4.694 | 5.069 | +8.0% |
+| completion | release to terminal p99, ms | 10.228 | 10.929 | +6.9% |
+| footprint | idle RSS, MiB | 21.998 | 21.869 | -0.6% |
+| footprint | per idle bot, KiB | 2.296 | 2.42 | +5.4% |
+| footprint | RSS after a turn each, MiB | 41.764 | 40.186 | -3.8% |
+| footprint | CPU per turn, ms | 1.01 | 0.875 | -13.4% |
+| footprint | written to disk per turn, KiB | 48.236 | 43.392 | -10.0% |
+| lifecycle | CPU, s | 0.72 | 0.57 | -20.8% |
+| lifecycle | p95 turn, ms | 593.57 | 578.934 | -2.5% |
+| lifecycle | peak RSS, MiB | 33.945 | 32.654 | -3.8% |
+
+The timing rows are container noise either way: runs of one side spread
+over 27 to 62 ms on the first row, and admission never reaches the changed
+code. The first four rounds had the head 18 to 24% slower on the first
+three rows; the eight run after to check that had it at -1.8%, +0.6% and
+-6.8%.
+
 ## A gate may name a set (tool ownership, part 2)
 
 A gate may name sets (`approve_sets`) as well as tools, and a declared tool
@@ -20576,6 +20610,35 @@ added; one completion run in ten counted a pacing note, none in ten more.
 `bench.footprint`: idle RSS 24.6–25.4 MiB for main, #2081 and this in one
 session (3 rounds of 2 runs), and 27.9–28.7 (main) against 21.4–22.0 (this)
 in another; CPU per turn overlapping.
+
+## Progress of a store's upgrade in the `starting` line, 2026-12-22
+
+A daemon that upgrades its store says how far it has come. It samples 1,000
+rows of each table a new index reads, builds that index over them, and counts
+SQLite's operations from there against the estimate.
+
+Synthetic 0.12.17 stores opened by main (`0a4a6c1`) and by the change, both
+release builds, on a 4-core Linux container: 136 to 138, which adds
+`nodes_permissions` and `audit_steps`. "Cold" drops the page cache first.
+Medians, then ranges, of the time to `ready`:
+
+| Store | Runs a side | main, s | change, s |
+| --- | ---: | ---: | ---: |
+| 2 million items, 1 million audit rows, 2.4 GB, warm | 5 | 0.9 (0.8 to 1.0) | 0.9 (0.9 to 1.0) |
+| the same, cold | 3 | 2.1 (1.9 to 2.1) | 2.2 (2.0 to 2.2) |
+| 8 million items, 4 million audit rows, 9 GB, cold | 7, 8 | 7.9 (7.6 to 8.7) | 8.6 (8.0 to 9.2) |
+
+The big store's first cold run on main, 55.8 s, is left out: every
+later run, on either build, took under 10 s with the page cache dropped the
+same way, so the disk under the container was slow that once.
+
+- Peak RSS is even: 20.5 to 21.3 MB against 21.0 to 21.5 MB on the big store.
+- The change is 0.7 s slower on the big store by the medians, its range
+  overlapping main's. The sample's reads alone take 0.15 s, cold.
+- The percentage follows the time. On the big store, in the 8.9 s run: 25% at
+  2 s, 51% at 4 s, 77% at 6 s and 95% at 8 s. Counted by operations alone, a
+  slower run read 51% with 6 of its 62 s left, since a row of `nodes` is five
+  times one of `audit`; so each table counts by its size.
 
 ## One daemon list per user, outside any home, 2026-12-17
 

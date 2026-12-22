@@ -1396,6 +1396,18 @@ kept: by names that still lead to the old program, which runs on, removed
 from its install, until the first window of the new release opens, or
 `sonny upgrade` runs.
 
+A release that changes the store upgrades it as the new daemon starts, and
+the daemon answers nobody until it is done: seconds on most stores, tens of
+minutes on one of a hundred gigabytes on a slow disk when a new index reads a
+whole table. Whatever waits on it says how far it has come, as the daemon tells
+it: `Upgrading the store · 37% (12m 04s)`, in a line of its own under
+`sonny upgrade` and in a terminal where a window is opening, and in the
+status row of the windows already open, in place of `Reconnecting to the
+daemon`. The time is since the upgrade began, and the percentage is there
+while indexes are built, which is what takes long.
+
+![A window waiting on a daemon that upgrades its store: `Upgrading the store · 77% (6s)` in the status row](sonny/store-upgrade-window.png)
+
 Each open window notes the program it started from. When it loses the
 daemon and the Sonny installed where it runs from is another program
 (`sonny upgrade`, or `brew upgrade` and install.sh run by hand), it reopens

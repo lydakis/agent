@@ -103,6 +103,22 @@ class LookoutTests(ModelFixture):
         self.assertTrue(any(line.get('woke') and line['lead'] == 'calc.lead' for line in log), log)
         self.assertFalse(any(line['lead'] == 'shop.lead' for line in log), log)
 
+    def test_a_task_that_answers_and_closes_itself_tells_its_lead_the_answer_once(self):
+        self.make('calc.lead')
+        self.daemon.request('create', bot='calc.fix', workspace=str(self.path), model='openai/synthetic-model',
+                            instructions='Test agent.', tools=['echo', 'close_agent'])
+        self.subscribe('calc.lead', 'calc')
+        self.start()
+        time.sleep(1)
+        # The answer beside one call, then the close alone.
+        self.model.call_script = [('echo', {'text': 'x'}), ('close_agent', {'name': 'calc.fix'})]
+        self.model.script_says = ['Fixed the lexer.', '']
+        self.daemon.request('submit', bot='calc.fix', request_id='b', prompt='script', origin='tasks')
+        woke = self.note_for('calc.lead', having='Fixed the lexer.')
+        self.assertIsNotNone(woke, 'the lead was not told the answer')
+        self.assertIn('[tasks · calc.fix · calc.fix replied to tasks, completed, closed itself]\nFixed the lexer.', woke)
+        self.assertEqual(woke.count('Fixed the lexer.'), 1, woke)
+
     def start(self):
         service = subprocess.Popen([str(self.sonny), 'lookout', '--store', str(self.path / 'state.sqlite'),
                                     '--socket', str(self.daemon.socket_path)],
