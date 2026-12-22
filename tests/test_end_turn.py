@@ -1,8 +1,10 @@
 """A turn ended by an act, as Pi's `terminate`: a round whose every result
 carries the end mark ends the turn with no further model call. A declared
 tool's fixed result carries it when declared `ends_turn`, and `close_agent`
-closing the calling agent carries it. Each provider family's route is
-covered: Responses over HTTP and over a WebSocket, and Anthropic Messages."""
+closing the calling agent carries it. Such a turn has no reply, but one that
+closed its own agent hands back the last text it wrote. Each provider family's
+route is covered: Responses over HTTP and over a WebSocket, and Anthropic
+Messages."""
 import json
 import os
 import tempfile
@@ -157,8 +159,40 @@ class ResponsesEndTurnTests(test_runtime.ModelFixture):
         end, answer = ended(client, 'shop.lead', turn)
         self.assertEqual((end['status'], end.get('ended_by_call')), ('completed', True), end)
         self.assertEqual(answer['text'], '')
+        self.assertNotIn('reply_node', end)
         self.assertEqual(len(requests(self.model)), 1)
         self.assertTrue(client.request('inspect', bot='shop.lead')['result']['closed_ms'])
+
+    def test_closing_itself_hands_back_the_last_text_of_the_turn(self):
+        client = self.client('echo,close_agent')
+        close = ('close_agent', {'name': 'Fix'})
+        # The turn's rounds, the words beside each call, and its reply.
+        cases = [
+            ('beside the close', [close], ['Fixed.'], 'Fixed.'),
+            ('a round earlier', [('echo', {'text': 'x'}), close], ['Fixed.', ''], 'Fixed.'),
+            ('the last of two', [('echo', {'text': 'x'}), close], ['Looking.', 'Fixed.'], 'Fixed.'),
+            # Nothing written in this turn: never an earlier turn's words.
+            ('none', [close], [''], ''),
+            # Closed, the agent hands its words back whichever call ends it.
+            ('beside end_turn', [[close, ('done_here', {})]], ['Fixed.'], 'Fixed.'),
+            ('then end_turn', [[close, ('echo', {'text': 'x'})], ('done_here', {})], ['Fixed.', ''], 'Fixed.'),
+            # Open again for its next turn, `done_here` alone says nothing.
+            ('end_turn alone', [('done_here', {})], ['Fixed.'], ''),
+        ]
+        client.request('create', bot='Fix', workspace=str(self.path), declare=[DONE])
+        self.model.script_ids_per_turn = True
+        for name, rounds, says, text in cases:
+            with self.subTest(name):
+                self.model.call_script, self.model.script_says = rounds, says
+                turn = client.request('submit', bot='Fix', request_id=name.replace(' ', '-'), prompt='script')['result']['message']
+                end, answer = ended(client, 'Fix', turn)
+                self.assertEqual((end['status'], end.get('ended_by_call')), ('completed', True), end)
+                self.assertEqual(answer['text'], text, answer)
+                self.assertEqual('reply_node' in end, bool(text), end)
+                if text:
+                    read = client.request('history_items', bot='Fix', nodes=[end['reply_node']])['result']
+                    self.assertIn(text, json.dumps(read['items'][0]['item']))
+                self.assertEqual(len(requests(self.model)), len(rounds))
 
 
 @unittest.skipUnless(os.environ.get('AGENT_TEST_RUNTIME') == '1', 'requires built Rust runtime')
@@ -189,6 +223,21 @@ class SocketEndTurnTests(unittest.TestCase):
             self.assertEqual(second.get('previous_response_id'), 'resp_1')
             self.assertEqual([i.get('type') for i in second['input']], ['function_call_output', None])
 
+    def test_closing_itself_hands_back_the_text_beside_the_call(self):
+        root = Path(__file__).resolve().parent.parent
+        server = serve(self)
+        server.call, server.arguments, server.says = 'close_agent', {'name': 'Bob'}, 'Fixed.'
+        with tempfile.TemporaryDirectory(dir=root / '.local') as directory:
+            client = Client(root / '.local/target/release/agent', Path(directory) / 'agent.db',
+                            f'http://127.0.0.1:{server.server_address[1]}/v1', family='responses-ws',
+                            tools='echo,close_agent')
+            self.addCleanup(client.close)
+            client.request('create', bot='Bob', workspace=directory)
+            turn = client.request('submit', bot='Bob', request_id='r1', prompt='hello')['result']['message']
+            end, answer = ended(client, 'Bob', turn)
+            self.assertEqual((end['status'], end.get('ended_by_call')), ('completed', True), end)
+            self.assertEqual(answer['text'], 'Fixed.')
+
 
 @unittest.skipUnless(os.environ.get('AGENT_TEST_RUNTIME') == '1', 'set AGENT_TEST_RUNTIME=1 after a Rust release build')
 class AnthropicEndTurnTests(test_runtime.AnthropicRuntimeTests):
@@ -213,11 +262,13 @@ class AnthropicEndTurnTests(test_runtime.AnthropicRuntimeTests):
         sent = requests(model)[-1]['messages']
         self.assertEqual([(m['role'], m['content'][0]['type']) for m in sent[-2:]],
                          [('user', 'tool_result'), ('user', 'text')])
-        # Closing itself ends the turn too.
+        # Closing itself ends the turn too, and hands back what it wrote.
+        model.says = 'Fixed.'
         turn = client.request('submit', bot='Bob', request_id='3',
                               prompt=calls(('close_agent', {'name': 'Bob'})))['result']['message']
-        end, _ = ended(client, 'Bob', turn)
+        end, answer = ended(client, 'Bob', turn)
         self.assertTrue(end.get('ended_by_call'), end)
+        self.assertEqual(answer['text'], 'Fixed.')
         self.assertEqual(len(requests(model)), 1)
 
 

@@ -1067,7 +1067,8 @@ pub async fn read_items(
             .collect();
         // The steps the page's scripts ran, read together; a read that
         // fails leaves the page short.
-        let (mut stepped, whole) = read_entries_steps(client, bot, shown.iter().copied()).await;
+        let (mut stepped, whole) =
+            read_entries_steps(client, bot, shown.iter().copied(), &DRAWN_STEPS).await;
         short |= !whole;
         for entry in shown {
             let node = entry["node"].as_i64().unwrap_or(0);
@@ -1178,7 +1179,7 @@ pub async fn read_steps_before(
     entry: &Value,
     items: &mut Vec<Value>,
 ) -> bool {
-    let (mut read, whole) = read_entries_steps(client, bot, [entry]).await;
+    let (mut read, whole) = read_entries_steps(client, bot, [entry], &DRAWN_STEPS).await;
     let node = entry["node"].as_i64().unwrap_or(0);
     items.extend(read.remove(&node).unwrap_or_default());
     whole
@@ -1192,6 +1193,7 @@ pub async fn read_entries_steps<'a>(
     client: &Client,
     bot: &str,
     entries: impl IntoIterator<Item = &'a Value>,
+    names: &[&str],
 ) -> (HashMap<i64, Vec<Value>>, bool) {
     let calls: Vec<(i64, &str)> = (entries.into_iter())
         .filter_map(|entry| Some((entry["node"].as_i64()?, entry["stepped"].as_array()?)))
@@ -1207,7 +1209,7 @@ pub async fn read_entries_steps<'a>(
         let listed: Vec<Value> = (asked.iter())
             .map(|(node, call)| json!({"node": node, "call_id": call}))
             .collect();
-        let asked = json!({"bot": bot, "calls": listed, "names": DRAWN_STEPS});
+        let asked = json!({"bot": bot, "calls": listed, "names": names});
         let read = client.request("step_calls", asked).await;
         let Some(pages) = read.as_ref().ok().and_then(|read| read["calls"].as_array()) else {
             whole = false;
@@ -1224,7 +1226,7 @@ pub async fn read_entries_steps<'a>(
             }
             if let Some(after) = page["next_after"].as_i64() {
                 let rest = json!({"bot": bot, "node": node, "call_id": call,
-                    "names": DRAWN_STEPS, "after": after});
+                    "names": names, "after": after});
                 whole &= read_steps(client, rest, call, items).await.is_ok();
             }
         }
@@ -1820,7 +1822,11 @@ impl Needs {
                         self.due.push((bot.to_owned(), None));
                     }
                     self.stir(bot);
-                    self.in_line.entry(bot.to_owned()).or_default().push(answer);
+                    // Kept once: a read of its line may have had it first.
+                    let in_line = self.in_line.entry(bot.to_owned()).or_default();
+                    if !in_line.contains(&answer) {
+                        in_line.push(answer);
+                    }
                     self.version += 1;
                 }
             }

@@ -3124,9 +3124,9 @@ struct Active {
     /// Folders read again a `configure` gave while the turn runs, which
     /// its next round takes.
     given_readable: Arc<std::sync::Mutex<Option<Vec<String>>>>,
-    /// The turn's [`turn::TurnTrace::progress`]: when the model last showed
-    /// progress on the call the turn waits on, 0 while none is in flight.
-    progress: Arc<std::sync::atomic::AtomicU64>,
+    /// The turn's [`turn::TurnTrace::progress`]: how far the model is with
+    /// the call the turn waits on.
+    progress: Arc<agent_runtime::provider::Progress>,
 }
 impl Active {
     /// The running turn, unless it has committed or is committing its end;
@@ -3517,12 +3517,14 @@ pub async fn run(config: Configuration) -> Result<()> {
     let wait =
         owner_until.map(|until| until.saturating_duration_since(tokio::time::Instant::now()));
     let (owned, owning) = tokio::sync::oneshot::channel();
+    let upgrade = std::sync::Arc::<agent_runtime::store::Upgrade>::default();
     let opening = Store::open_owning(
         &config.store,
         limits.readers,
         config.durability,
         wait,
         owned,
+        upgrade.clone(),
     );
     tokio::pin!(opening);
     // The socket is taken the moment the store is this daemon's, before the
@@ -3537,9 +3539,14 @@ pub async fn run(config: Configuration) -> Result<()> {
         Ok(()) = owning, if config.socket.is_some() => {
             if let Some(socket) = &config.socket {
                 let (owner, listener) = socket::Owner::bind(socket, owner_until).await?;
-                let mut line = serde_json::to_vec(&json!({"event": "starting",
-                    "protocol": agent_client::PROTOCOL, "pid": std::process::id()}))?;
-                line.push(b'\n');
+                let line = move || {
+                    let mut line = json!({"event": "starting",
+                        "protocol": agent_client::PROTOCOL, "pid": std::process::id()});
+                    if let Some(upgrade) = upgrade.json() {
+                        line["upgrade"] = upgrade;
+                    }
+                    format!("{line}\n").into_bytes()
+                };
                 let (ready, readied) = tokio::sync::oneshot::channel();
                 early = Some((owner, ready, tokio::spawn(session::starting(listener, line, readied))));
             }
@@ -9530,16 +9537,12 @@ impl Service {
                     .map(agent_runtime::store::metadata::wanted)
                     .transpose()?;
                 let reader = store.reader();
-                // How long a listed bot's model call has gone without the
-                // model's output, looked up for the page's bots alone.
+                // How far the model is with a listed bot's call in flight,
+                // looked up for the page's bots alone.
                 let progress = self.active.progress();
-                let silent = move |bot: &str| {
-                    let at = progress
-                        .lock()
-                        .unwrap()
-                        .get(bot)?
-                        .load(std::sync::atomic::Ordering::Relaxed);
-                    (at != 0).then(|| now_ms().saturating_sub(at))
+                let in_flight = move |bot: &str| {
+                    let call = progress.lock().unwrap().get(bot)?.clone();
+                    call.in_flight()
                 };
                 self.observe(session, output, id, async move {
                     (reader.read("list", move |db| {
@@ -9553,7 +9556,7 @@ impl Service {
                             turn_since_ms,
                             names.as_deref(),
                             metadata.as_ref(),
-                            &silent,
+                            &in_flight,
                         )
                     }))
                     .await

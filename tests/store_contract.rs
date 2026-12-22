@@ -7021,12 +7021,15 @@ fn a_parked_answer_s_pictures_are_stored_once_its_result_is() {
     db.answer_call("Lead", turn, "c1", pictured.clone(), 0)
         .unwrap();
     let kept = |path: &std::path::Path| -> Option<String> {
+        use rusqlite::OptionalExtension;
         Connection::open(path)
             .unwrap()
             .query_row("SELECT parts FROM answers WHERE call_id='c1'", [], |r| {
-                r.get(0)
+                r.get::<_, Option<String>>(0)
             })
+            .optional()
             .unwrap()
+            .flatten()
     };
     assert!(kept(&path).is_some());
     db.resume(turn).unwrap();
@@ -7038,6 +7041,386 @@ fn a_parked_answer_s_pictures_are_stored_once_its_result_is() {
     db.tool_finish(turn, "c1", &answer).unwrap();
     assert_eq!(kept(&path), None);
     drop(db);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn completed_non_lifted_answers_leave_answers_table_and_preserve_invariants() {
+    let (_root, path) = store_path();
+    let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+    let start = Declared {
+        name: "start".into(),
+        description: "Start.".into(),
+        parameters: json!({"type":"object"}),
+        result: "ok".into(),
+        answered_by: Some("sonny".into()),
+        expire_ms: Some(5_000),
+        grammar: None,
+        steps: true,
+        gate_daemon_steps: false,
+        yields: true,
+        inherit: Inherit::All,
+        kind: None,
+        description_sandboxed: None,
+        ends_turn: false,
+    };
+    db.create(
+        "Lead",
+        Some("/synthetic"),
+        Binding {
+            declared: Some(&ToolList::new(vec![start]).unwrap()),
+            sets: None,
+            select: None,
+            ..binding()
+        },
+    )
+    .unwrap();
+    let bot_id = db.inspect("Lead").unwrap().bot_id;
+    let turn = db
+        .begin(
+            "Lead",
+            "request",
+            "work",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    let count_answers = |path: &std::path::Path| -> i64 {
+        Connection::open(path)
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM answers", [], |r| r.get(0))
+            .unwrap()
+    };
+    let make_call = |id: &str| ToolCall {
+        name: "start".into(),
+        call_id: id.into(),
+        arguments: "{}".into(),
+        custom: false,
+        links: Default::default(),
+    };
+
+    // 1. Running-turn answered call: tool_finish deletes its answers row while
+    //    duplicate answer_call / take_call / step_announce / step_open still
+    //    return call_already_answered while the turn runs.
+    let c1 = make_call("c1");
+    db.append(turn, vec![], std::slice::from_ref(&c1), None)
+        .unwrap();
+    db.tool_start(turn, &c1, false, false).unwrap();
+    assert_eq!(count_answers(&path), 1);
+    db.answer_call("Lead", turn, "c1", result("ok"), 0).unwrap();
+    let agent_runtime::store::CallAnswer::Given(ans1) = db.answer_take(turn, "c1", 0).unwrap()
+    else {
+        panic!("running answer was not taken");
+    };
+    db.tool_finish(turn, "c1", &ans1).unwrap();
+    assert_eq!(count_answers(&path), 0);
+    assert_eq!(
+        db.answer_call("Lead", turn, "c1", result("dup"), 0)
+            .err()
+            .unwrap()
+            .code,
+        "call_already_answered"
+    );
+    assert_eq!(
+        db.take_call("Lead", turn, "c1", 0).unwrap_err().code,
+        "call_already_answered"
+    );
+    assert_eq!(
+        db.step_announce(
+            "Lead",
+            turn,
+            "c1",
+            "s1",
+            "start",
+            json!({}),
+            false,
+            None,
+            Default::default(),
+            0,
+        )
+        .err()
+        .unwrap()
+        .code,
+        "call_already_answered"
+    );
+    let ask = agent_runtime::store::StepAsk {
+        bot: "Lead".into(),
+        turn,
+        call_id: "c1".into(),
+        step: "s2".into(),
+        tool: "read".into(),
+        arguments: json!({"path": "a.txt"}).to_string(),
+        links: Default::default(),
+    };
+    assert_eq!(
+        db.step_open(&ask, None, 0).err().unwrap().code,
+        "call_already_answered"
+    );
+
+    // 2. Parked-turn answered call: resume -> answer_take -> tool_finish deletes
+    //    its answers row AND still returns call_already_answered on duplicate.
+    let c2 = make_call("c2");
+    db.append(turn, vec![], std::slice::from_ref(&c2), None)
+        .unwrap();
+    db.tool_start(turn, &c2, false, false).unwrap();
+    assert!(
+        db.suspend_answer(turn, "c2", &[], 0, None, None)
+            .unwrap()
+            .is_some()
+    );
+    db.answer_call("Lead", turn, "c2", result("parked"), 0)
+        .unwrap();
+    db.resume(turn).unwrap();
+    let agent_runtime::store::CallAnswer::Given(ans2) = db.answer_take(turn, "c2", 0).unwrap()
+    else {
+        panic!("parked answer was not taken");
+    };
+    db.tool_finish(turn, "c2", &ans2).unwrap();
+    assert_eq!(count_answers(&path), 0);
+    assert_eq!(
+        db.answer_call("Lead", turn, "c2", result("twice"), 0)
+            .err()
+            .unwrap()
+            .code,
+        "call_already_answered"
+    );
+    assert_eq!(
+        db.take_call("Lead", turn, "c2", 0).unwrap_err().code,
+        "call_already_answered"
+    );
+
+    // 3. Timed-out call: tool_finish deletes its answers row and a late answer
+    //    gets no_pending_call (not call_already_answered).
+    let c3 = make_call("c3");
+    db.append(turn, vec![], std::slice::from_ref(&c3), None)
+        .unwrap();
+    let expires = db.tool_start(turn, &c3, false, false).unwrap()["data"]["expires_ms"]
+        .as_u64()
+        .unwrap();
+    let agent_runtime::store::CallAnswer::Given(timed_out) =
+        db.answer_take(turn, "c3", expires).unwrap()
+    else {
+        panic!("expired call did not time out");
+    };
+    db.tool_finish(turn, "c3", &timed_out).unwrap();
+    assert_eq!(count_answers(&path), 0);
+    assert_eq!(
+        db.answer_call("Lead", turn, "c3", result("late"), expires)
+            .err()
+            .unwrap()
+            .code,
+        "no_pending_call"
+    );
+
+    // 4. Yielded (lifted) call: tool_finish inside lift MUST retain its answers
+    //    row so tool_calls keeps listing it until lifted_check ends it.
+    let c4 = make_call("c4");
+    db.append(turn, vec![], std::slice::from_ref(&c4), None)
+        .unwrap();
+    db.tool_start(turn, &c4, false, false).unwrap();
+    let now = epoch_now();
+    let yielded = db
+        .yield_call("Lead", turn, "c4", &result("halfway"), now)
+        .unwrap();
+    let process: i64 = yielded.reply["handle"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("proc:")
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(count_answers(&path), 1);
+    let listed = db.tool_calls("sonny", 0, 16).unwrap();
+    assert_eq!(listed["calls"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["calls"][0]["call_id"], "c4");
+    db.answer_call("Lead", turn, "c4", result("all done"), now + 1)
+        .unwrap();
+    assert!(matches!(
+        db.lifted_check(process, now + 2, false).unwrap(),
+        Lifted::Ended { .. }
+    ));
+    assert_eq!(count_answers(&path), 0);
+
+    // 5. Startup recovery purges stale pre-upgrade completed rows and orphaned
+    //    command_calls while keeping genuinely executing calls.
+    let c5 = make_call("c5");
+    db.append(turn, vec![], std::slice::from_ref(&c5), None)
+        .unwrap();
+    db.tool_start(turn, &c5, false, false).unwrap();
+    db.command_call(bot_id, turn, "c5", "c5/cmd1", "start", "{}", now)
+        .unwrap();
+    assert_eq!(count_answers(&path), 2);
+    // Simulate a pre-upgrade leftover answers row for already-completed c1.
+    Connection::open(&path)
+        .unwrap()
+        .execute(
+            "INSERT INTO answers(turn,call_id,tag,name,arguments,expires_ms)
+             VALUES (?1,'c1','sonny','start','{}',?2)",
+            rusqlite::params![turn, (now + 60_000) as i64],
+        )
+        .unwrap();
+    assert_eq!(count_answers(&path), 3);
+    drop(db);
+
+    let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+    // Stale completed c1 and crashed command_call c5/cmd1 are purged; live c5 stays.
+    assert_eq!(count_answers(&path), 1);
+    let listed = db.tool_calls("sonny", 0, 16).unwrap();
+    let ids: Vec<&str> = listed["calls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["call_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["c5"]);
+
+    db.finish(turn, None).unwrap();
+    assert_eq!(
+        db.answer_call("Lead", turn, "c1", result("after"), now)
+            .err()
+            .unwrap()
+            .code,
+        "stale_turn"
+    );
+    drop(db);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn tool_calls_vm_steps_stay_constant_across_completed_calls_in_active_turn() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    };
+    let (_root, path) = store_path();
+    let mut writer = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+    let start = Declared {
+        name: "start".into(),
+        description: "Start.".into(),
+        parameters: json!({"type":"object"}),
+        result: "ok".into(),
+        answered_by: Some("sonny".into()),
+        expire_ms: None,
+        grammar: None,
+        steps: false,
+        gate_daemon_steps: false,
+        yields: false,
+        inherit: Inherit::All,
+        kind: None,
+        description_sandboxed: None,
+        ends_turn: false,
+    };
+    writer
+        .create(
+            "Lead",
+            Some("/synthetic"),
+            Binding {
+                declared: Some(&ToolList::new(vec![start]).unwrap()),
+                sets: None,
+                select: None,
+                ..binding()
+            },
+        )
+        .unwrap();
+    let turn = writer
+        .begin(
+            "Lead",
+            "request",
+            "work",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    // Keep one live executing call waiting while the same active turn completes
+    // 0, 200, 800, and 2,000 answered calls.
+    let live_call = ToolCall {
+        name: "start".into(),
+        call_id: "live-0".into(),
+        arguments: "{}".into(),
+        custom: false,
+        links: Default::default(),
+    };
+    writer
+        .append(turn, vec![], std::slice::from_ref(&live_call), None)
+        .unwrap();
+    writer.tool_start(turn, &live_call, false, false).unwrap();
+
+    let vm_ticks = Arc::new(AtomicU64::new(0));
+    let mut reader_conn = Connection::open(&path).unwrap();
+    let counter = Arc::clone(&vm_ticks);
+    reader_conn
+        .progress_handler(
+            1,
+            Some(move || {
+                counter.fetch_add(1, Ordering::Relaxed);
+                false
+            }),
+        )
+        .unwrap();
+    let reader = Database::reader(reader_conn, writer.shared()).unwrap();
+
+    let measure = |reader: &Database| -> u64 {
+        let before = vm_ticks.load(Ordering::Relaxed);
+        let page = reader.tool_calls("sonny", 0, 256).unwrap();
+        let after = vm_ticks.load(Ordering::Relaxed);
+        let calls = page["calls"].as_array().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["call_id"], "live-0");
+        after - before
+    };
+
+    // Warm prepared statement cache once.
+    let _ = measure(&reader);
+    let mut completed = 0usize;
+    let mut samples = Vec::new();
+    for target in [0usize, 200, 800, 2000] {
+        while completed < target {
+            let batch_end = (completed + 50).min(target);
+            let calls: Vec<ToolCall> = (completed..batch_end)
+                .map(|i| ToolCall {
+                    name: "start".into(),
+                    call_id: format!("done-{i}"),
+                    arguments: "{}".into(),
+                    custom: false,
+                    links: Default::default(),
+                })
+                .collect();
+            writer.begin_group().unwrap();
+            writer.append(turn, vec![], &calls, None).unwrap();
+            for call in &calls {
+                writer.tool_start(turn, call, false, false).unwrap();
+                writer
+                    .answer_call("Lead", turn, &call.call_id, result("ok"), 0)
+                    .unwrap();
+                let agent_runtime::store::CallAnswer::Given(ans) =
+                    writer.answer_take(turn, &call.call_id, 0).unwrap()
+                else {
+                    panic!("answer not taken");
+                };
+                writer.tool_finish(turn, &call.call_id, &ans).unwrap();
+            }
+            writer.commit_group().unwrap();
+            completed = batch_end;
+        }
+        let ticks = measure(&reader);
+        let rows: i64 = Connection::open(&path)
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM answers", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 1, "completed calls must not linger in answers");
+        samples.push((target, ticks));
+    }
+    let t0 = samples[0].1;
+    let t2000 = samples.last().unwrap().1;
+    assert!(
+        t2000 <= t0 + 50,
+        "tool_calls VM ticks grew with completed calls: {samples:?}"
+    );
+    drop((reader, writer));
     std::fs::remove_file(path).unwrap();
 }
 
@@ -15806,6 +16189,45 @@ fn a_turn_cut_off_after_a_round_that_ended_it_ends_with_no_final_text() {
     );
     // The next turn starts with nothing counted.
     assert_eq!(db.round_ended("Bob").unwrap(), None);
+}
+
+#[test]
+fn a_turn_cut_off_after_closing_its_bot_hands_back_its_last_text() {
+    let mut db = db();
+    db.create("Bob", Some("/synthetic"), binding()).unwrap();
+    let options = TurnOptions::default();
+    let turn = db
+        .begin("Bob", "r", "work", true, &options, allow_provider)
+        .unwrap()
+        .turn;
+    // Its answer beside one call, then the call that closed it, recorded
+    // before the process ended and the turn's end was not.
+    let (first, one) = call("first");
+    let (second, two) = call("second");
+    db.append(
+        turn,
+        vec![assistant("fixed"), first],
+        std::slice::from_ref(&one),
+        None,
+    )
+    .unwrap();
+    db.tool_start(turn, &one, false, false).unwrap();
+    db.tool_finish(turn, "first", &result("ok")).unwrap();
+    db.append(turn, vec![second], std::slice::from_ref(&two), None)
+        .unwrap();
+    db.tool_start(turn, &two, false, false).unwrap();
+    db.close("Bob", 9).unwrap();
+    let marked = Outcome {
+        ends_turn: true,
+        ..result("closed")
+    };
+    db.tool_finish(turn, "second", &marked).unwrap();
+    db.continue_cut_off(Some(5), |_| 300).unwrap();
+    let outcome = db.turn_outcome("Bob", turn).unwrap().unwrap();
+    assert_eq!(
+        (&outcome["ended_by_call"], &outcome["text"]),
+        (&json!(true), &json!("fixed"))
+    );
 }
 
 #[test]
@@ -32769,16 +33191,29 @@ fn items_sent_batches_stubs_packed_and_edge_cases_match_item_by_item() {
         assert!(db.items_by_ids(&bad, 0, i64::MAX).is_err(), "{bad:?}");
     }
 
-    // Corrupt packed length fails cleanly with `store_item_unreadable`.
+    // A corrupt packed length (one off either way, negative, past memory)
+    // fails cleanly, alone and right after a larger packed item whose
+    // buffer the batch reuses, and never panics.
+    let (large, small) = (packed_ids[1], packed_ids[0]);
     let conn = Connection::open(&path).unwrap();
-    conn.execute(
-        "UPDATE nodes SET packed=packed+1 WHERE id=?1",
-        [packed_ids[0]],
-    )
-    .unwrap();
+    let stored: i64 = conn
+        .query_row("SELECT packed FROM nodes WHERE id=?1", [small], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    for bad in [stored - 1, stored + 1, -1, i64::MIN, i64::MAX] {
+        conn.execute(
+            "UPDATE nodes SET packed=?2 WHERE id=?1",
+            rusqlite::params![small, bad],
+        )
+        .unwrap();
+        for batch in [vec![ids[0], small, ids[20]], vec![large, small]] {
+            let err = db.items_by_ids(&batch, 0, 0).unwrap_err();
+            assert!(
+                ["store_item_unreadable", "io_error"].contains(&err.code.as_str()),
+                "packed={bad} {batch:?}: {err:?}"
+            );
+        }
+    }
     drop(conn);
-    let err = db
-        .items_by_ids(&[ids[0], packed_ids[0], ids[20]], 0, 0)
-        .unwrap_err();
-    assert_eq!(err.code, "store_item_unreadable");
 }

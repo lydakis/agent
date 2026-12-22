@@ -1,6 +1,6 @@
 # Project guidance
 
-George owns this. Read README.md and docs/NEXT.md before starting work.
+George owns this. Read README.md before starting work.
 
 ## Dependency direction
 

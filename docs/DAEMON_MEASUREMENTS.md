@@ -15954,6 +15954,40 @@ Turn path at 5,000 agents: `bench.fleet_screen --bots 5000 --max-active 32
 | store after drain, MiB | 37.89, 37.76 | 37.85, 37.79 |
 | restart ready / settled, s | 0.013/0.371, 0.013/0.365 | 0.013/0.375, 0.017/0.376 |
 
+## A closed bot's turn keeps its last text (protocol 147), 2026-12-22
+
+A turn that ends on calls carrying the end mark has no reply, unless its
+bot is closed as it ends: then the last text it wrote in the turn is its
+reply. The end's one update of the turn's row returns `reply_node` too, and
+such a turn runs the search for its last text that every ordinary end runs.
+
+### Hot-path screen (daemon benches of `bench.perf_gate`, this container)
+
+Main `e26897f` against the head, both built with `cargo build --release`,
+alternating which side ran first. Medians of 12 rounds a side for admission
+and completion, 4 for the others. Store operation counts were equal on
+every screen.
+
+| Bench | Measure | Base | Head | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 36.579 | 39.402 | +7.7% |
+| admission | burst submit p99, ms | 4.694 | 5.069 | +8.0% |
+| completion | release to terminal p99, ms | 10.228 | 10.929 | +6.9% |
+| footprint | idle RSS, MiB | 21.998 | 21.869 | -0.6% |
+| footprint | per idle bot, KiB | 2.296 | 2.42 | +5.4% |
+| footprint | RSS after a turn each, MiB | 41.764 | 40.186 | -3.8% |
+| footprint | CPU per turn, ms | 1.01 | 0.875 | -13.4% |
+| footprint | written to disk per turn, KiB | 48.236 | 43.392 | -10.0% |
+| lifecycle | CPU, s | 0.72 | 0.57 | -20.8% |
+| lifecycle | p95 turn, ms | 593.57 | 578.934 | -2.5% |
+| lifecycle | peak RSS, MiB | 33.945 | 32.654 | -3.8% |
+
+The timing rows are container noise either way: runs of one side spread
+over 27 to 62 ms on the first row, and admission never reaches the changed
+code. The first four rounds had the head 18 to 24% slower on the first
+three rows; the eight run after to check that had it at -1.8%, +0.6% and
+-6.8%.
+
 ## A gate may name a set (tool ownership, part 2)
 
 A gate may name sets (`approve_sets`) as well as tools, and a declared tool
@@ -20543,6 +20577,63 @@ The busy runs' history readers served 1,650 to 1,830 a second on 0.12.18 against
 
 - Even: the steps' ranges lie over each other at every size, and the earlier run on 9ea5c59 was even at 50 and 5,000 too.
 
+## What a running model call writes, and how much (protocol 148), 2026-12-22
+
+A call in flight now counts the bytes it streams and marks their kind, for
+`bots` and `list_agents`. Each decoded event costs two relaxed atomic
+updates: no lock, no allocation, and nothing for a bot with no turn. No
+store job is added; a failed call's kind and size ride the `retry` or
+`turn_finished` event it already wrote.
+
+### Hot-path screen (`bench.perf_gate`, 4 vCPU cloud container)
+
+Base `e26897f`, the two builds run alternately, two rounds, as the Perf
+workflow runs its daemon benches.
+
+| Bench | Measure | Base | Head | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 45.859 | 47.863 | +4.4% |
+| admission | burst submit p99, ms | 6.441 | 5.669 | -12.0% |
+| completion | release to terminal p99, ms | 13.304 | 12.385 | -6.9% |
+| footprint | idle RSS, MiB | 21.852 | 21.896 | +0.2% |
+| footprint | per idle bot, KiB | 2.366 | 2.296 | -3.0% |
+| footprint | RSS after a turn each, MiB | 39.951 | 45.623 | +14.2% |
+| footprint | CPU per turn, ms | 1.007 | 1.083 | +7.5% |
+| footprint | written to disk per turn, KiB | 44.932 | 52.678 | +17.2% |
+| lifecycle | CPU, s | 0.715 | 0.740 | +3.5% |
+| lifecycle | p95 turn, ms | 591.425 | 588.160 | -0.6% |
+| lifecycle | peak RSS, MiB | 34.904 | 34.146 | -2.2% |
+
+RSS after turns and disk written read higher in that short screen, so
+`bench.footprint` was repeated: main, the same main binary under a second
+name as the noise floor, and head, five rounds in rotating order, 20
+measured runs each. Medians, with the lowest and highest run; the changes
+carry 95% bootstrap intervals.
+
+| Measure | Main | Main again | Head | Main again against main | Head against both |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| RSS after a turn each, MiB | 39.7 (36.8 to 48.3) | 40.4 (37.3 to 49.9) | 39.5 (37.0 to 46.8) | +1.6% (-2.1 to +5.4) | -1.3% (-3.2 to +2.2) |
+| Written to disk per turn, KiB | 48.6 (41.2 to 57.3) | 47.6 (41.2 to 56.4) | 44.0 (39.6 to 55.7) | -2.0% (-9.7 to +7.2) | -9.0% (-11.6 to -2.2) |
+| CPU per turn, ms | 1.07 (0.95 to 1.21) | 1.03 (0.92 to 1.47) | 0.97 (0.90 to 1.10) | -3.7% (-10.3 to +5.9) | -7.3% (-11.8 to +0.9) |
+| Per idle bot, KiB | 2.34 (2.08 to 2.57) | 2.30 (2.17 to 2.58) | 2.29 (2.06 to 2.45) | -1.6% (-4.7 to +4.0) | -1.7% (-5.5 to +1.0) |
+| Idle RSS, MiB | 21.9 (19.8 to 22.1) | 21.9 (19.7 to 22.1) | 22.0 (21.8 to 22.3) | +0.3% (-0.2 to +0.6) | +0.5% (+0.2 to +0.9) |
+| Store jobs per turn | 6.01 | 6.01 | 6.01 | 0.0% | 0.0% |
+
+The higher readings did not repeat. Disk written follows how many commits a
+run's turns fell into (0.21 to 0.43 a turn, correlation 0.97), which moves
+from run to run on every build; the head's lower disk figure is that too,
+not a saving. Idle RSS is about 0.1 MiB higher.
+
+### Many small events
+
+One Claude call streaming 150,000 four-byte deltas that publish nothing, so
+reading the stream is all the daemon does; 12 calls a side, alternating.
+
+| Measure | Base | Head |
+| --- | ---: | ---: |
+| Daemon CPU per call, median, s | 0.22 | 0.21 |
+| Range, s | 0.16 to 0.23 | 0.15 to 0.23 |
+
 ## Window reads: one read transaction and one zstd context per batch, byte search, 2026-12-22
 
 `items_sent` reads a window batch by batch (64 items or 256 KiB) on every
@@ -20577,52 +20668,135 @@ added; one completion run in ten counted a pacing note, none in ten more.
 session (3 rounds of 2 runs), and 27.9–28.7 (main) against 21.4–22.0 (this)
 in another; CPU per turn overlapping.
 
-## Lightweight `bot_head` lookups and single-query `inspect_held` (`perf/daemon-bot-head`), 2026-12-22
+## Progress of a store's upgrade in the `starting` line, 2026-12-22
 
-Observed 2026-12-22 on Linux x86_64 (`perf/daemon-bot-head`, based on
-`203b6b9`, matched release `--locked` builds: base `04649d3e4b169242` vs head
-`3664d95fcac0f5f9`). Anchored to `bench/load_profile.json`, where `texts`
-averages **41,202 bytes** per row (370 MiB total across 8,980 rows), yet
-read-only history/step/message/turn/event paths (`step_calls` #6 129.6 s /
-70,946 calls, `history_items` #4 151.2 s / 18,839 calls, `history_nodes` #5
-139.4 s / 14,058 calls, `messages` #13 33.1 s / 4,833 calls, plus `turns`,
-`events`, and `prompts` miss) were all calling full 57-column 4-table
-`self.inspect(name)?` solely to check bot existence or read `(id, head)`.
+A daemon that upgrades its store says how far it has come. It samples 1,000
+rows of each table a new index reads, builds that index over them, and counts
+SQLite's operations from there against the estimate.
 
-Three focused changes in ~40 net production lines in `src/store/db.rs` (zero
-schema changes, zero store-job count changes):
+Synthetic 0.12.17 stores opened by main (`0a4a6c1`) and by the change, both
+release builds, on a 4-core Linux container: 136 to 138, which adds
+`nodes_permissions` and `audit_steps`. "Cold" drops the page cache first.
+Medians, then ranges, of the time to `ready`:
 
-1. `Database::bot_head(name)` (`SELECT id,head FROM bots WHERE name=?`) replaces
-   full `self.inspect(name)?` in `history_items`, `history_nodes`, `step_calls`,
-   `calls_steps`, `messages`, `turns`, `events`, and `prompts` (on miss),
-   matching `history_read` / `omitted_turns` / `history_search`.
-2. `Database::inspect_held(name, bot_id)` validates `status == "deleting"` and
-   `bot.bot_id != expected` on the single row returned by `self.inspect(name)`
-   instead of opening an extra `unchecked_transaction()` and running a separate
-   `self.identity(name, bot_id)` query.
-3. `inspect` and `inspect_id` initialize their SQL string once via `LazyLock`
-   (keeping `Database::COLUMNS` intact for `bench/query_plans.py`) instead of
-   heap-allocating via `format!` on every call.
+| Store | Runs a side | main, s | change, s |
+| --- | ---: | ---: | ---: |
+| 2 million items, 1 million audit rows, 2.4 GB, warm | 5 | 0.9 (0.8 to 1.0) | 0.9 (0.9 to 1.0) |
+| the same, cold | 3 | 2.1 (1.9 to 2.1) | 2.2 (2.0 to 2.2) |
+| 8 million items, 4 million audit rows, 9 GB, cold | 7, 8 | 7.9 (7.6 to 8.7) | 8.6 (8.0 to 9.2) |
 
-### Matched release ABBA (8 alternating rounds `B,H,H,B,B,H,H,B`, warm cache)
+The big store's first cold run on main, 55.8 s, is left out: every
+later run, on either build, took under 10 s with the page cache dropped the
+same way, so the disk under the container was slow that once.
 
-Measured against both a realistic Sonny lead bot (41.2 KiB instructions, 20-tool
-set, compaction instructions) and a minimal counter-workload (`Tiny`: 21-byte
-instructions, 0 tool sets). Output hashes match identically across base and head
-on all 12 workloads:
+- Peak RSS is even: 20.5 to 21.3 MB against 21.0 to 21.5 MB on the big store.
+- The change is 0.7 s slower on the big store by the medians, its range
+  overlapping main's. The sample's reads alone take 0.15 s, cold.
+- The percentage follows the time. On the big store, in the 8.9 s run: 25% at
+  2 s, 51% at 4 s, 77% at 6 s and 95% at 8 s. Counted by operations alone, a
+  slower run read 51% with 6 of its 62 s left, since a row of `nodes` is five
+  times one of `audit`; so each table counts by its size.
 
-| Workload | Base (`203b6b9`) med | Head med | Speedup | Base range | Head range |
-| --- | ---: | ---: | ---: | --- | --- |
-| `lead_step_calls` | 34.2 µs | 7.4 µs | **4.63x (-78.4%)** | 34.0–38.7 µs | 7.2–7.5 µs |
-| `lead_history_nodes_10` | 72.5 µs | 40.6 µs | **1.79x (-44.0%)** | 68.9–79.7 µs | 39.9–41.5 µs |
-| `lead_calls_steps_16` | 75.1 µs | 47.0 µs | **1.60x (-37.4%)** | 73.7–82.6 µs | 46.9–47.4 µs |
-| `lead_events_10` | 91.3 µs | 59.6 µs | **1.53x (-34.7%)** | 89.2–99.4 µs | 57.9–67.9 µs |
-| `lead_turns_10` | 243.2 µs | 193.7 µs | **1.26x (-20.4%)** | 224.2–245.3 µs | 189.6–205.3 µs |
-| `lead_history_items_10` | 184.4 µs | 153.0 µs | **1.20x (-17.0%)** | 182.7–193.9 µs | 150.3–157.1 µs |
-| `lead_messages_10` | 198.1 µs | 177.6 µs | **1.12x (-10.3%)** | 193.4–212.6 µs | 176.2–181.8 µs |
-| `lead_inspect_held_id` | 33.9 µs | 30.7 µs | **1.10x (-9.4%)** | 33.3–34.2 µs | 30.4–34.1 µs |
-| `tiny_step_calls` (counter) | 12.8 µs | 7.5 µs | **1.72x (-41.4%)** | 12.8–13.0 µs | 7.3–8.4 µs |
-| `tiny_history_nodes` (counter) | 32.8 µs | 26.4 µs | **1.24x (-19.5%)** | 32.5–33.7 µs | 26.0–29.8 µs |
-| `tiny_inspect_held_id` (counter) | 12.3 µs | 10.1 µs | **1.22x (-17.9%)** | 12.2–12.4 µs | 9.8–11.0 µs |
-| `tiny_history_items` (counter) | 87.5 µs | 79.6 µs | **1.10x (-9.0%)** | 87.0–93.3 µs | 78.9–92.1 µs |
+## `store upgrade --dry-run`: how long an upgrade would take, 2026-12-22
 
+A build says about how long its daemon would take to upgrade a store, before
+it replaces the one running: 10 runs of 1,000 IDs, read at random places of
+each table a new index reads, timed. On the synthetic 0.12.17 stores of the
+section above, each asked three times with the page cache dropped, against
+what the upgrade then took:
+
+| Store | Said, s | Took cold, s | Took warm, s | The answer took, s |
+| --- | ---: | ---: | ---: | ---: |
+| 2.4 GB | 2.5 to 3.0 | 2.0 | 0.9 | 0.05 |
+| 9 GB | 9.0 to 9.9 | 7.6 | 3.8 | 0.05 |
+
+It says a fifth to a half more than a cold upgrade took, likely because reads
+at random places gain less from the disk's read-ahead than reading a table
+through.
+Sonny asks past a minute, so an upgrade that would take 45 s or more may be
+asked about.
+
+Those stores' new indexes hold few of the rows they read. For one that holds
+every row, `events_kind_bot_cursor` built anew over 4 million synthetic
+events, reading the table told only part of it: sorting and writing the rows
+was left out. The estimate now builds the index over the 10,000 IDs it read
+too, in memory, and scales that by the rows and, as a sort does, by the
+logarithm of their number. One round a row; "old" is the lowest and highest of
+three answers asked apart:
+
+| Store | Page cache | Old said, s | Says now, s | Took, s |
+| --- | --- | ---: | ---: | ---: |
+| 0.9 GB, every row in the index | warm | 0.5 to 0.7 | 4.5 | 4.1 |
+| 0.9 GB, every row in the index | dropped | 1.7 to 4.5 | 6.4 | 4.6 |
+| 4.9 GB, every row in the index | warm | 1.5 to 2.0 | 5.3 | 4.6 |
+| 4.9 GB, every row in the index | dropped | 5.8 to 11.3 | 8.8 | 7.8 |
+| 1.4 GB, few rows in the indexes | warm | not asked | 0.7 | 0.5 |
+| 1.4 GB, few rows in the indexes | dropped | not asked | 1.9 | 1.4 |
+
+The answer still takes under 0.1 s here; it took 0.2 s once with a slower
+disk. The disk's own speed varied several times over between rounds, so only
+the two numbers of one row compare.
+
+## Drop completed non-lifted `answers` rows in `tool_finish` (`perf/daemon-tool-calls`), 2026-12-22
+
+Observed 2026-12-22 on Linux x86_64 (`perf/daemon-tool-calls`, based on
+`eb95d39`, matched release `--locked` builds: base `3429e78c200ef51a` vs head
+`a663968c599f46fd`). Anchored to `bench/load_profile.json` where
+`store_ops.tool_calls` was the #9 store operation (83.1 s across 6,200 calls,
+13.40 ms mean, 565 ms slowest) and `answers` held 2,368 rows (7.4 MiB, 3,136 B
+mean) across ~104 active/waiting turns.
+
+Completed running-turn answered tool calls previously kept their `answers` rows
+with `output IS NULL` inside the `answers_waiting` partial index until
+`finish_noting`, forcing every `tool_calls(after=0)` sweep to scan all prior
+completed calls of active turns and probe `turns` + `tools` only to discard
+them. `tool_finish` now deletes completed non-lifted `answers` rows atomically
+in its existing savepoint (retaining lifted/yielded rows, preserving
+`call_already_answered` via `live.taken`, pinning `INDEXED BY answers_waiting`
+in `tool_calls`, and purging pre-upgrade completed rows and orphaned
+`command_call`s on `release_unanswered` / `Database::open`). Zero schema
+changes, zero extra store jobs.
+
+### Matched release ABBA (`tool_calls` scaling + counter-workloads)
+
+4 alternating ABBA rounds (`base, head, head, base`) against a synthetic
+OpenAI Responses server issuing answered `exec` calls (~3.1 KiB arguments,
+matching `load_profile.json`). At each checkpoint (0 / 200 / 800 / 2,000 prior
+completed running-turn calls across 10 open turns), 10 live executing calls
+remain open while 100 `tool_calls(tag="sonny", after=0, limit=256)` reads run
+over the daemon Unix socket:
+
+| Workload / Measure | Base (`eb95d39`) | Head | Change | Ranges |
+| --- | ---: | ---: | ---: | --- |
+| `tiny` 0-stale p50, ms (1 bot, 1 live) | 0.449 | 0.390 | -13.0% | 0.358–0.539 vs 0.386–0.395 |
+| `tiny` 0-stale store `ran_ms/call` | 0.040 | 0.040 | +0.0% | 0.030–0.050 vs 0.040–0.040 |
+| `cp=0` p50, ms (10 live, 0 completed) | 0.946 | 0.698 | -26.2% | 0.724–1.168 vs 0.696–0.701 |
+| `cp=200` p50, ms | 1.141 | 0.961 | -15.8% | 0.960–1.322 vs 0.696–1.226 |
+| `cp=800` p50, ms | 4.014 | 0.714 | -82.2% (5.62x) | 3.943–4.085 vs 0.712–0.717 (no overlap) |
+| `cp=2000` p50, ms | 9.020 | 0.941 | -89.6% (9.59x) | 8.431–9.610 vs 0.734–1.148 (no overlap) |
+| `cp=2000` p95, ms | 10.745 | 2.101 | -80.4% (5.11x) | 9.288–12.203 vs 1.334–2.868 (no overlap) |
+| `cp=2000` store `tool_calls` `ran_ms/call` | 8.055 | 0.220 | -97.3% (36.61x) | 7.510–8.600 vs 0.220–0.220 (no overlap) |
+| `cp=2000` `answers` rows | 2,010 | 10 | -99.5% (201x) | exact |
+| `tool_finish` store `ran_ms/call` (2,000 calls) | 0.351 | 0.397 | +13.3% (+46 µs) | 0.337–0.365 vs 0.390–0.405 |
+
+### Matched daemon `bench.perf_gate` screen
+
+2 alternating rounds per side (`base/head`, `head/base`), same binaries
+(`sonny` screen omitted as no Sonny code changed):
+
+| Bench | Measure | Base (`eb95d39`) | Head | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 78.898 | 74.315 | -5.8% |
+| admission | burst submit p99, ms | 19.009 | 18.692 | -1.7% |
+| completion | release to terminal p99, ms | 36.477 | 35.831 | -1.8% |
+| footprint | idle RSS, MiB | 19.447 | 20.617 | +6.0% |
+| footprint | per idle bot, KiB | 2.302 | 2.246 | -2.4% |
+| footprint | RSS after a turn each, MiB | 31.682 | 32.297 | +1.9% |
+| footprint | CPU per turn, ms | 1.335 | 1.354 | +1.5% |
+| footprint | written to disk per turn, KiB | 29.732 | 30.022 | +1.0% |
+| lifecycle | CPU, s | 1.160 | 1.110 | -4.3% |
+| lifecycle | p95 turn, ms | 644.764 | 646.564 | +0.3% |
+| lifecycle | peak RSS, MiB | 30.295 | 31.152 | +2.8% |
+
+Zero store-work-per-turn increases, zero failures, and zero warnings
+(`bench.perf_gate` daemon checks: 0 failed, 0 warned).
