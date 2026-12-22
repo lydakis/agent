@@ -9787,7 +9787,7 @@ impl Service {
                         .collect();
                     return self.observe(session, output, id, async move {
                         (reader.read("step_calls", move |db| {
-                            db.calls_steps(&bot, &calls, names.as_deref(), limit)
+                            db.calls_steps_reply(&bot, &calls, names.as_deref(), limit)
                         }))
                         .await
                     });
@@ -9805,7 +9805,7 @@ impl Service {
                 self.observe(session, output, id, async move {
                     (reader.read("step_calls", move |db| {
                         let names = names.as_deref();
-                        db.step_calls(&bot, at, &call_id, names, after, limit)
+                        db.step_calls_reply(&bot, at, &call_id, names, after, limit)
                     }))
                     .await
                 })

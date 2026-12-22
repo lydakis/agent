@@ -267,6 +267,14 @@ fn applied(conn: &Connection, relation: &Value) -> Result<()> {
     Ok(())
 }
 
+/// Whether a stored item blob could possibly plan a tool call: avoids
+/// `serde_json` parsing of tool outputs, reasoning, and plain messages.
+fn may_plan_calls(item: &[u8]) -> bool {
+    memchr::memmem::find(item, b"_call\"").is_some()
+        || memchr::memmem::find(item, b"tool_use").is_some()
+        || memchr::memmem::find(item, b"\\u").is_some()
+}
+
 /// The node in a bot's history holding the call `call_id`, which a turn
 /// `turn` made: found walking back from `from`, the newest node the
 /// call's answer may follow, no further than the turn's first prompt. A
@@ -277,29 +285,52 @@ fn call_node(
     turn: i64,
     call_id: &str,
 ) -> Result<Option<i64>> {
+    // Jump turn-by-turn along the narrow `lineage` table until the turn's
+    // start is reached, avoiding reading or unpacking `nodes.item` for any
+    // later turns.
+    let mut span_end = from;
+    let mut jump = conn.prepare_cached(
+        "SELECT l.start, n.turn, s.parent
+         FROM lineage l
+         JOIN nodes n ON n.id = l.start
+         JOIN lineage s ON s.node = l.start
+         WHERE l.node = ?",
+    )?;
+    let turn_start = loop {
+        let Some(at) = span_end else {
+            return Ok(None);
+        };
+        let Some((start, started, before)): Option<(i64, Option<i64>, Option<i64>)> = jump
+            .query_row([at], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        if started == Some(turn) {
+            break start;
+        }
+        span_end = before;
+    };
+    // Every node from `span_end` back to `turn_start` belongs to `turn`, so
+    // the first match is the newest call of `call_id` in `turn`.
     let mut read = conn.prepare_cached(concat!(
-        "SELECT parent,turn,",
+        "SELECT parent,",
         unpacked!(),
         " FROM nodes WHERE id=?"
     ))?;
-    // The newest of the calls since the last turn's first prompt passed.
-    let mut found = None;
-    let mut at = from;
+    let mut at = span_end;
     while let Some(node) = at {
-        let (parent, started, item): (Option<i64>, Option<i64>, Vec<u8>) =
-            read.query_row([node], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-        if found.is_none()
+        let (parent, item): (Option<i64>, Vec<u8>) =
+            read.query_row([node], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        if may_plan_calls(&item)
             && planned_calls(&item)
                 .iter()
                 .any(|planned| planned == call_id)
         {
-            found = Some(node);
+            return Ok(Some(node));
         }
-        match started {
-            Some(started) if started == turn => return Ok(found),
-            // A later turn's.
-            Some(_) => found = None,
-            None => {}
+        if node == turn_start {
+            break;
         }
         at = parent;
     }
@@ -691,26 +722,40 @@ impl Database {
         let Some(node) = call_node(&self.conn, from, turn, call_id)? else {
             return Ok(HashMap::new());
         };
-        let mut statement = self.conn.prepare_cached(&format!(
-            "WITH page(p) AS (SELECT value FROM json_each(?1)), {KEYS}
+        let mut statement = self.conn.prepare_cached(
+            "WITH keys(k) AS MATERIALIZED (
+                SELECT ?1
+                UNION SELECT source FROM translated WHERE node=?1
+                UNION SELECT node FROM translated WHERE source=?1
+                UNION SELECT t2.node FROM translated t1 JOIN translated t2
+                    ON t2.source=t1.source WHERE t1.node=?1
+             )
              SELECT r.call_id,r.id,r.kind,r.node,r.call_id,r.at,r.body,r.author,r.written_ms,
                 r.flag,r.raised
-             FROM keys JOIN relations r ON r.node=keys.k
-             JOIN json_each(?2) room ON r.bot_id=json_extract(room.value,'$[0]')
-                AND r.id<=json_extract(room.value,'$[1]')
-             WHERE r.at IS NOT NULL AND r.call_id IN (SELECT value FROM json_each(?3))
-             ORDER BY r.call_id,r.id"
-        ))?;
-        let rooms = rooms(&self.conn, bot_id)?;
-        let mut rows = statement.query(params![
-            json!([node]).to_string(),
-            rooms,
-            json!(steps).to_string()
-        ])?;
+             FROM keys
+             CROSS JOIN relations r ON r.node=keys.k
+             WHERE r.at IS NOT NULL AND r.call_id IS NOT NULL
+               AND (r.bot_id=?2 OR EXISTS(
+                   SELECT 1 FROM forks f WHERE f.bot_id=?2 AND f.source=r.bot_id AND r.id<=f.upto
+               ))
+             ORDER BY r.call_id,r.id",
+        )?;
+        let mut rows = statement.query(params![node, bot_id])?;
+        let mut wanted: Option<std::collections::HashSet<&str>> = None;
         let mut held = HashMap::new();
         let mut by_step: HashMap<String, Vec<Value>> = HashMap::new();
         while let Some(row) = rows.next()? {
-            let (step, at): (String, i64) = (row.get(0)?, row.get(5)?);
+            let step: String = row.get(0)?;
+            let matched = if steps.len() <= 8 {
+                steps.contains(&step.as_str())
+            } else {
+                wanted
+                    .get_or_insert_with(|| steps.iter().copied().collect())
+                    .contains(step.as_str())
+            };
+            if !matched {
+                continue;
+            }
             // A step with all it carries is read no further.
             if by_step
                 .get(&step)
@@ -718,6 +763,7 @@ impl Database {
             {
                 continue;
             }
+            let at: i64 = row.get(5)?;
             let seen = match held.get(&at) {
                 Some(seen) => *seen,
                 None => *held
