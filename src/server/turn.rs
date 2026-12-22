@@ -16,8 +16,8 @@ use agent_runtime::{
     codec::split_model,
     fail,
     provider::{
-        Asker, Chain, Delta, Items, PERSISTENT, Provider, Report, Request as ModelRequest,
-        ToolCall, persistent,
+        Asker, Chain, Delta, Items, PERSISTENT, Progress, Provider, Report,
+        Request as ModelRequest, ToolCall, persistent,
     },
     rules::Ruling,
     sandbox::Policy,
@@ -723,11 +723,9 @@ pub struct TurnTrace {
     /// Monotonic nanoseconds since `spawned_at` (+1, 0 = none) when the last
     /// non-summary provider stream ended.
     last_reply_ns: AtomicU64,
-    /// While the turn waits on a model call: when the model last showed
-    /// progress on it, in epoch milliseconds (its send, then each piece of
-    /// its output). 0 while none is in flight. Shared with the turn's
-    /// active entry, which `bots` reads.
-    pub progress: Arc<AtomicU64>,
+    /// The model call the turn waits on. Shared with the turn's active
+    /// entry, which `bots` reads.
+    pub progress: Arc<Progress>,
 }
 impl Default for TurnTrace {
     fn default() -> Self {
@@ -1105,6 +1103,11 @@ impl Turn {
             }
             result = self.rounds(&mut accounting, &mut landed) => result,
         };
+        // A call still in flight was cancelled with the rounds: the error
+        // says how far it was.
+        if let Some(wrote) = self.trace.progress.end() {
+            result = result.map_err(|error| noting(error, wrote));
+        }
         // Drained at a boundary, or before a model call's retry: parked as
         // a stop parks it, with nothing left uncertain.
         if matches!(&result, Ok(Round::Drained))
@@ -5661,7 +5664,7 @@ impl Turn {
                 _ => 0,
             };
             // The turn's own calls, a summary before its call among them,
-            // say how long the model has been silent; one beside it does not.
+            // show how far the model is; one beside it does not.
             let sent = match accounting.beside {
                 true => agent_runtime::provider::Sent::default(),
                 false => agent_runtime::provider::Sent::watched(self.trace.progress.clone()),
@@ -5729,9 +5732,7 @@ impl Turn {
                     Some(cut) if summary => Err(cut),
                     cut => Ok(agent_runtime::provider::Completion { cut, ..completion }),
                 });
-            if !accounting.beside {
-                self.trace.progress.store(0, Relaxed);
-            }
+            let wrote = sent.progress.end();
             // The daemon's clock runs again from the answer to the turn's
             // own call, whatever it was.
             if accounting.since.is_some() && !summary {
@@ -5816,6 +5817,9 @@ impl Turn {
                     return Ok(Some(completion));
                 }
                 Err(mut error) => {
+                    if let Some(wrote) = wrote.clone() {
+                        error = noting(error, wrote);
+                    }
                     // A refusal's credit is for the retry below, not the record.
                     let credit = error
                         .facts
@@ -5993,7 +5997,7 @@ impl Turn {
                 if let (Some(data), Value::Object(retry)) = (data.as_object_mut(), retry) {
                     data.extend(retry);
                 }
-                self.retried(data).await?;
+                self.retried(data, wrote).await?;
                 continue;
             }
             // Final provider errors are kept.
@@ -6015,10 +6019,13 @@ impl Turn {
                     accounting.call_fallback = fallback.as_ref().map(Fallback::parked);
                     accounting.call_standard = slowed;
                     let at = accounting.hold(&error, record.settings.hold_ms());
-                    self.retried(json!({"attempt":attempt,"error":error.code,
+                    self.retried(
+                        json!({"attempt":attempt,"error":error.code,
                         "detail":error.detail,"delay_ms":at.saturating_sub(now_ms()),
-                        "parked":true,"held":true}))
-                        .await?;
+                        "parked":true,"held":true}),
+                        wrote,
+                    )
+                    .await?;
                     return Ok(None);
                 }
                 // A refusal says the model it was sent to again, or none.
@@ -6082,6 +6089,7 @@ impl Turn {
             self.retried(
                 json!({"attempt":attempt,"error":error.code,"detail":error.detail,
                 "delay_ms":delay.as_millis() as u64,"parked":park.is_some()}),
+                wrote,
             )
             .await?;
             if let Some(block) = park {
@@ -6169,8 +6177,12 @@ impl Turn {
             .await
     }
 
-    /// Record a retry as the turn's event, so it outlives the live stream.
-    async fn retried(&self, data: Value) -> Result<()> {
+    /// Record a retry as the turn's event, so it outlives the live stream,
+    /// with what the failed try `wrote` ([`Progress::end`]).
+    async fn retried(&self, mut data: Value, wrote: Option<Value>) -> Result<()> {
+        if let (Some(data), Some(Value::Object(wrote))) = (data.as_object_mut(), wrote) {
+            data.extend(wrote);
+        }
         let (turn, ended) = (self.turn, self.tailing.load(Relaxed));
         self.store
             .op("retried", move |db| match ended {
@@ -8291,6 +8303,8 @@ fn agent_row(bot: &Value) -> Value {
         "running_turn",
         "waiting_on",
         "silent_ms",
+        "writing",
+        "written_bytes",
         "last",
         "workspace",
         "created_by",

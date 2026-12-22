@@ -1821,6 +1821,25 @@ class SocketAndCliTests(ModelFixture):
             usage = self.agent(*args, *store, check=False)
             self.assertEqual((usage.returncode, json.loads(usage.stderr)['error']), (2, 'usage'), args)
 
+    def test_a_build_says_how_long_it_would_take_to_upgrade_a_store(self):
+        self.agent('run', *self.common, '--new', '--bot', 'Bob', 'hi')
+        store = ['--store', str(self.store)]
+        self.agent('shutdown', *store)
+        asked = lambda: json.loads(self.agent('store', *store, 'upgrade', '--dry-run').stdout)
+        current = asked()
+        self.assertEqual((current['from'], current['estimate_ms']), (current['to'], 0))
+        import sqlite3
+        conn = sqlite3.connect(self.store)
+        conn.execute('DROP INDEX events_kind_bot_cursor')
+        conn.execute(f"PRAGMA user_version={current['to'] - 1}")
+        conn.commit()
+        conn.close()
+        self.assertEqual(asked()['from'], current['to'] - 1)
+        self.assertFalse(self.socket.exists(), 'it asks no daemon and starts none')
+        # The upgrade itself is the daemon's, as it starts.
+        usage = self.agent('store', *store, 'upgrade', check=False)
+        self.assertEqual((usage.returncode, json.loads(usage.stderr)['error']), (2, 'usage'))
+
     def test_large_shell_output_is_previewed_and_retained_as_an_artifact(self):
         run = self.agent('run', *self.common, '--new', '--bot', 'Bob',
                          'shell:head -c 1048576 /dev/zero | tr "\\0" y')

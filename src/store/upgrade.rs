@@ -8,12 +8,13 @@
 //! on, so of several indexes each counts by the size of its table.
 use super::db::Database;
 use crate::Result;
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags};
+use std::path::Path;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicU64, Ordering::Relaxed},
 };
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// The rows of a table one build is measured on.
 const SAMPLE: i64 = 1000;
@@ -102,7 +103,7 @@ impl Upgrade {
     /// deleted leave gaps in the IDs, which the sample meets as often as
     /// the table has them.
     fn measure(&self, conn: &Connection, index: &Index) -> Result<Option<Build>> {
-        let Index { table, of } = index;
+        let Index { table, of, names } = index;
         let columns: Vec<String> = (conn.prepare("SELECT name FROM pragma_table_info(?1)")?)
             .query_map([table], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
@@ -110,10 +111,6 @@ impl Upgrade {
         // and a length is read without its value.
         let bytes: Vec<String> = (columns.iter())
             .map(|column| format!("ifnull(octet_length(\"{column}\"),0)"))
-            .collect();
-        let named: Vec<String> = (columns.iter())
-            .filter(|column| of.contains(column.as_str()))
-            .map(|column| format!("\"{column}\""))
             .collect();
         let (first, last): (Option<i64>, Option<i64>) = conn.query_row(
             &format!("SELECT (SELECT MIN(rowid) FROM {table}),(SELECT MAX(rowid) FROM {table})"),
@@ -128,7 +125,7 @@ impl Upgrade {
             "CREATE TEMP TABLE sampled AS SELECT {},{} AS \"row bytes\" FROM main.{table} WHERE rowid IN (
                 WITH RECURSIVE at(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM at WHERE i<{SAMPLE}-1)
                 SELECT {first}+abs(random()%{ids}) FROM at)",
-            named.join(","),
+            names.join(","),
             bytes.join("+")
         ))?;
         let before = self.done.load(Relaxed);
@@ -148,11 +145,128 @@ impl Upgrade {
     }
 }
 
-/// An index this schema has: its table, and what follows the table's name
-/// in the statement that makes it.
+/// How many places of a table its reading is timed at, and the IDs read in
+/// a row at each.
+const PLACES: usize = 10;
+const RUN: i64 = 1000;
+const SAMPLED: f64 = PLACES as f64 * RUN as f64;
+
+/// About how long a daemon of this build would take to upgrade the store
+/// at `path`, told from the store as it is with nothing written: its
+/// schema, and none for one that needs no upgrade.
+///
+/// What is timed, at random places, is what an upgrade waits on: for each
+/// new index, reading its table and building it; and for the copy taken
+/// before a step that does more than add (copied, checked and packed), or
+/// for a rewrite of the file, reading the whole store three times.
+pub fn estimate(path: &Path) -> Result<(i32, Duration)> {
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let from: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if from == 0 || from >= Database::SCHEMA {
+        return Ok((from, Duration::ZERO));
+    }
+    conn.execute_batch("PRAGMA temp_store=MEMORY")?;
+    let mut takes = Duration::ZERO;
+    for index in missing(&conn)? {
+        takes += reading(&conn, &index.table, "COUNT(*)")? + building(&conn, &index)?;
+    }
+    let rewritten = conn.query_row("PRAGMA auto_vacuum", [], |r| r.get::<_, i64>(0))? != 2;
+    let passes = 3 * (u32::from(!Database::only_adds(from)) + u32::from(rewritten));
+    if passes > 0 {
+        let mut tables = conn.prepare(
+            "SELECT t.name,(SELECT group_concat('MAX(\"'||name||'\")') FROM pragma_table_info(t.name))
+             FROM pragma_table_list t
+             WHERE t.schema='main' AND t.type='table' AND NOT t.wr AND t.name NOT LIKE 'sqlite_%'",
+        )?;
+        let tables = tables.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        for table in tables {
+            let (table, every): (String, String) = table?;
+            takes += reading(&conn, &table, &every)? * passes;
+        }
+    }
+    Ok((from, takes))
+}
+
+/// How many IDs `table` spans, and [`PLACES`] random ones of its rows:
+/// none for an empty table.
+fn places(conn: &Connection, table: &str) -> Result<Option<(i64, Vec<i64>)>> {
+    let (first, last): (Option<i64>, Option<i64>) = conn.query_row(
+        &format!("SELECT (SELECT MIN(rowid) FROM {table}),(SELECT MAX(rowid) FROM {table})"),
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let (Some(first), Some(last)) = (first, last) else {
+        return Ok(None);
+    };
+    let ids = last - first + 1;
+    let mut place = conn.prepare(&format!(
+        "SELECT rowid FROM {table} WHERE rowid>=?1+abs(random()%?2) ORDER BY rowid LIMIT 1"
+    ))?;
+    let places = (0..PLACES)
+        .map(|_| place.query_row([first, (ids - RUN).max(1)], |r| r.get(0)))
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(Some((ids, places)))
+}
+
+/// What `took` for a [`RUN`] at each of [`PLACES`] takes for all `ids`.
+fn whole(took: Duration, ids: i64) -> Duration {
+    took.mul_f64(ids.max(RUN) as f64 / SAMPLED)
+}
+
+/// About how long reading `what` of every row of `table` takes.
+fn reading(conn: &Connection, table: &str, what: &str) -> Result<Duration> {
+    let Some((ids, places)) = places(conn, table)? else {
+        return Ok(Duration::ZERO);
+    };
+    let mut run = conn.prepare(&format!(
+        "SELECT {what} FROM {table} NOT INDEXED WHERE rowid BETWEEN ?1 AND ?1+{RUN}-1"
+    ))?;
+    // The places are found before: a build finds its way into the table
+    // only once.
+    let began = Instant::now();
+    for at in places {
+        run.query_row([at], |_| Ok(()))?;
+    }
+    Ok(whole(began.elapsed(), ids))
+}
+
+/// About how long building `index` takes past reading its table: sorting
+/// its rows, so more for each the more there are, and writing them.
+fn building(conn: &Connection, index: &Index) -> Result<Duration> {
+    let Index { table, of, names } = index;
+    let Some((ids, places)) = places(conn, table)? else {
+        return Ok(Duration::ZERO);
+    };
+    // A column the upgrade adds holds nothing yet.
+    let has: Vec<String> = (conn.prepare("SELECT name FROM pragma_table_info(?1)")?)
+        .query_map([table], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let held: Vec<&str> = (names.iter())
+        .map(|name| if has.contains(name) { name } else { "NULL" })
+        .collect();
+    conn.execute_batch(&format!("CREATE TEMP TABLE sampled({})", names.join(",")))?;
+    let mut copy = conn.prepare(&format!(
+        "INSERT INTO temp.sampled SELECT {} FROM main.{table} NOT INDEXED
+         WHERE rowid BETWEEN ?1 AND ?1+{RUN}-1",
+        held.join(",")
+    ))?;
+    for at in places {
+        copy.execute([at])?;
+    }
+    let began = Instant::now();
+    conn.execute_batch(&format!("CREATE INDEX temp.sampling ON sampled{of}"))?;
+    let took = began.elapsed();
+    conn.execute_batch("DROP TABLE temp.sampled")?;
+    let deeper = ((ids as f64).ln() / SAMPLED.ln()).max(1.0);
+    Ok(whole(took, ids).mul_f64(deeper))
+}
+
+/// An index this schema has: its table, what follows the table's name in
+/// the statement that makes it, and the table's columns named there.
 struct Index {
     table: String,
     of: String,
+    names: Vec<String>,
 }
 
 /// The indexes of this schema that `conn`'s store lacks on tables it has,
@@ -164,9 +278,10 @@ fn missing(conn: &Connection) -> Result<Vec<Index>> {
             AND NOT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name=?2)",
     )?;
     let mut missing = Vec::new();
-    for [name, table, of] in Database::indexes()? {
+    for [name, table, of, names] in Database::indexes()? {
         if lacks.query_row([&table, &name], |r| r.get(0))? {
-            missing.push(Index { table, of });
+            let names = names.split(',').map(str::to_owned).collect();
+            missing.push(Index { table, of, names });
         }
     }
     Ok(missing)
@@ -219,6 +334,34 @@ mod tests {
         assert!(told.get("percent").is_none());
     }
 
+    /// A store of this schema needs no upgrade; an older one's is told with
+    /// nothing written, an index on a column still to be added included,
+    /// and more for a step that needs a copy.
+    #[test]
+    fn an_upgrade_is_estimated_from_the_store_as_it_is() {
+        let path = std::env::temp_dir().join(format!("agent-estimate-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+        let conn = db.connection();
+        assert_eq!(estimate(&path).unwrap(), (Database::SCHEMA, Duration::ZERO));
+        conn.execute_batch(
+            "PRAGMA foreign_keys=OFF;
+             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<30000)
+             INSERT INTO events(id,bot,turn,kind,data) SELECT i,'a',i/9,'text','{}' FROM n;
+             DROP INDEX events_kind_bot_cursor; DROP INDEX events_message;
+             DROP INDEX events_in_line; ALTER TABLE events DROP COLUMN message;
+             PRAGMA user_version=136;",
+        )
+        .unwrap();
+        let (from, adds) = estimate(&path).unwrap();
+        assert_eq!(from, 136);
+        assert!(adds > Duration::ZERO);
+        conn.execute_batch("PRAGMA user_version=113;").unwrap();
+        assert!(estimate(&path).unwrap().1 > adds);
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
     /// Every index of a store is one whose build can be told ahead.
     #[test]
     fn every_index_is_measured() {
@@ -257,6 +400,7 @@ mod tests {
             ))
             .unwrap();
             assert!(upgrade.measure(conn, index).unwrap().is_some());
+            assert!(building(conn, index).unwrap() > Duration::ZERO);
         }
     }
 }

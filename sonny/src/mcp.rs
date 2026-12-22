@@ -756,6 +756,8 @@ pub(crate) async fn open<H: rmcp::ClientHandler>(
                 let _held = agent_client::process::held();
                 TokioChildProcess::builder(process)
                     .stderr(std::process::Stdio::piped())
+                    // `grouped` says whose group it is in, and `Group` stops it.
+                    .process_tree_cleanup(false)
                     .spawn()
             };
             let (transport, stderr) = started.map_err(|e| format!("{command}: {e}"))?;
