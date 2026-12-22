@@ -20576,3 +20576,80 @@ added; one completion run in ten counted a pacing note, none in ten more.
 `bench.footprint`: idle RSS 24.6–25.4 MiB for main, #2081 and this in one
 session (3 rounds of 2 runs), and 27.9–28.7 (main) against 21.4–22.0 (this)
 in another; CPU per turn overlapping.
+
+## Eliminate redundant `answer_take` writer jobs (`perf/daemon-answer-finish`), 2026-12-22
+
+Observed 2026-12-22 on Linux x86_64 (`perf/daemon-answer-finish`, rebased onto
+`203b6b9`; matched release `--locked` builds measured against `eb95d39` which
+has identical daemon `src/` to `7b28b29`: base `3429e78c200ef51a` vs head
+`6e56304517999a2e`). Anchored to `bench/load_profile.json` where
+`store_ops.answer_take` ran 16,612 times (2.0 s run time, **62.5 s** waiting
+behind dirty group commits) and active-fleet attribution showing two
+`answer_take` writer jobs per answered tool call (11.4%–20.0% of all writer
+jobs).
+
+Two focused changes (~93 net production lines across `src/store/db.rs`,
+`src/store.rs`, and `src/server/turn.rs`, zero schema changes):
+
+1. `tool_start` captures `(db.verdicts_for(turn), expires_ms)` when `ask`
+   inserts an `answers` row (and no later gated call has a pending approval
+   lapse), so `await_answer` waits directly on `live.notify` instead of
+   submitting an immediately empty `answer_take` writer job.
+2. `Database::answer_finish` takes the ready answer and runs `tool_finish` in
+   the same writer job (restoring in-memory `live.answers` intact if
+   `tool_finish` errors and preserving `live_before` rollback if the group is
+   abandoned), eliminating the extra round-trip between `answer_take` and
+   `tool_finish` in both `await_answer` and parked-answer resume.
+
+### Matched release ABBA across 1, 10, 50, and 120 active agents
+
+Alternating `base, head, head, base` (4 rounds, plus 6 rounds at `AGENTS=1,
+STEPS=0` and `AGENTS=50, STEPS=3`) against a synthetic OpenAI Responses server
+with 16 sharded tool-host connections (`HOSTS=16`):
+
+| Workload | Measure | Base med | Head med | Change | Ranges |
+| --- | --- | ---: | ---: | ---: | --- |
+| `1 agent, 0 steps` (6 rd) | `writer_jobs` / `groups` | 599 / 599 | 479 / 479 | **-20.0% / -20.0%** | exact |
+| `1 agent, 0 steps` (6 rd) | `turns/s` | 6.83 | 6.87 | +0.6% | 6.81–6.89 vs 6.78–6.91 (overlap) |
+| `1 agent, 0 steps` (6 rd) | `turn_e2e` p50, ms | 146.50 | 146.90 | +0.3% | 144.84–146.68 vs 145.68–147.15 (overlap) |
+| `10 agents, 0 steps` (4 rd) | `writer_jobs` / `groups` | 1,992.5 / 413.5 | 1,594.5 / 393.0 | **-20.0% / -5.0%** | 1,991–1,994 vs 1,593–1,596 |
+| `10 agents, 0 steps` (4 rd) | `turns/s` | 46.02 | 49.45 | **+7.5%** | 45.43–46.60 vs 48.24–50.67 (no overlap) |
+| `10 agents, 0 steps` (4 rd) | `turn_e2e` p99, ms | 277.70 | 244.70 | **-11.9%** | 270.50–284.89 vs 243.90–245.49 (no overlap) |
+| `50 agents, 0 steps` (4 rd) | `writer_jobs` / `groups` | 4,959.5 / 228.5 | 3,975.0 / 214.5 | **-19.9% / -6.1%** | no overlap |
+| `50 agents, 0 steps` (4 rd) | `turns/s` | 134.39 | 141.84 | +5.5% | 124.21–144.57 vs 141.15–142.53 |
+| `50 agents, 0 steps` (4 rd) | `turn_e2e` p50 / p95, ms | 355.84 / 478.56 | 330.77 / 415.04 | **-7.0% / -13.3%** | no overlap |
+| `120 agents, 0 steps` (4 rd) | `writer_jobs` / `groups` | 11,053.5 / 372.5 | 8,992.0 / 315.5 | **-18.7% / -15.3%** | no overlap |
+| `120 agents, 0 steps` (4 rd) | `turns/s` | 121.77 | 139.12 | **+14.2%** | 111.29–132.25 vs 137.58–140.65 (no overlap) |
+| `120 agents, 0 steps` (4 rd) | `turn_e2e` p50 / p95, ms | 966.06 / 1,258.68 | 858.28 / 1,113.60 | **-11.2% / -11.5%** | p50 no overlap |
+| `120 agents, 0 steps` (4 rd) | daemon CPU / peak RSS | 5.04 s / 40.13 MiB | 4.56 s / 39.71 MiB | **-9.5% / -1.0%** | no overlap |
+| `1 agent, 3 steps` (4 rd) | `writer_jobs` / `groups` | 799 / 799 | 699 / 699 | **-12.5% / -12.5%** | exact |
+| `1 agent, 3 steps` (4 rd) | `tool_e2e` p50 / p95, ms | 74.12 / 94.72 | 65.22 / 80.25 | **-12.0% / -15.3%** | no overlap |
+| `50 agents, 3 steps` (6 rd) | `writer_jobs` | 8,519 | 7,565 | **-11.2%** | 8,396–8,644 vs 7,474–7,661 (no overlap) |
+| `50 agents, 3 steps` (6 rd) | `turns/s` / `turn_e2e` p95 | 83.33 / 737.65 ms | 86.71 / 717.32 ms | +4.1% / -2.8% | overlapping |
+| `120 agents, 3 steps` (4 rd) | `writer_jobs` / `groups` | 17,267.5 / 717 | 15,289.5 / 697 | **-11.5% / -2.8%** | jobs no overlap |
+| `120 agents, 3 steps` (4 rd) | `turns/s` / `turn_e2e` p50 | 64.72 / 1,813.66 ms | 68.65 / 1,659.38 ms | +6.1% / -8.5% | overlapping |
+
+Across every level, `answer_take` count dropped from `2 × calls` to `0`
+(`-100%`).
+
+### Matched daemon `bench.perf_gate` screen
+
+2 alternating rounds per side (`base/head`, `head/base`), same binaries
+(`sonny` screen omitted as no Sonny code changed):
+
+| Bench | Measure | Base (`eb95d39`) | Head | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 77.696 | 78.988 | +1.7% |
+| admission | burst submit p99, ms | 27.803 | 20.760 | -25.3% |
+| completion | release to terminal p99, ms | 40.179 | 40.221 | +0.1% |
+| footprint | idle RSS, MiB | 19.471 | 18.549 | -4.7% |
+| footprint | per idle bot, KiB | 2.364 | 2.616 | +10.7% |
+| footprint | RSS after a turn each, MiB | 31.840 | 31.381 | -1.4% |
+| footprint | CPU per turn, ms | 1.602 | 1.365 | -14.8% |
+| footprint | written to disk per turn, KiB | 29.958 | 30.402 | +1.5% |
+| lifecycle | CPU, s | 1.360 | 1.275 | -6.2% |
+| lifecycle | p95 turn, ms | 773.815 | 660.181 | -14.7% |
+| lifecycle | peak RSS, MiB | 30.166 | 29.979 | -0.6% |
+
+Zero daemon store-work-per-turn increases, zero failures, and zero warnings.
+

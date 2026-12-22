@@ -2703,6 +2703,21 @@ pub enum CallAnswer {
     /// yield, and the call waits on as that command.
     Yielded,
 }
+/// Result of [`Database::answer_finish`]: takes an answered call's result and
+/// records it via [`Database::tool_finish`] in the same writer job when ready.
+#[derive(Debug)]
+pub enum AnswerFinish {
+    /// Answered (or out of time / lapsed) and finished in the same job.
+    Finished,
+    /// Still waiting on its client or a step gate.
+    Pending {
+        notify: Arc<Notify>,
+        expires_ms: Option<u64>,
+        gated: bool,
+    },
+    /// Its client yielded it: its handle answers it already.
+    Yielded,
+}
 /// What a call a message lifted comes to, as [`Database::lifted_check`]
 /// finds it.
 pub enum Lifted {
@@ -15305,6 +15320,56 @@ impl Database {
         }
         Ok(taken)
     }
+    /// Take an answered call's result and, when ready, record it via
+    /// [`Self::tool_finish`] in the same writer job, eliminating a separate
+    /// group-commit round-trip between `answer_take` and `tool_finish`.
+    /// Leaves in-memory `live` state intact if `tool_finish` fails.
+    pub fn answer_finish(&mut self, turn: i64, call_id: &str, now_ms: u64) -> Result<AnswerFinish> {
+        if self
+            .live
+            .get(&turn)
+            .is_some_and(|live| live.answers.contains_key(call_id))
+        {
+            self.keep_live(turn);
+            let given = self
+                .live
+                .get_mut(&turn)
+                .and_then(|live| live.answers.remove(call_id))
+                .expect("checked live answer presence");
+            if let Err(error) = self.tool_finish(turn, call_id, &given) {
+                self.live
+                    .entry(turn)
+                    .or_default()
+                    .answers
+                    .insert(call_id.to_owned(), given);
+                return Err(error);
+            }
+            self.live
+                .entry(turn)
+                .or_default()
+                .taken
+                .insert(call_id.to_owned());
+            self.call_ended(turn, call_id);
+            return Ok(AnswerFinish::Finished);
+        }
+        match self.take_answer_stored(turn, call_id, now_ms)? {
+            CallAnswer::Given(outcome) => {
+                self.tool_finish(turn, call_id, &outcome)?;
+                self.call_ended(turn, call_id);
+                Ok(AnswerFinish::Finished)
+            }
+            CallAnswer::Yielded => Ok(AnswerFinish::Yielded),
+            CallAnswer::Pending {
+                notify,
+                expires_ms,
+                gated,
+            } => Ok(AnswerFinish::Pending {
+                notify,
+                expires_ms,
+                gated,
+            }),
+        }
+    }
     fn take_answer(&mut self, turn: i64, call_id: &str, now_ms: u64) -> Result<CallAnswer> {
         if let Some(live) = self.live_changed(turn)
             && let Some(given) = live.answers.remove(call_id)
@@ -15312,6 +15377,9 @@ impl Database {
             live.taken.insert(call_id.to_owned());
             return Ok(CallAnswer::Given(given));
         }
+        self.take_answer_stored(turn, call_id, now_ms)
+    }
+    fn take_answer_stored(&mut self, turn: i64, call_id: &str, now_ms: u64) -> Result<CallAnswer> {
         #[allow(clippy::type_complexity)]
         let Some((tag, expires_ms, output, failed, paused, parts, yielded)): Option<(
             String,

@@ -32782,3 +32782,154 @@ fn items_sent_batches_stubs_packed_and_edge_cases_match_item_by_item() {
         .unwrap_err();
     assert_eq!(err.code, "store_item_unreadable");
 }
+
+#[test]
+fn answer_finish_combines_take_and_tool_finish_and_restores_live_on_error() {
+    use agent_runtime::store::AnswerFinish;
+    use std::sync::{Arc, Mutex};
+
+    let (_root, path) = store_path();
+    let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+    let ended: Arc<Mutex<Vec<(i64, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_ends = ended.clone();
+    db.on_call_end(Box::new(move |turn, call_id| {
+        seen_ends.lock().unwrap().push((turn, call_id));
+    }));
+    let start = Declared {
+        name: "start".into(),
+        description: "Start.".into(),
+        parameters: json!({"type":"object"}),
+        result: "ok".into(),
+        answered_by: Some("sonny".into()),
+        expire_ms: Some(5_000),
+        grammar: None,
+        steps: false,
+        gate_daemon_steps: false,
+        yields: false,
+        inherit: Inherit::All,
+        kind: None,
+        description_sandboxed: None,
+        ends_turn: false,
+    };
+    db.create(
+        "Lead",
+        Some("/synthetic"),
+        Binding {
+            declared: Some(&ToolList::new(vec![start]).unwrap()),
+            sets: None,
+            select: None,
+            ..binding()
+        },
+    )
+    .unwrap();
+    let turn = db
+        .begin(
+            "Lead",
+            "request",
+            "work",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    let calls: Vec<ToolCall> = (1..=3)
+        .map(|n| ToolCall {
+            name: "start".into(),
+            call_id: format!("c{n}"),
+            arguments: "{}".into(),
+            custom: false,
+            links: Default::default(),
+        })
+        .collect();
+    db.append(turn, vec![], &calls, None).unwrap();
+    for call in &calls {
+        db.tool_start(turn, call, false, false).unwrap();
+    }
+
+    // Pending before any answer arrives.
+    assert!(matches!(
+        db.answer_finish(turn, "c1", 0).unwrap(),
+        AnswerFinish::Pending {
+            gated: false,
+            expires_ms: Some(_),
+            ..
+        }
+    ));
+
+    // Record a live in-memory answer for c1, then test group-abandon rollback.
+    db.begin_group().unwrap();
+    db.answer_call("Lead", turn, "c1", result("ans-1"), 0)
+        .unwrap();
+    db.commit_group().unwrap();
+
+    db.begin_group().unwrap();
+    assert!(matches!(
+        db.answer_finish(turn, "c1", 0).unwrap(),
+        AnswerFinish::Finished
+    ));
+    db.abandon_group().unwrap();
+    // Abandoned group must restore both SQLite (`tools.status='executing'`)
+    // and in-memory `live.answers` so retrying `answer_finish` still finishes c1.
+    db.begin_group().unwrap();
+    assert!(matches!(
+        db.answer_finish(turn, "c1", 0).unwrap(),
+        AnswerFinish::Finished
+    ));
+    db.commit_group().unwrap();
+    db.tell_calls_ended();
+    assert!(ended.lock().unwrap().contains(&(turn, "c1".into())));
+    // Duplicate answer after combined finish still returns call_already_answered / no_pending_call.
+    assert!(
+        db.answer_call("Lead", turn, "c1", result("dup"), 0)
+            .is_err()
+    );
+
+    // If `tool_finish` fails inside `answer_finish` (e.g. non-executing tool),
+    // the live answer must remain intact rather than being lost.
+    db.begin_group().unwrap();
+    db.answer_call("Lead", turn, "c2", result("ans-2"), 0)
+        .unwrap();
+    db.commit_group().unwrap();
+    // Temporarily flip c2 out of 'executing' to force `tool_finish` -> Err.
+    let probe = Connection::open(&path).unwrap();
+    probe
+        .execute(
+            "UPDATE tools SET status='planned' WHERE turn=? AND call_id='c2'",
+            [turn],
+        )
+        .unwrap();
+    assert_eq!(
+        db.answer_finish(turn, "c2", 0).unwrap_err().code,
+        "invalid_tool_state"
+    );
+    // Restore status and verify the live answer was NOT dropped by the failed call.
+    probe
+        .execute(
+            "UPDATE tools SET status='executing' WHERE turn=? AND call_id='c2'",
+            [turn],
+        )
+        .unwrap();
+    db.begin_group().unwrap();
+    assert!(matches!(
+        db.answer_finish(turn, "c2", 0).unwrap(),
+        AnswerFinish::Finished
+    ));
+    db.commit_group().unwrap();
+
+    // Timeout on c3 finishes with tool_unserved in one call.
+    db.begin_group().unwrap();
+    assert!(matches!(
+        db.answer_finish(turn, "c3", u64::MAX / 2).unwrap(),
+        AnswerFinish::Finished
+    ));
+    db.commit_group().unwrap();
+    let remaining: i64 = probe
+        .query_row(
+            "SELECT COUNT(*) FROM tools WHERE turn=? AND status!='completed'",
+            [turn],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(remaining, 0);
+}
