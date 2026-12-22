@@ -2201,6 +2201,86 @@ struct Writing {
     /// The input credit of each session's write on its way: its payload
     /// counts against the sessions' input bound until it lands.
     credits: HashMap<u64, session::Credit>,
+    /// `configure` writes running beside the run loop, unordered across bots
+    /// so they never hold the run loop or delay unrelated writes on `lane`.
+    configuring: Configuring,
+}
+
+/// Unordered `configure` writes on their way beside the run loop: each runs
+/// in its own task, parks its session until it lands, and tracks its target
+/// bot so any later request for that same bot drains it first.
+#[derive(Default)]
+struct Configuring {
+    running: tokio::task::JoinSet<Result<Configured>>,
+    pending: HashMap<tokio::task::Id, (lane::Asker, String)>,
+    bots: std::collections::HashSet<String>,
+    parked: Vec<u64>,
+}
+
+impl Configuring {
+    fn push(
+        &mut self,
+        asker: lane::Asker,
+        bot: String,
+        work: impl Future<Output = Result<Configured>> + Send + 'static,
+    ) {
+        self.parked.push(asker.session);
+        self.bots.insert(bot.clone());
+        let id = self.running.spawn(carry(work)).id();
+        self.pending.insert(id, (asker, bot));
+    }
+
+    fn parked(&mut self) -> std::vec::Drain<'_, u64> {
+        self.parked.drain(..)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.running.is_empty()
+    }
+
+    fn contains(&self, bot: &str) -> bool {
+        self.bots.contains(bot)
+    }
+
+    /// Wait for the next `configure` task to finish. Cancel-safe.
+    async fn next(&mut self) -> Option<(lane::Asker, Result<Configured>)> {
+        let joined = self.running.join_next_with_id().await?;
+        match joined {
+            Ok((id, result)) => {
+                let (asker, bot) = self.pending.remove(&id).expect("tracked configure task");
+                self.bots.remove(&bot);
+                Some((asker, result))
+            }
+            Err(error) => {
+                let (asker, bot) = self
+                    .pending
+                    .remove(&error.id())
+                    .expect("tracked configure task");
+                self.bots.remove(&bot);
+                Some((asker, Err(Error::new("write_failed"))))
+            }
+        }
+    }
+}
+
+/// What a `configure` task produced for the run loop once it finishes.
+enum Configured {
+    /// Committed to the store: update live state and publish `configured`.
+    Applied {
+        answer: Value,
+        kin: Vec<String>,
+        live_only: bool,
+        given_rules: Option<Arc<agent_runtime::rules::Rules>>,
+        given_readable: Option<Vec<String>>,
+    },
+    /// Cross-family model change on an idle bot with history: translate its
+    /// pages beside the run loop before applying `change`.
+    Translate {
+        bot: String,
+        bot_id: Option<i64>,
+        change: Box<Configure>,
+        translation: Box<agent_runtime::store::Translation>,
+    },
 }
 
 /// Why a command's own call ended before its client answered it.
@@ -4379,6 +4459,15 @@ pub async fn run(config: Configuration) -> Result<()> {
                     inbound.unpark(session);
                     service.chores.count("write", chore);
                 }
+                // A client's `configure` landed: apply its live updates and
+                // take its session's next request.
+                Some((asker, done)) = service.writing.configuring.next(), if !service.writing.configuring.is_empty() => {
+                    let chore = std::time::Instant::now();
+                    let session = asker.session;
+                    answer_configured(&mut service, &mut sessions, stdio_owner, asker, done).await?;
+                    inbound.unpark(session);
+                    service.chores.count("write", chore);
+                }
                 // A read answered: its session's next request may be taken.
                 Some((asker, sent)) = service.lane.next(), if !service.lane.is_empty() => {
                     if !sent {
@@ -4559,6 +4648,34 @@ pub async fn run(config: Configuration) -> Result<()> {
                         }
                         service.chores.count("write", landing);
                     }
+                    if !service.writing.configuring.is_empty()
+                        && request.as_ref().is_ok_and(|r| {
+                            r.command.ends_turns()
+                                || r.command
+                                    .bot()
+                                    .is_some_and(|bot| service.writing.configuring.contains(bot))
+                        })
+                    {
+                        let target = request
+                            .as_ref()
+                            .ok()
+                            .filter(|r| !r.command.ends_turns())
+                            .and_then(|r| r.command.bot())
+                            .map(str::to_owned);
+                        let landing = std::time::Instant::now();
+                        while let Some((asker, done)) = service.writing.configuring.next().await {
+                            let session = asker.session;
+                            answer_configured(&mut service, &mut sessions, stdio_owner, asker, done).await?;
+                            inbound.unpark(session);
+                            if target
+                                .as_deref()
+                                .is_some_and(|bot| !service.writing.configuring.contains(bot))
+                            {
+                                break;
+                            }
+                        }
+                        service.chores.count("write", landing);
+                    }
                     let (request_id, result, shutdown, serving) = match request {
                         Ok(request) => {
                             let allowed = refused.is_none();
@@ -4586,6 +4703,10 @@ pub async fn run(config: Configuration) -> Result<()> {
                             for session in service.lane.parked() { inbound.park(session); }
                             let mut credit = Some(credit);
                             for session in service.writing.lane.parked() {
+                                inbound.park(session);
+                                if let Some(credit) = credit.take() { service.writing.credits.insert(session, credit); }
+                            }
+                            for session in service.writing.configuring.parked() {
                                 inbound.park(session);
                                 if let Some(credit) = credit.take() { service.writing.credits.insert(session, credit); }
                             }
@@ -6805,20 +6926,7 @@ impl Service {
     /// holds, a bot's own or a set's (`tool_list_unknown` for one no bot
     /// or set holds now), the same whether or not it is in use.
     async fn find_declared(&self, declare: &mut Option<Declare>) -> Result<()> {
-        let list = match declare.take() {
-            None => return Ok(()),
-            Some(Declare::Digest(digest)) if !is_digest(&digest) => {
-                return fail_with("tool_list_unknown", digest);
-            }
-            Some(Declare::Digest(digest)) => {
-                (self.store)
-                    .read("tool_list", move |db| db.stored_list(&digest))
-                    .await?
-            }
-            Some(other) => other.into_list()?,
-        };
-        *declare = Some(Declare::Held(list));
-        Ok(())
+        find_declared_in(&self.store, declare).await
     }
 
     /// Change what a bot's client chose for it (`configure`). While a turn
@@ -6835,9 +6943,11 @@ impl Service {
         self.configure_for(bot, bot_id, change, None).await
     }
 
-    /// [`Service::configure`], for `asker`: a switch to the other model
-    /// family with history to translate answers `deferred`, and `asker` is
-    /// answered once it is done (see [`SwitchDone`]).
+    /// [`Service::configure`], for `asker`: client configures run beside the
+    /// run loop on `self.writing.configuring` so `kept_configure`, `inspect`,
+    /// filesystem `confine`, and the SQLite writer commit never stall other
+    /// bots. A switch to the other model family with history to translate
+    /// hands off to [`Service::switch_pieces`] once `switch_begin` succeeds.
     async fn configure_for(
         &mut self,
         bot: String,
@@ -6853,25 +6963,6 @@ impl Service {
         // next round takes them, and a round already announced keeps
         // the rules it was announced under.
         let live_only = change.live_only();
-        // One kept before is older: this one goes over it, and both are
-        // checked as one.
-        let change = match !live_only && self.kept.contains(&bot) {
-            true => {
-                let name = bot.clone();
-                let kept = self
-                    .store
-                    .read("kept_configure", move |db| {
-                        let id = db.identity(&name, bot_id)?;
-                        db.kept_configure(id)
-                    })
-                    .await?;
-                match kept {
-                    Some(kept) => change.over(serde_json::from_value(kept)?),
-                    None => change,
-                }
-            }
-            false => change,
-        };
         // A bot whose history is being translated takes no other change
         // until it is done; the change that switches it takes what was
         // translated.
@@ -6879,405 +6970,63 @@ impl Service {
         if prepared.is_none() && self.switching.bots.contains(&bot) {
             return fail_with("bot_busy", "its history is moving to another model family");
         }
-        // A model of the other family, for an idle bot with history: the
-        // history is translated a page at a time beside the run loop first.
-        let change = match (&prepared, &change.model) {
-            (None, Some(reference)) if !live_only => {
-                match (self.switch_begin(
-                    &bot,
-                    bot_id,
-                    reference,
-                    change.effort.as_deref(),
-                    change.settings.as_ref(),
-                ))
-                .await?
-                {
-                    Some(translation) => {
-                        self.switch_pieces(bot, bot_id, change, asker, translation);
-                        return Err(Error::new("deferred"));
-                    }
-                    None => change,
-                }
-            }
-            _ => change,
+        let check_kept = !live_only && self.kept.contains(&bot);
+        let store = self.store.clone();
+        let providers = self.providers.clone();
+        let tool_limit = self.registry.tool_count() + MAX_DECLARED;
+        if let Some(asker) = asker {
+            let tracked = bot.clone();
+            self.writing.configuring.push(
+                asker,
+                tracked,
+                execute_configure(
+                    store, providers, tool_limit, bot, bot_id, change, live_only, check_kept,
+                    prepared,
+                ),
+            );
+            return Err(Error::new("deferred"));
+        }
+        let configured = Box::pin(execute_configure(
+            store, providers, tool_limit, bot, bot_id, change, live_only, check_kept, prepared,
+        ))
+        .await?;
+        self.finish_configure(configured, None).await
+    }
+
+    /// Apply a landed `configure` result's live state updates and emit its
+    /// `configured` event, or start translating history for a cross-family
+    /// switch.
+    async fn finish_configure(
+        &mut self,
+        configured: Configured,
+        asker: Option<lane::Asker>,
+    ) -> Result<Value> {
+        let Configured::Applied {
+            answer,
+            kin,
+            live_only,
+            given_rules,
+            given_readable,
+        } = configured
+        else {
+            let Configured::Translate {
+                bot,
+                bot_id,
+                change,
+                translation,
+            } = configured
+            else {
+                unreachable!();
+            };
+            self.switch_pieces(bot, bot_id, *change, asker, *translation);
+            return Err(Error::new("deferred"));
         };
-        // A digest is found and tools checked before the change is kept,
-        // so what waits holds the tools themselves.
-        let mut change = change;
-        self.find_declared(&mut change.declare).await?;
-        // The tools go into what is kept only if it is kept, and then off
-        // this thread: a fleet configured to the list it has pays nothing.
-        // Metadata is checked first, as it is read, and is not kept raw.
-        let declaring = change.declare.take();
-        let metadata = (change.metadata.take())
-            .map(agent_runtime::store::metadata::checked)
-            .transpose()?;
-        let raw = serde_json::to_value(&change)?;
-        change.declare = declaring;
-        let Configure {
-            instructions,
-            model,
-            effort,
-            approve,
-            approve_sets,
-            approver,
-            approve_expire_ms,
-            declare,
-            sets,
-            select,
-            settings,
-            fallback,
-            compaction_instructions,
-            compaction_model,
-            profile,
-            metadata: _,
-        } = change;
-        // Names, checked as names: a set or tool not held yet is kept, and
-        // gives the bot nothing until it is.
-        Choice {
-            sets: sets.clone().flatten().unwrap_or_default(),
-            select: select.clone().flatten(),
-        }
-        .validate()?;
-        if effort.is_some() && model.is_none() {
-            return fail_with("invalid_effort", "effort goes with model");
-        }
-        let gate = if approve.is_none()
-            && approve_sets.is_none()
-            && approver.is_none()
-            && approve_expire_ms.is_none()
-        {
-            None
-        } else if ungated(&approve, &approve_sets, &approver, approve_expire_ms) {
-            Some(None)
-        } else {
-            Some(gate(
-                approve,
-                approve_sets,
-                approver,
-                approve_expire_ms,
-                self.registry.tool_count() + MAX_DECLARED,
-            )?)
-        };
-        if let Some(Some(profile)) = &profile {
-            name("profile", profile)?;
-        }
-        for (text, what) in [
-            (instructions.as_ref(), "instructions"),
-            (
-                compaction_instructions.as_ref().and_then(Option::as_ref),
-                "compaction_instructions",
-            ),
-        ] {
-            if text.is_some_and(|text| text.len() > 64 * 1024) {
-                return Err(Error::with(
-                    "instructions_limit",
-                    format!("{what} may be up to 65536 bytes"),
-                ));
-            }
-        }
-        let declare = declare.map(Declare::into_list).transpose()?;
-        // The settings named, `sandbox` taking the rest of the
-        // sandbox with it, over the bot's own.
-        let mut named = Vec::new();
-        let mut changes = settings.unwrap_or_default();
-        // Named before a null drops one, so a reset of a setting
-        // that isn't one is refused like any other.
-        if let Some(unknown) =
-            (changes.keys()).find(|key| !agent_runtime::store::SETTINGS.contains(&key.as_str()))
-        {
-            return fail_with("invalid_setting", format!("unknown setting `{unknown}`"));
-        }
-        if changes.contains_key("sandbox") {
-            for key in agent_runtime::store::SANDBOX {
-                changes.entry(key).or_insert(Value::Null);
-            }
-        }
-        named.extend(changes.keys().cloned());
-        let others = [compaction_model.as_ref(), fallback.as_ref()];
-        let record = match model.is_some()
-            || !named.is_empty()
-            || others.iter().any(|other| matches!(other, Some(Some(_))))
-        {
-            true => Some(
-                self.store
-                    .op("inspect", {
-                        let bot = bot.clone();
-                        move |db| db.inspect(&bot)
-                    })
-                    .await?,
-            ),
-            false => None,
-        };
-        // What its settings will be, checked as `create` checks them,
-        // on the provider it will be on.
-        let given = match &record {
-            Some(record) if !named.is_empty() => {
-                let Value::Object(mut merged) = serde_json::to_value(&record.settings)? else {
-                    unreachable!("settings are an object");
-                };
-                for (key, value) in changes {
-                    match value {
-                        Value::Null => merged.remove(&key),
-                        value => merged.insert(key, value),
-                    };
-                }
-                let mut merged: Settings = serde_json::from_value(Value::Object(merged))
-                    .map_err(|error| Error::with("invalid_setting", error.to_string()))?;
-                merged.validate()?;
-                // Checking for a sandbox and resolving folders touch
-                // the filesystem: off the runtime thread, and only
-                // when the sandbox changes, so a folder gone since
-                // fails no other setting.
-                let sandboxed = (agent_runtime::store::SANDBOX.iter().chain(&["readable"]))
-                    .any(|key| named.iter().any(|name| name == key));
-                if sandboxed {
-                    merged = tokio::task::spawn_blocking(move || {
-                        confine(&mut merged, true).map(|()| merged)
-                    })
-                    .await
-                    .map_err(|_| Error::new("sandbox_unavailable"))??;
-                }
-                Some(merged)
-            }
-            _ => None,
-        };
-        // A model of the other family moves the bot's history into that
-        // family's encoding (`switch_family`). A summarizer or a fallback
-        // must be of the family the bot will be in, as they are sent its
-        // items as they are.
-        let mut switch = None;
-        let model = match &record {
-            Some(record) => {
-                let reference = model.as_deref();
-                let (provider, name) = match reference {
-                    Some(reference) => split_model(reference)?,
-                    None => (record.provider.as_str(), record.model.as_str()),
-                };
-                let served = self
-                    .providers
-                    .get(provider)
-                    .ok_or(Error::with("provider_unavailable", provider.to_owned()))?;
-                let family = served.family();
-                if family != record.family()? {
-                    switch = Some((family, custom_tools(served, record)));
-                }
-                turn::shaped(served, given.as_ref().unwrap_or(&record.settings))?;
-                if let Some(level) = &effort {
-                    served.check_effort(name, level)?;
-                }
-                for reference in others.into_iter().flatten().flatten() {
-                    let (other, _) = split_model(reference)?;
-                    let known = self
-                        .providers
-                        .get(other)
-                        .ok_or(Error::with("provider_unavailable", other.to_owned()))?;
-                    if known.family() != family {
-                        return fail_with("provider_family_mismatch", reference.clone());
-                    }
-                }
-                reference.map(|_| (provider.to_owned(), name.to_owned()))
-            }
-            None => None,
-        };
-        // Rules given reach turns running now, its own (which only
-        // a change of rules alone may meet) and its kin's.
-        let given_rules = (named.iter().any(|key| key == "rules"))
-            .then_some(given.as_ref())
-            .flatten()
-            .map(|given| given.rules.clone().unwrap_or_default());
-        // So do the folders it reads again, its own alone.
-        let given_readable = (named.iter().any(|key| key == "readable"))
-            .then_some(given.as_ref())
-            .flatten()
-            .map(|given| given.readable.clone());
-        // Rules or folders given with more while a turn runs reach it at
-        // once, as they do alone, once the whole change is checked; the
-        // rest is kept.
-        let live_named: Vec<String> = (named.iter())
-            .filter(|key| LIVE.contains(&key.as_str()))
-            .cloned()
-            .collect();
-        let live = (!live_named.is_empty()).then(|| given.clone()).flatten();
-        let mut rest = raw.clone();
-        if let Some(fields) = rest.as_object_mut() {
-            fields.remove("metadata");
-        }
-        if let Some(settings) = rest.get_mut("settings").and_then(Value::as_object_mut) {
-            for key in LIVE {
-                settings.remove(key);
-            }
-            if settings.is_empty()
-                && let Some(fields) = rest.as_object_mut()
-            {
-                fields.remove("settings");
-            }
-        }
-        let bot_name = bot.clone();
-        let answer = self
-            .store
-            // All of it or none: a write refused partway leaves the bot
-            // as it was, and what was kept still kept.
-            .op("configure", move |db| {
-                db.atomic(move |db| {
-                    let id = db.identity(&bot, bot_id)?;
-                    // While a turn runs, a parked one too, which reads the bot
-                    // again when it resumes, the change is kept for its end:
-                    // checked as the store would take it, then undone.
-                    let running = match live_only {
-                        true => None,
-                        false => db.inspect(&bot)?.running_turn,
-                    };
-                    let kept_tools = declare.clone();
-                    let trial = running.is_some();
-                    // No turn reads it, so it is made now, while one runs too.
-                    let held = match &metadata {
-                        Some(changes) => db.set_metadata(id, changes)?,
-                        None => None,
-                    };
-                    let write = move |db: &mut agent_runtime::store::Database| {
-                        let mut changed: Vec<String> = Vec::new();
-                        // What it follows first, so a gate given with it is
-                        // checked against the tools it will have.
-                        if (sets.is_some() || select.is_some())
-                            && db.set_choice(
-                                &bot_name,
-                                Some(id),
-                                sets.as_ref().map(Option::as_deref),
-                                select.as_ref().map(Option::as_ref),
-                            )?
-                        {
-                            changed.push("choice".into());
-                        }
-                        // Then the changes that may be refused here.
-                        if let Some(gate) = gate
-                            && db.set_gate(&bot_name, Some(id), gate, declare.as_ref())?
-                        {
-                            changed.push("gates".into());
-                        }
-                        let mut kin = Vec::new();
-                        if let Some(given) = &given {
-                            let (set, of_kin) =
-                                db.set_settings_of_kin(&bot_name, Some(id), &named, given)?;
-                            changed.extend(set);
-                            kin = of_kin;
-                        }
-                        match (&model, &switch) {
-                            // Kept for the running turn's end, which takes
-                            // it as this does: checked above.
-                            (Some(_), Some(_)) if trial => changed.push("model".into()),
-                            (Some((provider, name)), Some((family, custom))) => {
-                                let switched = db.switch_family(
-                                    &bot_name,
-                                    Some(id),
-                                    &agent_runtime::store::Switch {
-                                        provider,
-                                        model: name,
-                                        effort: effort.as_deref(),
-                                        family: *family,
-                                        custom: custom.clone(),
-                                    },
-                                    prepared,
-                                )?;
-                                if let Some(switched) = switched {
-                                    changed.push("model".into());
-                                    changed.push("family".into());
-                                    changed.extend(
-                                        (switched["changed"].as_array().into_iter().flatten())
-                                            .filter_map(Value::as_str)
-                                            .map(String::from),
-                                    );
-                                }
-                            }
-                            (Some((provider, name)), None) => {
-                                if db.set_model(
-                                    &bot_name,
-                                    Some(id),
-                                    provider,
-                                    name,
-                                    effort.as_deref(),
-                                )? {
-                                    changed.push("model".into());
-                                }
-                            }
-                            (None, _) => {}
-                        }
-                        if let Some(instructions) = instructions
-                            && db.set_instructions(&bot_name, Some(id), &instructions)?
-                        {
-                            changed.push("instructions".into());
-                        }
-                        if let Some(declare) = &declare
-                            && db.set_declared(&bot_name, Some(id), declare)?
-                        {
-                            changed.push("declared".into());
-                        }
-                        if let Some(fallback) = &fallback
-                            && db.set_fallback(&bot_name, Some(id), fallback.as_deref())?
-                        {
-                            changed.push("fallback".into());
-                        }
-                        changed.extend(
-                            db.set_compaction(
-                                &bot_name,
-                                Some(id),
-                                compaction_instructions.as_ref().map(Option::as_deref),
-                                compaction_model.as_ref().map(Option::as_deref),
-                            )?
-                            .into_iter()
-                            .map(String::from),
-                        );
-                        if let Some(profile) = &profile
-                            && db.set_profile(&bot_name, Some(id), profile.as_deref())?
-                        {
-                            changed.push("profile".into());
-                        }
-                        Ok((changed, kin))
-                    };
-                    let (mut answer, mut changed, kin) = match running {
-                        Some(turn) => {
-                            db.trial(write)?;
-                            let (changed, kin) = match &live {
-                                Some(given) => {
-                                    db.set_settings_of_kin(&bot, Some(id), &live_named, given)?
-                                }
-                                None => (Vec::new(), Vec::new()),
-                            };
-                            let mut rest = rest;
-                            if let Some(tools) = &kept_tools {
-                                rest["declare"] = serde_json::to_value(tools)?;
-                            }
-                            let kept = match rest.as_object().is_some_and(serde_json::Map::is_empty)
-                            {
-                                true => json!({"bot":bot,"bot_id":id}),
-                                false => db.keep_configure(&bot, id, turn, &rest)?,
-                            };
-                            (kept, changed, kin)
-                        }
-                        None => {
-                            let (changed, kin) = write(db)?;
-                            // What was kept is taken with it; a change of rules
-                            // or folders alone lets go only of the older ones
-                            // kept.
-                            db.taken_configure(id, live_only.then_some(&live_named[..]))?;
-                            (json!({"bot":bot,"bot_id":id}), changed, kin)
-                        }
-                    };
-                    if let Some(held) = held {
-                        changed.push("metadata".into());
-                        answer["metadata"] = held;
-                    }
-                    answer["changed"] = json!(changed);
-                    Ok((answer, kin))
-                })
-            })
-            .await?;
-        let (answer, kin) = answer;
         let name = answer["bot"].as_str().unwrap_or_default().to_owned();
-        match answer.get("configure_pending") {
-            Some(_) => self.kept.insert(name),
-            None if !live_only => self.kept.remove(&name),
-            None => false,
+        let kept_pending = answer.get("configure_pending").is_some();
+        match kept_pending {
+            true => self.kept.insert(name),
+            false if !live_only => self.kept.remove(&name),
+            false => false,
         };
         // Followers read the bot again; nothing durable to replay.
         if answer["changed"].as_array().is_some_and(|c| !c.is_empty()) {
@@ -7286,8 +7035,7 @@ impl Service {
             // theirs, which go by its rules, each at its next round:
             // the walk the store made for them names them, so a
             // change costs one look per such bot and no round pays.
-            if let Some(policy) = given_rules {
-                let rules = Arc::new(agent_runtime::rules::Rules::new(policy));
+            if let Some(rules) = given_rules {
                 for running in std::iter::once(name)
                     .chain(kin.iter().map(String::as_str))
                     .filter_map(|bot| self.active.get(bot))
@@ -7314,66 +7062,489 @@ impl Service {
         }
         Ok(answer)
     }
+}
 
-    /// Begin translating `bot`'s history for `reference`, a model of the
-    /// other family, if it is idle and has any: `None` otherwise, and the
-    /// change goes on as any other, refused or switching at once.
-    async fn switch_begin(
-        &mut self,
-        bot: &str,
-        bot_id: Option<i64>,
-        reference: &str,
-        effort: Option<&str>,
-        settings: Option<&serde_json::Map<String, Value>>,
-    ) -> Result<Option<agent_runtime::store::Translation>> {
-        let (provider, model) = split_model(reference)?;
-        let Some(served) = self.providers.get(provider) else {
-            return Ok(None);
-        };
-        let name = bot.to_owned();
-        let record = self
-            .store
-            .op("inspect", move |db| db.inspect(&name))
+async fn find_declared_in(store: &Store, declare: &mut Option<Declare>) -> Result<()> {
+    let list = match declare.take() {
+        None => return Ok(()),
+        Some(Declare::Digest(digest)) if !is_digest(&digest) => {
+            return fail_with("tool_list_unknown", digest);
+        }
+        Some(Declare::Digest(digest)) => {
+            store
+                .read("tool_list", move |db| db.stored_list(&digest))
+                .await?
+        }
+        Some(other) => other.into_list()?,
+    };
+    *declare = Some(Declare::Held(list));
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_configure(
+    store: Store,
+    providers: Arc<HashMap<String, Provider>>,
+    tool_limit: usize,
+    bot: String,
+    bot_id: Option<i64>,
+    mut change: Configure,
+    live_only: bool,
+    check_kept: bool,
+    prepared: Option<agent_runtime::store::Translation>,
+) -> Result<Configured> {
+    // One kept before is older: this one goes over it, and both are
+    // checked as one.
+    if check_kept {
+        let name = bot.clone();
+        let kept = store
+            .read("kept_configure", move |db| {
+                let id = db.identity(&name, bot_id)?;
+                db.kept_configure(id)
+            })
             .await?;
-        let to = served.family();
-        if to == record.family()? || record.running_turn.is_some() || record.head.is_none() {
-            return Ok(None);
+        if let Some(kept) = kept {
+            change = change.over(serde_json::from_value(kept)?);
         }
-        // Refused before anything is written, as it would be after.
-        if let Some(level) = effort {
-            served.check_effort(model, level)?;
-        }
-        let custom = custom_tools(served, &record);
-        // Its window as the settings the same change gives will have it,
-        // which the change takes before it switches. Settings it refuses
-        // are refused by the change itself, with nothing translated.
-        let given = match settings {
-            Some(changes) => {
-                let Value::Object(mut merged) = serde_json::to_value(&record.settings)? else {
-                    return Ok(None);
-                };
-                for (key, value) in changes {
-                    match value {
-                        Value::Null => merged.remove(key),
-                        value => merged.insert(key.clone(), value.clone()),
-                    };
+    }
+    // A model of the other family, for an idle bot with history: begin
+    // translating its history a page at a time beside the run loop first.
+    // Reuse the single reader-pool `inspect` below when no translation starts.
+    let mut record = None;
+    if prepared.is_none()
+        && !live_only
+        && let Some(reference) = change.model.as_deref()
+    {
+        let (provider, model_name) = split_model(reference)?;
+        if let Some(served) = providers.get(provider) {
+            let name = bot.clone();
+            let inspected = store.read("inspect", move |db| db.inspect(&name)).await?;
+            let to = served.family();
+            if to != inspected.family()?
+                && inspected.running_turn.is_none()
+                && inspected.head.is_some()
+            {
+                // Refused before anything is written, as it would be after.
+                if let Some(level) = change.effort.as_deref() {
+                    served.check_effort(model_name, level)?;
                 }
-                match serde_json::from_value::<Settings>(Value::Object(merged)) {
-                    Ok(given) => given,
-                    Err(_) => return Ok(None),
+                let custom = custom_tools(served, &inspected);
+                // Its window as the settings the same change gives will have it,
+                // which the change takes before it switches. Settings it refuses
+                // are refused by the change itself, with nothing translated.
+                let given = match change.settings.as_ref() {
+                    Some(changes) => match serde_json::to_value(&inspected.settings)? {
+                        Value::Object(mut merged) => {
+                            for (key, value) in changes {
+                                match value {
+                                    Value::Null => merged.remove(key),
+                                    value => merged.insert(key.clone(), value.clone()),
+                                };
+                            }
+                            serde_json::from_value::<Settings>(Value::Object(merged)).ok()
+                        }
+                        _ => None,
+                    },
+                    None => Some(inspected.settings.clone()),
+                };
+                if let Some(given) = given {
+                    let limits = (given.context_bytes() as i64, given.context_items() as i64);
+                    let name = bot.clone();
+                    if let Some(translation) = store
+                        .op("switch_begin", move |db| {
+                            db.switch_begin(&name, bot_id, to, &custom, limits)
+                        })
+                        .await?
+                    {
+                        return Ok(Configured::Translate {
+                            bot,
+                            bot_id,
+                            change: Box::new(change),
+                            translation: Box::new(translation),
+                        });
+                    }
                 }
             }
-            None => record.settings.clone(),
-        };
-        let limits = (given.context_bytes() as i64, given.context_items() as i64);
-        let name = bot.to_owned();
-        self.store
-            .op("switch_begin", move |db| {
-                db.switch_begin(&name, bot_id, to, &custom, limits)
-            })
-            .await
+            record = Some(inspected);
+        }
     }
+    // A digest is found and tools checked before the change is kept,
+    // so what waits holds the tools themselves.
+    find_declared_in(&store, &mut change.declare).await?;
+    // The tools go into what is kept only if it is kept, and then off
+    // this thread: a fleet configured to the list it has pays nothing.
+    // Metadata is checked first, as it is read, and is not kept raw.
+    let declaring = change.declare.take();
+    let metadata = (change.metadata.take())
+        .map(agent_runtime::store::metadata::checked)
+        .transpose()?;
+    let raw = serde_json::to_value(&change)?;
+    change.declare = declaring;
+    let Configure {
+        instructions,
+        model,
+        effort,
+        approve,
+        approve_sets,
+        approver,
+        approve_expire_ms,
+        declare,
+        sets,
+        select,
+        settings,
+        fallback,
+        compaction_instructions,
+        compaction_model,
+        profile,
+        metadata: _,
+    } = change;
+    // Names, checked as names: a set or tool not held yet is kept, and
+    // gives the bot nothing until it is.
+    Choice {
+        sets: sets.clone().flatten().unwrap_or_default(),
+        select: select.clone().flatten(),
+    }
+    .validate()?;
+    if effort.is_some() && model.is_none() {
+        return fail_with("invalid_effort", "effort goes with model");
+    }
+    let gate = if approve.is_none()
+        && approve_sets.is_none()
+        && approver.is_none()
+        && approve_expire_ms.is_none()
+    {
+        None
+    } else if ungated(&approve, &approve_sets, &approver, approve_expire_ms) {
+        Some(None)
+    } else {
+        Some(gate(
+            approve,
+            approve_sets,
+            approver,
+            approve_expire_ms,
+            tool_limit,
+        )?)
+    };
+    if let Some(Some(profile)) = &profile {
+        name("profile", profile)?;
+    }
+    for (text, what) in [
+        (instructions.as_ref(), "instructions"),
+        (
+            compaction_instructions.as_ref().and_then(Option::as_ref),
+            "compaction_instructions",
+        ),
+    ] {
+        if text.is_some_and(|text| text.len() > 64 * 1024) {
+            return Err(Error::with(
+                "instructions_limit",
+                format!("{what} may be up to 65536 bytes"),
+            ));
+        }
+    }
+    let declare = declare.map(Declare::into_list).transpose()?;
+    // The settings named, `sandbox` taking the rest of the
+    // sandbox with it, over the bot's own.
+    let mut named = Vec::new();
+    let mut changes = settings.unwrap_or_default();
+    // Named before a null drops one, so a reset of a setting
+    // that isn't one is refused like any other.
+    if let Some(unknown) =
+        (changes.keys()).find(|key| !agent_runtime::store::SETTINGS.contains(&key.as_str()))
+    {
+        return fail_with("invalid_setting", format!("unknown setting `{unknown}`"));
+    }
+    if changes.contains_key("sandbox") {
+        for key in agent_runtime::store::SANDBOX {
+            changes.entry(key).or_insert(Value::Null);
+        }
+    }
+    named.extend(changes.keys().cloned());
+    let others = [compaction_model.as_ref(), fallback.as_ref()];
+    let record = match record {
+        Some(record) => Some(record),
+        None if model.is_some()
+            || !named.is_empty()
+            || others.iter().any(|other| matches!(other, Some(Some(_)))) =>
+        {
+            let name = bot.clone();
+            Some(store.read("inspect", move |db| db.inspect(&name)).await?)
+        }
+        None => None,
+    };
+    // What its settings will be, checked as `create` checks them,
+    // on the provider it will be on.
+    let given = match &record {
+        Some(record) if !named.is_empty() => {
+            let Value::Object(mut merged) = serde_json::to_value(&record.settings)? else {
+                unreachable!("settings are an object");
+            };
+            for (key, value) in changes {
+                match value {
+                    Value::Null => merged.remove(&key),
+                    value => merged.insert(key, value),
+                };
+            }
+            let mut merged: Settings = serde_json::from_value(Value::Object(merged))
+                .map_err(|error| Error::with("invalid_setting", error.to_string()))?;
+            merged.validate()?;
+            // Checking for a sandbox and resolving folders touch
+            // the filesystem: off the runtime thread, and only
+            // when the sandbox changes, so a folder gone since
+            // fails no other setting.
+            let sandboxed = (agent_runtime::store::SANDBOX.iter().chain(&["readable"]))
+                .any(|key| named.iter().any(|name| name == key));
+            if sandboxed {
+                merged = tokio::task::spawn_blocking(move || {
+                    confine(&mut merged, true).map(|()| merged)
+                })
+                .await
+                .map_err(|_| Error::new("sandbox_unavailable"))??;
+            }
+            Some(merged)
+        }
+        _ => None,
+    };
+    // A model of the other family moves the bot's history into that
+    // family's encoding (`switch_family`). A summarizer or a fallback
+    // must be of the family the bot will be in, as they are sent its
+    // items as they are.
+    let mut switch = None;
+    let model = match &record {
+        Some(record) => {
+            let reference = model.as_deref();
+            let (provider, name) = match reference {
+                Some(reference) => split_model(reference)?,
+                None => (record.provider.as_str(), record.model.as_str()),
+            };
+            let served = providers
+                .get(provider)
+                .ok_or(Error::with("provider_unavailable", provider.to_owned()))?;
+            let family = served.family();
+            if family != record.family()? {
+                switch = Some((family, custom_tools(served, record)));
+            }
+            turn::shaped(served, given.as_ref().unwrap_or(&record.settings))?;
+            if let Some(level) = &effort {
+                served.check_effort(name, level)?;
+            }
+            for reference in others.into_iter().flatten().flatten() {
+                let (other, _) = split_model(reference)?;
+                let known = providers
+                    .get(other)
+                    .ok_or(Error::with("provider_unavailable", other.to_owned()))?;
+                if known.family() != family {
+                    return fail_with("provider_family_mismatch", reference.clone());
+                }
+            }
+            reference.map(|_| (provider.to_owned(), name.to_owned()))
+        }
+        None => None,
+    };
+    // Rules given reach turns running now, its own (which only
+    // a change of rules alone may meet) and its kin's.
+    let given_rules = (named.iter().any(|key| key == "rules"))
+        .then_some(given.as_ref())
+        .flatten()
+        .map(|given| {
+            Arc::new(agent_runtime::rules::Rules::new(
+                given.rules.clone().unwrap_or_default(),
+            ))
+        });
+    // So do the folders it reads again, its own alone.
+    let given_readable = (named.iter().any(|key| key == "readable"))
+        .then_some(given.as_ref())
+        .flatten()
+        .map(|given| given.readable.clone());
+    // Rules or folders given with more while a turn runs reach it at
+    // once, as they do alone, once the whole change is checked; the
+    // rest is kept.
+    let live_named: Vec<String> = (named.iter())
+        .filter(|key| LIVE.contains(&key.as_str()))
+        .cloned()
+        .collect();
+    let live = (!live_named.is_empty()).then(|| given.clone()).flatten();
+    let mut rest = raw.clone();
+    if let Some(fields) = rest.as_object_mut() {
+        fields.remove("metadata");
+    }
+    if let Some(settings) = rest.get_mut("settings").and_then(Value::as_object_mut) {
+        for key in LIVE {
+            settings.remove(key);
+        }
+        if settings.is_empty()
+            && let Some(fields) = rest.as_object_mut()
+        {
+            fields.remove("settings");
+        }
+    }
+    let bot_name = bot.clone();
+    let (answer, kin) = store
+        // All of it or none: a write refused partway leaves the bot
+        // as it was, and what was kept still kept.
+        .op("configure", move |db| {
+            db.atomic(move |db| {
+                let id = db.identity(&bot, bot_id)?;
+                // While a turn runs, a parked one too, which reads the bot
+                // again when it resumes, the change is kept for its end:
+                // checked as the store would take it, then undone.
+                let running = match live_only {
+                    true => None,
+                    false => db.inspect(&bot)?.running_turn,
+                };
+                let kept_tools = declare.clone();
+                let trial = running.is_some();
+                // No turn reads it, so it is made now, while one runs too.
+                let held = match &metadata {
+                    Some(changes) => db.set_metadata(id, changes)?,
+                    None => None,
+                };
+                let write = move |db: &mut agent_runtime::store::Database| {
+                    let mut changed: Vec<String> = Vec::new();
+                    // What it follows first, so a gate given with it is
+                    // checked against the tools it will have.
+                    if (sets.is_some() || select.is_some())
+                        && db.set_choice(
+                            &bot_name,
+                            Some(id),
+                            sets.as_ref().map(Option::as_deref),
+                            select.as_ref().map(Option::as_ref),
+                        )?
+                    {
+                        changed.push("choice".into());
+                    }
+                    // Then the changes that may be refused here.
+                    if let Some(gate) = gate
+                        && db.set_gate(&bot_name, Some(id), gate, declare.as_ref())?
+                    {
+                        changed.push("gates".into());
+                    }
+                    let mut kin = Vec::new();
+                    if let Some(given) = &given {
+                        let (set, of_kin) =
+                            db.set_settings_of_kin(&bot_name, Some(id), &named, given)?;
+                        changed.extend(set);
+                        kin = of_kin;
+                    }
+                    match (&model, &switch) {
+                        // Kept for the running turn's end, which takes
+                        // it as this does: checked above.
+                        (Some(_), Some(_)) if trial => changed.push("model".into()),
+                        (Some((provider, name)), Some((family, custom))) => {
+                            let switched = db.switch_family(
+                                &bot_name,
+                                Some(id),
+                                &agent_runtime::store::Switch {
+                                    provider,
+                                    model: name,
+                                    effort: effort.as_deref(),
+                                    family: *family,
+                                    custom: custom.clone(),
+                                },
+                                prepared,
+                            )?;
+                            if let Some(switched) = switched {
+                                changed.push("model".into());
+                                changed.push("family".into());
+                                changed.extend(
+                                    (switched["changed"].as_array().into_iter().flatten())
+                                        .filter_map(Value::as_str)
+                                        .map(String::from),
+                                );
+                            }
+                        }
+                        (Some((provider, name)), None) => {
+                            if db.set_model(
+                                &bot_name,
+                                Some(id),
+                                provider,
+                                name,
+                                effort.as_deref(),
+                            )? {
+                                changed.push("model".into());
+                            }
+                        }
+                        (None, _) => {}
+                    }
+                    if let Some(instructions) = instructions
+                        && db.set_instructions(&bot_name, Some(id), &instructions)?
+                    {
+                        changed.push("instructions".into());
+                    }
+                    if let Some(declare) = &declare
+                        && db.set_declared(&bot_name, Some(id), declare)?
+                    {
+                        changed.push("declared".into());
+                    }
+                    if let Some(fallback) = &fallback
+                        && db.set_fallback(&bot_name, Some(id), fallback.as_deref())?
+                    {
+                        changed.push("fallback".into());
+                    }
+                    changed.extend(
+                        db.set_compaction(
+                            &bot_name,
+                            Some(id),
+                            compaction_instructions.as_ref().map(Option::as_deref),
+                            compaction_model.as_ref().map(Option::as_deref),
+                        )?
+                        .into_iter()
+                        .map(String::from),
+                    );
+                    if let Some(profile) = &profile
+                        && db.set_profile(&bot_name, Some(id), profile.as_deref())?
+                    {
+                        changed.push("profile".into());
+                    }
+                    Ok((changed, kin))
+                };
+                let (mut answer, mut changed, kin) = match running {
+                    Some(turn) => {
+                        db.trial(write)?;
+                        let (changed, kin) = match &live {
+                            Some(given) => {
+                                db.set_settings_of_kin(&bot, Some(id), &live_named, given)?
+                            }
+                            None => (Vec::new(), Vec::new()),
+                        };
+                        let mut rest = rest;
+                        if let Some(tools) = &kept_tools {
+                            rest["declare"] = serde_json::to_value(tools)?;
+                        }
+                        let kept = match rest.as_object().is_some_and(serde_json::Map::is_empty) {
+                            true => json!({"bot":bot,"bot_id":id}),
+                            false => db.keep_configure(&bot, id, turn, &rest)?,
+                        };
+                        (kept, changed, kin)
+                    }
+                    None => {
+                        let (changed, kin) = write(db)?;
+                        // What was kept is taken with it; a change of rules
+                        // or folders alone lets go only of the older ones
+                        // kept.
+                        db.taken_configure(id, live_only.then_some(&live_named[..]))?;
+                        (json!({"bot":bot,"bot_id":id}), changed, kin)
+                    }
+                };
+                if let Some(held) = held {
+                    changed.push("metadata".into());
+                    answer["metadata"] = held;
+                }
+                answer["changed"] = json!(changed);
+                Ok((answer, kin))
+            })
+        })
+        .await?;
+    Ok(Configured::Applied {
+        answer,
+        kin,
+        live_only,
+        given_rules,
+        given_readable,
+    })
+}
 
+impl Service {
     /// Translate a switch's pages beside the run loop, each its own store
     /// job, then hand the change back to the run loop ([`SwitchDone`]).
     fn switch_pieces(
@@ -10522,6 +10693,44 @@ async fn answer_write(
     Ok(())
 }
 
+/// Answer a client's `configure` that finished beside the run loop: apply its
+/// live updates, or hand off a cross-family switch to `switch_pieces`.
+async fn answer_configured(
+    service: &mut Service,
+    sessions: &mut HashMap<u64, Output>,
+    stdio_owner: bool,
+    asker: lane::Asker,
+    done: Result<Configured>,
+) -> Result<()> {
+    let session = asker.session;
+    let output = asker.output.clone();
+    let id = asker.id.clone();
+    let result = match done {
+        Ok(configured) => service.finish_configure(configured, Some(asker)).await,
+        Err(error) => Err(error),
+    };
+    let pending = result.as_ref().ok().and_then(|answer| {
+        answer
+            .get("configure_pending")
+            .and_then(|_| answer["bot"].as_str())
+            .map(str::to_owned)
+    });
+    if let Some(name) = pending
+        && service
+            .active
+            .get(&name)
+            .and_then(Active::running)
+            .is_none()
+    {
+        let _ = Box::pin(service.take_configure(&name)).await;
+    }
+    if !result.as_ref().is_err_and(|e| e.code == "deferred") {
+        reply(service, sessions, stdio_owner, session, &output, id, result).await?;
+    }
+    service.writing.credits.remove(&session);
+    Ok(())
+}
+
 /// Answer the writes on their way as they land: they are in the store's
 /// queue, which commits them before it closes.
 async fn answer_written(
@@ -10531,6 +10740,14 @@ async fn answer_written(
 ) {
     while let Some((session, write, done)) = service.writing.lane.next().await {
         if answer_write(service, sessions, stdio_owner, session, write, done)
+            .await
+            .is_err()
+        {
+            break;
+        }
+    }
+    while let Some((asker, done)) = service.writing.configuring.next().await {
+        if answer_configured(service, sessions, stdio_owner, asker, done)
             .await
             .is_err()
         {
@@ -14183,6 +14400,137 @@ mod tests {
             ]
         );
         assert!(service.writing.lane.is_empty());
+        drop(service);
+        close(store, publications).await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_client_configure_runs_beside_the_run_loop_while_the_writer_is_held() {
+        let dir = scratch("held-configure");
+        let (store, publications) = Store::open(&dir.join("state.sqlite")).await.unwrap();
+        let mut service = admitting(&store, 1024);
+        let (output, _writer) = Output::stdout();
+        requests(
+            &mut service,
+            vec![create("A", &dir), create("B", &dir)],
+            &output,
+        )
+        .await;
+        // Hold the SQLite writer so `configure` cannot commit yet.
+        let (held, gate) = hold(&store).await;
+        let configure: Command = serde_json::from_value(json!({
+            "op": "configure",
+            "bot": "A",
+            "model": "openai/synthetic",
+            "instructions": "off-loop",
+            "settings": { "note_turns": 12 }
+        }))
+        .unwrap();
+        let deferred = tokio::time::timeout(
+            Duration::from_secs(5),
+            service.dispatch(configure, 1, &output, json!(1), Bound::default()),
+        )
+        .await
+        .expect("configure handed off without waiting on the held writer");
+        assert_eq!(deferred.unwrap_err().code, "deferred");
+        assert_eq!(
+            service.writing.configuring.parked().collect::<Vec<_>>(),
+            [1]
+        );
+        assert!(service.writing.configuring.contains("A"));
+        // Does not head-of-line block recorded writes on `writing.lane`.
+        assert!(service.writing.lane.is_empty());
+        // An unrelated bot's read runs beside the held configure.
+        let inspect = Command::Inspect {
+            bot: "B".into(),
+            bot_id: None,
+        };
+        let deferred = service
+            .dispatch(inspect, 2, &output, json!("r"), Bound::default())
+            .await
+            .unwrap_err();
+        assert_eq!(deferred.code, "deferred");
+        let (asker, sent) = tokio::time::timeout(Duration::from_secs(5), service.lane.next())
+            .await
+            .expect("inspect answered beside the held configure")
+            .unwrap();
+        assert_eq!((asker.session, sent), (2, true));
+        // Configure does not complete before its writer commit lands.
+        let early = tokio::time::timeout(
+            Duration::from_millis(50),
+            service.writing.configuring.next(),
+        );
+        assert!(early.await.is_err(), "configure answered before its commit");
+        gate.send(()).unwrap();
+        held.await.unwrap();
+        let (asker, done) =
+            tokio::time::timeout(Duration::from_secs(5), service.writing.configuring.next())
+                .await
+                .expect("configure landed once writer released")
+                .unwrap();
+        assert_eq!(asker.session, 1);
+        assert!(service.writing.configuring.is_empty());
+        assert!(!service.writing.configuring.contains("A"));
+        let reply = service
+            .finish_configure(done.unwrap(), Some(asker))
+            .await
+            .unwrap();
+        assert_eq!(reply["bot"], "A");
+        let after = store.read("inspect", |db| db.inspect("A")).await.unwrap();
+        assert_eq!(after.instructions, "off-loop");
+        assert_eq!(after.settings.note_turns, Some(12));
+        drop(service);
+        close(store, publications).await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_pending_configure_that_lands_after_its_turn_ended_is_applied_in_answer_configured() {
+        let dir = scratch("pending-configure-race");
+        let (store, publications) = Store::open(&dir.join("state.sqlite")).await.unwrap();
+        // Start turn 1 in the store while leaving `service.active` empty,
+        // matching a turn finishing while `configure` is in flight.
+        running(&store, &["A".into()]).await;
+        let turn = store
+            .read("inspect", |db| db.inspect("A"))
+            .await
+            .unwrap()
+            .running_turn
+            .unwrap();
+        let mut service = admitting(&store, 1024);
+        let (output, _writer) = Output::stdout();
+        let configure: Command = serde_json::from_value(json!({
+            "op": "configure",
+            "bot": "A",
+            "instructions": "after-turn"
+        }))
+        .unwrap();
+        let deferred = service
+            .dispatch(configure, 1, &output, json!(1), Bound::default())
+            .await;
+        assert_eq!(deferred.unwrap_err().code, "deferred");
+        let (asker, done) = service.writing.configuring.next().await.unwrap();
+        // `configure` saw the running turn and recorded `configure_pending`.
+        assert!(matches!(
+            &done,
+            Ok(Configured::Applied { answer, .. }) if answer.get("configure_pending").is_some()
+        ));
+        // The turn commits its finish before `answer_configured` runs on the loop.
+        store
+            .op("finish", move |db| {
+                turn::Finished::record(db, "A", turn, None, false)
+            })
+            .await
+            .unwrap();
+        let mut sessions = HashMap::from([(1u64, output.clone())]);
+        answer_configured(&mut service, &mut sessions, false, asker, done)
+            .await
+            .unwrap();
+        let after = store.read("inspect", |db| db.inspect("A")).await.unwrap();
+        assert_eq!(after.instructions, "after-turn");
+        assert!(after.configure_pending.is_none());
+        assert!(!service.kept.contains("A"));
         drop(service);
         close(store, publications).await;
         std::fs::remove_dir_all(dir).unwrap();
