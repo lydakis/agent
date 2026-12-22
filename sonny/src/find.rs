@@ -418,8 +418,14 @@ mod tests {
         // A 1 MiB paste in a 100-column field: the old way measured it
         // about half a million times, minutes of work.
         let pasted: String = "find me 漢字 ".chars().cycle().take(1 << 20).collect();
-        let began = std::time::Instant::now();
-        let shown = end_within(&pasted, 100);
+        let timed = |text, room| {
+            let began = crate::testing::thread_time();
+            let shown = end_within(text, room);
+            let took = crate::testing::thread_time() - began;
+            assert!(took < std::time::Duration::from_secs(2), "{took:?}");
+            shown
+        };
+        let shown = timed(&pasted, 100);
         assert!(
             shown.width() <= 100 && shown.width() >= 99,
             "{}",
@@ -432,11 +438,6 @@ mod tests {
         assert_eq!(end_within(khmer, 1), "\u{17D2}\u{1780}a");
         // A joined run as long, two columns however long it gets.
         let joined = format!("xx{}👩", "👩\u{200d}".repeat(100_000));
-        assert_eq!(end_within(&joined, 2), dropping(&joined, 2));
-        assert!(
-            began.elapsed() < std::time::Duration::from_secs(2),
-            "{:?}",
-            began.elapsed()
-        );
+        assert_eq!(timed(&joined, 2), dropping(&joined, 2));
     }
 }

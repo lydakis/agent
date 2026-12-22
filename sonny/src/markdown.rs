@@ -3113,6 +3113,7 @@ pub fn inline(text: &str, base: Style) -> Vec<Span<'static>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::thread_time;
 
     fn text(rows: &[Line]) -> Vec<String> {
         rows.iter().map(crate::transcript::seen).collect()
@@ -3625,20 +3626,6 @@ mod tests {
         assert_eq!(closed("2 * 3 and snake_case"), "2 * 3 and snake_case");
         assert_eq!(closed("- item"), "- item");
         assert_eq!(closed("**done** and *more"), "**done** and *more*");
-    }
-
-    /// The CPU time this thread has used. The cost tests below compare
-    /// it rather than the time on the clock, which also counts the time
-    /// a busy runner gave this thread's CPU to the tests beside it.
-    fn thread_time() -> std::time::Duration {
-        let mut now = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        // SAFETY: `now` is a valid timespec for the call to fill.
-        let read = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut now) };
-        assert_eq!(read, 0, "{}", std::io::Error::last_os_error());
-        std::time::Duration::new(now.tv_sec as u64, now.tv_nsec as u32)
     }
 
     #[test]
