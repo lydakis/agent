@@ -2327,12 +2327,12 @@ impl Slot {
         self.conn.as_ref().filter(|(_, c)| !c.is_closed()).cloned()
     }
 
-    fn take_open(&mut self) -> Option<Arc<Client>> {
+    fn take_open(&mut self) -> Option<(u64, Arc<Client>)> {
         if let Some(watcher) = self.watcher.take() {
             watcher.abort();
         }
         self.idle_since = None;
-        self.conn.take().map(|(_, client)| client)
+        self.conn.take()
     }
 }
 
@@ -2425,7 +2425,7 @@ impl Pool {
         state.next_id += 1;
         let replaced = state.slots[slot].take_open();
         state.slots[slot].conn = Some((id, client.clone()));
-        let (pool, serving, nudge) = (Arc::clone(self), serving.clone(), nudge.clone());
+        let (pool, serving_watch, nudge_watch) = (Arc::clone(self), serving.clone(), nudge.clone());
         let watcher = tokio::spawn(async move {
             while events.recv().await.is_some() {}
             let dropped = {
@@ -2446,17 +2446,24 @@ impl Pool {
                 }
             };
             if dropped {
-                let mut calls = serving.lock().unwrap_or_else(|e| e.into_inner());
+                let mut calls = serving_watch.lock().unwrap_or_else(|e| e.into_inner());
                 calls.let_go_scripts(Some(id));
                 calls.full_sweep = true;
                 drop(calls);
-                nudge.notify_one();
+                nudge_watch.notify_one();
             }
         });
         state.slots[slot].watcher = Some(watcher.abort_handle());
         drop(state);
-        if let Some(old) = replaced {
-            old.hang_up();
+        if let Some((old_id, old_client)) = replaced {
+            // If `take_open` aborted the old watcher before it saw EOF, recover
+            // any journaled scripts still registered on the displaced generation.
+            let mut calls = serving.lock().unwrap_or_else(|e| e.into_inner());
+            calls.let_go_scripts(Some(old_id));
+            calls.full_sweep = true;
+            drop(calls);
+            nudge.notify_one();
+            old_client.hang_up();
         }
         (id, client)
     }
@@ -2473,6 +2480,7 @@ impl Pool {
                     all || (s.load == 0 && s.idle_since.is_some_and(|at| at.elapsed() >= idle))
                 })
                 .filter_map(Slot::take_open)
+                .map(|(_, client)| client)
                 .collect()
         };
         for client in dropped {
@@ -6926,5 +6934,94 @@ mod tests {
         wait_for(|| daemon.live.load(Ordering::SeqCst) == 0).await;
         assert_eq!(stopped_0.load(Ordering::SeqCst), 1);
         assert_eq!(stopped_1.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn displaced_shard_recovers_scripts_when_reconnected_before_watcher_runs() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let daemon = MockPoolDaemon::start(|_, _| json!({}));
+        let (primary, _events) = Client::connect(&daemon.socket).await.unwrap();
+        let pool = Arc::new(Pool::new(primary.clone(), Some(daemon.socket.clone())));
+        let serving = Serving::default();
+        let nudge = Arc::new(Notify::new());
+
+        let (old_id, old_client) = pool.connect_slot(1, &serving, &nudge).await;
+        assert!(old_id > 0);
+
+        // Hold the slot's watcher idle so closing `old_client` cannot clear the
+        // slot before `connect_slot` displaces it (the exact race window).
+        {
+            let mut state = pool.state.lock().unwrap();
+            if let Some(watcher) = state.slots[1].watcher.take() {
+                watcher.abort();
+            }
+            let stalled = tokio::spawn(std::future::pending::<()>());
+            state.slots[1].watcher = Some(stalled.abort_handle());
+        }
+
+        let (stopped_old, stopped_primary) =
+            (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let old_job = tokio::spawn({
+            let stop = Stopped(stopped_old.clone());
+            async move {
+                let _stop = stop;
+                std::future::pending::<()>().await;
+            }
+        });
+        let primary_job = tokio::spawn({
+            let stop = Stopped(stopped_primary.clone());
+            async move {
+                let _stop = stop;
+                std::future::pending::<()>().await;
+            }
+        });
+        {
+            let mut calls = serving.lock().unwrap();
+            calls.full_sweep = false;
+            calls.jobs.insert(
+                (1, "old-script".into()),
+                Job::Running {
+                    job: old_job.abort_handle(),
+                    asked: json!({"bot": "b1", "turn": 1, "call_id": "old-script"}),
+                    again: true,
+                    begun: First::default(),
+                    conn: Some(old_id),
+                },
+            );
+            calls.jobs.insert(
+                (2, "primary-script".into()),
+                Job::Running {
+                    job: primary_job.abort_handle(),
+                    asked: json!({"bot": "b0", "turn": 2, "call_id": "primary-script"}),
+                    again: true,
+                    begun: First::default(),
+                    conn: Some(0),
+                },
+            );
+        }
+
+        // Mark the old shard closed without letting its watcher run, then
+        // reconnect the same slot directly.
+        old_client.hang_up();
+        assert!(old_client.is_closed());
+        let (new_id, _new_client) = pool.connect_slot(1, &serving, &nudge).await;
+        assert_ne!(new_id, old_id);
+        assert!(new_id > old_id);
+
+        wait_for(|| stopped_old.load(Ordering::SeqCst) == 1).await;
+        assert_eq!(stopped_primary.load(Ordering::SeqCst), 0);
+        {
+            let calls = serving.lock().unwrap();
+            assert!(!calls.jobs.contains_key(&(1, "old-script".into())));
+            assert!(calls.jobs.contains_key(&(2, "primary-script".into())));
+            assert!(calls.full_sweep);
+        }
+        tokio::time::timeout(Duration::from_millis(200), nudge.notified())
+            .await
+            .expect("displacing a shard must wake the sweep loop");
+
+        primary_job.abort();
+        pool.close_shards(true, Duration::ZERO);
+        primary.hang_up();
     }
 }
