@@ -10,6 +10,9 @@ Arms, by who opened the helper's turn:
   reads the lead's answers.
 - `lead`: the rounds are the lead's own, its own answers read.
 
+With `--script`, a script puts each question as its step, one script a
+question, rather than the model.
+
 Reported per round: the reviewer's own review time, its CPU, and submit to
 turn finished. Usage: python -m bench.made_by_line --binary .local/target/release/agent
 """
@@ -32,9 +35,11 @@ from .targets import clean_env
 
 ASK = {'name': 'ask', 'description': 'Ask the person.', 'parameters': {'type': 'object'},
        'answered_by': 'sonny'}
+EXEC = {'name': 'exec', 'description': 'Run a script.', 'parameters': {'type': 'object'},
+        'answered_by': 'sonny', 'steps': True}
 
 
-def run(binary, agents, rounds, arm, answers=16, plain=0, filler=0):
+def run(binary, agents, rounds, arm, answers=16, plain=0, filler=0, script=False):
     server, url = start()
     with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parent.parent / '.local') as temp, \
             tempfile.TemporaryDirectory(prefix='agent-bench-', dir='/tmp') as short:
@@ -61,7 +66,7 @@ def run(binary, agents, rounds, arm, answers=16, plain=0, filler=0):
 
             for n in range(agents - 4):
                 create(f'f{n}')
-            lead = create('lead', declare=[ASK], approve=['shell'], approver='auto',
+            lead = create('lead', declare=[ASK, EXEC], approve=['shell'], approver='auto',
                           settings={'approval_hold_ms': 2000})
             task = create('task', lead)
             create('docs', lead)
@@ -81,22 +86,27 @@ def run(binary, agents, rounds, arm, answers=16, plain=0, filler=0):
                 covers = n < answers
                 if covers:
                     arguments['covers'] = {'action': 'publish', 'target': f'notes-{n}', 'revision': 'A'}
-                turn = submit('lead', 'ask:' + json.dumps(arguments))
+                turn = submit('lead', 'call:exec' if script else 'ask:' + json.dumps(arguments))
+                call, asked = ('c-1', 'c-1/1') if script else ('ask-1', 'ask-1')
+                put = dict(bot='lead', turn=turn, call_id=call)
                 deadline = time.monotonic() + 5
-                while 'error' in control.request('tool_result', bot='lead', turn=turn, call_id='ask-1',
-                                                 output='asked'):
+                while 'error' in (control.request('approve_step', **put, step='1', name='ask', arguments=arguments)
+                                  if script else control.request('tool_result', **put, output='asked')):
                     assert time.monotonic() < deadline
                     time.sleep(.01)
+                if script:
+                    assert 'result' in control.request('step_result', **put, step='1', output='asked')
+                    assert 'result' in control.request('tool_result', **put, output='done')
                 control.finished(turn)
                 nodes = control.request('history_nodes', bot='lead', limit=8)['result']['nodes']
                 items = control.request('history_items', bot='lead',
                                         nodes=[x['node'] for x in nodes if x['turn'] == turn])['result']['items']
                 node = next(e['node'] for e in items if e['item'].get('type') == 'function_call')
-                words = (f'You asked (ask:{turn}/ask-1): Publish {n}?'
+                words = (f'You asked (ask:{turn}/{asked}): Publish {n}?'
                          + (f'\nCovers: publish · notes-{n} · at A' if covers else '') + '\n\nDo it')
                 control.finished(submit('lead', words, delivery='queue',
                                         relates_to={'kind': 'answer', 'body': {'words': 'Do it'},
-                                                    'target': {'node': node, 'call_id': 'ask-1'}}))
+                                                    'target': {'node': node, 'call_id': asked}}))
             for n in range(filler):
                 control.finished(submit('lead', f'note {n}'))
             opened = submit('lead', 'hand it down')
@@ -142,7 +152,7 @@ def run(binary, agents, rounds, arm, answers=16, plain=0, filler=0):
         lines.append(judged.get())
     reviewed = [line for line in lines if line.get('event') == 'reviewed']
     review_ms = [line['review_ms'] for line in reviewed]
-    return {'agents': agents, 'arm': arm, 'answers': answers, 'plain': plain, 'filler': filler, 'rounds': len(reviewed),
+    return {'agents': agents, 'arm': arm, 'script': script, 'answers': answers, 'plain': plain, 'filler': filler, 'rounds': len(reviewed),
             'review_ms': percentiles(review_ms, (50, 95)),
             'latency_ms': {k: round(v, 1) for k, v in percentiles(latency, (50, 95)).items()},
             'approver_cpu_ms_per_round': round(cpu * 1000 / rounds, 2)}
@@ -157,10 +167,12 @@ def main():
     parser.add_argument('--answers', type=int, default=16)
     parser.add_argument('--plain', type=int, default=0)
     parser.add_argument('--filler', type=int, default=0)
+    parser.add_argument('--script', action='store_true')
     args = parser.parse_args()
     for agents in map(int, args.agents.split(',')):
         for arm in args.arms.split(','):
-            print(json.dumps(run(args.binary.resolve(), agents, args.rounds, arm, args.answers, args.plain, args.filler)), flush=True)
+            print(json.dumps(run(args.binary.resolve(), agents, args.rounds, arm, args.answers, args.plain, args.filler,
+                                 args.script)), flush=True)
 
 
 if __name__ == '__main__':
