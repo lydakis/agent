@@ -368,18 +368,22 @@ impl Session {
                     return Err(Failure::transport(Error::new("provider_stream_failed")));
                 }
             };
-            match parser.frame(text.as_bytes()) {
-                Ok(Frame::Delta(part)) => delta(part).await.map_err(Failure::call)?,
-                Ok(Frame::Output) => {}
-                Ok(Frame::Quiet) => {
+            let frame = (parser.frame(text.as_bytes()))
+                .map_err(|error| Failure::event(error, text.as_str()))?;
+            if let Some(sent) = sent {
+                sent.progress.wrote(&frame);
+            }
+            match frame {
+                Frame::Delta(part) => delta(part).await.map_err(Failure::call)?,
+                Frame::Output(..) => {}
+                Frame::Quiet => {
                     quiet += 1;
                     continue;
                 }
-                Err(error) => return Err(Failure::event(error, text.as_str())),
             }
             quiet = 0;
             if let Some(sent) = sent {
-                sent.progressed();
+                sent.progress.touch();
             }
             deadline.as_mut().reset(tokio::time::Instant::now() + stall);
         }

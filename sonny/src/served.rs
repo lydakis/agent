@@ -431,7 +431,7 @@ fn follows() -> Value {
                                 A task's event has type (wrote, turn.ended, question, approval, margin, \
                                 answered: a question an agent below it asked was answered), bot, \
                                 maker, from, turn, text, status (completed, failed, stopped, interrupted), done, \
-                                asked_by (you, the person, an agent, automation), options, command, call, id, \
+                                asked_by (you, the person, an agent, automation, lookout), options, command, call, id, \
                                 removed and asker. An AWS EventBridge event pattern: each field a list of values, any \
                                 matching, or a pattern for an object field; all must match, a list field when \
                                 any item does. Values are strings, numbers, booleans, null or the \

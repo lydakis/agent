@@ -5606,6 +5606,24 @@ impl Database {
     }
 
     pub fn initialize(conn: Connection) -> Result<Self> {
+        Self::initialize_told(conn, &super::Upgrade::default())
+    }
+
+    /// Every index of a new store: its name, its table, and what follows
+    /// the table's name in the statement that makes it.
+    pub(super) fn indexes() -> Result<Vec<[String; 3]>> {
+        let new = Self::initialize(Connection::open_in_memory()?)?;
+        let mut indexes = new.conn.prepare(
+            "SELECT name,tbl_name,substr(sql,instr(sql,'(')) FROM sqlite_master
+             WHERE type='index' AND sql IS NOT NULL",
+        )?;
+        let indexes = indexes.query_map([], |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?]))?;
+        Ok(indexes.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// [`Database::initialize`], an older store's upgrade told in
+    /// `upgrade` as it goes.
+    pub fn initialize_told(mut conn: Connection, upgrade: &super::Upgrade) -> Result<Self> {
         // FULL, the default `Durability`, syncs the WAL before a commit is
         // answered; `durability` can trade it for NORMAL. An answer survives
         // a daemon crash, but on macOS plain fsync can leave writes in the
@@ -5648,7 +5666,9 @@ impl Database {
         // so a release can go back to the store as it was, unless every
         // step it takes only adds ([`ADDS_ONLY`]): release/store_down.py
         // takes those back with nothing lost.
-        if version != 0 && version < Self::SCHEMA {
+        let older = version != 0 && version < Self::SCHEMA;
+        if older {
+            upgrade.begin(&mut conn, version)?;
             if !only_adds(version) {
                 back_up(&conn, version)?;
             }
@@ -5676,7 +5696,10 @@ impl Database {
                     format!("store schema {v}, binary supports {}", Self::SCHEMA),
                 );
             }
-            v if v != 0 && v < Self::SCHEMA => migrate(&tx, v)?,
+            _ if older => {
+                migrate(&tx, version)?;
+                upgrade.indexing(&tx)?;
+            }
             _ => {}
         }
         tx.execute_batch("
@@ -5979,10 +6002,14 @@ impl Database {
             tx.pragma_update(None, "user_version", Self::SCHEMA)?;
         }
         tx.commit()?;
+        upgrade.indexed();
         conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA temp_store=MEMORY;")?;
         // A new store is INCREMENTAL from its first byte (above).
         if version != 0 {
             incremental(&conn)?;
+        }
+        if older {
+            upgrade.end(&mut conn)?;
         }
         // Background command ownership is lost across daemon restart. This
         // does not prove the OS process stopped; never reuse its handle. A
@@ -8180,9 +8207,9 @@ impl Database {
     }
     /// The page [`Database::list`] reads, as the JSON a client is sent:
     /// each bot written once, as it is measured against the page's room,
-    /// and not encoded again to go out. `silent` says how long a bot's
-    /// running turn's model call has gone without the model's output,
-    /// which the daemon knows and the store does not.
+    /// and not encoded again to go out. `in_flight` gives the fields that
+    /// say how far the model is with a bot's call in flight, which the
+    /// daemon knows and the store does not.
     #[allow(clippy::too_many_arguments)]
     pub fn list_json(
         &self,
@@ -8195,11 +8222,11 @@ impl Database {
         turn_since: Option<i64>,
         names: Option<&[String]>,
         metadata: Option<&(String, String)>,
-        silent: &dyn Fn(&str) -> Option<u64>,
+        in_flight: &dyn Fn(&str) -> Option<Value>,
     ) -> Result<Reply> {
         self.page(
             after, limit, name, active, created_by, open, turn_since, names, metadata, false, true,
-            silent,
+            in_flight,
         )
     }
     /// A page as [`Database::list`] reads it, each bot with its record:
@@ -8250,7 +8277,7 @@ impl Database {
         metadata: Option<&(String, String)>,
         records: bool,
         written: bool,
-        silent: &dyn Fn(&str) -> Option<u64>,
+        in_flight: &dyn Fn(&str) -> Option<Value>,
     ) -> Result<Reply> {
         if names.is_some_and(|names| {
             !(1..=256).contains(&names.len()) || names.iter().any(|n| n.is_empty() || n.len() > 128)
@@ -8464,8 +8491,10 @@ impl Database {
             if let Some(profile) = r.get::<_, Option<String>>(33)? {
                 bot["profile"] = json!(profile);
             }
-            if let Some(ms) = bot["name"].as_str().and_then(silent) {
-                bot["silent_ms"] = json!(ms);
+            if let Some(Value::Object(call)) = bot["name"].as_str().and_then(in_flight)
+                && let Some(bot) = bot.as_object_mut()
+            {
+                bot.extend(call);
             }
             // Its metadata as kept, written into the page as it is, and
             // read only for a page sent as values.
@@ -11113,7 +11142,7 @@ impl Database {
                 let item = r.get_ref(0)?.as_blob().map_err(rusqlite::Error::from)?;
                 let item = match r.get::<_, Option<i64>>(1)? {
                     Some(len) => {
-                        let len = len as usize;
+                        let len = super::pack::stored_len(len)?;
                         super::pack::unpack_into(&mut unpacker, item, len, &mut unpacked)?
                     }
                     None => item,
@@ -19075,20 +19104,23 @@ impl Database {
         let mut started: Option<i64> = None;
         let mut cut: i64 = 0;
         // A turn that completed on a round whose every result carried the
-        // end mark ended on those calls: it has no final message, whatever
-        // the model wrote beside them, as Codex drops the commentary
-        // around a worker's stop.
+        // end mark ended on those calls: it has no reply, whatever the model
+        // wrote beside them. One that closed its own bot has: the bot is done
+        // with, so the last text it wrote in the turn is what it hands back.
         let by_call = status == "completed" && ended_by_call(&tx, &bot.name)?;
+        let unsaid = by_call && bot.closed_ms.is_none();
+        let mut reply: Option<i64> = None;
         let limit: Option<String> = tx
             .prepare_cached(&format!(
                 "UPDATE turns SET status=?1,finished_ms=?2,
                     reply_node=CASE WHEN ?5 THEN NULL ELSE {REPLY_NODE} END,
                     limited=CASE WHEN ?1='completed' THEN limited END,error=?4
-                  WHERE id=?3 RETURNING limited,started_ms,cut"
+                  WHERE id=?3 RETURNING limited,started_ms,cut,reply_node"
             ))?
-            .query_row(params![status, finished, turn, failure, by_call], |r| {
+            .query_row(params![status, finished, turn, failure, unsaid], |r| {
                 started = r.get(1)?;
                 cut = r.get(2)?;
+                reply = r.get(3)?;
                 r.get(0)
             })?;
         // An expiring bot's clock starts again from this turn's end. It
@@ -19138,6 +19170,9 @@ impl Database {
         }
         if by_call {
             data["ended_by_call"] = json!(true);
+            if let Some(reply) = reply {
+                data["reply_node"] = json!(reply);
+            }
         }
         // The turn's last summary did not apply: why, as it was recorded.
         let failed: Option<String> = tx
@@ -20243,9 +20278,13 @@ impl Database {
             .optional()?
             .and_then(|data| serde_json::from_str::<Value>(&data).ok())
             .and_then(|data| data["node"].as_i64());
-        // One that ended on calls carrying the end mark has no final text,
-        // whatever its model wrote beside them.
-        let text = match last.filter(|_| outcome["ended_by_call"] != true) {
+        // One that ended on calls carrying the end mark ends on no message:
+        // its end names its reply, if it has one.
+        let last = match outcome["ended_by_call"] == true {
+            true => outcome["reply_node"].as_i64(),
+            false => last,
+        };
+        let text = match last {
             Some(node) => {
                 let item: Vec<u8> = self.conn.query_row(
                     concat!("SELECT ", unpacked!(), " FROM nodes WHERE id=?"),
@@ -20924,7 +20963,7 @@ impl Database {
                 item.query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))?;
             match packed {
                 Some(len) => {
-                    let plain = super::pack::unpack(&stored, len as usize)?;
+                    let plain = super::pack::unpack(&stored, super::pack::stored_len(len)?)?;
                     read += plain.len();
                     batch.items.push((id, stored, plain));
                 }

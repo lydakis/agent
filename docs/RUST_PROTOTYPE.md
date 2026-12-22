@@ -135,7 +135,13 @@ sending partial data. A daemon listens from the moment its store is its own,
 before the store's own opening (an upgrade can make that minutes long): until
 it is ready, it greets each connection with
 `{"event":"starting","protocol":P,"pid":N}` as it comes and every two seconds
-after, then with `ready` as usual. Each `starting` line gives the client ten
+after, then with `ready` as usual. While it upgrades the store the line also
+says how far it has come, `"upgrade":{"from":S,"to":S,"elapsed_ms":N,
+"percent":N}`: `percent` is there while it builds the indexes the new schema
+adds, counted in SQLite's own operations against an estimate from a sample of
+each table, a table counting by its size, and left out while there is no
+telling. A command that waits says such a line on stderr each time the
+percentage moves. Each `starting` line gives the client ten
 seconds more, so a command meeting a daemon that upgrades its store waits for
 it rather than taking it for none and starting another, which could only
 lose the store to it. Other CLI commands also allow ten seconds to connect and
@@ -3158,8 +3164,10 @@ and refills continuously, so it never idles waiting for a reset. Rate limits wai
 the pool; other transient failures back off from 250 ms doubling to 30 s with
 a deterministic spread of up to a fifth, which matters only when several
 daemons share one key. A tool is never rerun. Each retry is a durable `retry`
-event of its turn (attempt, error, detail, delay, whether it parked, and
-`held` when the call is held instead; see below), and a
+event of its turn (attempt, error, detail, delay, whether it parked,
+`held` when the call is held instead, see below, and, when the model had
+begun, `writing` and `written_bytes` as [`bots` shows them](#agent-status):
+how far the failed call was), and a
 turn's record carries `retries`, `paced_ms` and `summary_ms` in `turns`. `retries` counts
 additional attempts that entered HTTP dispatch; cancelling during backoff or
 pacing does not count an unsent retry. `paced_ms` includes a partially elapsed
@@ -3767,9 +3775,13 @@ it, as Codex's worker stopping itself ends its turn; so does the fixed
 `answered_by`). The bot counts its open round's results still to carry
 the mark (`ending`, schema 123), so a turn cut off after such a round ends
 at the next start rather than calling the model again. Such a turn has no
-final message, whatever the model wrote beside the calls, as Codex drops
-the commentary around a stop: its `turn_finished` says
-`"ended_by_call": true`, and `wait` gives it no text (protocol 117).
+reply, whatever the model wrote beside the calls: its `turn_finished` says
+`"ended_by_call": true`, and `wait` gives it no text (protocol 117). One
+whose bot is closed as it ends hands back the last text it wrote in that
+turn, beside a call or in an earlier round, whichever call ended it: a
+helper that answers and then closes itself has answered. Its
+`turn_finished` names that text's node as `reply_node`, and `wait` gives
+the text; one that wrote none has neither (protocol 147).
 
 `spawn_agent` and `close_agent` make and close agents the same way, as
 Codex's `spawn_agent` and `close_agent` do, and `interrupt_agent` stops
@@ -5709,7 +5721,15 @@ says what every agent is doing and a client asks no agent for its turns.
 | `started_ms` | When the running turn started, `null` when none runs |
 | `waiting_on` | For `waiting`, `paced` and `held`: what that turn's own `waiting_on` says (its call, approval with its `holder` and `since_ms`, answer, load, `resume_at_ms`, `blocked`, `retrying`); `null` otherwise |
 | `silent_ms` | While the running turn's model call is in flight: how long since the model last sent any of its output, or since the call was sent if none yet; absent otherwise. Status and keepalives do not count (protocol 141). Only `bots` pages carry it |
+| `writing` | While that call is in flight and the model has begun: what it is writing, `text`, `thinking` or `tool_call` (protocol 148). Beside `silent_ms` alone |
+| `written_bytes` | While that call is in flight: the bytes of text, thinking and tool arguments it has streamed since it was sent, `0` before any (protocol 148). A size, never the content; reasoning the provider hides adds none. Beside `silent_ms` alone |
 | `last` | `{turn, status, started_ms, finished_ms, error}` for the bot's newest turn that ran, or that failed before it started (`started_ms` null, `error` its code); `null` before any |
+
+A call that ends without completing keeps how far it was: its `retry` event
+carries `writing` and `written_bytes`, and so do the error of a turn that
+ends on it, interrupted or failed (in `turn_finished`, `turns` and `wait`),
+and a summary's `compaction_failed`. Neither is there when the model had not
+begun.
 
 A message steered into a running turn, one riding the next call, and one
 cancelled while it waited in line never count: nothing of theirs ran. A

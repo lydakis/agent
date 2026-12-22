@@ -16192,6 +16192,45 @@ fn a_turn_cut_off_after_a_round_that_ended_it_ends_with_no_final_text() {
 }
 
 #[test]
+fn a_turn_cut_off_after_closing_its_bot_hands_back_its_last_text() {
+    let mut db = db();
+    db.create("Bob", Some("/synthetic"), binding()).unwrap();
+    let options = TurnOptions::default();
+    let turn = db
+        .begin("Bob", "r", "work", true, &options, allow_provider)
+        .unwrap()
+        .turn;
+    // Its answer beside one call, then the call that closed it, recorded
+    // before the process ended and the turn's end was not.
+    let (first, one) = call("first");
+    let (second, two) = call("second");
+    db.append(
+        turn,
+        vec![assistant("fixed"), first],
+        std::slice::from_ref(&one),
+        None,
+    )
+    .unwrap();
+    db.tool_start(turn, &one, false, false).unwrap();
+    db.tool_finish(turn, "first", &result("ok")).unwrap();
+    db.append(turn, vec![second], std::slice::from_ref(&two), None)
+        .unwrap();
+    db.tool_start(turn, &two, false, false).unwrap();
+    db.close("Bob", 9).unwrap();
+    let marked = Outcome {
+        ends_turn: true,
+        ..result("closed")
+    };
+    db.tool_finish(turn, "second", &marked).unwrap();
+    db.continue_cut_off(Some(5), |_| 300).unwrap();
+    let outcome = db.turn_outcome("Bob", turn).unwrap().unwrap();
+    assert_eq!(
+        (&outcome["ended_by_call"], &outcome["text"]),
+        (&json!(true), &json!("fixed"))
+    );
+}
+
+#[test]
 fn a_turn_cut_off_after_a_round_that_ended_it_is_continued_for_a_steer_that_joins() {
     let mut db = db();
     db.create("Bob", Some("/synthetic"), binding()).unwrap();
@@ -33152,16 +33191,29 @@ fn items_sent_batches_stubs_packed_and_edge_cases_match_item_by_item() {
         assert!(db.items_by_ids(&bad, 0, i64::MAX).is_err(), "{bad:?}");
     }
 
-    // Corrupt packed length fails cleanly with `store_item_unreadable`.
+    // A corrupt packed length (one off either way, negative, past memory)
+    // fails cleanly, alone and right after a larger packed item whose
+    // buffer the batch reuses, and never panics.
+    let (large, small) = (packed_ids[1], packed_ids[0]);
     let conn = Connection::open(&path).unwrap();
-    conn.execute(
-        "UPDATE nodes SET packed=packed+1 WHERE id=?1",
-        [packed_ids[0]],
-    )
-    .unwrap();
+    let stored: i64 = conn
+        .query_row("SELECT packed FROM nodes WHERE id=?1", [small], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    for bad in [stored - 1, stored + 1, -1, i64::MIN, i64::MAX] {
+        conn.execute(
+            "UPDATE nodes SET packed=?2 WHERE id=?1",
+            rusqlite::params![small, bad],
+        )
+        .unwrap();
+        for batch in [vec![ids[0], small, ids[20]], vec![large, small]] {
+            let err = db.items_by_ids(&batch, 0, 0).unwrap_err();
+            assert!(
+                ["store_item_unreadable", "io_error"].contains(&err.code.as_str()),
+                "packed={bad} {batch:?}: {err:?}"
+            );
+        }
+    }
     drop(conn);
-    let err = db
-        .items_by_ids(&[ids[0], packed_ids[0], ids[20]], 0, 0)
-        .unwrap_err();
-    assert_eq!(err.code, "store_item_unreadable");
 }
