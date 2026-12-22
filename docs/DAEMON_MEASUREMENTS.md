@@ -20800,3 +20800,80 @@ over the daemon Unix socket:
 
 Zero store-work-per-turn increases, zero failures, and zero warnings
 (`bench.perf_gate` daemon checks: 0 failed, 0 warned).
+
+## Single-commit ungated read-only daemon steps (`step_plan` + `step_run`)
+
+Observed 2026-12-22 on Linux x86_64 (4 cores), matched release builds
+(`CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16`)
+comparing `main` (`33f8d65` / `c043c8b`, same `agent` tree) against
+`perf/daemon-read-step-single-commit`, with the same `sonny` binary (`e249524`).
+
+Every `run_step` of a pure read-only tool (`read`, `echo`, `history`,
+`history_audit`, `history_search`) previously paid two separate writer jobs and
+up to two `fsync`s (`step_open` before execution and `step_close` after), plus
+an `UPDATE audit` and `UPDATE steps` on close. On a 3-`read` script turn,
+daemon steps accounted for 6 of 13 writer commits per turn (46% of daemon
+`fsync`s on a single agent and 2,160 of 7,715 writer jobs at 120 agents).
+
+Ungated, unconfined read-only steps now plan on the reader pool
+(`Database::step_plan`, sharing `plan_step` with `step_open` and seeing
+writer-held answers via `HeldView::answer_held`), fall back to `step_open` on
+the writer whenever refused, gated, confined, errored, or while a `tool_result`
+for the same call is in flight (`Steps::answering`), and commit once on the
+writer in `Database::step_run` (single `INSERT` into `audit` and `steps`,
+`held_steps`, artifacts, and `step_decided` + `step_completed` events in cursor
+order).
+
+### Matched release ABBA (`sonny tool-host` 3-`read` script turns)
+
+3 alternating ABBA rounds (`base, head, head, base, base, head`) per shape
+(`errors=0` on every run):
+
+| Workload | Measure | Base (`c043c8b`) | Head | Change | Ranges |
+| --- | --- | ---: | ---: | ---: | --- |
+| `1×10` (`4 ms` sync) | wall, s | 1.967 | 1.600 | -18.6% | 1.930–2.010 vs 1.560–1.620 (no overlap) |
+| `1×10` (`4 ms` sync) | throughput, calls/s | 5.080 | 6.247 | +23.0% | 4.970–5.170 vs 6.160–6.420 (no overlap) |
+| `1×10` (`4 ms` sync) | turn p50, ms | 200.3 | 166.3 | -17.0% | 199–201 vs 163–169 (no overlap) |
+| `1×10` (`4 ms` sync) | turn p95, ms | 215.3 | 175.7 | -18.4% | 206–230 vs 170–185 (no overlap) |
+| `1×10` (`4 ms` sync) | `commit_fsync` total, ms | 1,422 | 1,099 | -22.7% | `groups 188 -> 162`, `jobs 189 -> 162` |
+| `1×10` (fast disk) | wall, s | 1.413 | 1.253 | -11.3% | 1.380–1.470 vs 1.240–1.280 (no overlap) |
+| `1×10` (fast disk) | throughput, calls/s | 7.073 | 7.993 | +13.0% | 6.800–7.220 vs 7.830–8.080 (no overlap) |
+| `1×10` (fast disk) | turn p50, ms | 142.0 | 125.3 | -11.7% | 141–143 vs 124–128 (no overlap) |
+| `1×10` (fast disk) | turn p95, ms | 155.0 | 139.3 | -10.1% | 148–168 vs 135–147 (no overlap) |
+| `120×3` (`4 ms` sync) | wall, s | 5.087 | 4.630 | -9.0% | 4.880–5.280 vs 4.580–4.700 (no overlap) |
+| `120×3` (`4 ms` sync) | throughput, calls/s | 70.87 | 77.77 | +9.7% | 68.17–73.83 vs 76.60–78.58 (no overlap) |
+| `120×3` (`4 ms` sync) | turn p50, ms | 1,570 | 1,434 | -8.7% | 1,509–1,656 vs 1,403–1,459 (no overlap) |
+| `120×3` (`4 ms` sync) | turn p95, ms | 2,001 | 1,781 | -11.0% | 1,831–2,102 vs 1,729–1,845 (overlap) |
+| `120×3` (`4 ms` sync) | store `queued_ms` / `jobs` | 259,337 ms / 7,715 | 188,306 ms / 6,641 | -27.4% / -13.9% | `step_open 1080->0`, `step_run 1080` |
+| `120×3` (`1 ms` sync) | wall, s / p50, ms | 4.467 / 1,382 | 4.343 / 1,336 | -2.8% / -3.3% | overlap (`jobs 7,715 -> 6,641`) |
+| `120×3` (fast disk) | wall, s / p50, ms | 4.503 / 1,378 | 4.380 / 1,296 | -2.7% / -6.0% | overlap (`queued_ms 161.2 -> 114.0 s`) |
+
+### Counter-workloads (3 ABBA rounds, 40 steps/run)
+
+| Workload | Base ms/step | Head ms/step | Change | Ranges |
+| --- | ---: | ---: | ---: | --- |
+| Gated `read` (`gate_daemon_steps`, fallback to `step_open`) | 28.513 | 29.179 | +2.3% | 28.269–28.773 vs 27.963–30.332 (overlap; `step_plan` 6 ms / 40 steps = ~150 µs/step) |
+| Mutating `write` step (bypasses `step_plan`) | 15.826 | 14.622 | -7.6% | 15.769–15.935 vs 14.329–15.077 (`step_plan=0`, `step_run=0`) |
+
+### Matched daemon `bench.perf_gate` screen
+
+2 alternating rounds per side (`base/head`, `head/base`), same binaries
+(`sonny` screen omitted as no Sonny code changed):
+
+| Bench | Measure | Base (`c043c8b`) | Head | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 81.827 | 83.119 | +1.6% |
+| admission | burst submit p99, ms | 22.685 | 23.153 | +2.1% |
+| completion | release to terminal p99, ms | 36.127 | 36.981 | +2.4% |
+| footprint | idle RSS, MiB | 21.766 | 22.525 | +3.5% |
+| footprint | per idle bot, KiB | 2.812 | 2.522 | -10.3% |
+| footprint | RSS after a turn each, MiB | 35.859 | 35.893 | +0.1% |
+| footprint | CPU per turn, ms | 1.479 | 1.487 | +0.5% |
+| footprint | written to disk per turn, KiB | 30.642 | 31.072 | +1.4% |
+| lifecycle | CPU, s | 1.370 | 1.275 | -6.9% |
+| lifecycle | p95 turn, ms | 656.154 | 651.061 | -0.8% |
+| lifecycle | peak RSS, MiB | 33.842 | 34.354 | +1.5% |
+
+`store_jobs_per_turn` is identical (`6.007` vs `6.007`); zero daemon failures
+and zero warnings.
+

@@ -2663,6 +2663,40 @@ impl StepAsk {
         }
     }
 }
+/// What a pure read-only daemon step decided on the reader pool, held until
+/// it finishes and commits in one [`Database::step_run`].
+pub struct DeferredStep {
+    pub capture: Arc<Capture>,
+    pub(crate) facts: audit::Facts,
+    pub(crate) ruled: bool,
+    pub(crate) started_ms: u64,
+}
+/// How a read-only daemon step was planned on a reader connection.
+pub enum StepPlanned {
+    /// Allowed ungated and unconfined: run now and commit in one
+    /// [`Database::step_run`].
+    Deferred(DeferredStep),
+    /// Needs link reading off the runtime thread before planning again.
+    Learn { capture: Arc<Capture> },
+    /// Refused, gated, or confined: fall back to [`Database::step_open`] on
+    /// the writer.
+    Open,
+}
+enum StepDecision {
+    Learn {
+        capture: Arc<Capture>,
+    },
+    Ready {
+        capture: Arc<Capture>,
+        id: String,
+        lifted: bool,
+        confined: bool,
+        ruled: bool,
+        facts: audit::Facts,
+        refusal: Option<(Error, bool)>,
+        gates: Vec<CallGate>,
+    },
+}
 /// How a daemon step was decided, in the store job that decided it.
 pub enum StepOpened {
     /// Allowed, recorded and marked started: the daemon runs it, confined
@@ -2671,6 +2705,10 @@ pub enum StepOpened {
         capture: Arc<Capture>,
         confined: bool,
     },
+    /// Pure read-only step allowed ungated and unconfined on the reader pool;
+    /// nothing written to the store until [`Database::step_run`] commits its
+    /// start and end together.
+    Deferred(DeferredStep),
     /// Refused before it ran, recorded so: what its asker reads.
     Refused { capture: Arc<Capture>, reply: Value },
     /// Put to a gate, as a step its client puts there is: the daemon runs
@@ -16417,22 +16455,15 @@ impl Database {
         tx.commit()?;
         self.stepped(&bot, turn, &request, resumed, data)
     }
-    /// Decide a daemon step of an answered call, as the same call from the
-    /// model would be decided, against what the call captured at its first
-    /// step (`captured`, or read now): validated, ruled, gated and confined
-    /// by one plan. Allowed, it is recorded and marked started in this one
-    /// job: its row in the audit trail, and a `step_decided` event in the
-    /// shape a judge of a later call reads. Refused, it is recorded so.
-    /// Gated, it waits on its gates as a step its client asks about does,
-    /// and on the gates that name its call's tool too when that tool says
-    /// they judge its daemon steps.
-    pub fn step_open(
-        &mut self,
-        ask: &StepAsk,
-        captured: Option<Arc<Capture>>,
+    /// Check that `name`'s call `call_id` of `turn` is waiting to take steps
+    /// at `now_ms`. Returns `(parent_tool, lifted)`.
+    fn verify_step_call(
+        &self,
+        name: &str,
+        turn: i64,
+        call_id: &str,
         now_ms: u64,
-    ) -> Result<StepOpened> {
-        let (name, turn, call_id) = (ask.bot.as_str(), ask.turn, ask.call_id.as_str());
+    ) -> Result<(String, bool)> {
         self.step_turn(name, turn, Some(call_id))?;
         let call: Option<(String, bool, Option<String>, i64, bool, bool)> = self
             .conn
@@ -16465,11 +16496,8 @@ impl Database {
             return fail_with("invalid_step", COMMAND_STEPS);
         }
         // A running turn's answer is held, or taken by the turn, and not
-        // yet stored.
-        let held = self
-            .live
-            .get(&turn)
-            .is_some_and(|live| live.answers.contains_key(call_id) || live.taken.contains(call_id));
+        // yet stored. `held_view` sees both writer `live` and reader `Shared`.
+        let held = self.held_view().answer_held(turn, call_id);
         if answered || held {
             return fail("call_already_answered");
         }
@@ -16481,6 +16509,35 @@ impl Database {
         if !untimed && now_ms >= expires_ms.max(0) as u64 {
             return fail_with("no_pending_call", "the call ran out of time");
         }
+        Ok((parent, lifted))
+    }
+
+    fn step_reused(&self, turn: i64, id: &str, call_id: &str, step: &str) -> Result<()> {
+        let reused: bool = self
+            .conn
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM artifacts WHERE turn=?1 AND call_id=?2)
+                    OR EXISTS(SELECT 1 FROM steps WHERE turn=?1 AND call_id=?2)
+                    OR EXISTS(SELECT 1 FROM approvals WHERE turn=?1 AND call_id=?2)",
+            )?
+            .query_row(params![turn, id], |r| r.get(0))?;
+        if reused {
+            return fail_with(
+                "step_exists",
+                format!("step {step} of {call_id} was asked already"),
+            );
+        }
+        Ok(())
+    }
+
+    fn plan_step(
+        &self,
+        ask: &StepAsk,
+        captured: Option<Arc<Capture>>,
+        now_ms: u64,
+    ) -> Result<StepDecision> {
+        let (name, turn, call_id) = (ask.bot.as_str(), ask.turn, ask.call_id.as_str());
+        let (parent, lifted) = self.verify_step_call(name, turn, call_id, now_ms)?;
         let capture = match captured {
             Some(capture) => capture,
             None => Arc::new(self.capture(turn, call_id)?),
@@ -16498,27 +16555,14 @@ impl Database {
             return fail("workspace_required");
         };
         let id = ask.id();
-        let reused: bool = self
-            .conn
-            .prepare_cached(
-                "SELECT EXISTS(SELECT 1 FROM artifacts WHERE turn=?1 AND call_id=?2)
-                    OR EXISTS(SELECT 1 FROM steps WHERE turn=?1 AND call_id=?2)
-                    OR EXISTS(SELECT 1 FROM approvals WHERE turn=?1 AND call_id=?2)",
-            )?
-            .query_row(params![turn, id], |r| r.get(0))?;
-        if reused {
-            return fail_with(
-                "step_exists",
-                format!("step {} of {call_id} was asked already", ask.step),
-            );
-        }
+        self.step_reused(turn, &id, call_id, &ask.step)?;
         let call = ask.call();
         let folder = std::path::Path::new(workspace);
         if bot
             .links_to_learn(std::slice::from_ref(&call), folder, false)
             .is_some()
         {
-            return Ok(StepOpened::Learn { capture });
+            return Ok(StepDecision::Learn { capture });
         }
         let plan = bot.plan(&call, folder, &capture.rules);
         let refusal = if plan.refused_unasked() {
@@ -16556,6 +16600,79 @@ impl Database {
                 .then(|| (Error::with("approval_refused", NEVER_ASKS), true))
         });
         let facts = audit::of_call(&ask.tool, None, plan.in_sandbox());
+        Ok(StepDecision::Ready {
+            capture,
+            id,
+            lifted,
+            confined: plan.confined(),
+            ruled: plan.ruled(),
+            facts,
+            refusal,
+            gates,
+        })
+    }
+
+    /// Plan a pure read-only daemon step on a reader connection. Allowed,
+    /// ungated, unconfined steps defer all writes to one [`Self::step_run`]
+    /// commit once the read completes; refused, gated, or confined steps
+    /// return [`StepPlanned::Open`] so the writer records them authoritatively.
+    pub fn step_plan(
+        &self,
+        ask: &StepAsk,
+        captured: Option<Arc<Capture>>,
+        now_ms: u64,
+    ) -> Result<StepPlanned> {
+        match self.plan_step(ask, captured, now_ms)? {
+            StepDecision::Learn { capture } => Ok(StepPlanned::Learn { capture }),
+            StepDecision::Ready {
+                capture,
+                confined: false,
+                ruled,
+                facts,
+                refusal: None,
+                gates,
+                ..
+            } if gates.is_empty() => Ok(StepPlanned::Deferred(DeferredStep {
+                capture,
+                facts,
+                ruled,
+                started_ms: now_ms,
+            })),
+            StepDecision::Ready { .. } => Ok(StepPlanned::Open),
+        }
+    }
+
+    /// Decide a daemon step of an answered call, as the same call from the
+    /// model would be decided, against what the call captured at its first
+    /// step (`captured`, or read now): validated, ruled, gated and confined
+    /// by one plan. Allowed, it is recorded and marked started in this one
+    /// job: its row in the audit trail, and a `step_decided` event in the
+    /// shape a judge of a later call reads. Refused, it is recorded so.
+    /// Gated, it waits on its gates as a step its client asks about does,
+    /// and on the gates that name its call's tool too when that tool says
+    /// they judge its daemon steps.
+    pub fn step_open(
+        &mut self,
+        ask: &StepAsk,
+        captured: Option<Arc<Capture>>,
+        now_ms: u64,
+    ) -> Result<StepOpened> {
+        let (turn, call_id) = (ask.turn, ask.call_id.as_str());
+        let (capture, id, lifted, confined, ruled, facts, refusal, gates) =
+            match self.plan_step(ask, captured, now_ms)? {
+                StepDecision::Learn { capture } => return Ok(StepOpened::Learn { capture }),
+                StepDecision::Ready {
+                    capture,
+                    id,
+                    lifted,
+                    confined,
+                    ruled,
+                    facts,
+                    refusal,
+                    gates,
+                } => (capture, id, lifted, confined, ruled, facts, refusal, gates),
+            };
+        let bot = &capture.bot;
         let mut decided = json!({"call_id":id,"step_of":call_id,"name":ask.tool,"daemon":true});
         previewed(&mut decided, &ask.tool, &ask.arguments);
         if let Some((error, denied)) = refusal {
@@ -16593,7 +16710,6 @@ impl Database {
                 capture,
             });
         }
-        let confined = plan.confined();
         if !gates.is_empty() {
             let arguments: Value = serde_json::from_str(&ask.arguments)?;
             let arguments = json!({"arguments":arguments,"audit":facts.to_json(),"daemon":true});
@@ -16618,7 +16734,7 @@ impl Database {
             Some(&ask.step),
             &ask.tool,
             facts,
-            if plan.ruled() { "rule" } else { "nobody" },
+            if ruled { "rule" } else { "nobody" },
             "unknown",
             &ask.arguments,
         )?;
@@ -16641,6 +16757,91 @@ impl Database {
         event(&tx, &bot.name, Some(turn), "step_decided", decided)?;
         tx.commit()?;
         Ok(StepOpened::Run { capture, confined })
+    }
+
+    /// Record a pure read-only daemon step planned by [`Self::step_plan`] in
+    /// one writer commit: verifies the call is still waiting and the step id
+    /// is unused, writes its finished audit row, `steps` row, held output,
+    /// any artifacts, and `step_decided` + `step_completed` events together.
+    pub fn step_run(
+        &mut self,
+        ask: &StepAsk,
+        deferred: &DeferredStep,
+        outcome: &Outcome,
+        error: Option<&str>,
+        now_ms: u64,
+    ) -> Result<()> {
+        let (name, turn, call_id) = (ask.bot.as_str(), ask.turn, ask.call_id.as_str());
+        self.verify_step_call(name, turn, call_id, deferred.started_ms)?;
+        let id = ask.id();
+        self.step_reused(turn, &id, call_id, &ask.step)?;
+        let bot = &deferred.capture.bot;
+        let audit_outcome = match error {
+            Some("step_stopped" | "tool_outcome_unknown") => "interrupted",
+            _ if outcome.failed => "failed",
+            _ => "completed",
+        };
+        let tx = Quick::savepoint(&self.conn)?;
+        let row = audit::insert_finished(
+            &tx,
+            deferred.started_ms as i64,
+            now_ms as i64,
+            bot.bot_id,
+            &bot.name,
+            turn,
+            call_id,
+            Some(&ask.step),
+            &ask.tool,
+            deferred.facts,
+            if deferred.ruled { "rule" } else { "nobody" },
+            audit_outcome,
+            &ask.arguments,
+        )?;
+        tx.prepare_cached(
+            "INSERT INTO steps(turn,call_id,step_of,bot,audit,started_ms,ended_ms)
+             VALUES (?1,?2,?3,?4,?5,?6,?7)",
+        )?
+        .execute(params![
+            turn,
+            id,
+            call_id,
+            bot.name,
+            row,
+            deferred.started_ms as i64,
+            now_ms as i64,
+        ])?;
+        self.held_steps
+            .start(turn, &id, row, &ask.tool, &ask.arguments);
+        self.held_steps
+            .end(turn, &id, &outcome.words(), outcome.failed);
+        for (stream, data) in &outcome.artifacts {
+            artifact::put(&tx, turn, &id, stream, data)?;
+        }
+        for (stream, file) in outcome.files.iter() {
+            artifact::put_file(&tx, turn, &id, stream, file)?;
+        }
+        if self.held_steps.bytes > HELD_STEP_BYTES {
+            write_steps(&tx, &self.held_steps.take(None, HeldOf::Turn))?;
+        }
+        let mut decided = json!({"call_id":id,"step_of":call_id,"name":ask.tool,"daemon":true,
+            "decision":"allow","approvals":[]});
+        previewed(&mut decided, &ask.tool, &ask.arguments);
+        event(&tx, &bot.name, Some(turn), "step_decided", decided)?;
+        let mut completed = json!({"call_id":id,"step_of":call_id,"daemon":true,
+            "ms":(now_ms as i64 - deferred.started_ms as i64).max(0)});
+        if outcome.failed {
+            completed["failed"] = json!(true);
+        }
+        if let Some(metrics) = outcome.metrics {
+            completed["metrics"] = metrics.to_json();
+        }
+        if let Some(error) = error {
+            completed["error"] = json!(error);
+        }
+        event(&tx, &bot.name, Some(turn), "step_completed", completed)?;
+        tx.commit()?;
+        outcome.files.recorded();
+        Ok(())
     }
     /// What a call captures at its first daemon step: see [`Capture`]. The
     /// turn's own folder, model and effort, else the bot's as it was while

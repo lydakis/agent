@@ -33217,3 +33217,279 @@ fn items_sent_batches_stubs_packed_and_edge_cases_match_item_by_item() {
     }
     drop(conn);
 }
+
+#[test]
+fn read_only_step_plan_and_single_commit_step_run() {
+    use agent_runtime::store::{Retained, StepAsk, StepPlanned};
+    use agent_runtime::tools::Outcome;
+
+    let (_root, path) = store_path();
+    let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+    let ws = path.parent().unwrap().to_string_lossy().into_owned();
+    let exec = Declared {
+        name: "exec".into(),
+        description: "run script".into(),
+        parameters: json!({"type": "object"}),
+        result: "ok".into(),
+        answered_by: Some("sonny".into()),
+        expire_ms: Some(60_000),
+        grammar: None,
+        steps: true,
+        gate_daemon_steps: false,
+        yields: true,
+        inherit: Inherit::All,
+        kind: None,
+        description_sandboxed: None,
+        ends_turn: false,
+    };
+    let tools = ["read".to_string(), "echo".to_string()];
+    db.create(
+        "Lead",
+        Some(&ws),
+        Binding {
+            tools: &tools,
+            declared: Some(&ToolList::new(vec![exec.clone()]).unwrap()),
+            sets: None,
+            select: None,
+            ..binding()
+        },
+    )
+    .unwrap();
+    let turn = db
+        .begin(
+            "Lead",
+            "req-1",
+            "hi",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    let call = ToolCall {
+        name: "exec".into(),
+        call_id: "c1".into(),
+        arguments: "{}".into(),
+        custom: false,
+        links: Default::default(),
+    };
+    db.append(turn, vec![], std::slice::from_ref(&call), None)
+        .unwrap();
+    db.tool_start(turn, &call, false, false).unwrap();
+
+    // 1. step_plan on a separate read-only connection returns Deferred and writes nothing.
+    let reader = Database::reader(Connection::open(&path).unwrap(), db.shared()).unwrap();
+    let ask1 = StepAsk {
+        bot: "Lead".into(),
+        turn,
+        call_id: "c1".into(),
+        step: "1".into(),
+        tool: "read".into(),
+        arguments: json!({"path": "a.txt"}).to_string(),
+        links: Default::default(),
+    };
+    let StepPlanned::Deferred(deferred1) = reader.step_plan(&ask1, None, 1_000).unwrap() else {
+        panic!("expected StepPlanned::Deferred for ungated read");
+    };
+    let conn = Connection::open(&path).unwrap();
+    let count = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+    assert_eq!(count("SELECT COUNT(*) FROM steps"), 0);
+    assert_eq!(
+        count("SELECT COUNT(*) FROM events WHERE kind IN ('step_decided','step_completed')"),
+        0
+    );
+
+    // 2. step_run commits audit, steps, held_steps, artifacts, and both events in order.
+    let mut out1 = Outcome::text("hello world".into());
+    out1.artifacts
+        .push(("content", Retained::Whole(b"artifact-bytes".to_vec())));
+    db.step_run(&ask1, &deferred1, &out1, None, 1_025).unwrap();
+    assert_eq!(count("SELECT COUNT(*) FROM steps"), 1);
+    let (started_ms, ended_ms): (i64, Option<i64>) = conn
+        .query_row(
+            "SELECT started_ms, ended_ms FROM steps WHERE turn=?1 AND call_id='c1/1'",
+            [turn],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((started_ms, ended_ms), (1_000, Some(1_025)));
+    let (outcome_str, audit_ms, kind, access): (String, i64, String, String) = conn
+        .query_row(
+            "SELECT outcome, ms, kind, access FROM audit WHERE turn=?1 AND call_id='c1' AND step='1'",
+            [turn],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        (
+            outcome_str.as_str(),
+            audit_ms,
+            kind.as_str(),
+            access.as_str()
+        ),
+        ("completed", 25, "file", "read")
+    );
+    let events: Vec<(String, Value)> = conn
+        .prepare(
+            "SELECT kind, data FROM events WHERE turn=?1 AND kind IN ('step_decided','step_completed') ORDER BY id",
+        )
+        .unwrap()
+        .query_map([turn], |r| {
+            let data: String = r.get(1)?;
+            Ok((r.get(0)?, serde_json::from_str(&data).unwrap()))
+        })
+        .unwrap()
+        .map(std::result::Result::unwrap)
+        .collect();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].0, "step_decided");
+    assert_eq!(events[0].1["call_id"], "c1/1");
+    assert_eq!(events[0].1["decision"], "allow");
+    assert_eq!(events[0].1["daemon"], true);
+    assert_eq!(events[1].0, "step_completed");
+    assert_eq!(events[1].1["call_id"], "c1/1");
+    assert_eq!(events[1].1["ms"], 25);
+    assert_eq!(events[1].1["daemon"], true);
+    let artifacts: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM artifacts WHERE turn=?1 AND call_id='c1/1'",
+            [turn],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(artifacts, 1);
+    let ended = db.step_end("Lead", turn, "c1/1").unwrap();
+    assert_eq!(ended["output"], "hello world");
+    assert_eq!(ended["failed"], false);
+
+    // 3. Duplicate step id rejected by both step_plan and step_run with step_exists.
+    assert_eq!(
+        reader
+            .step_plan(&ask1, Some(deferred1.capture.clone()), 1_030)
+            .err()
+            .unwrap()
+            .code,
+        "step_exists"
+    );
+    assert_eq!(
+        db.step_run(&ask1, &deferred1, &out1, None, 1_035)
+            .unwrap_err()
+            .code,
+        "step_exists"
+    );
+
+    // 4. Failed read step commits audit outcome="failed" and step_completed.failed=true.
+    let ask2 = StepAsk {
+        step: "2".into(),
+        ..ask1.clone()
+    };
+    let StepPlanned::Deferred(deferred2) = reader
+        .step_plan(&ask2, Some(deferred1.capture.clone()), 1_040)
+        .unwrap()
+    else {
+        panic!("expected Deferred");
+    };
+    let failed_out = Outcome {
+        failed: true,
+        ..Outcome::text(r#"{"error":"file_not_found"}"#.into())
+    };
+    db.step_run(&ask2, &deferred2, &failed_out, None, 1_045)
+        .unwrap();
+    let audit2: String = conn
+        .query_row(
+            "SELECT outcome FROM audit WHERE turn=?1 AND call_id='c1' AND step='2'",
+            [turn],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(audit2, "failed");
+    assert_eq!(db.step_end("Lead", turn, "c1/2").unwrap()["failed"], true);
+
+    // 5. Call answered before step_run commits returns call_already_answered and writes nothing.
+    let ask3 = StepAsk {
+        step: "3".into(),
+        ..ask1.clone()
+    };
+    let StepPlanned::Deferred(deferred3) = reader
+        .step_plan(&ask3, Some(deferred1.capture.clone()), 1_050)
+        .unwrap()
+    else {
+        panic!("expected Deferred");
+    };
+    db.begin_group().unwrap();
+    db.answer_call("Lead", turn, "c1", Outcome::text("done".into()), 1_055)
+        .unwrap();
+    db.commit_group().unwrap();
+    // Reader sees writer-held answers via Shared::held without waiting for flush.
+    assert_eq!(
+        reader
+            .step_plan(&ask3, Some(deferred1.capture.clone()), 1_056)
+            .err()
+            .unwrap()
+            .code,
+        "call_already_answered"
+    );
+    assert_eq!(
+        db.step_run(&ask3, &deferred3, &out1, None, 1_060)
+            .unwrap_err()
+            .code,
+        "call_already_answered"
+    );
+    assert_eq!(count("SELECT COUNT(*) FROM steps WHERE call_id='c1/3'"), 0);
+
+    // 6. Gated read step (via gate_daemon_steps) returns StepPlanned::Open, never Deferred.
+    let gated_exec = Declared {
+        gate_daemon_steps: true,
+        ..exec
+    };
+    let gates = [Gate {
+        tag: "manual".into(),
+        tools: vec!["exec".into()],
+        sets: vec![],
+        expire_ms: None,
+    }];
+    let gtools = ["read".to_string()];
+    db.create(
+        "Gated",
+        Some(&ws),
+        Binding {
+            tools: &gtools,
+            gate: Some(&gates[0]),
+            declared: Some(&ToolList::new(vec![gated_exec]).unwrap()),
+            sets: None,
+            select: None,
+            ..binding()
+        },
+    )
+    .unwrap();
+    let gturn = db
+        .begin(
+            "Gated",
+            "req-g",
+            "hi",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    db.append(gturn, vec![], std::slice::from_ref(&call), None)
+        .unwrap();
+    db.tool_start(gturn, &call, false, false).unwrap();
+    let gask = StepAsk {
+        bot: "Gated".into(),
+        turn: gturn,
+        call_id: "c1".into(),
+        step: "1".into(),
+        tool: "read".into(),
+        arguments: json!({"path": "a.txt"}).to_string(),
+        links: Default::default(),
+    };
+    assert!(matches!(
+        reader.step_plan(&gask, None, 2_000).unwrap(),
+        StepPlanned::Open
+    ));
+    drop(conn);
+    drop(reader);
+    drop(db);
+}
