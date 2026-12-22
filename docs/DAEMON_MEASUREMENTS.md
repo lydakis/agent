@@ -20542,3 +20542,47 @@ The busy runs' history readers served 1,650 to 1,830 a second on 0.12.18 against
 | 10,000 | 24.6 | 22.4 |
 
 - Even: the steps' ranges lie over each other at every size, and the earlier run on 9ea5c59 was even at 50 and 5,000 too.
+
+## Slim `items_sent` batching, zstd reuse, and `memmem` fast-reject (`perf/daemon-items-by-ids`), 2026-12-22
+
+Observed 2026-12-22 on Linux x86_64 (`perf/daemon-items-by-ids` slim revision,
+based on `7b28b29`, matched release `--locked` builds: base
+`e7ada411f8de2888` vs head `1e8b2d0e598abf8c`). Anchored to
+`bench/load_profile.json` where `store_ops.items_by_ids` is the #2 store
+operation (361.5 s across 186,907 calls, 1.93 ms mean, 387 ms slowest).
+
+Three focused changes in ~62 net production lines across `src/store/db.rs`,
+`src/store/pack.rs`, `src/store/context.rs`, and `Cargo.toml` (`memchr = "2.8"`,
+already in `Cargo.lock`):
+
+1. One WAL read transaction (`self.snapshot`) per multi-query `items_sent` batch
+   instead of taking and dropping SQLite's read lock per item, plus zero-copy
+   stub emission and `Joined::send` capacity reserve.
+2. Rust-side `pack::unpack_into` reusing one `zstd::bulk::Decompressor` and
+   scratch buffer per batch, validating the frame content size when present,
+   reserving fallibly, decompressing into `&mut scratch[..len]`, and normalizing
+   errors to `storage_error`.
+3. `memchr::memmem` raw-byte pre-filters in `without_blank_text` (`"text":"`),
+   `without_thinking` (`thinking"`), and `reasoning` (`"reasoning"`), skipping
+   UTF-8 validation and JSON parsing without colon-restarting regressions.
+
+### Matched release ABBA (`Database::items_sent`, 8 alternating rounds `B,H,H,B,B,H,H,B`)
+
+Warm-cache medians across 1,500-item windows (~3.3 KiB mean, 4.9 MiB total,
+read in 64-item chunks), a 2-item small turn, and 12 × 64 KiB colon-heavy
+timestamped log and compiler diagnostic tool results. Output bytes hash
+identically across base and head on every shape:
+
+| Workload | Base (`7b28b29`) med | Head med | Speedup | Base range | Head range |
+| --- | ---: | ---: | ---: | --- | --- |
+| `packed_1500` (1,403/1,500 zstd-packed) | 80.662 ms | 16.327 ms | 4.94x (-79.8%) | 80.076–81.313 ms | 16.223–16.735 ms |
+| `stubs_1500` (132 stubbed outputs) | 25.744 ms | 12.665 ms | 2.03x (-50.8%) | 25.477–25.835 ms | 12.578–12.754 ms |
+| `plain_1500` (1,500 plain items) | 20.896 ms | 13.700 ms | 1.53x (-34.4%) | 20.672–21.548 ms | 13.519–14.048 ms |
+| `tiny_2` (2-item small batch) | 0.044 ms | 0.039 ms | 1.13x (-11.4%) | 0.044–0.044 ms | 0.039–0.039 ms |
+| `colon_logs_12x64k` (timestamped logs) | 1.924 ms | 1.734 ms | 1.11x (-9.9%) | 1.907–1.927 ms | 1.721–1.767 ms |
+| `colon_diags_12x64k` (compiler diags) | 1.953 ms | 1.737 ms | 1.12x (-11.1%) | 1.943–1.960 ms | 1.729–1.767 ms |
+
+Zero regressions and zero overlapping ranges across all six shapes. No schema
+or store-job count changes; daemon `bench.perf_gate` on this change set showed
+zero warnings and overlapping idle RSS / per-turn CPU.
+

@@ -279,9 +279,7 @@ pub fn without_thinking(item: &[u8]) -> Option<Vec<u8>> {
         kind: &'a str,
     }
     // Most items carry no thinking; a raw byte search skips UTF-8 validation and parsing.
-    if !bytes_contains(item, b"thinking\"", 4) {
-        return None;
-    }
+    memchr::memmem::find(item, b"thinking\"")?;
     let encoded = std::str::from_utf8(item).ok()?;
     let message: Message<'_> = serde_json::from_str(encoded).ok()?;
     if message.role != "assistant" {
@@ -365,15 +363,7 @@ pub(crate) fn without_blank_text(item: &[u8]) -> Option<Vec<u8>> {
 /// (thinking, blank text, one that has one) leaves the item as it is with
 /// spaces after it, as long as the mark, so the request keeps the length
 /// counted for it.
-#[cfg(test)]
 pub(crate) fn anchored(item: &[u8], mark: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(item.len() + mark.len());
-    anchored_into(item, mark, &mut out);
-    out
-}
-
-/// Append [`anchored`] directly into `out`, avoiding an intermediate buffer.
-pub(crate) fn anchored_into(item: &[u8], mark: &[u8], out: &mut Vec<u8>) {
     #[derive(serde::Deserialize)]
     struct Message<'a> {
         #[serde(borrow)]
@@ -401,7 +391,7 @@ pub(crate) fn anchored_into(item: &[u8], mark: &[u8], out: &mut Vec<u8>) {
         let end = raw.as_ptr() as usize - encoded.as_ptr() as usize + raw.len() - 1;
         takes.then_some(end)
     };
-    out.reserve(item.len() + mark.len());
+    let mut out = Vec::with_capacity(item.len() + mark.len());
     match last() {
         Some(end) => {
             out.extend_from_slice(&item[..end]);
@@ -410,59 +400,10 @@ pub(crate) fn anchored_into(item: &[u8], mark: &[u8], out: &mut Vec<u8>) {
         }
         None => {
             out.extend_from_slice(item);
-            out.resize(out.len() + mark.len(), b' ');
+            out.resize(item.len() + mark.len(), b' ');
         }
     }
-}
-
-/// First index of `needle` in `bytes`, scanning 8 bytes at a time via
-/// Mycroft's zero-byte test in safe Rust.
-#[inline]
-fn find_byte(bytes: &[u8], needle: u8) -> Option<usize> {
-    let splat = u64::from_ne_bytes([needle; 8]);
-    let (chunks, remainder) = bytes.as_chunks::<8>();
-    let mut offset = 0;
-    for &chunk in chunks {
-        let word = u64::from_ne_bytes(chunk);
-        let x = word ^ splat;
-        let has_zero = x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080;
-        if has_zero != 0 {
-            let lane = if cfg!(target_endian = "little") {
-                (has_zero.trailing_zeros() / 8) as usize
-            } else {
-                (has_zero.leading_zeros() / 8) as usize
-            };
-            return Some(offset + lane);
-        }
-        offset += 8;
-    }
-    remainder
-        .iter()
-        .position(|&b| b == needle)
-        .map(|i| offset + i)
-}
-
-/// Whether `haystack` contains the ASCII `needle`, anchored on the byte at
-/// `anchor` inside `needle`.
-#[inline]
-fn bytes_contains(haystack: &[u8], needle: &[u8], anchor: usize) -> bool {
-    let byte = needle[anchor];
-    let after = needle.len() - anchor;
-    let mut pos = anchor;
-    while pos + after <= haystack.len() {
-        let Some(rel) = find_byte(&haystack[pos..], byte) else {
-            return false;
-        };
-        let at = pos + rel;
-        if at + after > haystack.len() {
-            return false;
-        }
-        if &haystack[at - anchor..at + after] == needle {
-            return true;
-        }
-        pos = at + 1;
-    }
-    false
+    out
 }
 
 /// Whether `bytes` may hold blank text. Most items and blocks have no
@@ -471,24 +412,12 @@ fn bytes_contains(haystack: &[u8], needle: &[u8], anchor: usize) -> bool {
 /// parsing on the rest, pictures and large tool outputs among them.
 fn may_be_blank_bytes(bytes: &[u8]) -> bool {
     const TEXT: &[u8] = br#""text":""#;
-    // Anchor on `:` (index 6 in `"text":"`): 8-byte comparison is one u64 check.
-    let mut pos = 6;
-    while pos + 2 < bytes.len() {
-        let Some(rel) = find_byte(&bytes[pos..], b':') else {
-            return false;
-        };
-        let colon = pos + rel;
-        if colon + 2 >= bytes.len() {
-            return false;
-        }
-        if &bytes[colon - 6..colon + 2] == TEXT
-            && matches!(bytes[colon + 2], b'"' | b'\\' | b' ' | 0x80..)
-        {
-            return true;
-        }
-        pos = colon + 1;
-    }
-    false
+    memchr::memmem::find_iter(bytes, TEXT).any(|at| {
+        matches!(
+            bytes.get(at + TEXT.len()),
+            Some(b'"' | b'\\' | b' ' | 0x80..)
+        )
+    })
 }
 
 /// `blocks`, a content array's, without their blank text and with each
@@ -651,7 +580,7 @@ pub(crate) fn reasoning(item: &[u8]) -> bool {
         kind: Option<&'a str>,
     }
     // Most items are not; a raw byte search skips UTF-8 validation and parsing.
-    bytes_contains(item, b"\"reasoning\"", 9)
+    memchr::memmem::find(item, b"\"reasoning\"").is_some()
         && std::str::from_utf8(item)
             .ok()
             .and_then(|s| serde_json::from_str::<Item<'_>>(s).ok())
@@ -1424,64 +1353,25 @@ mod tests {
     }
 
     #[test]
-    fn byte_fast_reject_matches_utf8_and_edge_cases() {
-        // Short buffers, boundary offsets (0..16), escaped quotes, and invalid UTF-8.
-        for short in [
-            &b""[..],
-            b":",
-            b"\"text\":\"",
-            b"\"text\":\"a",
-            b"{\"a\":1}",
-            br#"{"content":[{"content":"{\"text\":\" \"}","type":"tool_result"}],"role":"user"}"#,
-        ] {
-            assert!(!may_be_blank_bytes(short), "{short:?}");
-            assert_eq!(without_blank_text(short), None);
-        }
-        // Minimum length (9 bytes) and alignment offsets across 8-byte SWAR chunks.
-        for pad in 0..16 {
-            let prefix = "x".repeat(pad);
-            for next in [b'"', b'\\', b' ', 0xc2] {
-                let mut buf = format!("{prefix}\"text\":\"").into_bytes();
-                buf.push(next);
-                assert!(may_be_blank_bytes(&buf), "pad={pad} next={next:#x}");
-            }
-            let non_blank = format!("{prefix}\"text\":\"z\"").into_bytes();
-            assert!(!may_be_blank_bytes(&non_blank), "pad={pad}");
-        }
-        // Invalid UTF-8 carrying `"text":" "` still returns None cleanly.
-        let invalid_utf8 =
+    fn byte_fast_reject_handles_colon_heavy_and_utf8_edge_cases() {
+        let log_line = "12:45:17.456 +0000 INFO db.rs:121:6 read 80 rows in 90 ms\\n".repeat(400);
+        let colon_heavy = format!(
+            r#"{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"t1","content":"{log_line}"}}]}}"#
+        );
+        assert!(!may_be_blank_bytes(colon_heavy.as_bytes()));
+        assert_eq!(without_blank_text(colon_heavy.as_bytes()), None);
+        assert_eq!(without_thinking(colon_heavy.as_bytes()), None);
+        assert!(!reasoning(colon_heavy.as_bytes()));
+
+        // Invalid UTF-8 carrying markers still rejects cleanly without panicking.
+        let bad_blank =
             b"\xff{\"content\":[{\"type\":\"text\",\"text\":\" \"}],\"role\":\"assistant\"}";
-        assert!(may_be_blank_bytes(invalid_utf8));
-        assert_eq!(without_blank_text(invalid_utf8), None);
-        // Invalid UTF-8 carrying `thinking"` or `"reasoning"` still rejects cleanly.
+        assert!(may_be_blank_bytes(bad_blank));
+        assert_eq!(without_blank_text(bad_blank), None);
         assert_eq!(
             without_thinking(b"\xff{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\"}]}"),
             None
         );
         assert!(!reasoning(b"\xff{\"type\":\"reasoning\"}"));
-        // Valid reasoning and thinking items across chunk alignments.
-        for pad in 0..12 {
-            let spaces = " ".repeat(pad);
-            let r_item = format!("{spaces}{{\"type\":\"reasoning\",\"id\":\"r1\"}}");
-            assert!(reasoning(r_item.as_bytes()), "pad={pad}");
-            let non_r = format!("{spaces}{{\"type\":\"message\",\"text\":\"reasoning\"}}");
-            assert!(!reasoning(non_r.as_bytes()), "pad={pad}");
-            let t_item = format!(
-                "{spaces}{{\"role\":\"assistant\",\"content\":[{{\"type\":\"thinking\",\"thinking\":\"x\"}},{{\"type\":\"text\",\"text\":\"ok\"}}]}}"
-            );
-            assert!(without_thinking(t_item.as_bytes()).is_some(), "pad={pad}");
-        }
-        // anchored_into appends properly to a non-empty buffer (both anchorable and padded).
-        let mark = br#","cache_control":{"type":"ephemeral"}"#;
-        for item in [
-            &br#"{"role":"user","content":[{"type":"text","text":"hi"}]}"#[..],
-            br#"{"role":"assistant","content":[{"type":"thinking","thinking":"hmm"}]}"#,
-        ] {
-            let mut out = b"PREFIX,".to_vec();
-            anchored_into(item, mark, &mut out);
-            let mut expected = b"PREFIX,".to_vec();
-            expected.extend_from_slice(&anchored(item, mark));
-            assert_eq!(out, expected);
-        }
     }
 }

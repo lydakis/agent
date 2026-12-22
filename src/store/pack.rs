@@ -41,25 +41,40 @@ pub fn unpack(packed: &[u8], len: usize) -> Result<Vec<u8>> {
     Ok(item)
 }
 
-/// Unpack `packed` into `scratch`, reusing `decompressor` across a batch
-/// so reading packed items creates one zstd context instead of one per row.
+/// Unpack `packed` into `scratch`, reusing `decompressor` across a batch so
+/// reading packed items creates one zstd context instead of one per row.
+/// Validates the frame content size when present, reserves fallibly, writes
+/// into `&mut scratch[..len]` so corrupt lengths fail independently of prior
+/// capacity, and returns `storage_error` matching the SQL `unpack()` UDF.
 pub fn unpack_into<'a>(
     decompressor: &mut Option<zstd::bulk::Decompressor<'static>>,
     packed: &[u8],
     len: usize,
     scratch: &'a mut Vec<u8>,
 ) -> Result<&'a [u8]> {
+    let err = || Error::new("storage_error");
+    match zstd::zstd_safe::get_frame_content_size(packed) {
+        Ok(Some(expected)) if expected != len as u64 => return Err(err()),
+        Ok(_) => {}
+        Err(_) => return Err(err()),
+    }
     let decompressor = match decompressor {
         Some(existing) => existing,
-        None => decompressor.insert(zstd::bulk::Decompressor::new()?),
+        None => decompressor.insert(zstd::bulk::Decompressor::new().map_err(|_| err())?),
     };
-    scratch.clear();
-    scratch.reserve(len);
-    let written = decompressor.decompress_to_buffer(packed, scratch)?;
-    if written != len {
-        return Err(Error::new("store_item_unreadable"));
+    if scratch.len() < len {
+        scratch
+            .try_reserve(len - scratch.len())
+            .map_err(|_| err())?;
+        scratch.resize(len, 0);
     }
-    Ok(scratch.as_slice())
+    let written = decompressor
+        .decompress_to_buffer(packed, &mut scratch[..len])
+        .map_err(|_| err())?;
+    if written != len {
+        return Err(err());
+    }
+    Ok(&scratch[..len])
 }
 
 /// `plain`, a file, packed into `into` as one zstd frame at Codex's level,

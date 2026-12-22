@@ -32537,8 +32537,8 @@ fn items_sent_batches_stubs_packed_and_edge_cases_match_item_by_item() {
     let (_root, path) = store_path();
     let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
     db.create("Bob", Some("/synthetic"), binding()).unwrap();
-    // Build a 130-node lineage spanning all fixed-arity IN buckets (1, 4, 16, 64, >64)
-    // with regular items, stubbed tool results, thinking blocks, blank text, and zstd-packed rows.
+    // Build a 130-node lineage covering batch sizes from 0..=130 with regular items,
+    // stubbed tool results, thinking blocks, blank text, and zstd-packed rows.
     let conn = Connection::open(&path).unwrap();
     conn.execute_batch("PRAGMA foreign_keys=OFF;").unwrap();
     let mut ids = Vec::new();
@@ -32586,9 +32586,10 @@ fn items_sent_batches_stubs_packed_and_edge_cases_match_item_by_item() {
             (raw, 0, Some(st), None)
         } else if i % 7 == 0 {
             // Zstd-packed item
+            let repeats = if packed_ids.is_empty() { 400 } else { 40 };
             let plain = format!(
                 r#"{{"role":"user","content":[{{"type":"text","text":"packed payload {i} {}"}}]}}"#,
-                "hello world ".repeat(40)
+                "hello world ".repeat(repeats)
             )
             .into_bytes();
             let compressed = zstd::bulk::compress(&plain, 3).unwrap();
@@ -32678,23 +32679,24 @@ fn items_sent_batches_stubs_packed_and_edge_cases_match_item_by_item() {
         let mut joined = Joined::default();
         let mut expected = Vec::new();
         for &id in slice {
-            db.items_sent_into(
-                &[id],
-                strip,
-                reasoning,
-                elided,
-                &marks,
-                &replaced,
-                anchor,
-                &mut joined,
-                &mut expected,
-            )
-            .unwrap();
+            let chunk = db
+                .items_sent(
+                    &[id],
+                    strip,
+                    reasoning,
+                    elided,
+                    &marks,
+                    &replaced,
+                    anchor,
+                    &mut joined,
+                )
+                .unwrap();
+            expected.extend_from_slice(&chunk);
         }
         expected
     };
 
-    // Verify exact byte-for-byte parity across every bucket boundary and elision floor.
+    // Verify exact byte-for-byte parity across chunk sizes and elision floors.
     for len in [0usize, 1, 2, 4, 5, 16, 17, 64, 65, 130] {
         let slice = &ids[..len];
         for elided in [0, ids[40], i64::MAX] {
@@ -32717,29 +32719,11 @@ fn items_sent_batches_stubs_packed_and_edge_cases_match_item_by_item() {
                     got, expected,
                     "len={len} elided={elided} strip={strip:?} reasoning={reasoning}"
                 );
-                // Also verify chunked streaming with pre-sized `items_sent_into`.
-                let mut joined = Joined::default();
-                let mut streamed = Vec::with_capacity(expected.len());
-                for part in slice.chunks(17) {
-                    db.items_sent_into(
-                        part,
-                        strip,
-                        reasoning,
-                        elided,
-                        &marks,
-                        &replaced,
-                        anchor,
-                        &mut joined,
-                        &mut streamed,
-                    )
-                    .unwrap();
-                }
-                assert_eq!(streamed, expected, "streamed len={len} elided={elided}");
             }
         }
     }
 
-    // Unsorted and duplicate ids fall back cleanly with exact parity.
+    // Unsorted and duplicate ids preserve exact parity.
     let unsorted = vec![ids[20], ids[5], stub_ids[0], ids[5], packed_ids[0], ids[0]];
     let expected = single_ref(&unsorted, Strip::from(i64::MAX), true, i64::MAX, None);
     let got = db
@@ -32756,7 +32740,7 @@ fn items_sent_batches_stubs_packed_and_edge_cases_match_item_by_item() {
         .unwrap();
     assert_eq!(got, expected);
 
-    // Missing node ID at start, middle, and end of ascending batch errors cleanly.
+    // Missing node ID at start, middle, and end errors cleanly.
     let missing = 999_999i64;
     for bad in [
         vec![1, ids[0], ids[1]],
@@ -32767,16 +32751,33 @@ fn items_sent_batches_stubs_packed_and_edge_cases_match_item_by_item() {
         assert!(db.items_by_ids(&bad, 0, i64::MAX).is_err(), "{bad:?}");
     }
 
-    // Corrupt packed length fails cleanly with `store_item_unreadable`.
+    // Corrupt packed lengths (+/-1 and negative) return `storage_error`
+    // consistently both alone and immediately after a larger packed row
+    // (independent of scratch buffer capacity).
+    let (large_packed, small_packed) = (packed_ids[0], packed_ids[1]);
     let conn = Connection::open(&path).unwrap();
-    conn.execute(
-        "UPDATE nodes SET packed=packed+1 WHERE id=?1",
-        [packed_ids[0]],
-    )
-    .unwrap();
+    let orig_small: i64 = conn
+        .query_row(
+            "SELECT packed FROM nodes WHERE id=?1",
+            [small_packed],
+            |r| r.get(0),
+        )
+        .unwrap();
+    for bad_len in [orig_small - 1, orig_small + 1, -1] {
+        conn.execute(
+            "UPDATE nodes SET packed=?2 WHERE id=?1",
+            rusqlite::params![small_packed, bad_len],
+        )
+        .unwrap();
+        let alone = db.items_by_ids(&[small_packed], 0, 0).unwrap_err();
+        assert_eq!(alone.code, "storage_error", "alone bad_len={bad_len}");
+        let after_large = db
+            .items_by_ids(&[large_packed, small_packed], 0, 0)
+            .unwrap_err();
+        assert_eq!(
+            after_large.code, "storage_error",
+            "after_large bad_len={bad_len}"
+        );
+    }
     drop(conn);
-    let err = db
-        .items_by_ids(&[ids[0], packed_ids[0], ids[20]], 0, 0)
-        .unwrap_err();
-    assert_eq!(err.code, "store_item_unreadable");
 }
