@@ -442,6 +442,33 @@ class AcpTests(ModelFixture):
         self.assertEqual((sent['status'], sent['turn']), ('withdrawn', None))
         self.assertEqual(self.daemon.request('turns', bot='calc.lead')['result']['turns'], [])
 
+    def test_a_turn_stopped_with_a_prompt_in_line_says_so_and_the_session_runs_on(self):
+        """On a thread that watched the turn from its start, and on one that
+        came back partway, whose first state is where it stands, no end."""
+        repo = self.repo()
+        self.daemon.request('create', bot='calc.lead', workspace=str(repo), model='openai/synthetic-model',
+                            instructions='Lead.', sets=LEAD, approve_sets=GATED, approver='manual')
+        thread, session = self.open(repo)
+        self.adopt(thread, session)
+        self.model.call_script = [('start_task', {'title': 'Fix the sums', 'name': 'fix', 'brief': 'Fix calc.py.'})]
+        waits = lambda m: m.get('method') == 'session/request_permission'
+        thread.ask('session/prompt', {'sessionId': session, 'prompt': self.wrapped('script')})
+        thread.until(waits)
+        turn = self.daemon.request('inspect', bot='calc.lead')['result']['running_turn']
+        self.daemon.request('submit', bot='calc.lead', request_id='next', prompt='hello', delivery='queue')
+        back = Thread(self, self.env, repo)
+        back.init()
+        back.ask('session/resume', {'sessionId': session, 'cwd': str(repo), 'mcpServers': []})
+        back.until(waits)
+        self.daemon.request('interrupt', bot='calc.lead', turn=turn)
+        for client in (thread, back):
+            client.until(lambda m: m.get('params', {}).get('update', {}).get('stopReason') == 'end_turn')
+            states = [(u['state'], u.get('stopReason')) for u in client.updates(session)
+                      if u['sessionUpdate'] == 'state_update']
+            stopped = states.index(('idle', 'cancelled'))
+            self.assertEqual(states[stopped + 1:], [('running', None), ('idle', 'end_turn')])
+        self.assertEqual([state for state in states[:stopped] if state[1]], [])
+
     def test_a_call_a_message_lifted_is_put_to_a_thread_that_comes_back(self):
         repo = self.repo()
         self.daemon.request('create', bot='calc.lead', workspace=str(repo), model='openai/synthetic-model',

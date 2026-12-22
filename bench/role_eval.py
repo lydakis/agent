@@ -768,6 +768,9 @@ class Acp:
 
     # Seconds between answering the tasks' calls while a request is out.
     SERVE = 5
+    # Seconds within which a `running` after a turn's end is the session
+    # running on to a prompt in line, which Sonny writes right behind it.
+    RUNS_ON = .5
 
     def __init__(self, sonny, env, cwd, log, home, tasks=None):
         self.home = Path(home)
@@ -792,6 +795,8 @@ class Acp:
         # Each end of a session's work: (line, time, session, update); and
         # the line each message showed at, by session and message id.
         self.ends, self.shown = [], {}
+        # Each session's end that no state followed yet.
+        self.ended = {}
         # When each answer came, for a prompt left out while the day goes on.
         self.at = {}
         self.last = time.monotonic()
@@ -811,9 +816,14 @@ class Acp:
             self.log.flush()
             m = json.loads(line)
             update = (m.get('params') or {}).get('update') or {}
-            if m.get('method') == 'session/update' and update.get('sessionUpdate') == 'state_update' \
-                    and 'stopReason' in update:
-                self.ends.append((self.read_lines, time.time(), m['params'].get('sessionId'), update))
+            if m.get('method') == 'session/update' and update.get('sessionUpdate') == 'state_update':
+                session = m['params'].get('sessionId')
+                last = self.ended.pop(session, None)
+                if 'stopReason' in update:
+                    self.ended[session] = end = (self.read_lines, time.time(), session, update)
+                    self.ends.append(end)
+                elif last and update.get('state') == 'running' and time.time() - last[1] < self.RUNS_ON:
+                    self.ends.remove(last)
             elif m.get('method') == 'session/update' and update.get('sessionUpdate') == 'user_message':
                 self.shown.setdefault((m['params'].get('sessionId'), update.get('messageId')), self.read_lines)
             elif m.get('method') == 'session/request_permission':
@@ -843,8 +853,9 @@ class Acp:
         """Request `rid`'s answer once it is done, else None. A prompt
         answered with its `messageId` (ACP version 2) is done when the work
         it joined ended, the first end after the session showed its
-        message: its answer then says how, as the `stopReason` and `error`
-        of that end, and `at` when."""
+        message that the session did not run straight on from, as it does
+        from a turn's end to a prompt in line: its answer then says how, as
+        the `stopReason` and `error` of that end, and `at` when."""
         answer = self.answers.get(rid)
         method, session = self.asked.get(rid, (None, None))
         if answer is None or method != 'session/prompt' or 'messageId' not in (answer.get('result') or {}):
@@ -853,7 +864,7 @@ class Acp:
         if shown is None:
             return None
         end = next((e for e in self.ends if e[0] > shown and e[2] == session), None)
-        if end is None:
+        if end is None or time.time() - end[1] < self.RUNS_ON:
             return None
         _, at, _, update = end
         self.at[rid] = at
