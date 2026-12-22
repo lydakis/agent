@@ -3517,12 +3517,14 @@ pub async fn run(config: Configuration) -> Result<()> {
     let wait =
         owner_until.map(|until| until.saturating_duration_since(tokio::time::Instant::now()));
     let (owned, owning) = tokio::sync::oneshot::channel();
+    let upgrade = std::sync::Arc::<agent_runtime::store::Upgrade>::default();
     let opening = Store::open_owning(
         &config.store,
         limits.readers,
         config.durability,
         wait,
         owned,
+        upgrade.clone(),
     );
     tokio::pin!(opening);
     // The socket is taken the moment the store is this daemon's, before the
@@ -3537,9 +3539,14 @@ pub async fn run(config: Configuration) -> Result<()> {
         Ok(()) = owning, if config.socket.is_some() => {
             if let Some(socket) = &config.socket {
                 let (owner, listener) = socket::Owner::bind(socket, owner_until).await?;
-                let mut line = serde_json::to_vec(&json!({"event": "starting",
-                    "protocol": agent_client::PROTOCOL, "pid": std::process::id()}))?;
-                line.push(b'\n');
+                let line = move || {
+                    let mut line = json!({"event": "starting",
+                        "protocol": agent_client::PROTOCOL, "pid": std::process::id()});
+                    if let Some(upgrade) = upgrade.json() {
+                        line["upgrade"] = upgrade;
+                    }
+                    format!("{line}\n").into_bytes()
+                };
                 let (ready, readied) = tokio::sync::oneshot::channel();
                 early = Some((owner, ready, tokio::spawn(session::starting(listener, line, readied))));
             }

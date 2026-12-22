@@ -135,7 +135,13 @@ sending partial data. A daemon listens from the moment its store is its own,
 before the store's own opening (an upgrade can make that minutes long): until
 it is ready, it greets each connection with
 `{"event":"starting","protocol":P,"pid":N}` as it comes and every two seconds
-after, then with `ready` as usual. Each `starting` line gives the client ten
+after, then with `ready` as usual. While it upgrades the store the line also
+says how far it has come, `"upgrade":{"from":S,"to":S,"elapsed_ms":N,
+"percent":N}`: `percent` is there while it builds the indexes the new schema
+adds, counted in SQLite's own operations against an estimate from a sample of
+each table, a table counting by its size, and left out while there is no
+telling. A command that waits says such a line on stderr each time the
+percentage moves. Each `starting` line gives the client ten
 seconds more, so a command meeting a daemon that upgrades its store waits for
 it rather than taking it for none and starting another, which could only
 lose the store to it. Other CLI commands also allow ten seconds to connect and
@@ -3767,9 +3773,13 @@ it, as Codex's worker stopping itself ends its turn; so does the fixed
 `answered_by`). The bot counts its open round's results still to carry
 the mark (`ending`, schema 123), so a turn cut off after such a round ends
 at the next start rather than calling the model again. Such a turn has no
-final message, whatever the model wrote beside the calls, as Codex drops
-the commentary around a stop: its `turn_finished` says
-`"ended_by_call": true`, and `wait` gives it no text (protocol 117).
+reply, whatever the model wrote beside the calls: its `turn_finished` says
+`"ended_by_call": true`, and `wait` gives it no text (protocol 117). One
+whose bot is closed as it ends hands back the last text it wrote in that
+turn, beside a call or in an earlier round, whichever call ended it: a
+helper that answers and then closes itself has answered. Its
+`turn_finished` names that text's node as `reply_node`, and `wait` gives
+the text; one that wrote none has neither (protocol 147).
 
 `spawn_agent` and `close_agent` make and close agents the same way, as
 Codex's `spawn_agent` and `close_agent` do, and `interrupt_agent` stops
@@ -4344,8 +4354,8 @@ commands with it, and it fails `stopped`. Sonny runs it on a linked machine
 for the host's agents, held, as Codex's exec server runs an environment's
 calls.
 
-`agent sandbox` exits as its command does, or 125 when it
-could not run it (a usage error, no sandbox here, the bot not found), as
+`agent sandbox` exits as its command does, or 125 when it could not run it
+(a usage error, a sandbox that could not be made, the bot not found), as
 `env` and `timeout` do, with the error on stderr.
 
 ### Domains
@@ -5603,8 +5613,9 @@ The CLI turns a mode into a gate. `run --new --approval manual`, or
 `AGENT_APPROVAL=manual`, gates every tool of the new bot but `history`,
 `wait`, `echo` and `web_search`, tagged `manual`; `--approve LIST` picks the
 tools instead, and `fork` takes both. `full`, the default, gates nothing.
-`auto` gates the same tools but `read`, tagged `auto`, with a 105 s
-expiry (the approver's 90 s review budget plus margin), and refuses with
+`auto` gates the same tools but `read`, tagged `auto`, with a 195 s
+expiry (the approver's 90 s to read the evidence and 90 s to judge it,
+plus margin), and refuses with
 `approver_not_serving`, before any bot is made, when no session serves
 `auto`: the CLI decides nothing. The approver is a client of its own,
 Sonny's reviewer, `sonny reviewer [--tag TAG] [--model PROVIDER/MODEL]

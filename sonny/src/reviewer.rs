@@ -42,8 +42,9 @@ pub struct Settings {
     pub speed: Option<String>,
     /// The environment note the reviewer always sees.
     pub note: Option<String>,
-    /// `[reviewer] timeout_ms`: how long a round may wait for its verdict,
-    /// every attempt included; unset, Codex's 90 s; 0, as long as it takes.
+    /// `[reviewer] timeout_ms`: how long a round's evidence may take to
+    /// read, and again how long the judge may take, every attempt included;
+    /// unset, Codex's 90 s each; 0, as long as it takes.
     pub timeout_ms: Option<u64>,
     /// `[context_windows]`: the windows the person says models have, the
     /// judge's among them.
@@ -209,8 +210,8 @@ const VERDICT: judge::Reply = judge::Reply {
 
 struct Judge {
     base: judge::Base,
-    /// How long a round may wait for its verdict, from its announcement;
-    /// 0 for as long as it takes.
+    /// How long a round's evidence may take to read, from its announcement,
+    /// and again how long the judge may take; 0 for as long as it takes.
     deadline_ms: u64,
     /// What the state may take, in bytes, for the judge model's window
     /// ([`policy::state_bytes`]).
@@ -605,12 +606,16 @@ async fn round(shared: Arc<Shared>, bot: String, turn: i64, calls: Vec<Value>) {
         .filter_map(|call| call["announced_ms"].as_i64())
         .min()
         .unwrap_or_else(epoch_ms);
-    // No deadline is a year's: no round waits that long.
-    let left = match shared.judge.deadline_ms {
+    // No limit is a year's: no round waits that long.
+    let limit = Duration::from_millis(match shared.judge.deadline_ms {
         0 => 365 * 24 * 3600 * 1000,
-        ms => (announced + ms as i64 - epoch_ms()).max(0) as u64,
+        ms => ms,
+    });
+    let waited = Duration::from_millis((epoch_ms() - announced).max(0) as u64);
+    let mut left = Left {
+        reading: limit.saturating_sub(waited),
+        judging: limit,
     };
-    let deadline = started + Duration::from_millis(left);
     let counts = &calls[0]["denials"][&shared.tag];
     let (in_row, recent) = (
         counts["in_row"].as_u64().unwrap_or(0),
@@ -646,23 +651,22 @@ async fn round(shared: Arc<Shared>, bot: String, turn: i64, calls: Vec<Value>) {
         vec![stop; calls.len()]
     } else if forbidden.iter().all(Option::is_some) {
         forbidden.iter().flatten().cloned().collect()
-    } else if left == 0 {
+    } else if left.none() {
         vec![policy::timed_out(); calls.len()]
     } else {
         // A check that failed is tried again while the round has time, up
         // to Codex's attempts: a failure is the approver's, not the call's.
         loop {
             attempts += 1;
-            match judge(&shared, &bot, turn, &calls, deadline, &mut spent).await {
+            match judge(&shared, &bot, turn, &calls, &mut left, &mut spent).await {
                 Ok((verdicts, used)) => {
                     usage = used;
                     break verdicts;
                 }
-                Err(Unreviewed::Failed(_))
-                    if attempts < policy::ATTEMPTS && Instant::now() < deadline => {}
-                Err(Unreviewed::Failed(_)) if Instant::now() >= deadline => {
+                Err(Unreviewed::Failed(_)) if left.none() => {
                     break vec![policy::timed_out(); calls.len()];
                 }
+                Err(Unreviewed::Failed(_)) if attempts < policy::ATTEMPTS => {}
                 Err(Unreviewed::Failed(why)) => {
                     break vec![policy::not_reviewed(&why); calls.len()];
                 }
@@ -758,6 +762,20 @@ async fn interrupt(shared: &Shared, bot: &str, turn: i64) {
         .await;
 }
 
+/// What is left of a round's two limits, which its attempts share: the time
+/// to read the evidence, and the time to judge it.
+struct Left {
+    reading: Duration,
+    judging: Duration,
+}
+
+impl Left {
+    /// Whether either has run out, so no attempt can end in a verdict.
+    fn none(&self) -> bool {
+        self.reading.is_zero() || self.judging.is_zero()
+    }
+}
+
 /// Where one check's attempts spent their time: reading the turn for the
 /// evidence, and the judge turns that ended, `timed` of them.
 #[derive(Default)]
@@ -791,14 +809,16 @@ async fn judge(
     bot: &str,
     turn: i64,
     calls: &[Value],
-    deadline: Instant,
+    left: &mut Left,
     spent: &mut Spent,
 ) -> std::result::Result<(Vec<Verdict>, Usage), Unreviewed> {
     let late = || Unreviewed::Not(policy::timed_out());
     let long = |why: &str| Unreviewed::Not(policy::too_long(why));
     let reading = Instant::now();
-    let read = tokio::time::timeout_at(deadline.into(), intent(shared, bot, turn, calls)).await;
-    spent.evidence += reading.elapsed();
+    let read = tokio::time::timeout(left.reading, intent(shared, bot, turn, calls)).await;
+    let took = reading.elapsed();
+    left.reading = left.reading.saturating_sub(took);
+    spent.evidence += took;
     let intent = match read {
         Err(_) => return Err(late()),
         Ok(Err(Unjudged::TooLong)) => return Err(long("the call is too long to show")),
@@ -812,7 +832,8 @@ async fn judge(
         State::Built(state) => state,
     };
     let ids: Vec<&str> = intent.planned.iter().map(|call| call.id.as_str()).collect();
-    match shared
+    let deadline = Instant::now() + left.judging;
+    let judged = shared
         .judge
         .ask(
             &shared.client,
@@ -821,8 +842,9 @@ async fn judge(
             intent.workspace.as_deref(),
             deadline,
         )
-        .await
-    {
+        .await;
+    left.judging = deadline.saturating_duration_since(Instant::now());
+    match judged {
         Judged::Failed {
             why,
             reply,
@@ -1646,7 +1668,8 @@ impl Persons {
 /// The bot's own history the judge is shown, read newest first until the
 /// transcript is full: its messages, calls, and their outputs. The calls
 /// being judged are left to the state's own entries. With it, the asks put
-/// to the person in what was read, and their answers ([`crate::asks::decisions`]).
+/// to the person in what was read, those its scripts put too, and their
+/// answers ([`crate::asks::decisions`]).
 async fn transcript(
     client: &Client,
     bot: &str,
@@ -1655,6 +1678,9 @@ async fn transcript(
     let mut transcript = Transcript::default();
     // What was read, newest first, each item with its turn.
     let mut read_items: Vec<(i64, Value)> = Vec::new();
+    // The entries read that answer a call which ran steps.
+    let mut stepped: Vec<Value> = Vec::new();
+    let mut whole = false;
     let mut from = Value::Null;
     let mut read = 0;
     'read: while read < HISTORY_NODES {
@@ -1706,6 +1732,9 @@ async fn transcript(
                         }
                         crate::asks::bears_on_asks(&part).then_some((*turn, part))
                     }));
+                    if entry.get("stepped").is_some() {
+                        stepped.push(json!({"node":node,"stepped":entry["stepped"],"turn":turn}));
+                    }
                 }
                 // An item's entries newest first, as the transcript is read.
                 for said in policy::entries(&entry["item"], judged).into_iter().rev() {
@@ -1718,10 +1747,25 @@ async fn transcript(
         }
         from = page["next_from"].clone();
         if from.is_null() {
-            return Ok((transcript.finish(), crate::asks::decisions(&read_items)));
+            whole = true;
+            break;
         }
     }
-    transcript.cut = true;
+    transcript.cut |= !whole;
+    // The asks its scripts put, all together after what was read: an ask's
+    // answer is newer than it, so comes before it still.
+    let (mut steps, complete) =
+        crate::needs::read_entries_steps(client, bot, &stepped, &[crate::asks::TOOL]).await;
+    if !complete {
+        return Err(Unjudged::Failed);
+    }
+    for entry in &stepped {
+        let (Some(node), Some(turn)) = (entry["node"].as_i64(), entry["turn"].as_i64()) else {
+            continue;
+        };
+        let asks = steps.remove(&node).into_iter().flatten().rev();
+        read_items.extend(asks.map(|step| (turn, step)));
+    }
     Ok((transcript.finish(), crate::asks::decisions(&read_items)))
 }
 
@@ -2041,29 +2085,53 @@ async fn answered(
     // one kept: node IDs grow along a history, while relation IDs were
     // written in another order by the backfill.
     relations.sort_by_key(|relation| relation["at"].as_i64());
-    // The asks first: only the answers to those whose yes covers an
-    // action are read.
-    let mut asks: Vec<i64> = (relations.iter())
-        .filter_map(|relation| relation["node"].as_i64())
+    // The asks first, by node and call: only the answers to those whose
+    // yes covers an action are read.
+    let mut asked: Vec<(i64, &str)> = (relations.iter())
+        .filter_map(|relation| Some((relation["node"].as_i64()?, relation["call_id"].as_str()?)))
         .collect();
-    asks.sort_unstable();
-    asks.dedup();
-    let mut entries = entries(client, bot, asks).await?;
-    relations.retain(|relation| {
-        (relation["node"].as_i64())
-            .and_then(|node| entries.get(&node))
-            .is_some_and(|asking| {
-                crate::responses(&asking["item"]).iter().any(|item| {
-                    item["type"] == "function_call"
-                        && item["name"] == crate::asks::TOOL
-                        && item["call_id"] == relation["call_id"]
-                        && (item["arguments"].as_str())
-                            .and_then(|a| serde_json::from_str::<Value>(a).ok())
-                            .is_some_and(|arguments| arguments["covers"].is_object())
-                })
-            })
-    });
+    asked.sort_unstable();
+    asked.dedup();
+    // One a script's step put is kept with its script's call, not at the
+    // call's entry.
+    let (steps, calls): (Vec<_>, Vec<_>) =
+        (asked.into_iter()).partition(|(_, call)| call.contains('/'));
+    let mut nodes: Vec<i64> = calls.iter().map(|(node, _)| *node).collect();
+    nodes.dedup();
+    let mut entries = entries(client, bot, nodes).await?;
+    let steps: crate::needs::Asked = (steps.into_iter())
+        .filter_map(|(node, call)| Some((node, call.to_owned(), *turns.get(&node)?)))
+        .collect();
+    // It keeps a record for each agent it is asked of: none for one whose
+    // scripts put no ask.
+    let steps = match steps.is_empty() {
+        true => Vec::new(),
+        false => (crate::needs::asks_at(client, bot, steps).await).ok_or(Unjudged::Failed)?,
+    };
+    let asks: HashMap<String, crate::asks::Ask> = (calls.into_iter())
+        .filter_map(|(node, call)| {
+            let id = crate::asks::id(*turns.get(&node)?, call);
+            let made = crate::responses(&entries.get(&node)?["item"]);
+            let made = (made.iter()).find(|item| {
+                item["type"] == "function_call"
+                    && item["name"] == crate::asks::TOOL
+                    && item["call_id"] == call
+            })?;
+            let arguments = serde_json::from_str(made["arguments"].as_str()?).ok()?;
+            crate::asks::call(&id, &arguments)
+        })
+        .chain(steps)
+        .filter(|ask| ask.covers.is_some())
+        .map(|ask| (ask.id.clone(), ask))
+        .collect();
+    // The ask a relation answers, named by the turn that made its call, as
+    // a call ID may come again in another turn.
+    let ask_of = |relation: &Value| {
+        let turn = turns.get(&relation["node"].as_i64()?)?;
+        asks.get(&crate::asks::id(*turn, relation["call_id"].as_str()?))
+    };
     let mut answers_at: Vec<i64> = (relations.iter())
+        .filter(|relation| ask_of(relation).is_some())
         .filter_map(|relation| relation["at"].as_i64())
         .filter(|at| !entries.contains_key(at))
         .collect();
@@ -2073,34 +2141,26 @@ async fn answered(
     // Asks an answer can't be read for: a later answer isn't their first.
     let mut unread = Vec::new();
     for relation in &relations {
-        let (Some(node), Some(call), Some(at)) = (
-            relation["node"].as_i64(),
-            relation["call_id"].as_str(),
-            relation["at"].as_i64(),
-        ) else {
+        let (Some(ask), Some(at)) = (ask_of(relation), relation["at"].as_i64()) else {
             continue;
         };
-        if unread.contains(&(node, call)) {
+        if unread.contains(&&ask.id) || decisions.iter().any(|d: &policy::Decision| d.id == ask.id)
+        {
             continue;
         }
-        let (Some(answer), Some(asking)) = (entries.get(&at), entries.get(&node)) else {
-            unread.push((node, call));
+        let Some(answer) = entries.get(&at) else {
+            unread.push(&ask.id);
             continue;
         };
         // Only the person answers, by the rule every reader of asks
-        // goes by, and the answer names this very call.
+        // goes by, and the answer names this very ask.
         let text = crate::text(&answer["item"]);
         let from = crate::transcript::sender(
             answer["from"]["bot"].as_str(),
             answer["origin"].as_str(),
             answer["person"].as_str(),
         );
-        let Some(id) = crate::asks::answer_of(&text, from.as_deref())
-            .filter(|id| crate::asks::named(id).is_some_and(|(_, named)| named == call))
-        else {
-            continue;
-        };
-        if decisions.iter().any(|d: &policy::Decision| d.id == id) {
+        if crate::asks::answer_of(&text, from.as_deref()) != Some(ask.id.as_str()) {
             continue;
         }
         let Some((_, pick)) = crate::asks::split(&text) else {
@@ -2115,30 +2175,11 @@ async fn answered(
                 .as_str()
                 .and_then(|handle| handle.rsplit_once('/')),
         ) else {
-            unread.push((node, call));
+            unread.push(&ask.id);
             continue;
         };
         if to.0 != bot {
-            unread.push((node, call));
-            continue;
-        }
-        let Some(ask) = (crate::responses(&asking["item"]).iter())
-            .find(|item| {
-                item["type"] == "function_call"
-                    && item["name"] == crate::asks::TOOL
-                    && item["call_id"] == call
-            })
-            .and_then(|item| serde_json::from_str::<Value>(item["arguments"].as_str()?).ok())
-            .and_then(|arguments| crate::asks::call(id, &arguments))
-        else {
-            continue;
-        };
-        let Some(covers) = ask.covers else {
-            continue;
-        };
-        // The answer names its ask by turn and call: the call is that
-        // turn's, as a call ID may come again in another turn.
-        if turns.get(&node).copied() != crate::asks::turn_of(id) {
+            unread.push(&ask.id);
             continue;
         }
         let Some(&turn) = turns.get(&at) else {
@@ -2146,9 +2187,9 @@ async fn answered(
         };
         answers.push(number);
         decisions.push(policy::Decision {
-            id: id.to_owned(),
-            question: ask.question,
-            covers: Some(covers.into()),
+            id: ask.id.clone(),
+            question: ask.question.clone(),
+            covers: ask.covers.clone().map(Into::into),
             answered: Some((turn, pick.trim().to_owned())),
         });
     }

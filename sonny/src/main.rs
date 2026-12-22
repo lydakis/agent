@@ -128,6 +128,7 @@ mod standing;
 mod started;
 mod state;
 mod status;
+mod store_upgrade;
 mod suggest;
 mod switch;
 mod t3;
@@ -1128,14 +1129,19 @@ impl App {
     /// other projects, and a workflow's workers): what waits in them waits
     /// here, so the footer counts them beside `/status`'s own. The fleet's,
     /// and those the store's one follow has below it ([`elsewhere::Shared::is_below`]).
+    /// Not its own project's while its counts are still the row picked in
+    /// **Projects** ([`App::open_on_picked`]), which has them.
     fn waiting_past_status_of(&self) -> Vec<String> {
         let mut past = (self.fleet.as_ref())
             .map(|fleet| fleet.waiting_past_status_of(&self.status_bots))
             .unwrap_or_default();
         if let Some((open, _)) = &self.other_projects {
             let shared = open.waiting.borrow();
+            let picked = self.counts.is_some() && self.status_bots.is_empty();
+            let project = self.scope().project;
             past.extend(
                 (shared.agents.iter())
+                    .filter(|(_, of, _)| !picked || *of != project)
                     .map(|(_, _, bot)| bot)
                     .filter(|bot| !self.status_bots.contains(*bot))
                     .filter(|bot| shared.is_below(bot, &self.bot, &self.follows.leads))
@@ -1274,7 +1280,9 @@ impl App {
                 // Each under the lead a read counts it under: its line of
                 // makers is the agents above it.
                 let is = |lead: &str| open.base.iter().any(|project| project.lead == lead);
-                let told: Vec<_> = (waiting.iter())
+                let mut told: Vec<_> = (waiting.iter())
+                    // A workflow's worker is in no row a read counts.
+                    .filter(|(bot, _)| !workflow::is_worker(bot))
                     .map(|(bot, asks)| {
                         let above = shared.above.get(bot).map_or(&[][..], Vec::as_slice);
                         let maker = |at: &str| {
@@ -1283,9 +1291,15 @@ impl App {
                             line.skip_while(|one| *one != at).nth(1)
                         };
                         let lead = lead_through(bot, maker, is, above.len());
-                        (bot.clone(), asks.len(), lead)
+                        projects::Waiting {
+                            bot: bot.clone(),
+                            open: asks.len(),
+                            lead,
+                            helper: above.first().is_some_and(|by| !project::is_lead(by)),
+                        }
                     })
                     .collect();
+                told.sort_unstable_by(|a, b| a.bot.cmp(&b.bot));
                 open.view.told(&open.base, &told, now_ms());
                 open.told = Some(waiting.clone());
                 set = true;
@@ -3692,7 +3706,7 @@ async fn connect_starting(
     asking: Asking,
     start: impl Fn() -> Result<(), NotStarted>,
 ) -> Result<Connected, String> {
-    match Client::connect(socket).await {
+    match store_upgrade::connect(socket).await {
         Ok((client, events)) => return Ok((client, events, Companions::Add)),
         // What this window would start is its own older build.
         Err(error) if newer_daemon(&error) => return Err(UPGRADED.to_owned()),
@@ -3721,7 +3735,7 @@ async fn connect_starting(
     }
     // The daemon rewrites the model catalog itself, from every start.
     let (client, events) =
-        Client::connect(socket)
+        store_upgrade::connect(socket)
             .await
             .map_err(|error| match newer_daemon(&error) {
                 true => UPGRADED.to_owned(),
@@ -3855,17 +3869,32 @@ fn start_daemon_with(
     if replace {
         command.arg("--replace");
     }
-    let out = agent_client::process::output(
+    let failed = |e: std::io::Error| format!("{}: {e}", bin.display());
+    let mut child = agent_client::process::spawn(
         command
             .arg("--store")
             .arg(store)
             .arg("--socket")
             .arg(socket)
-            .stdin(std::process::Stdio::null()),
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped()),
     )
-    .map_err(|e| format!("{}: {e}", bin.display()))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
+    .map_err(failed)?;
+    // It tells how far the store's upgrade has come as it goes, a line
+    // each; what else it says is why it failed.
+    let _waited = store_upgrade::Waited;
+    let mut stderr = String::new();
+    let said = std::io::BufReader::new(child.stderr.take().expect("piped"));
+    for line in std::io::BufRead::split(said, b'\n') {
+        let line = line.map_err(failed)?;
+        let line = String::from_utf8_lossy(&line);
+        match serde_json::from_str::<Value>(&line) {
+            Ok(said) if said["event"] == "starting" => store_upgrade::told(&said["upgrade"]),
+            _ => stderr = stderr + &line + "\n",
+        }
+    }
+    if !child.wait().map_err(failed)?.success() {
         let failure = stderr
             .lines()
             .rev()
@@ -4587,13 +4616,14 @@ async fn run() -> Result<bool, String> {
     let already = switching
         && (Client::connect(&options.socket).await)
             .is_ok_and(|(running, _)| running.version() == Some(VERSION));
+    let line = (!held).then(store_upgrade::Line::new);
     let switched =
         (switching && !already).then(|| start_daemon_replacing(&options.store, &options.socket));
     let replaced = matches!(switched, Some(Ok(())));
     // The window follows its agent from here: what happens after it
     // connects, and no earlier.
     let opened = now_ms();
-    let (client, mut events, companions) = match Client::connect(&options.socket).await {
+    let (client, mut events, companions) = match store_upgrade::connect(&options.socket).await {
         Ok((client, events)) if replaced => (client, events, Companions::Replace),
         Ok((client, events)) => (client, events, Companions::Add),
         Err(error) => {
@@ -4610,6 +4640,7 @@ async fn run() -> Result<bool, String> {
             connect(&options, Asking::AtStart).await?
         }
     };
+    drop(line);
     // Esc while `/switch` held the screen drops this opening wherever it
     // waits: hung up, the daemon drops what it read for it that it has not
     // started, rather than make the window that stays wait behind it.
@@ -16240,9 +16271,7 @@ impl App {
             self.settle_asks();
         }
         for answer in read.in_line.into_iter().flatten() {
-            if !self.answers_in_line.contains(&answer) {
-                self.answer_in_line(answer);
-            }
+            self.answer_in_line(answer);
         }
         for ask in read.seen.asks {
             self.pin_open(ask);
@@ -16850,9 +16879,7 @@ impl App {
             }
         }
         for answer in answers {
-            if !self.answers_in_line.contains(&answer) {
-                self.answer_in_line(answer);
-            }
+            self.answer_in_line(answer);
         }
         let mut staged = Vec::new();
         for row in &waiting {
@@ -24707,6 +24734,10 @@ impl App {
     /// there, and each read at its task's newest node.
     fn task_asks_settled(&mut self, settled: Settled) {
         for (key, state) in settled.gone {
+            // Pinned again since it was read, its answer taken back.
+            if state == asks::State::Open && self.asks.iter().any(|ask| ask.key() == key) {
+                continue;
+            }
             self.settle(&key, state);
         }
         for (key, found, head) in settled.watched {
@@ -24784,8 +24815,11 @@ impl App {
             if asks::undelivered(&row) {
                 let answer = self.task_answers.remove(at);
                 // Taken back unread, it answered nothing: not kept here,
-                // and its question open again once listed.
+                // and its question open again once listed, or closed by
+                // its task meanwhile, as it is read once more.
                 self.settled.remove(&answer.key);
+                let card = self.cards.get(&answer.key);
+                self.unsettled.extend(card.map(|(_, ask, _)| ask.clone()));
                 if let Err(error) = self.answered.forget(&answer.key) {
                     self.notice = Some(error);
                 }
@@ -26341,8 +26375,12 @@ impl App {
     }
 
     /// An answer of the person's that waits in this agent's line: its
-    /// question answered, not read yet.
+    /// question answered, not read yet. Kept once, whether a read of the
+    /// line or its event says so first.
     fn answer_in_line(&mut self, answer: asks::InLine) {
+        if self.answers_in_line.contains(&answer) {
+            return;
+        }
         if let Some(reading) = &mut self.asks_reading {
             reading.again = true;
         }
@@ -26358,7 +26396,8 @@ impl App {
 
     /// Message `message` left this agent's line: an answer of the
     /// person's `read` by a turn answers its question, read now; one
-    /// that ended unread leaves it open again, as its history says.
+    /// that ended unread leaves it open again, unless its agent closed it
+    /// meanwhile, which its store is read for.
     fn answer_left_line(&mut self, message: i64, read: bool) {
         // A take-back can beat the first scan to discover this
         // pending answer. A take also carries a settlement event.
@@ -26369,11 +26408,10 @@ impl App {
         if let Some(at) = (self.answers_in_line.iter()).position(|answer| answer.message == message)
         {
             let answer = self.answers_in_line.remove(at);
-            let question = self.own_ask(answer.node, &answer.call);
             // A scan may first see the answer and the off-page
             // question together, so there was never a pin to restore.
-            self.own_asks_unread |= !read && question.is_none();
-            keys.extend(question);
+            self.own_asks_unread |= !read;
+            keys.extend(self.own_ask(answer.node, &answer.call));
         }
         for key in keys {
             let Some(asks::State::InLine(answer)) = self.settled.get(&key).cloned() else {
@@ -26385,8 +26423,7 @@ impl App {
                     self.settled.remove(&key);
                     self.pin_unless_settled(&key);
                     self.draw_card(&key);
-                    // One with no card is pinned again as its store says.
-                    self.own_asks_unread |= !self.cards.contains_key(&key);
+                    self.own_asks_unread = true;
                 }
             }
         }
@@ -30851,9 +30888,10 @@ impl App {
         // The connection is the phase until it is back: what the window
         // knows of the turn, a pause or an approval is from before.
         if let Some(down) = self.down {
+            let upgrade = store_upgrade::now();
             let phase = Phase {
-                said: "Reconnecting to the daemon".into(),
-                since: down,
+                said: upgrade.map_or("Reconnecting to the daemon".into(), |up| up.said()),
+                since: upgrade.map_or(down, |up| up.since),
                 running: false,
             };
             return self.running_row(phase, Vec::new(), width);
@@ -33597,6 +33635,7 @@ fn keep_listed_speeds(kept: &mut Value, listing: &Value) {
 
 #[cfg(test)]
 mod tests {
+    mod question_orders;
 
     #[test]
     fn a_listing_that_failed_keeps_the_speeds_it_said_last() {
@@ -34225,13 +34264,9 @@ mod tests {
         emulated: bool,
     ) -> (Arc<Client>, Events) {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-        // Tests start stand-ins at once, within the same millisecond.
-        static STARTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "sonny-daemon-{}-{}",
-            unique("t"),
-            STARTED.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-        ));
+        // Short: a socket's path holds 103 bytes on macOS, where the
+        // temporary directory takes 49 of them.
+        let dir = std::env::temp_dir().join(unique("sonny"));
         std::fs::create_dir_all(&dir).unwrap();
         let socket = dir.join("agent.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
@@ -40082,6 +40117,49 @@ mod tests {
         other.open_on_picked();
         assert_eq!(other.counts, None);
         assert!(other.projects_kept.as_ref().unwrap().picked.is_none());
+    }
+
+    /// A lead picked in **Projects** opens on its row's counts: its task's
+    /// question, which the store's one follow tells before the window's
+    /// own count lands, is counted once, and one below a lead it follows
+    /// in another project, which its row leaves out, beside it.
+    #[tokio::test]
+    async fn a_picked_lead_counts_each_question_once_before_its_own_count_lands() {
+        let mut app = app(daemon_answering(|_| json!({})).await);
+        app.bot = "calc.lead".into();
+        app.project = Some("calc".into());
+        app.projects_kept = Some(Box::new(ProjectsKept {
+            picked: Some(projects::Project {
+                lead: "calc.lead".into(),
+                counts: status::Counts {
+                    needs_you: 1,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+            ..Default::default()
+        }));
+        app.open_on_picked();
+        let (open, tell) = elsewhere::Elsewhere::told("calc");
+        app.other_projects = Some((open, Instant::now()));
+        let ask = asks::call("w1", &two_options("Ship it?")).unwrap();
+        let waits = |shared: &mut elsewhere::Shared, project: &str, bot: &str, lead: &str| {
+            let at = shared.order.len();
+            shared.order.insert(project.to_owned(), at);
+            shared.agents.push((at, project.into(), bot.into()));
+            shared.asks.insert(bot.into(), vec![ask.clone()]);
+            shared.above.insert(bot.into(), vec![lead.into()]);
+        };
+        let footer = |app: &App| app.footer(100).0.to_string();
+        tell.send_modify(|shared| waits(shared, "calc", "calc.web", "calc.lead"));
+        assert!(footer(&app).contains("? 1"), "{}", footer(&app));
+        app.follows.leads = vec!["shop.lead".into()];
+        tell.send_modify(|shared| waits(shared, "shop", "shop.web", "shop.lead"));
+        assert!(footer(&app).contains("? 2"), "{}", footer(&app));
+        // Its own count lands: the same.
+        app.status_bots = ["calc.lead", "calc.web"].map(str::to_owned).into();
+        app.status_open = [("calc.web".to_owned(), 1)].into();
+        assert!(footer(&app).contains("? 2"), "{}", footer(&app));
     }
 
     /// Rows kept from a read show what the store's one follow says waits

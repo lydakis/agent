@@ -56,15 +56,16 @@ pub const DECISION_TOKENS: usize = 900;
 /// whole: Codex keeps every message its person wrote in the session apart
 /// from the transcript, each whole within 900 tokens or left out.
 pub const PERSONS_TOKENS: usize = 8_000;
-/// How long a round may take to be reviewed, from its announcement, every
-/// attempt included: Codex's review budget.
+/// How long a round's evidence may take to read, from its announcement,
+/// and then, again, how long the judge may take, every attempt included:
+/// Codex's review budget for each, so a slow disk takes none of the judge's.
 pub const DEADLINE_MS: u64 = 90_000;
 /// How many times a round is sent to the judge while it has time, when
 /// asking fails: Codex's attempts.
 pub const ATTEMPTS: u32 = 3;
 /// How long an `auto` call may wait for its verdict before it is denied and
-/// the turn ends: the approver's own deadline, plus margin.
-pub const AUTO_EXPIRE_MS: u64 = DEADLINE_MS + 15_000;
+/// the turn ends: the time to read and the time to judge, plus margin.
+pub const AUTO_EXPIRE_MS: u64 = 2 * DEADLINE_MS + 15_000;
 /// Tools the approval modes never gate: they touch only the bot's own
 /// store records, do what the `agent` in its sandboxed shell may do
 /// ungated, as itself (send a message, list, make, close or interrupt

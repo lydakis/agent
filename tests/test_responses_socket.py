@@ -105,7 +105,7 @@ class Socket(socketserver.BaseRequestHandler):
                                       'content': [{'type': 'output_text', 'text': self.server.says}]})
                         self.send({'type': 'response.output_text.delta', 'delta': self.server.says})
                     items.append({'type': 'function_call', 'id': f'fc_{number}', 'call_id': f'call_{number}',
-                                  'name': self.server.call, 'arguments': json.dumps({'text': 'hi'})})
+                                  'name': self.server.call, 'arguments': json.dumps(self.server.arguments)})
                 for item in items:
                     self.send({'type': 'response.output_item.done', 'item': item})
                 self.send({'type': 'response.completed', 'response': {
@@ -122,7 +122,7 @@ def serve(test, forget=(), refuse=0, limited=(), forget_delay=0):
     server.lock, server.connections, server.requests = threading.Lock(), [], []
     server.arrived, server.forget_delay = [], forget_delay
     server.forget, server.refuse, server.limited = set(forget), refuse, set(limited)
-    server.call, server.says = 'echo', ''
+    server.call, server.arguments, server.says = 'echo', {'text': 'hi'}, ''
     server.input_tokens, server.cached = 10, 0
     threading.Thread(target=server.serve_forever, daemon=True).start()
     test.addCleanup(server.server_close)

@@ -774,6 +774,7 @@ async fn switch_daemon(
     };
     let replace = installed || version.as_deref() != Some(own.as_str());
     if replace {
+        let _line = crate::store_upgrade::Line::new();
         crate::start_daemon_replacing(store, socket).map_err(|e| format!("{e}; {UNCHECKED}"))?;
         println!(
             "Daemon: {} stopped and {own} started; its running turns continue on {own}",

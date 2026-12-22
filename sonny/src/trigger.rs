@@ -3755,6 +3755,9 @@ fn no_agent(missing: &str) -> String {
 /// where a shell says what it could not find.
 const GATE_SAID: usize = 300;
 
+/// How `agent sandbox` exits when it could not run its command.
+const SANDBOX_FAILED: i32 = 125;
+
 /// `sh -c CMD` in the trigger's folder, on its daemon (`AGENT_SOCKET`,
 /// `AGENT_STORE`), given `limit`, as `test` and `grep -q` answer:
 /// exit 0 says go, exit 1 says no (and why not), and anything else (a
@@ -3763,7 +3766,9 @@ const GATE_SAID: usize = 300;
 /// what it wrote to stderr. One an agent wrote runs as that agent's own
 /// commands do (`agent sandbox --bot`): in its sandbox, with its variables,
 /// reaching the daemon through its own socket; that agent gone, it does
-/// not run.
+/// not run. One whose sandbox failed runs once more, since what the
+/// sandbox is made of, such as another program's mount, can go away as it
+/// is made. A check that itself exits 125 does too: the two exit alike.
 fn gate(
     command: &str,
     by: Option<(&str, i64)>,
@@ -3807,7 +3812,32 @@ fn gate(
     // says, so nothing it forked outlives the check.
     use std::os::unix::process::CommandExt;
     sh.process_group(0);
-    let mut child = agent_client::process::spawn(&mut sh).map_err(|e| format!("--if: {e}"))?;
+    let (mut ended, mut wrote) = gate_ran(&mut sh, limit);
+    if by.is_some() && matches!(&ended, Ok(status) if status.code() == Some(SANDBOX_FAILED)) {
+        (ended, wrote) = gate_ran(&mut sh, limit);
+    }
+    let why = match ended {
+        Ok(status) if status.success() => return Ok(Ok(())),
+        Ok(status) if status.code() == Some(1) => return Ok(Err(format!("--if: {status}"))),
+        Ok(status) => format!("--if: {status}"),
+        Err(why) => format!("--if: {why}"),
+    };
+    Err(match wrote.is_empty() {
+        true => why,
+        false => format!("{why}: {wrote}"),
+    })
+}
+
+/// One run of a gate's command, given `limit`: how it exited, or why that
+/// is not known, and the end of what it wrote to stderr.
+fn gate_ran(
+    sh: &mut std::process::Command,
+    limit: Duration,
+) -> (Result<std::process::ExitStatus, String>, String) {
+    let mut child = match agent_client::process::spawn(sh) {
+        Ok(child) => child,
+        Err(e) => return (Err(e.to_string()), String::new()),
+    };
     // Read as it is written, so a gate that writes much never blocks on a
     // full pipe; only its end is kept.
     let wrote = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -3837,15 +3867,12 @@ fn gate(
     let waiter = std::thread::spawn(move || {
         let _ = done_tx.send(child.wait());
     });
-    let said = match done_rx.recv_timeout(limit) {
-        Ok(Err(e)) => Err(format!("--if: {e}")),
-        Ok(Ok(status)) if status.success() => Ok(Ok(())),
-        Ok(Ok(status)) if status.code() == Some(1) => Ok(Err(format!("--if: {status}"))),
-        Ok(Ok(status)) => Err(format!("--if: {status}")),
+    let ended = match done_rx.recv_timeout(limit) {
+        Ok(ended) => ended.map_err(|e| e.to_string()),
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-            Err(format!("--if: ran past {}s", limit.as_secs()))
+            Err(format!("ran past {}s", limit.as_secs()))
         }
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err("--if: wait ended".into()),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err("wait ended".into()),
     };
     // With the group gone its stderr closes, unless something it started
     // left the group; what was read by then is what it said.
@@ -3857,10 +3884,7 @@ fn gate(
     let wrote = wrote.trim();
     let tail = |at: usize| wrote.ceil_char_boundary(at);
     let wrote = &wrote[tail(wrote.len().saturating_sub(GATE_SAID))..];
-    match said {
-        Err(why) if !wrote.is_empty() => Err(format!("{why}: {wrote}")),
-        said => said,
-    }
+    (ended, wrote.to_owned())
 }
 
 /// How a turn a trigger sent says so in its `request_id`, by the trigger's
