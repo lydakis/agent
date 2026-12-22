@@ -116,6 +116,12 @@ impl State {
         }
         self.staged = Some(version.to_owned());
     }
+
+    /// `version` ready beside this one, whoever unpacked it, and put off.
+    fn put_off(&mut self, version: &str) {
+        self.stage(version);
+        self.later = Some(version.to_owned());
+    }
 }
 
 /// The state changed by `change`, by one holding the update lock.
@@ -224,9 +230,9 @@ pub(crate) fn staged(version: &str) {
     state.write();
 }
 
-/// `version` put off, by one holding the update lock.
+/// `version`, unpacked, put off by one holding the update lock.
 pub(crate) fn put_off(lock: &Lock, version: &str) {
-    change(lock, |state| state.later = Some(version.to_owned()));
+    change(lock, |state| state.put_off(version));
 }
 
 /// `sonny upgrade`, holding the update lock, finished on this release:
@@ -585,8 +591,9 @@ mod tests {
 
     #[test]
     fn a_release_put_off_is_out_until_a_newer_one_is_ready() {
-        let mut off = state(Some("0.12.3"), None, None);
-        off.later = Some("0.12.3".into());
+        // Unpacked by `sonny upgrade`, so no check staged it.
+        let mut off = State::default();
+        off.put_off("0.12.3");
         assert_eq!(shown(&off, "0.12.2"), Some(Shown::Out("0.12.3".into())));
         off.stage("0.12.4");
         assert_eq!(shown(&off, "0.12.2"), Some(Shown::Ready("0.12.4".into())));
