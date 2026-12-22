@@ -155,8 +155,8 @@ const COMMANDS: &[Command] = &[
     },
     Command {
         name: "store",
-        about: "Shrink the store now, losslessly: pack every agent idle a week, then rewrite the file without its empty room; first says how long and how much disk",
-        usage: "store shrink [--dry-run]",
+        about: "Shrink the store now, losslessly: pack every agent idle a week, then rewrite the file without its empty room; first says how long and how much disk. `upgrade --dry-run` says about how long this build would take to upgrade the store as its daemon starts",
+        usage: "store shrink [--dry-run] | store upgrade --dry-run",
         flags: "--dry-run --pretty --no-spawn",
         settings: "",
         startup: true,
@@ -1047,7 +1047,7 @@ pub fn prepare(args: Vec<String>) -> Result<Option<Vec<String>>> {
         }
     } else if c.name == "store" {
         if positional != 1 {
-            return fail_with("usage", "store needs one word: shrink");
+            return fail_with("usage", "store needs one word: shrink or upgrade");
         }
     } else if c.name == "audit" && positional != 0 {
         // `audit trim` deletes what it names and nothing else.

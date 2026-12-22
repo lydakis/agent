@@ -20640,6 +20640,25 @@ same way, so the disk under the container was slow that once.
   slower run read 51% with 6 of its 62 s left, since a row of `nodes` is five
   times one of `audit`; so each table counts by its size.
 
+## `store upgrade --dry-run`: how long an upgrade would take, 2026-12-22
+
+A build says about how long its daemon would take to upgrade a store, before
+it replaces the one running: 10 runs of 1,000 IDs, read at random places of
+each table a new index reads, timed. On the synthetic 0.12.17 stores of the
+section above, each asked three times with the page cache dropped, against
+what the upgrade then took:
+
+| Store | Said, s | Took cold, s | Took warm, s | The answer took, s |
+| --- | ---: | ---: | ---: | ---: |
+| 2.4 GB | 2.5 to 3.0 | 2.0 | 0.9 | 0.05 |
+| 9 GB | 9.0 to 9.9 | 7.6 | 3.8 | 0.05 |
+
+It says a fifth to a half more than a cold upgrade took, likely because reads
+at random places gain less from the disk's read-ahead than reading a table
+through.
+Sonny asks past a minute, so an upgrade that would take 45 s or more may be
+asked about.
+
 ## One daemon list per user, outside any home, 2026-12-17
 
 Every daemon lists itself in one folder per person, and each entry now
