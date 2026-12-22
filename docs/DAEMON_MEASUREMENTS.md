@@ -20543,6 +20543,40 @@ The busy runs' history readers served 1,650 to 1,830 a second on 0.12.18 against
 
 - Even: the steps' ranges lie over each other at every size, and the earlier run on 9ea5c59 was even at 50 and 5,000 too.
 
+## Window reads: one read transaction and one zstd context per batch, byte search, 2026-12-22
+
+`items_sent` reads a window batch by batch (64 items or 256 KiB) on every
+model call. It now reads each batch inside one read transaction instead of
+one per item (each autocommit statement took and dropped SQLite's read
+locks), unpacks packed items through one zstd context for the batch instead
+of one per row, and looks for `"text":"`, `thinking"` and `"reasoning"`
+with `memchr::memmem` on the raw bytes before any UTF-8 check or parse. A
+slimmed form of #2081 (Gemini), which also batched the queries into
+fixed-arity `IN` lists; its parity tests are kept.
+
+The window: a 3,000-turn lead's last 1,500 items resized to
+`bench/load_profile.json`'s item sizes (p50 1 KB, p90 7.8 KB, mean 3.3 KB,
+4.9 MB), read as `item_chunks` reads it (25 batches), `Database::items_by_ids`
+timed over the whole window; release builds (lto off, 16 codegen units), 4
+alternating rounds, warm cache. Output bytes identical on every side.
+
+| Window of 1,500 items | main (`e26897fd`) | #2081 | this |
+| --- | ---: | ---: | ---: |
+| plain | 7.6–9.8 ms | 2.6–3.7 ms | 3.0–4.6 ms |
+| packed (1,403 items packed) | 36.5–40.5 ms | 9.5–12.1 ms | 9.9–14.8 ms |
+| stubs (132 outputs stubbed) | 8.9–10.7 ms | 2.9–4.7 ms | 3.0–4.0 ms |
+
+One change at a time on main: one read transaction per batch, plain
+7.1–11.4 -> 5.4–9.4 ms; one zstd context, packed 33–35 -> 11–16 ms; the
+byte search brings plain to 3.0–4.6 ms. #2081's `IN` lists bought the last
+~0.5 µs per item on plain windows.
+
+`bench.perf_gate`, matched, 2 rounds, main against this: no store work
+added; one completion run in ten counted a pacing note, none in ten more.
+`bench.footprint`: idle RSS 24.6–25.4 MiB for main, #2081 and this in one
+session (3 rounds of 2 runs), and 27.9–28.7 (main) against 21.4–22.0 (this)
+in another; CPU per turn overlapping.
+
 ## Progress of a store's upgrade in the `starting` line, 2026-12-22
 
 A daemon that upgrades its store says how far it has come. It samples 1,000

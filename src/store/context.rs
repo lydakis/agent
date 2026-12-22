@@ -279,9 +279,7 @@ pub fn without_thinking(item: &[u8]) -> Option<Vec<u8>> {
         kind: &'a str,
     }
     // Most items carry no thinking; a substring search skips parsing them.
-    if !std::str::from_utf8(item).is_ok_and(|text| text.contains("thinking\"")) {
-        return None;
-    }
+    memchr::memmem::find(item, b"thinking\"")?;
     let message: Message<'_> = serde_json::from_slice(item).ok()?;
     if message.role != "assistant" {
         return None;
@@ -333,10 +331,10 @@ pub(crate) fn without_blank_text(item: &[u8]) -> Option<Vec<u8>> {
         #[serde(borrow)]
         content: &'a serde_json::value::RawValue,
     }
-    let encoded = std::str::from_utf8(item).ok()?;
-    if !may_be_blank(encoded) {
+    if !may_be_blank(item) {
         return None;
     }
+    let encoded = std::str::from_utf8(item).ok()?;
     let message: Message<'_> = serde_json::from_str(encoded).ok()?;
     let blocks: Vec<&serde_json::value::RawValue> =
         serde_json::from_str(message.content.get()).ok()?;
@@ -411,11 +409,11 @@ pub(crate) fn anchored(item: &[u8], mark: &[u8]) -> Vec<u8> {
 /// text that could be: one starts with a quote (empty), an escape, a space
 /// or a character past ASCII. The search skips parsing the rest, pictures
 /// among them.
-fn may_be_blank(encoded: &str) -> bool {
-    const TEXT: &str = r#""text":""#;
-    encoded.match_indices(TEXT).any(|(at, _)| {
+fn may_be_blank(encoded: &[u8]) -> bool {
+    const TEXT: &[u8] = br#""text":""#;
+    memchr::memmem::find_iter(encoded, TEXT).any(|at| {
         matches!(
-            encoded.as_bytes().get(at + TEXT.len()),
+            encoded.get(at + TEXT.len()),
             Some(b'"' | b'\\' | b' ' | 0x80..)
         )
     })
@@ -441,7 +439,7 @@ fn without_blank_blocks<'a>(
     let mut kept = Vec::with_capacity(blocks.len());
     for block in blocks {
         let raw = block.get();
-        if !may_be_blank(raw) {
+        if !may_be_blank(raw.as_bytes()) {
             kept.push(Cow::Borrowed(raw));
             continue;
         }
@@ -581,7 +579,7 @@ pub(crate) fn reasoning(item: &[u8]) -> bool {
         kind: Option<&'a str>,
     }
     // Most items are not; a substring search skips parsing them.
-    std::str::from_utf8(item).is_ok_and(|text| text.contains("\"reasoning\""))
+    memchr::memmem::find(item, b"\"reasoning\"").is_some()
         && serde_json::from_slice::<Item<'_>>(item).is_ok_and(|item| item.kind == Some("reasoning"))
 }
 
@@ -1348,5 +1346,55 @@ mod tests {
             sent["content"][0]["content"],
             json!([{"type":"text","text":"lead"}, png])
         );
+    }
+
+    #[test]
+    fn byte_search_matches_text_search_and_edge_cases() {
+        // Short buffers, boundary offsets (0..16), escaped quotes, and invalid UTF-8.
+        for short in [
+            &b""[..],
+            b":",
+            b"\"text\":\"",
+            b"\"text\":\"a",
+            b"{\"a\":1}",
+            br#"{"content":[{"content":"{\"text\":\" \"}","type":"tool_result"}],"role":"user"}"#,
+        ] {
+            assert!(!may_be_blank(short), "{short:?}");
+            assert_eq!(without_blank_text(short), None);
+        }
+        // Minimum length (9 bytes) and every offset.
+        for pad in 0..16 {
+            let prefix = "x".repeat(pad);
+            for next in [b'"', b'\\', b' ', 0xc2] {
+                let mut buf = format!("{prefix}\"text\":\"").into_bytes();
+                buf.push(next);
+                assert!(may_be_blank(&buf), "pad={pad} next={next:#x}");
+            }
+            let non_blank = format!("{prefix}\"text\":\"z\"").into_bytes();
+            assert!(!may_be_blank(&non_blank), "pad={pad}");
+        }
+        // Invalid UTF-8 carrying `"text":" "` still returns None cleanly.
+        let invalid_utf8 =
+            b"\xff{\"content\":[{\"type\":\"text\",\"text\":\" \"}],\"role\":\"assistant\"}";
+        assert!(may_be_blank(invalid_utf8));
+        assert_eq!(without_blank_text(invalid_utf8), None);
+        // Invalid UTF-8 carrying `thinking"` or `"reasoning"` still rejects cleanly.
+        assert_eq!(
+            without_thinking(b"\xff{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\"}]}"),
+            None
+        );
+        assert!(!reasoning(b"\xff{\"type\":\"reasoning\"}"));
+        // Valid reasoning and thinking items at every offset.
+        for pad in 0..12 {
+            let spaces = " ".repeat(pad);
+            let r_item = format!("{spaces}{{\"type\":\"reasoning\",\"id\":\"r1\"}}");
+            assert!(reasoning(r_item.as_bytes()), "pad={pad}");
+            let non_r = format!("{spaces}{{\"type\":\"message\",\"text\":\"reasoning\"}}");
+            assert!(!reasoning(non_r.as_bytes()), "pad={pad}");
+            let t_item = format!(
+                "{spaces}{{\"role\":\"assistant\",\"content\":[{{\"type\":\"thinking\",\"thinking\":\"x\"}},{{\"type\":\"text\",\"text\":\"ok\"}}]}}"
+            );
+            assert!(without_thinking(t_item.as_bytes()).is_some(), "pad={pad}");
+        }
     }
 }
