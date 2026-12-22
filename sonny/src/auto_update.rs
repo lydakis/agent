@@ -53,6 +53,10 @@ pub(crate) struct State {
     /// What failed, never tried again on its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failed: Option<Failed>,
+    /// The release the person put off for the time its upgrade of the
+    /// store takes: no window opens on it until `sonny upgrade` does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub later: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -216,7 +220,13 @@ fn stage(lock: &Lock, prefix: &Path, os: &str, arch: &str) -> Result<(), String>
 pub(crate) fn staged(version: &str) {
     let mut state = State::read();
     state.stage(version);
+    state.later = None;
     state.write();
+}
+
+/// `version` put off, by one holding the update lock.
+pub(crate) fn put_off(lock: &Lock, version: &str) {
+    change(lock, |state| state.later = Some(version.to_owned()));
 }
 
 /// `sonny upgrade`, holding the update lock, finished on this release:
@@ -335,7 +345,11 @@ fn shown(state: &State, version: &str) -> Option<Shown> {
         return Some(Shown::Failed);
     }
     if let Some(staged) = state.staged.as_deref().filter(|v| newer(v)) {
-        return Some(Shown::Ready(staged.to_owned()));
+        let staged = staged.to_owned();
+        return Some(match state.later.as_ref() == Some(&staged) {
+            true => Shown::Out(staged),
+            false => Shown::Ready(staged),
+        });
     }
     state
         .out
@@ -455,7 +469,7 @@ fn releases(opt: &Path, os: &str, arch: &str) -> Vec<((u64, u64, u64), String)> 
 /// the window's own arguments. None when there is none, auto update is
 /// off, an update holds the lock, or it failed before; one that does not
 /// run here is not linked, and is said to have failed.
-pub fn switch_at_open() -> Option<PathBuf> {
+pub fn switch_at_open(store: &Path) -> Option<PathBuf> {
     // An agent's shell is no window of the person's.
     if std::env::var_os("AGENT_BOT_ID").is_some() {
         return None;
@@ -475,8 +489,9 @@ pub fn switch_at_open() -> Option<PathBuf> {
         return None;
     }
     let version = format!("{}.{}.{}", version.0, version.1, version.2);
-    let failed = |state: &State| state.failed.as_ref().is_some_and(|f| f.version == version);
-    if failed(&State::read()) {
+    let state = State::read();
+    if state.failed.is_some_and(|f| f.version == version) || state.later.as_ref() == Some(&version)
+    {
         return None;
     }
     let lock = Lock::try_take()?;
@@ -489,7 +504,17 @@ pub fn switch_at_open() -> Option<PathBuf> {
         .is_ok_and(|out| out.status.success())
     };
     let unpacked = opt.join(&name);
-    let linked = match runs(unpacked.join("bin/sonny")) && runs(unpacked.join("libexec/agent")) {
+    let agent = unpacked.join("libexec/agent");
+    let runs = runs(unpacked.join("bin/sonny")) && runs(agent.clone());
+    if runs && let Some(takes) = crate::store_upgrade::long(&agent, store) {
+        // Cancelled, it is asked again at the next window.
+        let agreed = crate::store_upgrade::agreed(&version, VERSION, takes).ok()?;
+        if !agreed {
+            put_off(&lock, &version);
+            return None;
+        }
+    }
+    let linked = match runs {
         true => update::link_release(&prefix, &name),
         false => Err(format!("{name} does not run on this machine")),
     };
@@ -554,7 +579,17 @@ mod tests {
                 version: version.to_owned(),
                 detail: "could not download".to_owned(),
             }),
+            later: None,
         }
+    }
+
+    #[test]
+    fn a_release_put_off_is_out_until_a_newer_one_is_ready() {
+        let mut off = state(Some("0.12.3"), None, None);
+        off.later = Some("0.12.3".into());
+        assert_eq!(shown(&off, "0.12.2"), Some(Shown::Out("0.12.3".into())));
+        off.stage("0.12.4");
+        assert_eq!(shown(&off, "0.12.2"), Some(Shown::Ready("0.12.4".into())));
     }
 
     #[test]

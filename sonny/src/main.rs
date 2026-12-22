@@ -4558,7 +4558,7 @@ async fn run() -> Result<bool, String> {
     if !held
         && options.side.is_none()
         && !options.embedded
-        && let Some(program) = auto_update::switch_at_open()
+        && let Some(program) = auto_update::switch_at_open(&options.store)
     {
         eprintln!(
             "sonny: {}",

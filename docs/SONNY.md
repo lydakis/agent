@@ -1406,6 +1406,18 @@ status row of the windows already open, in place of `Reconnecting to the
 daemon`. The time is since the upgrade began, and the percentage is there
 while indexes are built, which is what takes long.
 
+Where that would take over a minute, Sonny asks before it switches to the
+release: `sonny upgrade`, once the release is unpacked and before it is
+linked, and a window about to open as a release auto update made ready. The
+new release's own `agent store upgrade --dry-run` says how long, from the
+store as it is. `Not now` keeps the release running here: windows stay on it
+and their footers say `0.12.3 is out · sonny upgrade`, until `sonny upgrade`
+asks again or a newer release is ready. An upgrade with no terminal to ask in,
+as a linked machine's is, switches nothing and says why. Homebrew installs a
+release whole before it can be asked, so there Sonny only says how long.
+
+![Sonny asks before a long upgrade of the store: Upgrade now, or Not now](sonny/store-upgrade-ask.png)
+
 ![A window waiting on a daemon that upgrades its store: `Upgrading the store · 77% (6s)` in the status row](sonny/store-upgrade-window.png)
 
 Each open window notes the program it started from. When it loses the
@@ -1426,7 +1438,7 @@ A release tarball install keeps itself current the way Claude Code's native inst
 
 - **Check:** once per machine, whatever the windows: a window looks at `~/.agent/sonny/auto-update.checked` once a minute and, when the last check is 30 minutes old, touches it and runs `sonny upgrade --auto` in a process of its own (output in `~/.agent/sonny/auto-update.log`). It takes `sonny upgrade`'s lock without waiting, so it never runs beside an upgrade (an upgrade started while it runs, as a linked machine's upgrade starts whenever the link connects, waits for it), and asks GitHub for the latest release with one `curl -I`, as `sonny upgrade` does. Nothing of it runs on the window's drawing path or in the daemon.
 - **Download:** a newer release is downloaded, checked and unpacked beside the running one, exactly as `sonny upgrade --download` does, and nothing is linked. The check is the release workflow's GitHub build attestation, verified inside Sonny as `gh attestation verify` verifies it, with no GitHub CLI: Sigstore's certificate chain, transparency log entry and signature against Sigstore's public root built into Sonny, signed by `release.yml` on `main` on a GitHub-hosted runner, for a statement naming this tarball by name (so its version) and digest. The bundle is published beside each tarball (`NAME.tar.gz.sigstore.json`); for a release from before that, GitHub's attestations API (no sign-in) lists it. A release that fails the check is never taken; one that cannot be reached is tried again at the next check. Open windows' footers say `0.12.3 ready · next window opens on it`.
-- **Switch:** the next Sonny window you open (not a side chat or a task in the pane) checks that the new release runs here, links it, and opens as it, in the same terminal with the same arguments. That window replaces the daemon as `sonny upgrade` does (running turns park and continue; shell commands still running end, as with any upgrade), puts the companions on the new build, brings agent-browser and agent-desktop to its versions, and says `Updated to 0.12.3 from 0.12.2`. Every other window reopens on it as it reconnects, with its draft (`Sonny was upgraded; this window reopened on 0.12.3`). The two newest releases and the running one are kept in `PREFIX/opt`; older ones are removed.
+- **Switch:** the next Sonny window you open (not a side chat or a task in the pane) checks that the new release runs here, asks first if its upgrade of the store would take over a minute, links it, and opens as it, in the same terminal with the same arguments. That window replaces the daemon as `sonny upgrade` does (running turns park and continue; shell commands still running end, as with any upgrade), puts the companions on the new build, brings agent-browser and agent-desktop to its versions, and says `Updated to 0.12.3 from 0.12.2`. Every other window reopens on it as it reconnects, with its draft (`Sonny was upgraded; this window reopened on 0.12.3`). The two newest releases and the running one are kept in `PREFIX/opt`; older ones are removed.
 - **Not switched before:** the release is staged rather than linked because any newer client that meets an older daemon replaces it at once, so a newer Sonny linked early would switch the daemon at whatever moment an automation or script ran.
 - **Failure:** a download that fails its checks, or a release that does not run here, is shown in red, `Auto-update failed · sonny upgrade`, and that version is never tried again on its own; `sonny upgrade` tries it and says why. A check that cannot reach GitHub is only logged.
 - **Homebrew:** formulas build from source and cannot stage, so a Homebrew install is not updated in the background (as Claude Code leaves package managers manual); its footer says `0.12.3 is out · sonny upgrade`. Moving to the release install once (`brew uninstall sonny agent`, then `install.sh`) gives a Mac auto update. A nightly or a build from source is never checked.
