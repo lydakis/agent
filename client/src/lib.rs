@@ -147,7 +147,7 @@ pub fn default_tools(
 
 /// The socket protocol's version in `ready`. The daemon and its clients ship
 /// together, so a client refuses a daemon of any other version.
-pub const PROTOCOL: u64 = 146;
+pub const PROTOCOL: u64 = 147;
 /// The most bytes a prompt's words may have in one `submit`: 1 MiB, as
 /// Codex bounds a person's input (`MAX_USER_INPUT_TEXT_CHARS`), so a
 /// reviewer's prompt can hold a large change whole (protocol 99).
@@ -564,7 +564,18 @@ impl Client {
     /// daemon does to a lagging follower: it drops the session and tells the
     /// UI `follow_lagged`, and the UI attaches again from its cursor.
     pub async fn connect(socket: &Path) -> Result<(Arc<Self>, Events)> {
-        Self::connected(socket, false).await
+        Self::connected(socket, false, &|_| {}).await
+    }
+
+    /// [`Client::connect`], `told` hearing how far a daemon that upgrades
+    /// its store has come, every two seconds while it does: the `upgrade`
+    /// of its `starting` lines, `from`, `to`, `elapsed_ms` and, while it
+    /// can be told, `percent`.
+    pub async fn connect_told(
+        socket: &Path,
+        told: &(dyn Fn(&Value) + Sync),
+    ) -> Result<(Arc<Self>, Events)> {
+        Self::connected(socket, false, told).await
     }
 
     /// Connect as [`Client::connect`] does, but when the queue fills the
@@ -578,10 +589,14 @@ impl Client {
     /// taking events while it awaits a reply on this connection: one that
     /// awaits a request where it takes them waits for itself.
     pub async fn connect_paced(socket: &Path) -> Result<(Arc<Self>, Events)> {
-        Self::connected(socket, true).await
+        Self::connected(socket, true, &|_| {}).await
     }
 
-    async fn connected(socket: &Path, paced: bool) -> Result<(Arc<Self>, Events)> {
+    async fn connected(
+        socket: &Path,
+        paced: bool,
+        told: &(dyn Fn(&Value) + Sync),
+    ) -> Result<(Arc<Self>, Events)> {
         let unavailable = |error: std::io::Error| {
             Error::with(
                 "daemon_unavailable",
@@ -625,6 +640,9 @@ impl Client {
             };
             if greeting["event"] != "starting" {
                 break greeting;
+            }
+            if let Some(upgrade) = greeting.get("upgrade") {
+                told(upgrade);
             }
         };
         if ready["event"] != "ready" {
