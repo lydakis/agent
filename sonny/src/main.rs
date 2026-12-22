@@ -126,6 +126,7 @@ mod standing;
 mod started;
 mod state;
 mod status;
+mod store_upgrade;
 mod suggest;
 mod switch;
 mod t3;
@@ -3690,7 +3691,7 @@ async fn connect_starting(
     asking: Asking,
     start: impl Fn() -> Result<(), NotStarted>,
 ) -> Result<Connected, String> {
-    match Client::connect(socket).await {
+    match store_upgrade::connect(socket).await {
         Ok((client, events)) => return Ok((client, events, Companions::Add)),
         // What this window would start is its own older build.
         Err(error) if newer_daemon(&error) => return Err(UPGRADED.to_owned()),
@@ -3719,7 +3720,7 @@ async fn connect_starting(
     }
     // The daemon rewrites the model catalog itself, from every start.
     let (client, events) =
-        Client::connect(socket)
+        store_upgrade::connect(socket)
             .await
             .map_err(|error| match newer_daemon(&error) {
                 true => UPGRADED.to_owned(),
@@ -3842,17 +3843,32 @@ fn start_daemon_with(
     if replace {
         command.arg("--replace");
     }
-    let out = agent_client::process::output(
+    let failed = |e: std::io::Error| format!("{}: {e}", bin.display());
+    let mut child = agent_client::process::spawn(
         command
             .arg("--store")
             .arg(store)
             .arg("--socket")
             .arg(socket)
-            .stdin(std::process::Stdio::null()),
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped()),
     )
-    .map_err(|e| format!("{}: {e}", bin.display()))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
+    .map_err(failed)?;
+    // It tells how far the store's upgrade has come as it goes, a line
+    // each; what else it says is why it failed.
+    let _waited = store_upgrade::Waited;
+    let mut stderr = String::new();
+    let said = std::io::BufReader::new(child.stderr.take().expect("piped"));
+    for line in std::io::BufRead::split(said, b'\n') {
+        let line = line.map_err(failed)?;
+        let line = String::from_utf8_lossy(&line);
+        match serde_json::from_str::<Value>(&line) {
+            Ok(said) if said["event"] == "starting" => store_upgrade::told(&said["upgrade"]),
+            _ => stderr = stderr + &line + "\n",
+        }
+    }
+    if !child.wait().map_err(failed)?.success() {
         let failure = stderr
             .lines()
             .rev()
@@ -4565,13 +4581,14 @@ async fn run() -> Result<bool, String> {
     let already = switching
         && (Client::connect(&options.socket).await)
             .is_ok_and(|(running, _)| running.version() == Some(VERSION));
+    let line = (!held).then(store_upgrade::Line::new);
     let switched =
         (switching && !already).then(|| start_daemon_replacing(&options.store, &options.socket));
     let replaced = matches!(switched, Some(Ok(())));
     // The window follows its agent from here: what happens after it
     // connects, and no earlier.
     let opened = now_ms();
-    let (client, mut events, companions) = match Client::connect(&options.socket).await {
+    let (client, mut events, companions) = match store_upgrade::connect(&options.socket).await {
         Ok((client, events)) if replaced => (client, events, Companions::Replace),
         Ok((client, events)) => (client, events, Companions::Add),
         Err(error) => {
@@ -4588,6 +4605,7 @@ async fn run() -> Result<bool, String> {
             connect(&options, Asking::AtStart).await?
         }
     };
+    drop(line);
     // Esc while `/switch` held the screen drops this opening wherever it
     // waits: hung up, the daemon drops what it read for it that it has not
     // started, rather than make the window that stays wait behind it.
@@ -30831,9 +30849,10 @@ impl App {
         // The connection is the phase until it is back: what the window
         // knows of the turn, a pause or an approval is from before.
         if let Some(down) = self.down {
+            let upgrade = store_upgrade::now();
             let phase = Phase {
-                said: "Reconnecting to the daemon".into(),
-                since: down,
+                said: upgrade.map_or("Reconnecting to the daemon".into(), |up| up.said()),
+                since: upgrade.map_or(down, |up| up.since),
                 running: false,
             };
             return self.running_row(phase, Vec::new(), width);

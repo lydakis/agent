@@ -5606,6 +5606,24 @@ impl Database {
     }
 
     pub fn initialize(conn: Connection) -> Result<Self> {
+        Self::initialize_told(conn, &super::Upgrade::default())
+    }
+
+    /// Every index of a new store: its name, its table, and what follows
+    /// the table's name in the statement that makes it.
+    pub(super) fn indexes() -> Result<Vec<[String; 3]>> {
+        let new = Self::initialize(Connection::open_in_memory()?)?;
+        let mut indexes = new.conn.prepare(
+            "SELECT name,tbl_name,substr(sql,instr(sql,'(')) FROM sqlite_master
+             WHERE type='index' AND sql IS NOT NULL",
+        )?;
+        let indexes = indexes.query_map([], |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?]))?;
+        Ok(indexes.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// [`Database::initialize`], an older store's upgrade told in
+    /// `upgrade` as it goes.
+    pub fn initialize_told(mut conn: Connection, upgrade: &super::Upgrade) -> Result<Self> {
         // FULL, the default `Durability`, syncs the WAL before a commit is
         // answered; `durability` can trade it for NORMAL. An answer survives
         // a daemon crash, but on macOS plain fsync can leave writes in the
@@ -5648,7 +5666,9 @@ impl Database {
         // so a release can go back to the store as it was, unless every
         // step it takes only adds ([`ADDS_ONLY`]): release/store_down.py
         // takes those back with nothing lost.
-        if version != 0 && version < Self::SCHEMA {
+        let older = version != 0 && version < Self::SCHEMA;
+        if older {
+            upgrade.begin(&mut conn, version)?;
             if !only_adds(version) {
                 back_up(&conn, version)?;
             }
@@ -5676,7 +5696,10 @@ impl Database {
                     format!("store schema {v}, binary supports {}", Self::SCHEMA),
                 );
             }
-            v if v != 0 && v < Self::SCHEMA => migrate(&tx, v)?,
+            _ if older => {
+                migrate(&tx, version)?;
+                upgrade.indexing(&tx)?;
+            }
             _ => {}
         }
         tx.execute_batch("
@@ -5979,10 +6002,14 @@ impl Database {
             tx.pragma_update(None, "user_version", Self::SCHEMA)?;
         }
         tx.commit()?;
+        upgrade.indexed();
         conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA temp_store=MEMORY;")?;
         // A new store is INCREMENTAL from its first byte (above).
         if version != 0 {
             incremental(&conn)?;
+        }
+        if older {
+            upgrade.end(&mut conn)?;
         }
         // Background command ownership is lost across daemon restart. This
         // does not prove the OS process stopped; never reuse its handle. A

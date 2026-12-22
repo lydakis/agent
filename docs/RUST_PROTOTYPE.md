@@ -135,7 +135,13 @@ sending partial data. A daemon listens from the moment its store is its own,
 before the store's own opening (an upgrade can make that minutes long): until
 it is ready, it greets each connection with
 `{"event":"starting","protocol":P,"pid":N}` as it comes and every two seconds
-after, then with `ready` as usual. Each `starting` line gives the client ten
+after, then with `ready` as usual. While it upgrades the store the line also
+says how far it has come, `"upgrade":{"from":S,"to":S,"elapsed_ms":N,
+"percent":N}`: `percent` is there while it builds the indexes the new schema
+adds, counted in SQLite's own operations against an estimate from a sample of
+each table, a table counting by its size, and left out while there is no
+telling. A command that waits says such a line on stderr each time the
+percentage moves. Each `starting` line gives the client ten
 seconds more, so a command meeting a daemon that upgrades its store waits for
 it rather than taking it for none and starting another, which could only
 lose the store to it. Other CLI commands also allow ten seconds to connect and
