@@ -20,6 +20,7 @@ mod db;
 pub mod history_index;
 mod pack;
 mod rehome;
+mod upgrade;
 pub use context::{
     ContextPrefix, ContextUsage, STOPPED, pinned_item, thinking_bytes, without_thinking,
 };
@@ -38,6 +39,7 @@ pub use db::{
     metadata, share, unserved,
 };
 pub use rehome::{Rehomed, rehome};
+pub use upgrade::Upgrade;
 
 /// A read on a reader's connection, given what counts its reader free
 /// again: called before the read hands back its answer, a read asked next
@@ -1091,7 +1093,8 @@ impl Store {
     }
     /// `open_with`, or `open_awaiting` with a `wait`, telling `owned` the
     /// moment the store is this process's, before its own opening (an
-    /// upgrade perhaps) begins: a daemon answers on its socket from then.
+    /// upgrade perhaps) begins: a daemon answers on its socket from then,
+    /// saying how far `upgrade` has come.
     /// Commits sync as `durability` asks.
     pub async fn open_owning(
         path: &Path,
@@ -1099,8 +1102,10 @@ impl Store {
         durability: Durability,
         wait: Option<std::time::Duration>,
         owned: oneshot::Sender<()>,
+        upgrade: std::sync::Arc<Upgrade>,
     ) -> Result<(Self, mpsc::Receiver<Publication>)> {
-        Self::open_pooled(path, readers, READER_IDLE, durability, wait, Some(owned)).await
+        let owned = Some((owned, upgrade));
+        Self::open_pooled(path, readers, READER_IDLE, durability, wait, owned).await
     }
     async fn open_pooled(
         path: &Path,
@@ -1108,7 +1113,7 @@ impl Store {
         idle: std::time::Duration,
         durability: Durability,
         wait: Option<std::time::Duration>,
-        owned: Option<oneshot::Sender<()>>,
+        owned: Option<(oneshot::Sender<()>, std::sync::Arc<Upgrade>)>,
     ) -> Result<(Self, mpsc::Receiver<Publication>)> {
         let path = path.to_path_buf();
         let (sender, mut receiver) = mpsc::channel::<Box<dyn Job>>(GROUP_JOBS);
@@ -1175,12 +1180,16 @@ impl Store {
                     if locked.send(()).is_err() {
                         return crate::fail("store_already_owned");
                     }
-                    if let Some(owned) = owned {
+                    let upgrade = owned.map(|(owned, upgrade)| {
                         let _ = owned.send(());
-                    }
+                        upgrade
+                    });
                     single_link(&path)?;
                     owner_only(&path)?;
-                    let mut db = Database::initialize(Connection::open(&path)?)?;
+                    let mut db = Database::initialize_told(
+                        Connection::open(&path)?,
+                        &upgrade.unwrap_or_default(),
+                    )?;
                     db.durability(durability)?;
                     // The history index is kept beside the store by a
                     // thread of its own; its file is made here, the
@@ -2580,9 +2589,10 @@ mod tests {
             let path = scratch_path(&format!("durability-{durability:?}"));
             let _ = std::fs::remove_dir_all(path.parent().unwrap());
             let (owned, _owning) = oneshot::channel();
-            let (store, _publications) = Store::open_owning(&path, 1, durability, None, owned)
-                .await
-                .unwrap();
+            let (store, _publications) =
+                Store::open_owning(&path, 1, durability, None, owned, Default::default())
+                    .await
+                    .unwrap();
             let synchronous = store.call(|db| Ok(db.pragma("synchronous"))).await.unwrap();
             assert_eq!(synchronous, expected, "{durability:?}");
         }
