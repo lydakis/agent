@@ -55,3 +55,17 @@ fn parallel_fixtures_can_use_the_same_child_and_clean_it_independently() {
     assert_eq!(std::fs::read(b.join("state")).unwrap(), b"second");
     cleaned(second, &b);
 }
+
+/// The CPU time this thread has used. A test of what something costs
+/// compares it rather than the time on the clock, which also counts the
+/// time a busy runner gave this thread's CPU to the tests beside it.
+pub(crate) fn thread_time() -> std::time::Duration {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `now` is a valid timespec for the call to fill.
+    let read = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut now) };
+    assert_eq!(read, 0, "{}", std::io::Error::last_os_error());
+    std::time::Duration::new(now.tv_sec as u64, now.tv_nsec as u32)
+}
