@@ -4188,7 +4188,14 @@ fn main() -> std::process::ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     // Before anything reads a setting or starts a daemon.
     let scheduler = matches!(args.as_slice(), [verb] if verb == scheduler::VERB);
-    if let Err(error) = home_move::at_start(scheduler) {
+    // Asking the version or for help moves nothing: it reads no home.
+    let asking = (args.iter().take_while(|arg| *arg != "--"))
+        .any(|arg| matches!(arg.as_str(), "--version" | "-h" | "--help"));
+    let moved = match asking {
+        true => Ok(()),
+        false => home_move::at_start(scheduler),
+    };
+    if let Err(error) = moved {
         // A scheduler that failed has said so and let go of its own job,
         // which its system would start again were it to fail.
         if scheduler {

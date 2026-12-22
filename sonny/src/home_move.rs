@@ -14,7 +14,8 @@
 //! A marker in the home, `.moving`, moves with the rename and names each
 //! step done after it, so a move cut short resumes. A step that fails after
 //! the rename undoes the steps done, in reverse, and renames the folder
-//! back. The person's own scripts and commands are not rewritten: the
+//! back. Paths in Sonny's own files are rewritten wherever they stand, in
+//! a command too; the person's files elsewhere are not: the
 //! upgrade step `sonny-home` asks the lead to list them for the person.
 use std::path::{Path, PathBuf};
 
@@ -409,8 +410,8 @@ fn sonnys(old: &Path) -> bool {
 }
 
 /// Stop what runs on the old home, rename it, and finish. On a failure
-/// what it stopped stays stopped: the next start tries again, and the
-/// error says what it waits for.
+/// the daemons it stopped stay stopped, for whatever needs one to start:
+/// the next start tries again, and the error says what it waits for.
 fn move_now(homes: &Homes, outside: &Outside, mine: Option<(u64, u64)>) -> Result<(), String> {
     let listed = daemons(&homes.old);
     let not_moved = |why: String| {
@@ -457,11 +458,20 @@ fn move_now(homes: &Homes, outside: &Outside, mine: Option<(u64, u64)>) -> Resul
             }
         }
     }
+    // No fire starts from here, and the fires running end before their
+    // daemons stop: one stopped under a fire would be started again by
+    // it. Until the rename, a refusal sets the automations up again.
+    (outside.let_go)();
+    let refused = |why: String| {
+        (outside.schedule)();
+        not_moved(why)
+    };
+    fires(&homes.old, mine).map_err(refused)?;
     let mut stopped = Vec::new();
     for (store, socket) in &listed {
         if within(store) && held(store) {
             (outside.stop)(store, socket).map_err(|e| {
-                not_moved(format!(
+                refused(format!(
                     "shutting down the daemon on {} failed ({e}); shut it down (agent shutdown \
                      --store {}) and start Sonny again",
                     store.display(),
@@ -472,10 +482,9 @@ fn move_now(homes: &Homes, outside: &Outside, mine: Option<(u64, u64)>) -> Resul
         }
     }
     if let Some((store, _)) = running(true) {
+        (outside.schedule)();
         return Err(still(store));
     }
-    (outside.let_go)();
-    fires(&homes.old, mine).map_err(not_moved)?;
     let marker = homes.old.join(MARKER);
     std::fs::write(&marker, "")
         .map_err(|e| not_moved(format!("{}: {e}; start Sonny again", marker.display())))?;
@@ -976,11 +985,10 @@ fn config(file: &Path, pairs: &[(String, String)]) -> Result<(), String> {
         }
     }
     each(&mut want, &mut |value| {
+        // A path anywhere in a value, a command's included: what it names
+        // is gone from the old home.
         let moved = relocated_text(value, pairs);
-        let whole = pairs
-            .iter()
-            .any(|(from, _)| value == from || value.starts_with(&format!("{from}/")));
-        if whole && moved != *value {
+        if moved != *value {
             changes.push((value.clone(), moved.clone()));
             *value = moved;
         }
@@ -1047,11 +1055,17 @@ fn automations(jobs: &Path, pairs: &[(String, String)]) -> Result<(), String> {
         };
         let mut changed = false;
         for at in 1..program.len() {
-            let Some(flag) = program[at - 1].as_str().filter(|f| PATH_FLAGS.contains(f)) else {
+            let Some(flag) =
+                (program[at - 1].as_str()).filter(|f| PATH_FLAGS.contains(f) || *f == "--if")
+            else {
                 continue;
             };
             let now = match flag {
                 "--socket" => program[at].as_str().and_then(socket),
+                // The command that decides a fire, as the config's are.
+                "--if" => program[at]
+                    .as_str()
+                    .map(|gate| relocated_text(gate, pairs).into()),
                 _ => program[at].as_str().and_then(moved),
             };
             if let Some(now) = now.filter(|now| program[at] != now.to_string_lossy().as_ref()) {
@@ -1300,7 +1314,8 @@ mod tests {
                 ".agent/config.toml",
                 &format!(
                     "# my settings\nprices = \"~/.agent/prices.toml\" # mine\n\n[sandbox]\n\
-                     unreadable = ['{home}/.agent/keys', \"~/.agentx\"]\n\n[sonny]\nlead_effort = \"high\"\n"
+                     unreadable = ['{home}/.agent/keys', \"~/.agentx\"]\n\n[sonny]\nlead_effort = \"high\"\n\n\
+                     [sonny.sources.gh]\ncommand = \"feed --keys {home}/.agent/keys/env -q\"\n"
                 ),
             );
             let store = format!("{home}/.agent/state.sqlite");
@@ -1453,6 +1468,8 @@ mod tests {
         let config = home.read(".sonny/config.toml");
         assert!(config.starts_with("# my settings\nprices = \"~/.sonny/prices.toml\" # mine\n"));
         assert!(config.contains(&format!("['{}/keys', \"~/.agentx\"]", new.display())));
+        let command = format!("command = \"feed --keys {}/keys/env -q\"", new.display());
+        assert!(config.contains(&command), "{config}");
         let job = home.read(".sonny/automations/jobs/a.json");
         let store = format!("{}/state.sqlite", new.display());
         assert!(
@@ -1471,10 +1488,7 @@ mod tests {
             socket.to_string_lossy().as_ref()
         );
         assert_eq!(cleanup["environment"]["LANG"], "C");
-        assert!(
-            job.contains("test -f ~/.agent/flag"),
-            "the writer's command stays"
-        );
+        assert!(job.contains("test -f ~/.sonny/flag"), "{job}");
         assert_eq!(
             home.read(".sonny/worktrees/.stores/demo.fix"),
             format!("{store}\n")
@@ -1627,20 +1641,23 @@ mod tests {
                 Ok(())
             },
             rehome: &|_, _| Ok(()),
-            let_go: &|| {},
-            schedule: &|| {},
+            // No fire starts once the daemon is stopped, to start it again.
+            let_go: &|| say("let go".into()),
+            schedule: &|| say("schedule".into()),
         };
         move_in(&home.0, &outside, None).unwrap();
         let new = home.new_home().join("state.sqlite");
         assert_eq!(
             *asked.said.borrow(),
             [
+                "let go".to_owned(),
                 format!("stop {} {}", store.display(), socket.display()),
                 format!(
                     "start {} {}",
                     new.display(),
                     home.new_home().join("run/mine.sock").display()
-                )
+                ),
+                "schedule".to_owned(),
             ]
         );
     }
