@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, value::RawValue};
 use std::borrow::Cow;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::{future::Future, sync::Arc, time::Duration};
 use tokio::sync::Semaphore;
 
@@ -38,9 +38,10 @@ pub use socket::Sockets;
 /// answers `item_too_large` for an item past a line.
 pub const EVENT_BYTES: usize = 64 * 1024 * 1024;
 
-/// What an output item writes, as a cut reply names it: `text`, `reasoning`,
-/// or the tool it calls. A few fields of the item's opening, read once.
-pub(crate) fn writing(item: &str) -> Option<String> {
+/// What an output item writes, and as a cut reply names it: `text`,
+/// `reasoning`, or the tool it calls. A few fields of the item's opening,
+/// read once.
+fn writing(item: &str) -> Option<(Writing, String)> {
     #[derive(serde::Deserialize)]
     struct Item<'a> {
         #[serde(rename = "type", borrow)]
@@ -49,7 +50,12 @@ pub(crate) fn writing(item: &str) -> Option<String> {
         name: Option<Cow<'a, str>>,
     }
     let item: Item<'_> = serde_json::from_str(item).ok()?;
-    Some(writes(&item.kind, item.name.as_deref()))
+    let writing = match &*item.kind {
+        "message" => Writing::Text,
+        "reasoning" => Writing::Thinking,
+        _ => Writing::ToolCall,
+    };
+    Some((writing, writes(&item.kind, item.name.as_deref())))
 }
 
 /// What an output item of `kind`, calling `name` if a call, writes.
@@ -844,11 +850,20 @@ pub enum Delta {
 enum Frame {
     /// Text or thinking to publish as it streams.
     Delta(Delta),
-    /// Output with nothing to publish, such as a tool call's arguments.
-    Output,
+    /// Output with nothing to publish, such as a tool call's arguments: what
+    /// the model writes, when the event says, and the bytes it wrote.
+    Output(Option<Writing>, usize),
     /// Anything else: status, metadata, keepalives and events of a type
     /// the parser does not know.
     Quiet,
+}
+/// What the model is writing: a kind, never the content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum Writing {
+    Text = 1,
+    Thinking,
+    ToolCall,
 }
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Usage {
@@ -1087,30 +1102,89 @@ pub struct Request<'a> {
 #[derive(Debug, Default)]
 pub struct Sent {
     times: std::sync::Mutex<(Option<tokio::time::Instant>, Option<tokio::time::Instant>)>,
-    /// Set, for whoever watches the call, to when the model last showed
-    /// progress on it, in epoch milliseconds: its send, then each piece of
-    /// its output.
-    progress: Option<Arc<AtomicU64>>,
+    /// Its own unless [`Sent::watched`] shares one.
+    pub progress: Arc<Progress>,
 }
+
+/// How far the model is with a call in flight, for whoever watches it. Its
+/// one writer sets it as the call streams, without locks or allocation.
+#[derive(Debug, Default)]
+pub struct Progress {
+    /// When the model last showed progress, in epoch milliseconds: the
+    /// call's send, then each piece of its output. 0 while none is in flight.
+    at: AtomicU64,
+    /// The [`Writing`] of the newest output, 0 before any.
+    writing: AtomicU8,
+    /// The bytes of text, thinking and tool arguments streamed since the send.
+    bytes: AtomicU64,
+}
+impl Progress {
+    fn sent(&self) {
+        self.writing.store(0, Ordering::Relaxed);
+        self.bytes.store(0, Ordering::Relaxed);
+        self.touch();
+    }
+    fn touch(&self) {
+        self.at.store(epoch_ms(), Ordering::Relaxed);
+    }
+    fn wrote(&self, frame: &Frame) {
+        let (writing, bytes) = match frame {
+            Frame::Delta(Delta::Text(_, text)) => (Some(Writing::Text), text.len()),
+            Frame::Delta(Delta::Thinking(_, text)) => (Some(Writing::Thinking), text.len()),
+            Frame::Output(writing, bytes) => (*writing, *bytes),
+            Frame::Quiet => return,
+        };
+        if let Some(writing) = writing {
+            self.writing.store(writing as u8, Ordering::Relaxed);
+        }
+        self.bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+    fn writing(&self) -> Option<&'static str> {
+        match self.writing.load(Ordering::Relaxed) {
+            1 => Some("text"),
+            2 => Some("thinking"),
+            3 => Some("tool_call"),
+            _ => None,
+        }
+    }
+    /// The call in flight, as `bots` lists it: `silent_ms`, `written_bytes`,
+    /// and `writing` once the model has begun. `None` while there is none.
+    pub fn in_flight(&self) -> Option<Value> {
+        let at = self.at.load(Ordering::Relaxed);
+        if at == 0 {
+            return None;
+        }
+        let mut call = json!({"silent_ms":epoch_ms().saturating_sub(at),
+            "written_bytes":self.bytes.load(Ordering::Relaxed)});
+        if let Some(writing) = self.writing() {
+            call["writing"] = json!(writing);
+        }
+        Some(call)
+    }
+    /// The call in flight ended: what it was writing and how much it had
+    /// written, for the record of one that did not complete. `None` when the
+    /// model had not begun, or no call was in flight.
+    pub fn end(&self) -> Option<Value> {
+        let sent = self.at.swap(0, Ordering::Relaxed) != 0;
+        let writing = self.writing().filter(|_| sent)?;
+        Some(json!({"writing":writing,"written_bytes":self.bytes.load(Ordering::Relaxed)}))
+    }
+}
+
 impl Sent {
     /// One whose send and output set `progress`.
-    pub fn watched(progress: Arc<AtomicU64>) -> Self {
+    pub fn watched(progress: Arc<Progress>) -> Self {
         Self {
-            progress: Some(progress),
+            progress,
             ..Self::default()
         }
     }
     fn mark(&self) {
         *self.times.lock().unwrap() = (Some(tokio::time::Instant::now()), None);
-        self.progressed();
+        self.progress.sent();
     }
     fn began(&self, at: Option<tokio::time::Instant>) {
         self.times.lock().unwrap().1 = at;
-    }
-    fn progressed(&self) {
-        if let Some(progress) = &self.progress {
-            progress.store(epoch_ms(), Ordering::Relaxed);
-        }
     }
     pub fn get(&self) -> Option<tokio::time::Instant> {
         self.times.lock().unwrap().0
@@ -1198,9 +1272,13 @@ where
             if frame == b"[DONE]" {
                 continue;
             }
-            match parser.frame(&frame)? {
+            let frame = parser.frame(&frame)?;
+            if let Some(sent) = sent {
+                sent.progress.wrote(&frame);
+            }
+            match frame {
                 Frame::Delta(part) => delta(part).await?,
-                Frame::Output => {}
+                Frame::Output(..) => {}
                 Frame::Quiet => {
                     quiet += 1;
                     continue;
@@ -1212,7 +1290,7 @@ where
         if progressed {
             quiet = 0;
             if let Some(sent) = sent {
-                sent.progressed();
+                sent.progress.touch();
             }
             stall
                 .as_mut()
@@ -4789,8 +4867,7 @@ mod tests {
             async { Ok(()) }
         };
         let (mut frames, mut preview) = (0, Vec::new());
-        let progress = Arc::new(AtomicU64::new(0));
-        let sent = Sent::watched(progress.clone());
+        let sent = Sent::default();
         let started = tokio::time::Instant::now();
         let error = read_body(
             body,
@@ -4812,7 +4889,10 @@ mod tests {
             detail.starts_with("no model output for 0 s (other events:"),
             "{detail}"
         );
-        assert_ne!(progress.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            sent.progress.end(),
+            Some(json!({"writing":"text","written_bytes":6}))
+        );
         // Content kept the stream alive past the bound; pings did not.
         assert_eq!(text, "012345");
         let stalled = started.elapsed();
@@ -4913,6 +4993,223 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// An event, what the model is writing after it, and the bytes it adds.
+    type Write = (&'static str, &'static str, u64);
+    /// Everything a model streams, in each wire family. Status, pings and
+    /// what the provider itself writes add nothing.
+    const WRITES: [(Family, &[Write]); 2] = [
+        (
+            Family::Responses,
+            &[
+                (
+                    r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"reasoning"}}"#,
+                    "thinking",
+                    0,
+                ),
+                (
+                    r#"{"type":"response.reasoning_text.delta","output_index":0,"delta":"héh"}"#,
+                    "thinking",
+                    4,
+                ),
+                (
+                    r#"{"type":"response.in_progress","response":{"id":"r"}}"#,
+                    "thinking",
+                    0,
+                ),
+                (
+                    r#"{"type":"response.reasoning_summary_text.delta","output_index":0,"delta":"hm"}"#,
+                    "thinking",
+                    2,
+                ),
+                (
+                    r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning"}}"#,
+                    "thinking",
+                    0,
+                ),
+                (
+                    r#"{"type":"response.output_item.added","output_index":1,"item":{"type":"message"}}"#,
+                    "text",
+                    0,
+                ),
+                (
+                    r#"{"type":"response.output_text.delta","output_index":1,"delta":"hello"}"#,
+                    "text",
+                    5,
+                ),
+                (
+                    r#"{"type":"response.output_item.added","output_index":2,"item":{"type":"function_call","name":"text"}}"#,
+                    "tool_call",
+                    0,
+                ),
+                (
+                    r#"{"type":"response.function_call_arguments.delta","output_index":2,"delta":"{\"a\":"}"#,
+                    "tool_call",
+                    5,
+                ),
+                (
+                    r#"{"type":"response.custom_tool_call_input.delta","output_index":2,"delta":"x"}"#,
+                    "tool_call",
+                    1,
+                ),
+                (r#"{"type":"response.unknown","delta":"x"}"#, "tool_call", 0),
+            ],
+        ),
+        (
+            Family::Anthropic,
+            &[
+                (
+                    r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking"}}"#,
+                    "thinking",
+                    0,
+                ),
+                (
+                    r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"héh"}}"#,
+                    "thinking",
+                    4,
+                ),
+                (r#"{"type":"ping"}"#, "thinking", 0),
+                (
+                    r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig"}}"#,
+                    "thinking",
+                    3,
+                ),
+                (
+                    r#"{"type":"content_block_start","index":1,"content_block":{"type":"text"}}"#,
+                    "text",
+                    0,
+                ),
+                (
+                    r#"{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"hello"}}"#,
+                    "text",
+                    5,
+                ),
+                (
+                    r#"{"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"t","name":"text"}}"#,
+                    "tool_call",
+                    0,
+                ),
+                (
+                    r#"{"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"a\":"}}"#,
+                    "tool_call",
+                    5,
+                ),
+                (
+                    r#"{"type":"content_block_start","index":3,"content_block":{"type":"web_search_tool_result","content":[]}}"#,
+                    "tool_call",
+                    0,
+                ),
+                (
+                    r#"{"type":"message_delta","delta":{},"usage":{"output_tokens":9}}"#,
+                    "tool_call",
+                    0,
+                ),
+            ],
+        ),
+    ];
+
+    /// A watched call says what the model is writing and how much it has
+    /// written, event by event, from nothing at each send.
+    #[tokio::test]
+    async fn a_watched_call_says_what_it_writes_and_how_much() {
+        for (family, writes) in WRITES {
+            let sent = Sent::default();
+            assert_eq!(sent.progress.in_flight(), None);
+            // A send after another starts over.
+            for _ in 0..2 {
+                sent.mark();
+                let shown = |writing: Option<&str>, bytes: u64| {
+                    let call = sent.progress.in_flight().unwrap();
+                    assert!(call["silent_ms"].is_u64(), "{call}");
+                    assert_eq!(call["writing"].as_str(), writing, "{call}");
+                    assert_eq!(call["written_bytes"], bytes, "{call}");
+                };
+                // Each event is read once the one before it is counted.
+                let (mut before, mut total) = (None, 0);
+                let body = stream::iter(writes).map(|(event, writing, bytes)| {
+                    shown(before, total);
+                    (before, total) = (Some(*writing), total + bytes);
+                    Ok::<_, Error>(Bytes::from(format!("data: {event}\n\n")))
+                });
+                let mut parser = match family {
+                    Family::Responses => Parser::Responses(Box::default()),
+                    Family::Anthropic => Parser::Anthropic(Box::new(anthropic::State::new(false))),
+                };
+                let (mut frames, mut preview) = (0, Vec::new());
+                read_body(
+                    body,
+                    Duration::from_secs(10),
+                    &mut parser,
+                    &mut |_| async { Ok(()) },
+                    false,
+                    &mut frames,
+                    &mut preview,
+                    Some(&sent),
+                )
+                .await
+                .unwrap();
+                shown(before, total);
+            }
+            // Ended, it says so once; a call that wrote nothing says nothing.
+            let bytes: u64 = writes.iter().map(|(_, _, bytes)| bytes).sum();
+            let wrote = json!({"writing":"tool_call","written_bytes":bytes});
+            assert_eq!(sent.progress.end(), Some(wrote));
+            assert_eq!(sent.progress.in_flight(), None);
+            assert_eq!(sent.progress.end(), None);
+            sent.mark();
+            assert_eq!(sent.progress.end(), None);
+        }
+    }
+
+    /// The same over a WebSocket, which the provider closes partway.
+    #[tokio::test]
+    async fn a_watched_socket_call_says_what_it_writes_and_how_much() {
+        use futures_util::SinkExt;
+        use tokio_tungstenite::tungstenite::Message;
+        let (_, writes) = WRITES[0];
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            socket.next().await.unwrap().unwrap();
+            for (event, ..) in writes {
+                socket.send(Message::text(*event)).await.unwrap();
+            }
+            socket.close(None).await.unwrap();
+        });
+        let provider = Provider::new(Transport::new(0, 1).unwrap(), Family::Responses, &url, None)
+            .unwrap()
+            .with_socket()
+            .unwrap();
+        let (tools, sent) = (none(), Sent::default());
+        let request = Request {
+            model: "m",
+            instructions: "",
+            reasoning: None,
+            tools: &tools,
+            allow_tool_calls: true,
+            output_schema: None,
+            web_search: false,
+            fallback_credit: None,
+            effort_marks: false,
+            asker: Asker::Waits,
+            cache_key: None,
+            items: Items::empty(),
+            chain: Some(Chain {
+                bot: "b",
+                window: None,
+                tail: Box::new(|_| Items::empty()),
+            }),
+            route: None,
+            sent: Some(&sent),
+        };
+        let error = provider.complete(request, |_| async { Ok(()) }).await;
+        assert_eq!(error.unwrap_err().code, "provider_stream_failed");
+        let bytes: u64 = writes.iter().map(|(_, _, bytes)| bytes).sum();
+        let wrote = json!({"writing":"tool_call","written_bytes":bytes});
+        assert_eq!(sent.progress.end(), Some(wrote));
     }
 
     /// The same over a WebSocket: status sent forever ends the call as

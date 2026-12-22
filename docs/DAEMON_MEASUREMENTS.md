@@ -20577,6 +20577,63 @@ The busy runs' history readers served 1,650 to 1,830 a second on 0.12.18 against
 
 - Even: the steps' ranges lie over each other at every size, and the earlier run on 9ea5c59 was even at 50 and 5,000 too.
 
+## What a running model call writes, and how much (protocol 148), 2026-12-22
+
+A call in flight now counts the bytes it streams and marks their kind, for
+`bots` and `list_agents`. Each decoded event costs two relaxed atomic
+updates: no lock, no allocation, and nothing for a bot with no turn. No
+store job is added; a failed call's kind and size ride the `retry` or
+`turn_finished` event it already wrote.
+
+### Hot-path screen (`bench.perf_gate`, 4 vCPU cloud container)
+
+Base `e26897f`, the two builds run alternately, two rounds, as the Perf
+workflow runs its daemon benches.
+
+| Bench | Measure | Base | Head | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 45.859 | 47.863 | +4.4% |
+| admission | burst submit p99, ms | 6.441 | 5.669 | -12.0% |
+| completion | release to terminal p99, ms | 13.304 | 12.385 | -6.9% |
+| footprint | idle RSS, MiB | 21.852 | 21.896 | +0.2% |
+| footprint | per idle bot, KiB | 2.366 | 2.296 | -3.0% |
+| footprint | RSS after a turn each, MiB | 39.951 | 45.623 | +14.2% |
+| footprint | CPU per turn, ms | 1.007 | 1.083 | +7.5% |
+| footprint | written to disk per turn, KiB | 44.932 | 52.678 | +17.2% |
+| lifecycle | CPU, s | 0.715 | 0.740 | +3.5% |
+| lifecycle | p95 turn, ms | 591.425 | 588.160 | -0.6% |
+| lifecycle | peak RSS, MiB | 34.904 | 34.146 | -2.2% |
+
+RSS after turns and disk written read higher in that short screen, so
+`bench.footprint` was repeated: main, the same main binary under a second
+name as the noise floor, and head, five rounds in rotating order, 20
+measured runs each. Medians, with the lowest and highest run; the changes
+carry 95% bootstrap intervals.
+
+| Measure | Main | Main again | Head | Main again against main | Head against both |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| RSS after a turn each, MiB | 39.7 (36.8 to 48.3) | 40.4 (37.3 to 49.9) | 39.5 (37.0 to 46.8) | +1.6% (-2.1 to +5.4) | -1.3% (-3.2 to +2.2) |
+| Written to disk per turn, KiB | 48.6 (41.2 to 57.3) | 47.6 (41.2 to 56.4) | 44.0 (39.6 to 55.7) | -2.0% (-9.7 to +7.2) | -9.0% (-11.6 to -2.2) |
+| CPU per turn, ms | 1.07 (0.95 to 1.21) | 1.03 (0.92 to 1.47) | 0.97 (0.90 to 1.10) | -3.7% (-10.3 to +5.9) | -7.3% (-11.8 to +0.9) |
+| Per idle bot, KiB | 2.34 (2.08 to 2.57) | 2.30 (2.17 to 2.58) | 2.29 (2.06 to 2.45) | -1.6% (-4.7 to +4.0) | -1.7% (-5.5 to +1.0) |
+| Idle RSS, MiB | 21.9 (19.8 to 22.1) | 21.9 (19.7 to 22.1) | 22.0 (21.8 to 22.3) | +0.3% (-0.2 to +0.6) | +0.5% (+0.2 to +0.9) |
+| Store jobs per turn | 6.01 | 6.01 | 6.01 | 0.0% | 0.0% |
+
+The higher readings did not repeat. Disk written follows how many commits a
+run's turns fell into (0.21 to 0.43 a turn, correlation 0.97), which moves
+from run to run on every build; the head's lower disk figure is that too,
+not a saving. Idle RSS is about 0.1 MiB higher.
+
+### Many small events
+
+One Claude call streaming 150,000 four-byte deltas that publish nothing, so
+reading the stream is all the daemon does; 12 calls a side, alternating.
+
+| Measure | Base | Head |
+| --- | ---: | ---: |
+| Daemon CPU per call, median, s | 0.22 | 0.21 |
+| Range, s | 0.16 to 0.23 | 0.15 to 0.23 |
+
 ## Window reads: one read transaction and one zstd context per batch, byte search, 2026-12-22
 
 `items_sent` reads a window batch by batch (64 items or 256 KiB) on every

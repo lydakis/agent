@@ -127,6 +127,13 @@ class LookoutTests(ModelFixture):
         self.assertEqual(json.loads(service.stdout.readline())['event'], 'watching')
         return service
 
+    def direct(self):
+        """Code mode off, before the tool host starts: the test's model
+        calls Sonny's tools itself, where code mode keeps them for scripts
+        from the host's first look at the config, midway through a test."""
+        (self.path / '.sonny').mkdir(exist_ok=True)
+        (self.path / '.sonny/config.toml').write_text('[sonny]\ncode_mode = false\n')
+
     def host(self):
         """The tool host, which answers Sonny's tools and tells the lookout
         when a call changed what it reads."""
@@ -361,6 +368,7 @@ class LookoutTests(ModelFixture):
         # answers, to its own file only.
         tool = {'name': 'follows', 'description': 'Follow.', 'answered_by': 'sonny', 'steps': True,
                 'parameters': {'type': 'object', 'properties': {'add': {'type': 'object'}}}}
+        self.direct()
         self.make('reviewer', declare=[tool])
         self.make('ops.deploy')
         self.start()
@@ -418,6 +426,7 @@ class LookoutTests(ModelFixture):
     def test_a_changed_subscription_is_said_once_read_and_its_listing_says_when(self):
         tool = {'name': 'follows', 'description': 'Follow.', 'answered_by': 'sonny', 'steps': True,
                 'parameters': {'type': 'object', 'properties': {'add': {'type': 'object'}}}}
+        self.direct()
         self.make('reviewer', declare=[tool])
         self.make('ops.deploy')
         self.start()

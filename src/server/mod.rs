@@ -3124,9 +3124,9 @@ struct Active {
     /// Folders read again a `configure` gave while the turn runs, which
     /// its next round takes.
     given_readable: Arc<std::sync::Mutex<Option<Vec<String>>>>,
-    /// The turn's [`turn::TurnTrace::progress`]: when the model last showed
-    /// progress on the call the turn waits on, 0 while none is in flight.
-    progress: Arc<std::sync::atomic::AtomicU64>,
+    /// The turn's [`turn::TurnTrace::progress`]: how far the model is with
+    /// the call the turn waits on.
+    progress: Arc<agent_runtime::provider::Progress>,
 }
 impl Active {
     /// The running turn, unless it has committed or is committing its end;
@@ -9565,16 +9565,12 @@ impl Service {
                     .map(agent_runtime::store::metadata::wanted)
                     .transpose()?;
                 let reader = store.reader();
-                // How long a listed bot's model call has gone without the
-                // model's output, looked up for the page's bots alone.
+                // How far the model is with a listed bot's call in flight,
+                // looked up for the page's bots alone.
                 let progress = self.active.progress();
-                let silent = move |bot: &str| {
-                    let at = progress
-                        .lock()
-                        .unwrap()
-                        .get(bot)?
-                        .load(std::sync::atomic::Ordering::Relaxed);
-                    (at != 0).then(|| now_ms().saturating_sub(at))
+                let in_flight = move |bot: &str| {
+                    let call = progress.lock().unwrap().get(bot)?.clone();
+                    call.in_flight()
                 };
                 self.observe(session, output, id, async move {
                     (reader.read("list", move |db| {
@@ -9588,7 +9584,7 @@ impl Service {
                             turn_since_ms,
                             names.as_deref(),
                             metadata.as_ref(),
-                            &silent,
+                            &in_flight,
                         )
                     }))
                     .await
