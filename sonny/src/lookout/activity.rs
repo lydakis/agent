@@ -18,9 +18,9 @@
 //!
 //! It holds the logic of this source alone, as any source holds its own:
 //! who asked for each turn, whose words are whose, and two things it does
-//! not say: how a turn a lookout note started ends (that turn answers the
-//! note, so telling it would only loop), and an automation's run that
-//! went well and said nothing (a schedule's quiet run is no event).
+//! not say: how a turn an invite to commons work started ends, and an
+//! automation's run that went well and said nothing (a schedule's quiet
+//! run is no event).
 //! Nothing else is judged here: the lookout delivers what this says.
 use super::sources::{Event, text_cut as cut};
 use serde_json::{Value, json};
@@ -67,7 +67,7 @@ pub const FIELDS: [(&str, &str); 16] = [
     ),
     (
         "asked_by",
-        "string, who asked for the turn: \"you\", \"the person\", an agent's name, \"automation\" or a client",
+        "string, who asked for the turn: \"you\", \"the person\", an agent's name, \"automation\", \"lookout\" for a turn one of its notes started, or a client",
     ),
     ("options", "list of strings, the answers a question offered"),
     (
@@ -114,7 +114,7 @@ pub enum Kind {
         /// the turn kept and went on past: the reply read may be its end.
         cut: bool,
         /// It ended on calls whose results carried the daemon's end mark,
-        /// such as `end_turn`: it has no reply, so none is read.
+        /// such as `end_turn`, with no reply, so none is read.
         #[serde(default)]
         by_call: bool,
     },
@@ -185,9 +185,8 @@ pub enum Out {
 enum Asker {
     /// Named as its end names them.
     By(String),
-    /// A lookout note or an invite to commons work ([`note`]): the turn
-    /// answers it, and its end is no event.
-    Note,
+    /// An invite to commons work ([`invite`]): the turn's end is no event.
+    Invite,
 }
 
 /// The agent source's view of the tasks one subscriber watches, kept in
@@ -262,7 +261,7 @@ impl Activity {
     /// Who wrote a message, as its event names them; `None` for the
     /// subscriber, whose words are no event to it, for a [`note`], an
     /// automation's run and the daemon telling a bot its background
-    /// command ended: how their turns end is the event, a note's aside.
+    /// command ended: how their turns end is the event, an [`invite`]'s aside.
     fn author(&self, data: &Value) -> Option<String> {
         if note(data)
             || (data["origin"]
@@ -281,10 +280,11 @@ impl Activity {
         }
     }
 
-    /// Who asked for a turn a message started, as its end names them.
+    /// Who asked for a turn a message started, as its end names them: a
+    /// lookout note goes by its origin, `lookout`.
     fn asker(&self, data: &Value) -> Asker {
-        if note(data) {
-            return Asker::Note;
+        if invite(data) {
+            return Asker::Invite;
         }
         let origin = (data["origin"].as_str()).or(data["person"].as_str());
         Asker::By(by(&self.lead, data["from"]["bot"].as_str(), origin))
@@ -492,8 +492,7 @@ impl Activity {
                 self.approvals.retain(|(t, _)| t != task);
                 let done = self.resolving.ended(task, turn) && data["status"] == "completed";
                 let asked_by = match self.asked.remove(&key) {
-                    // How a turn a lookout note started ends answers it.
-                    Some(Asker::Note) => return out,
+                    Some(Asker::Invite) => return out,
                     Some(Asker::By(by)) => Some(by),
                     None => None,
                 };
@@ -502,14 +501,15 @@ impl Activity {
                     .filter(|_| status != "completed")
                     .map(str::to_owned);
                 out.push(Out::Read(pending(Kind::Reply {
-                    node: data["checkpoint"].as_i64(),
+                    // A turn that ended by closing its agent names its reply.
+                    node: (data["reply_node"].as_i64()).or(data["checkpoint"].as_i64()),
                     completed: status == "completed",
                     status,
                     error,
                     done,
                     asked_by,
                     cut: data["cut"].as_i64().is_some_and(|cut| cut > 0),
-                    by_call: data["ended_by_call"] == true,
+                    by_call: data["ended_by_call"] == true && data["reply_node"].is_null(),
                 })));
             }
             _ => {}
@@ -605,14 +605,18 @@ impl Activity {
 }
 
 /// Whether a message is a note to the task rather than anyone's words to
-/// it, so neither it nor how the turn it starts ends is news: a lookout
-/// note, and the commons' invites to its work (a thread's invite, a work
-/// round, a golden ticket), known by their origin as an automation's run
-/// is. What the task does about one, a post or work it takes, reaches the
-/// subscriber through what it follows there.
+/// it, so it is no news: a lookout note or an [`invite`].
 pub(super) fn note(data: &Value) -> bool {
-    (data["request_id"].as_str()).is_some_and(|id| id.starts_with("lookout-"))
-        || (data["origin"] == crate::commons::ORIGIN && data["from"]["bot"].is_null())
+    (data["request_id"].as_str()).is_some_and(|id| id.starts_with("lookout-")) || invite(data)
+}
+
+/// Whether a message is one of the commons' invites to its work (a
+/// thread's invite, a work round, a golden ticket), known by their origin
+/// as an automation's run is: how the turn it starts ends is no news
+/// either. What the task does about one, a post or work it takes, reaches
+/// the subscriber through what it follows there.
+fn invite(data: &Value) -> bool {
+    data["origin"] == crate::commons::ORIGIN && data["from"]["bot"].is_null()
 }
 
 /// Whether a message is an answer to a question an agent asked, from the
@@ -1374,9 +1378,11 @@ mod tests {
     }
 
     #[test]
-    fn a_turn_a_lookout_note_started_ends_without_an_event() {
+    fn a_turn_a_lookout_note_started_ends_as_any_other_and_names_the_lookout() {
         let mut activity = Activity::new("calc.lead");
-        let note = json!({"request_id": "lookout-abc", "from": {"bot": null}});
+        let note = json!({"request_id": "lookout-abc", "origin": super::super::ORIGIN,
+            "from": {"bot": null}});
+        // The note itself is no one's words.
         assert!(
             activity
                 .event(&ev("calc.sub", 5, "accepted", note), None, 1)
@@ -1388,7 +1394,19 @@ mod tests {
             "turn_finished",
             json!({"status": "completed"}),
         );
-        assert!(activity.event(&ended, None, 2).is_empty());
+        let ended = reads(activity.event(&ended, None, 2));
+        for (text, from) in [
+            ("Shipped.", "calc.sub replied to lookout, completed"),
+            (" ", "calc.sub ended to lookout, completed"),
+        ] {
+            let read = Read::Reply {
+                text: text.into(),
+                asker: None,
+            };
+            let made = built("calc.lead", &ended[0], read).unwrap();
+            assert_eq!(made.from.as_deref(), Some(from));
+            assert_eq!(made.fields["asked_by"], "lookout");
+        }
     }
 
     #[test]
@@ -1593,6 +1611,22 @@ mod tests {
             made.from.as_deref(),
             Some("calc.ui ended to the person, completed")
         );
+    }
+
+    #[test]
+    fn a_turn_that_closed_its_agent_reads_the_reply_its_end_names() {
+        let mut activity = Activity::new("calc.lead");
+        let end = json!({"status": "completed", "checkpoint": 9, "ended_by_call": true,
+            "reply_node": 7});
+        let ended = reads(activity.event(&ev("calc.ui", 4, "turn_finished", end), None, 1));
+        assert!(matches!(
+            &ended[0].kind,
+            Kind::Reply {
+                node: Some(7),
+                by_call: false,
+                ..
+            }
+        ));
     }
 
     #[test]

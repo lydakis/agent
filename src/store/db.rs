@@ -2703,21 +2703,6 @@ pub enum CallAnswer {
     /// yield, and the call waits on as that command.
     Yielded,
 }
-/// Result of [`Database::answer_finish`]: takes an answered call's result and
-/// records it via [`Database::tool_finish`] in the same writer job when ready.
-#[derive(Debug)]
-pub enum AnswerFinish {
-    /// Answered (or out of time / lapsed) and finished in the same job.
-    Finished,
-    /// Still waiting on its client or a step gate.
-    Pending {
-        notify: Arc<Notify>,
-        expires_ms: Option<u64>,
-        gated: bool,
-    },
-    /// Its client yielded it: its handle answers it already.
-    Yielded,
-}
 /// What a call a message lifted comes to, as [`Database::lifted_check`]
 /// finds it.
 pub enum Lifted {
@@ -5621,6 +5606,28 @@ impl Database {
     }
 
     pub fn initialize(conn: Connection) -> Result<Self> {
+        Self::initialize_told(conn, &super::Upgrade::default())
+    }
+
+    /// Every index of a new store: its name, its table, what follows the
+    /// table's name in the statement that makes it, and the columns of the
+    /// table named there, with commas between.
+    pub(super) fn indexes() -> Result<Vec<[String; 4]>> {
+        let new = Self::initialize(Connection::open_in_memory()?)?;
+        let mut indexes = new.conn.prepare(
+            "SELECT name,tbl_name,of,(SELECT group_concat(name) FROM pragma_table_info(tbl_name)
+                WHERE instr(of,name))
+             FROM (SELECT name,tbl_name,substr(sql,instr(sql,'(')) AS of FROM sqlite_master
+                WHERE type='index' AND sql IS NOT NULL)",
+        )?;
+        let indexes =
+            indexes.query_map([], |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?]))?;
+        Ok(indexes.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// [`Database::initialize`], an older store's upgrade told in
+    /// `upgrade` as it goes.
+    pub fn initialize_told(mut conn: Connection, upgrade: &super::Upgrade) -> Result<Self> {
         // FULL, the default `Durability`, syncs the WAL before a commit is
         // answered; `durability` can trade it for NORMAL. An answer survives
         // a daemon crash, but on macOS plain fsync can leave writes in the
@@ -5663,7 +5670,9 @@ impl Database {
         // so a release can go back to the store as it was, unless every
         // step it takes only adds ([`ADDS_ONLY`]): release/store_down.py
         // takes those back with nothing lost.
-        if version != 0 && version < Self::SCHEMA {
+        let older = version != 0 && version < Self::SCHEMA;
+        if older {
+            upgrade.begin(&mut conn, version)?;
             if !only_adds(version) {
                 back_up(&conn, version)?;
             }
@@ -5691,7 +5700,10 @@ impl Database {
                     format!("store schema {v}, binary supports {}", Self::SCHEMA),
                 );
             }
-            v if v != 0 && v < Self::SCHEMA => migrate(&tx, v)?,
+            _ if older => {
+                migrate(&tx, version)?;
+                upgrade.indexing(&tx)?;
+            }
             _ => {}
         }
         tx.execute_batch("
@@ -5994,10 +6006,14 @@ impl Database {
             tx.pragma_update(None, "user_version", Self::SCHEMA)?;
         }
         tx.commit()?;
+        upgrade.indexed();
         conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA temp_store=MEMORY;")?;
         // A new store is INCREMENTAL from its first byte (above).
         if version != 0 {
             incremental(&conn)?;
+        }
+        if older {
+            upgrade.end(&mut conn)?;
         }
         // Background command ownership is lost across daemon restart. This
         // does not prove the OS process stopped; never reuse its handle. A
@@ -6048,6 +6064,18 @@ impl Database {
             [epoch_ms()],
         )?;
         conn.execute("DELETE FROM approvals WHERE step_of IS NOT NULL", [])?;
+        // Completed non-lifted calls (from an earlier binary) and command
+        // calls whose foreground command ended with the daemon no longer wait.
+        conn.execute(
+            "DELETE FROM answers WHERE id IN (
+                 SELECT a.id FROM answers a INDEXED BY answers_waiting
+                 WHERE a.output IS NULL AND a.process IS NULL
+                   AND (a.parent IS NOT NULL
+                        OR EXISTS(SELECT 1 FROM tools t
+                                  WHERE t.turn=a.turn AND t.call_id=a.call_id AND t.status='completed'))
+             )",
+            [],
+        )?;
         // A daemon step the daemon stopped running when it stopped ended
         // with no outcome known: it may have had effects.
         let started: Vec<(i64, String)> = conn
@@ -8183,9 +8211,9 @@ impl Database {
     }
     /// The page [`Database::list`] reads, as the JSON a client is sent:
     /// each bot written once, as it is measured against the page's room,
-    /// and not encoded again to go out. `silent` says how long a bot's
-    /// running turn's model call has gone without the model's output,
-    /// which the daemon knows and the store does not.
+    /// and not encoded again to go out. `in_flight` gives the fields that
+    /// say how far the model is with a bot's call in flight, which the
+    /// daemon knows and the store does not.
     #[allow(clippy::too_many_arguments)]
     pub fn list_json(
         &self,
@@ -8198,11 +8226,11 @@ impl Database {
         turn_since: Option<i64>,
         names: Option<&[String]>,
         metadata: Option<&(String, String)>,
-        silent: &dyn Fn(&str) -> Option<u64>,
+        in_flight: &dyn Fn(&str) -> Option<Value>,
     ) -> Result<Reply> {
         self.page(
             after, limit, name, active, created_by, open, turn_since, names, metadata, false, true,
-            silent,
+            in_flight,
         )
     }
     /// A page as [`Database::list`] reads it, each bot with its record:
@@ -8253,7 +8281,7 @@ impl Database {
         metadata: Option<&(String, String)>,
         records: bool,
         written: bool,
-        silent: &dyn Fn(&str) -> Option<u64>,
+        in_flight: &dyn Fn(&str) -> Option<Value>,
     ) -> Result<Reply> {
         if names.is_some_and(|names| {
             !(1..=256).contains(&names.len()) || names.iter().any(|n| n.is_empty() || n.len() > 128)
@@ -8467,8 +8495,10 @@ impl Database {
             if let Some(profile) = r.get::<_, Option<String>>(33)? {
                 bot["profile"] = json!(profile);
             }
-            if let Some(ms) = bot["name"].as_str().and_then(silent) {
-                bot["silent_ms"] = json!(ms);
+            if let Some(Value::Object(call)) = bot["name"].as_str().and_then(in_flight)
+                && let Some(bot) = bot.as_object_mut()
+            {
+                bot.extend(call);
             }
             // Its metadata as kept, written into the page as it is, and
             // read only for a page sent as values.
@@ -11116,7 +11146,7 @@ impl Database {
                 let item = r.get_ref(0)?.as_blob().map_err(rusqlite::Error::from)?;
                 let item = match r.get::<_, Option<i64>>(1)? {
                     Some(len) => {
-                        let len = len as usize;
+                        let len = super::pack::stored_len(len)?;
                         super::pack::unpack_into(&mut unpacker, item, len, &mut unpacked)?
                     }
                     None => item,
@@ -14795,9 +14825,14 @@ impl Database {
             true => drop_step_outputs(&tx, &mut self.held_steps, turn, call_id)?,
             false => Vec::new(),
         };
-        // A parked answer's pictures were kept for the result, which now
-        // holds them: stored once.
-        if !outcome.parts.is_empty() {
+        // A completed call that was not lifted no longer waits for a client;
+        // dropping its row keeps `answers_waiting` bounded to live calls.
+        if !lifted && name.is_some() {
+            tx.prepare_cached("DELETE FROM answers WHERE turn=? AND call_id=?")?
+                .execute(params![turn, call_id])?;
+        } else if !outcome.parts.is_empty() {
+            // A parked answer's pictures were kept for the result, which now
+            // holds them: stored once.
             tx.prepare_cached(
                 "UPDATE answers SET parts=NULL WHERE turn=? AND call_id=? AND parts IS NOT NULL",
             )?
@@ -15320,56 +15355,6 @@ impl Database {
         }
         Ok(taken)
     }
-    /// Take an answered call's result and, when ready, record it via
-    /// [`Self::tool_finish`] in the same writer job, eliminating a separate
-    /// group-commit round-trip between `answer_take` and `tool_finish`.
-    /// Leaves in-memory `live` state intact if `tool_finish` fails.
-    pub fn answer_finish(&mut self, turn: i64, call_id: &str, now_ms: u64) -> Result<AnswerFinish> {
-        if self
-            .live
-            .get(&turn)
-            .is_some_and(|live| live.answers.contains_key(call_id))
-        {
-            self.keep_live(turn);
-            let given = self
-                .live
-                .get_mut(&turn)
-                .and_then(|live| live.answers.remove(call_id))
-                .expect("checked live answer presence");
-            if let Err(error) = self.tool_finish(turn, call_id, &given) {
-                self.live
-                    .entry(turn)
-                    .or_default()
-                    .answers
-                    .insert(call_id.to_owned(), given);
-                return Err(error);
-            }
-            self.live
-                .entry(turn)
-                .or_default()
-                .taken
-                .insert(call_id.to_owned());
-            self.call_ended(turn, call_id);
-            return Ok(AnswerFinish::Finished);
-        }
-        match self.take_answer_stored(turn, call_id, now_ms)? {
-            CallAnswer::Given(outcome) => {
-                self.tool_finish(turn, call_id, &outcome)?;
-                self.call_ended(turn, call_id);
-                Ok(AnswerFinish::Finished)
-            }
-            CallAnswer::Yielded => Ok(AnswerFinish::Yielded),
-            CallAnswer::Pending {
-                notify,
-                expires_ms,
-                gated,
-            } => Ok(AnswerFinish::Pending {
-                notify,
-                expires_ms,
-                gated,
-            }),
-        }
-    }
     fn take_answer(&mut self, turn: i64, call_id: &str, now_ms: u64) -> Result<CallAnswer> {
         if let Some(live) = self.live_changed(turn)
             && let Some(given) = live.answers.remove(call_id)
@@ -15377,9 +15362,6 @@ impl Database {
             live.taken.insert(call_id.to_owned());
             return Ok(CallAnswer::Given(given));
         }
-        self.take_answer_stored(turn, call_id, now_ms)
-    }
-    fn take_answer_stored(&mut self, turn: i64, call_id: &str, now_ms: u64) -> Result<CallAnswer> {
         #[allow(clippy::type_complexity)]
         let Some((tag, expires_ms, output, failed, paused, parts, yielded)): Option<(
             String,
@@ -15422,14 +15404,22 @@ impl Database {
         // A step waiting on a gate stops the call's time.
         let expires_ms = (!paused).then_some(expires_ms.max(0) as u64);
         Ok(match output {
-            Some(output) => CallAnswer::Given(Outcome {
-                parts: parts
-                    .map(|json| serde_json::from_str(&json))
-                    .transpose()?
-                    .unwrap_or_default(),
-                failed,
-                ..Outcome::text(output)
-            }),
+            Some(output) => {
+                self.keep_live(turn);
+                self.live
+                    .entry(turn)
+                    .or_default()
+                    .taken
+                    .insert(call_id.to_owned());
+                CallAnswer::Given(Outcome {
+                    parts: parts
+                        .map(|json| serde_json::from_str(&json))
+                        .transpose()?
+                        .unwrap_or_default(),
+                    failed,
+                    ..Outcome::text(output)
+                })
+            }
             None if expires_ms.is_some_and(|at| now_ms >= at) => {
                 CallAnswer::Given(unserved(format!("no answer from {tag} in time")))
             }
@@ -15718,6 +15708,11 @@ impl Database {
             .query_row(params![turn, call_id], |r| r.get(0))?;
         Ok(Some((bot.name, asked)))
     }
+    fn answer_taken(&self, turn: i64, call_id: &str) -> bool {
+        self.live
+            .get(&turn)
+            .is_some_and(|live| live.taken.contains(call_id))
+    }
     fn record_answer(
         &mut self,
         bot: &str,
@@ -15757,6 +15752,9 @@ impl Database {
                     "stale_turn",
                     format!("turn {turn} is {status}"),
                 ));
+            }
+            if self.answer_taken(turn, call_id) {
+                return fail("call_already_answered");
             }
             return fail("no_pending_call");
         };
@@ -15911,6 +15909,9 @@ impl Database {
             })
             .optional()?;
         let Some((parent, answered, status, expires_ms, untimed, lifted)) = call else {
+            if self.answer_taken(turn, call_id) {
+                return fail("call_already_answered");
+            }
             return fail("no_pending_call");
         };
         // A running turn's answer is held, or taken by the turn, and not
@@ -16453,6 +16454,9 @@ impl Database {
             })
             .optional()?;
         let Some((parent, answered, status, expires_ms, untimed, lifted)) = call else {
+            if self.answer_taken(turn, call_id) {
+                return fail("call_already_answered");
+            }
             return fail("no_pending_call");
         };
         // A command's call runs no step of the bot's own tools, so it
@@ -17118,6 +17122,9 @@ impl Database {
                     format!("turn {turn} is {status}"),
                 ));
             }
+            if self.answer_taken(turn, call_id) {
+                return fail("call_already_answered");
+            }
             return fail("no_pending_call");
         };
         let held = self
@@ -17431,7 +17438,7 @@ impl Database {
             "SELECT a.id,t.bot,a.turn,a.call_id,a.name,a.arguments,a.expires_ms,a.taken_ms,a.process,a.parent,
                     a.process IS NULL AND EXISTS(SELECT 1 FROM events e WHERE e.turn=a.turn
                       AND e.kind='yield_asked' AND json_extract(e.data,'$.call_id')=a.call_id)
-             FROM answers a
+             FROM answers a INDEXED BY answers_waiting
              JOIN turns t ON t.id=a.turn LEFT JOIN tools l ON l.turn=a.turn AND l.call_id=a.call_id
              WHERE a.tag=? AND a.id>? AND a.output IS NULL
                AND (a.process IS NOT NULL
@@ -19101,20 +19108,23 @@ impl Database {
         let mut started: Option<i64> = None;
         let mut cut: i64 = 0;
         // A turn that completed on a round whose every result carried the
-        // end mark ended on those calls: it has no final message, whatever
-        // the model wrote beside them, as Codex drops the commentary
-        // around a worker's stop.
+        // end mark ended on those calls: it has no reply, whatever the model
+        // wrote beside them. One that closed its own bot has: the bot is done
+        // with, so the last text it wrote in the turn is what it hands back.
         let by_call = status == "completed" && ended_by_call(&tx, &bot.name)?;
+        let unsaid = by_call && bot.closed_ms.is_none();
+        let mut reply: Option<i64> = None;
         let limit: Option<String> = tx
             .prepare_cached(&format!(
                 "UPDATE turns SET status=?1,finished_ms=?2,
                     reply_node=CASE WHEN ?5 THEN NULL ELSE {REPLY_NODE} END,
                     limited=CASE WHEN ?1='completed' THEN limited END,error=?4
-                  WHERE id=?3 RETURNING limited,started_ms,cut"
+                  WHERE id=?3 RETURNING limited,started_ms,cut,reply_node"
             ))?
-            .query_row(params![status, finished, turn, failure, by_call], |r| {
+            .query_row(params![status, finished, turn, failure, unsaid], |r| {
                 started = r.get(1)?;
                 cut = r.get(2)?;
+                reply = r.get(3)?;
                 r.get(0)
             })?;
         // An expiring bot's clock starts again from this turn's end. It
@@ -19164,6 +19174,9 @@ impl Database {
         }
         if by_call {
             data["ended_by_call"] = json!(true);
+            if let Some(reply) = reply {
+                data["reply_node"] = json!(reply);
+            }
         }
         // The turn's last summary did not apply: why, as it was recorded.
         let failed: Option<String> = tx
@@ -20269,9 +20282,13 @@ impl Database {
             .optional()?
             .and_then(|data| serde_json::from_str::<Value>(&data).ok())
             .and_then(|data| data["node"].as_i64());
-        // One that ended on calls carrying the end mark has no final text,
-        // whatever its model wrote beside them.
-        let text = match last.filter(|_| outcome["ended_by_call"] != true) {
+        // One that ended on calls carrying the end mark ends on no message:
+        // its end names its reply, if it has one.
+        let last = match outcome["ended_by_call"] == true {
+            true => outcome["reply_node"].as_i64(),
+            false => last,
+        };
+        let text = match last {
             Some(node) => {
                 let item: Vec<u8> = self.conn.query_row(
                     concat!("SELECT ", unpacked!(), " FROM nodes WHERE id=?"),
@@ -20950,7 +20967,7 @@ impl Database {
                 item.query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))?;
             match packed {
                 Some(len) => {
-                    let plain = super::pack::unpack(&stored, len as usize)?;
+                    let plain = super::pack::unpack(&stored, super::pack::stored_len(len)?)?;
                     read += plain.len();
                     batch.items.push((id, stored, plain));
                 }
