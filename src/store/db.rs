@@ -5609,15 +5609,19 @@ impl Database {
         Self::initialize_told(conn, &super::Upgrade::default())
     }
 
-    /// Every index of a new store: its name, its table, and what follows
-    /// the table's name in the statement that makes it.
-    pub(super) fn indexes() -> Result<Vec<[String; 3]>> {
+    /// Every index of a new store: its name, its table, what follows the
+    /// table's name in the statement that makes it, and the columns of the
+    /// table named there, with commas between.
+    pub(super) fn indexes() -> Result<Vec<[String; 4]>> {
         let new = Self::initialize(Connection::open_in_memory()?)?;
         let mut indexes = new.conn.prepare(
-            "SELECT name,tbl_name,substr(sql,instr(sql,'(')) FROM sqlite_master
-             WHERE type='index' AND sql IS NOT NULL",
+            "SELECT name,tbl_name,of,(SELECT group_concat(name) FROM pragma_table_info(tbl_name)
+                WHERE instr(of,name))
+             FROM (SELECT name,tbl_name,substr(sql,instr(sql,'(')) AS of FROM sqlite_master
+                WHERE type='index' AND sql IS NOT NULL)",
         )?;
-        let indexes = indexes.query_map([], |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?]))?;
+        let indexes =
+            indexes.query_map([], |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?]))?;
         Ok(indexes.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -8195,9 +8199,9 @@ impl Database {
     }
     /// The page [`Database::list`] reads, as the JSON a client is sent:
     /// each bot written once, as it is measured against the page's room,
-    /// and not encoded again to go out. `silent` says how long a bot's
-    /// running turn's model call has gone without the model's output,
-    /// which the daemon knows and the store does not.
+    /// and not encoded again to go out. `in_flight` gives the fields that
+    /// say how far the model is with a bot's call in flight, which the
+    /// daemon knows and the store does not.
     #[allow(clippy::too_many_arguments)]
     pub fn list_json(
         &self,
@@ -8210,11 +8214,11 @@ impl Database {
         turn_since: Option<i64>,
         names: Option<&[String]>,
         metadata: Option<&(String, String)>,
-        silent: &dyn Fn(&str) -> Option<u64>,
+        in_flight: &dyn Fn(&str) -> Option<Value>,
     ) -> Result<Reply> {
         self.page(
             after, limit, name, active, created_by, open, turn_since, names, metadata, false, true,
-            silent,
+            in_flight,
         )
     }
     /// A page as [`Database::list`] reads it, each bot with its record:
@@ -8265,7 +8269,7 @@ impl Database {
         metadata: Option<&(String, String)>,
         records: bool,
         written: bool,
-        silent: &dyn Fn(&str) -> Option<u64>,
+        in_flight: &dyn Fn(&str) -> Option<Value>,
     ) -> Result<Reply> {
         if names.is_some_and(|names| {
             !(1..=256).contains(&names.len()) || names.iter().any(|n| n.is_empty() || n.len() > 128)
@@ -8479,8 +8483,10 @@ impl Database {
             if let Some(profile) = r.get::<_, Option<String>>(33)? {
                 bot["profile"] = json!(profile);
             }
-            if let Some(ms) = bot["name"].as_str().and_then(silent) {
-                bot["silent_ms"] = json!(ms);
+            if let Some(Value::Object(call)) = bot["name"].as_str().and_then(in_flight)
+                && let Some(bot) = bot.as_object_mut()
+            {
+                bot.extend(call);
             }
             // Its metadata as kept, written into the page as it is, and
             // read only for a page sent as values.
@@ -11128,7 +11134,7 @@ impl Database {
                 let item = r.get_ref(0)?.as_blob().map_err(rusqlite::Error::from)?;
                 let item = match r.get::<_, Option<i64>>(1)? {
                     Some(len) => {
-                        let len = len as usize;
+                        let len = super::pack::stored_len(len)?;
                         super::pack::unpack_into(&mut unpacker, item, len, &mut unpacked)?
                     }
                     None => item,
@@ -20919,7 +20925,7 @@ impl Database {
                 item.query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))?;
             match packed {
                 Some(len) => {
-                    let plain = super::pack::unpack(&stored, len as usize)?;
+                    let plain = super::pack::unpack(&stored, super::pack::stored_len(len)?)?;
                     read += plain.len();
                     batch.items.push((id, stored, plain));
                 }
