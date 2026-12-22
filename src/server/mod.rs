@@ -2204,6 +2204,9 @@ struct Writing {
     /// `configure` writes running beside the run loop, unordered across bots
     /// so they never hold the run loop or delay unrelated writes on `lane`.
     configuring: Configuring,
+    /// `start_ready` deferred starting a queued turn behind an in-flight
+    /// `configure`; re-arm `ready_hint` once a configure lands.
+    deferred_ready: bool,
 }
 
 /// Unordered `configure` writes on their way beside the run loop: each runs
@@ -2243,13 +2246,13 @@ impl Configuring {
     }
 
     /// Wait for the next `configure` task to finish. Cancel-safe.
-    async fn next(&mut self) -> Option<(lane::Asker, Result<Configured>)> {
+    async fn next(&mut self) -> Option<(lane::Asker, String, Result<Configured>)> {
         let joined = self.running.join_next_with_id().await?;
         match joined {
             Ok((id, result)) => {
                 let (asker, bot) = self.pending.remove(&id).expect("tracked configure task");
                 self.bots.remove(&bot);
-                Some((asker, result))
+                Some((asker, bot, result))
             }
             Err(error) => {
                 let (asker, bot) = self
@@ -2257,7 +2260,7 @@ impl Configuring {
                     .remove(&error.id())
                     .expect("tracked configure task");
                 self.bots.remove(&bot);
-                Some((asker, Err(Error::new("write_failed"))))
+                Some((asker, bot, Err(Error::new("write_failed"))))
             }
         }
     }
@@ -4239,6 +4242,14 @@ pub async fn run(config: Configuration) -> Result<()> {
                 }
                 Some(built) = reloaded.recv() => {
                     let chore = std::time::Instant::now();
+                    // In-flight client configures validate against the current
+                    // provider map; let them commit before reload::unused checks
+                    // stored bots and swaps `service.providers`.
+                    while let Some((asker, bot, done)) = service.writing.configuring.next().await {
+                        let session = asker.session;
+                        answer_configured(&mut service, &mut sessions, stdio_owner, asker, bot, done).await?;
+                        inbound.unpark(session);
+                    }
                     if let Some(bindings) = service.reloaded(built, &reloaded_sender, config.models.clone()).await? {
                         ready["providers"] = Value::Object(bindings);
                         ready["fallbacks"] = service.fallbacks.json();
@@ -4461,10 +4472,10 @@ pub async fn run(config: Configuration) -> Result<()> {
                 }
                 // A client's `configure` landed: apply its live updates and
                 // take its session's next request.
-                Some((asker, done)) = service.writing.configuring.next(), if !service.writing.configuring.is_empty() => {
+                Some((asker, bot, done)) = service.writing.configuring.next(), if !service.writing.configuring.is_empty() => {
                     let chore = std::time::Instant::now();
                     let session = asker.session;
-                    answer_configured(&mut service, &mut sessions, stdio_owner, asker, done).await?;
+                    answer_configured(&mut service, &mut sessions, stdio_owner, asker, bot, done).await?;
                     inbound.unpark(session);
                     service.chores.count("write", chore);
                 }
@@ -4663,9 +4674,9 @@ pub async fn run(config: Configuration) -> Result<()> {
                             .and_then(|r| r.command.bot())
                             .map(str::to_owned);
                         let landing = std::time::Instant::now();
-                        while let Some((asker, done)) = service.writing.configuring.next().await {
+                        while let Some((asker, bot, done)) = service.writing.configuring.next().await {
                             let session = asker.session;
-                            answer_configured(&mut service, &mut sessions, stdio_owner, asker, done).await?;
+                            answer_configured(&mut service, &mut sessions, stdio_owner, asker, bot, done).await?;
                             inbound.unpark(session);
                             if target
                                 .as_deref()
@@ -6628,6 +6639,14 @@ impl Service {
                 // Claims made before the look have landed: their turns start first.
                 self.claims_landed().await?;
                 self.kept.insert(bot.clone());
+                // A newer client `configure` for this bot is in flight on the
+                // configuring lane: wait for it to land before taking any kept
+                // configure or starting the queued turn.
+                if self.writing.configuring.contains(&bot) {
+                    self.ready_hint = false;
+                    self.writing.deferred_ready = true;
+                    return Ok(());
+                }
                 // One its last turn kept and no end took (a store that refused it
                 // then, say) is taken before this one starts; a store refusing it
                 // still leaves the turn ready, as a refused start does.
@@ -7654,7 +7673,10 @@ impl Service {
         // task has not begun its end needs no look, so a steer kept for
         // the end costs the submissions after it nothing; once the end is
         // committing, the store says.
-        if !self.kept.contains(bot) || self.active.get(bot).and_then(Active::running).is_some() {
+        if !self.kept.contains(bot)
+            || self.active.get(bot).and_then(Active::running).is_some()
+            || self.writing.configuring.contains(bot)
+        {
             return Ok(());
         }
         // Its history is being translated for it: it is taken once it is.
@@ -10700,6 +10722,7 @@ async fn answer_configured(
     sessions: &mut HashMap<u64, Output>,
     stdio_owner: bool,
     asker: lane::Asker,
+    bot: String,
     done: Result<Configured>,
 ) -> Result<()> {
     let session = asker.session;
@@ -10709,20 +10732,15 @@ async fn answer_configured(
         Ok(configured) => service.finish_configure(configured, Some(asker)).await,
         Err(error) => Err(error),
     };
-    let pending = result.as_ref().ok().and_then(|answer| {
-        answer
-            .get("configure_pending")
-            .and_then(|_| answer["bot"].as_str())
-            .map(str::to_owned)
-    });
-    if let Some(name) = pending
-        && service
-            .active
-            .get(&name)
-            .and_then(Active::running)
-            .is_none()
-    {
-        let _ = Box::pin(service.take_configure(&name)).await;
+    // If a turn ended while this configure was in flight (deferring
+    // `take_configure` or recording `configure_pending` before turn end) and
+    // a pending configure still remains (kept, live_only, or errored), take
+    // it now before replying.
+    if service.kept.contains(&bot) && service.active.get(&bot).and_then(Active::running).is_none() {
+        let _ = Box::pin(service.take_configure(&bot)).await;
+    }
+    if std::mem::take(&mut service.writing.deferred_ready) {
+        service.ready_hint = true;
     }
     if !result.as_ref().is_err_and(|e| e.code == "deferred") {
         reply(service, sessions, stdio_owner, session, &output, id, result).await?;
@@ -10746,8 +10764,8 @@ async fn answer_written(
             break;
         }
     }
-    while let Some((asker, done)) = service.writing.configuring.next().await {
-        if answer_configured(service, sessions, stdio_owner, asker, done)
+    while let Some((asker, bot, done)) = service.writing.configuring.next().await {
+        if answer_configured(service, sessions, stdio_owner, asker, bot, done)
             .await
             .is_err()
         {
@@ -14464,12 +14482,12 @@ mod tests {
         assert!(early.await.is_err(), "configure answered before its commit");
         gate.send(()).unwrap();
         held.await.unwrap();
-        let (asker, done) =
+        let (asker, bot, done) =
             tokio::time::timeout(Duration::from_secs(5), service.writing.configuring.next())
                 .await
                 .expect("configure landed once writer released")
                 .unwrap();
-        assert_eq!(asker.session, 1);
+        assert_eq!((asker.session, bot.as_str()), (1, "A"));
         assert!(service.writing.configuring.is_empty());
         assert!(!service.writing.configuring.contains("A"));
         let reply = service
@@ -14510,7 +14528,7 @@ mod tests {
             .dispatch(configure, 1, &output, json!(1), Bound::default())
             .await;
         assert_eq!(deferred.unwrap_err().code, "deferred");
-        let (asker, done) = service.writing.configuring.next().await.unwrap();
+        let (asker, bot, done) = service.writing.configuring.next().await.unwrap();
         // `configure` saw the running turn and recorded `configure_pending`.
         assert!(matches!(
             &done,
@@ -14524,11 +14542,78 @@ mod tests {
             .await
             .unwrap();
         let mut sessions = HashMap::from([(1u64, output.clone())]);
-        answer_configured(&mut service, &mut sessions, false, asker, done)
+        answer_configured(&mut service, &mut sessions, false, asker, bot, done)
             .await
             .unwrap();
         let after = store.read("inspect", |db| db.inspect("A")).await.unwrap();
         assert_eq!(after.instructions, "after-turn");
+        assert!(after.configure_pending.is_none());
+        assert!(!service.kept.contains("A"));
+        drop(service);
+        close(store, publications).await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_turn_ending_while_configure_is_in_flight_does_not_overwrite_the_newer_configure() {
+        let dir = scratch("take-configure-vs-inflight");
+        let (store, publications) = Store::open(&dir.join("state.sqlite")).await.unwrap();
+        running(&store, &["A".into()]).await;
+        let turn = store
+            .read("inspect", |db| db.inspect("A"))
+            .await
+            .unwrap()
+            .running_turn
+            .unwrap();
+        let mut service = admitting(&store, 1024);
+        let (output, _writer) = Output::stdout();
+        // First configure during the running turn is kept as pending (`older`).
+        service
+            .configure(
+                "A".into(),
+                None,
+                Configure {
+                    instructions: Some("older".into()),
+                    ..Configure::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(service.kept.contains("A"));
+        // Hold the writer and send a newer client configure (`newer`) onto the
+        // configuring lane, then finish the turn and invoke `take_configure`
+        // while the newer configure is still in flight.
+        let (held, gate) = hold(&store).await;
+        let newer: Command = serde_json::from_value(json!({
+            "op": "configure",
+            "bot": "A",
+            "instructions": "newer"
+        }))
+        .unwrap();
+        let deferred = service
+            .dispatch(newer, 1, &output, json!(1), Bound::default())
+            .await;
+        assert_eq!(deferred.unwrap_err().code, "deferred");
+        assert!(service.writing.configuring.contains("A"));
+        // `take_configure` must defer while the newer client configure is in flight.
+        service.take_configure("A").await.unwrap();
+        assert!(service.kept.contains("A"));
+        // Release the writer and finish the turn before `answer_configured`.
+        gate.send(()).unwrap();
+        held.await.unwrap();
+        let (asker, bot, done) = service.writing.configuring.next().await.unwrap();
+        store
+            .op("finish", move |db| {
+                turn::Finished::record(db, "A", turn, None, false)
+            })
+            .await
+            .unwrap();
+        let mut sessions = HashMap::from([(1u64, output.clone())]);
+        answer_configured(&mut service, &mut sessions, false, asker, bot, done)
+            .await
+            .unwrap();
+        let after = store.read("inspect", |db| db.inspect("A")).await.unwrap();
+        assert_eq!(after.instructions, "newer");
         assert!(after.configure_pending.is_none());
         assert!(!service.kept.contains("A"));
         drop(service);
