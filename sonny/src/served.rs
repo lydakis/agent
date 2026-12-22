@@ -1888,7 +1888,7 @@ impl Server {
     /// the call is taken again and the script runs on from its journal,
     /// rejoining the step its daemon kept.
     pub fn disconnected(&self) {
-        self.serving.lock().unwrap().let_go_scripts();
+        self.serving.lock().unwrap().let_go_scripts(None);
         hold(&self.serving, true, UNSEEN);
         {
             let mut calls = self.serving.lock().unwrap();
@@ -2058,11 +2058,15 @@ enum Job {
     /// should its connection to the daemon be lost.
     /// `begun` settles whether its work in the host began, when a pause
     /// lets it end and answer: what it writes cannot be stopped part way.
+    /// `conn` is the pool connection generation this call uses (0 for the
+    /// primary connection, > 0 for a shard), so a dropped shard lets go
+    /// only the scripts running over it.
     Running {
         job: tokio::task::AbortHandle,
         asked: Value,
         again: bool,
         begun: First,
+        conn: Option<u64>,
     },
     Answered(Value),
 }
@@ -2084,6 +2088,10 @@ impl First {
 tokio::task_local! {
     /// The [`First`] of the call a job answers, for its worker to take.
     static FIRST: First;
+    /// The daemon connection assigned to the call a job answers, so every
+    /// op of the call (`take_call`, `inspect`, `run_step`, `yield_call`,
+    /// `tool_result`) stays on the same session.
+    static CALL_CLIENT: Arc<Client>;
 }
 
 /// The calls being answered, by their turn and ID, and whether the daemon
@@ -2165,14 +2173,18 @@ impl Calls {
         }
     }
 
-    /// Let go of every script running, unanswered, as at a restart: the
-    /// next listing takes each again, and the script runs on from its
-    /// journal, rejoining the step its daemon kept.
-    fn let_go_scripts(&mut self) {
+    /// Let go of every script running (or only those on `conn_id`),
+    /// unanswered, as at a restart: the next listing takes each again,
+    /// and the script runs on from its journal, rejoining the step its
+    /// daemon kept.
+    fn let_go_scripts(&mut self, conn_id: Option<u64>) {
         self.jobs.retain(|key, job| match job {
             Job::Running {
-                job, again: true, ..
-            } => {
+                job,
+                again: true,
+                conn,
+                ..
+            } if conn_id.is_none() || *conn == conn_id => {
                 job.abort();
                 crate::exec::unask(key);
                 false
@@ -2276,6 +2288,257 @@ fn hold(serving: &Serving, paused: bool, why: (&str, &str)) {
 /// How soon a result the daemon did not take is handed in again.
 const RESEND: Duration = Duration::from_secs(2);
 
+/// Maximum daemon connections the tool host holds open at once: slot 0 is
+/// always the primary connection; slots `1..SHARDS` open lazily as distinct
+/// bots run concurrently.
+const SHARDS: usize = 16;
+
+/// How long an unused shard connection stays warm before periodic cleanup
+/// hangs it up, returning idle FDs and RSS to the single-connection baseline.
+const SHARD_IDLE: Duration = SWEEP;
+
+/// Per-bot sharded pool of daemon connections. Slot 0 is always the primary
+/// connection, so an idle host or a single active bot opens zero extra
+/// sockets; concurrent calls of one bot share one slot to preserve ordering.
+struct Pool {
+    primary: Arc<Client>,
+    socket: Option<PathBuf>,
+    connecting: Vec<tokio::sync::Mutex<()>>,
+    state: Mutex<PoolState>,
+}
+
+struct PoolState {
+    closed: bool,
+    next_id: u64,
+    slots: Vec<Slot>,
+    bots: HashMap<String, (usize, usize)>,
+}
+
+#[derive(Default)]
+struct Slot {
+    conn: Option<(u64, Arc<Client>)>,
+    load: usize,
+    idle_since: Option<Instant>,
+    watcher: Option<tokio::task::AbortHandle>,
+}
+
+impl Slot {
+    fn live(&self) -> Option<(u64, Arc<Client>)> {
+        self.conn.as_ref().filter(|(_, c)| !c.is_closed()).cloned()
+    }
+
+    fn take_open(&mut self) -> Option<Arc<Client>> {
+        if let Some(watcher) = self.watcher.take() {
+            watcher.abort();
+        }
+        self.idle_since = None;
+        self.conn.take().map(|(_, client)| client)
+    }
+}
+
+impl Pool {
+    fn new(primary: Arc<Client>, socket: Option<PathBuf>) -> Self {
+        let cap = if socket.is_some() { SHARDS } else { 1 };
+        let mut slots: Vec<Slot> = (0..cap).map(|_| Slot::default()).collect();
+        slots[0].conn = Some((0, primary.clone()));
+        Self {
+            primary,
+            socket,
+            connecting: (1..cap).map(|_| tokio::sync::Mutex::new(())).collect(),
+            state: Mutex::new(PoolState {
+                closed: false,
+                next_id: 1,
+                slots,
+                bots: HashMap::new(),
+            }),
+        }
+    }
+
+    fn lease(self: &Arc<Self>, bot: &str) -> Lease {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if self.socket.is_none() || state.closed {
+            return Lease {
+                pool: Arc::clone(self),
+                bot: None,
+                slot: 0,
+                initial: Some((0, self.primary.clone())),
+            };
+        }
+        let slot = if let Some((slot, count)) = state.bots.get_mut(bot) {
+            *count += 1;
+            *slot
+        } else {
+            let slot = (0..state.slots.len())
+                .min_by_key(|&s| (state.slots[s].load, state.slots[s].live().is_none(), s))
+                .unwrap_or(0);
+            state.bots.insert(bot.to_owned(), (slot, 1));
+            slot
+        };
+        let entry = &mut state.slots[slot];
+        entry.load += 1;
+        entry.idle_since = None;
+        let initial = if slot == 0 {
+            Some((0, self.primary.clone()))
+        } else {
+            entry.live()
+        };
+        Lease {
+            pool: Arc::clone(self),
+            bot: Some(bot.to_owned()),
+            slot,
+            initial,
+        }
+    }
+
+    async fn connect_slot(
+        self: &Arc<Self>,
+        slot: usize,
+        serving: &Serving,
+        nudge: &Arc<Notify>,
+    ) -> (u64, Arc<Client>) {
+        let Some(socket) = self.socket.as_deref().filter(|_| slot > 0) else {
+            return (0, self.primary.clone());
+        };
+        if self.primary.is_closed() {
+            return (0, self.primary.clone());
+        }
+        let _guard = self.connecting[slot - 1].lock().await;
+        {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.closed {
+                return (0, self.primary.clone());
+            }
+            if let Some(live) = state.slots[slot].live() {
+                return live;
+            }
+        }
+        let Ok((client, mut events)) = Client::connect(socket).await else {
+            return (0, self.primary.clone());
+        };
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closed || self.primary.is_closed() {
+            drop(state);
+            client.hang_up();
+            return (0, self.primary.clone());
+        }
+        let id = state.next_id;
+        state.next_id += 1;
+        let replaced = state.slots[slot].take_open();
+        state.slots[slot].conn = Some((id, client.clone()));
+        let (pool, serving, nudge) = (Arc::clone(self), serving.clone(), nudge.clone());
+        let watcher = tokio::spawn(async move {
+            while events.recv().await.is_some() {}
+            let dropped = {
+                let mut state = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+                if !state.closed
+                    && state.slots[slot]
+                        .conn
+                        .as_ref()
+                        .is_some_and(|(cur, _)| *cur == id)
+                {
+                    let entry = &mut state.slots[slot];
+                    entry.conn = None;
+                    entry.watcher = None;
+                    entry.idle_since = None;
+                    true
+                } else {
+                    false
+                }
+            };
+            if dropped {
+                let mut calls = serving.lock().unwrap_or_else(|e| e.into_inner());
+                calls.let_go_scripts(Some(id));
+                calls.full_sweep = true;
+                drop(calls);
+                nudge.notify_one();
+            }
+        });
+        state.slots[slot].watcher = Some(watcher.abort_handle());
+        drop(state);
+        if let Some(old) = replaced {
+            old.hang_up();
+        }
+        (id, client)
+    }
+
+    fn close_shards(&self, all: bool, idle: Duration) {
+        let dropped: Vec<Arc<Client>> = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if all {
+                state.closed = true;
+            }
+            state.slots[1..]
+                .iter_mut()
+                .filter(|s| {
+                    all || (s.load == 0 && s.idle_since.is_some_and(|at| at.elapsed() >= idle))
+                })
+                .filter_map(Slot::take_open)
+                .collect()
+        };
+        for client in dropped {
+            client.hang_up();
+        }
+    }
+
+    #[cfg(test)]
+    fn open_shards(&self) -> usize {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.slots[1..].iter().filter(|s| s.conn.is_some()).count()
+    }
+}
+
+impl Drop for Pool {
+    fn drop(&mut self) {
+        self.close_shards(true, Duration::ZERO);
+    }
+}
+
+/// A call's active lease on one pool slot, released when its task ends.
+struct Lease {
+    pool: Arc<Pool>,
+    bot: Option<String>,
+    slot: usize,
+    initial: Option<(u64, Arc<Client>)>,
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let Some(bot) = &self.bot else {
+            return;
+        };
+        let mut state = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = &mut state.slots[self.slot];
+        entry.load = entry.load.saturating_sub(1);
+        if entry.load == 0 && self.slot > 0 && entry.conn.is_some() {
+            entry.idle_since = Some(Instant::now());
+        }
+        if let Some((_, count)) = state.bots.get_mut(bot) {
+            *count -= 1;
+            if *count == 0 {
+                state.bots.remove(bot);
+            }
+        }
+    }
+}
+
+/// Accepts either a sharded [`Pool`] (production) or a single [`Client`]
+/// (unit tests) without duplicating [`answer_over`], [`look`], or [`sweep`].
+trait Over {
+    fn pool(&self) -> Arc<Pool>;
+}
+
+impl Over for Arc<Pool> {
+    fn pool(&self) -> Arc<Pool> {
+        Arc::clone(self)
+    }
+}
+
+impl Over for Arc<Client> {
+    fn pool(&self) -> Arc<Pool> {
+        Arc::new(Pool::new(self.clone(), None))
+    }
+}
+
 async fn serve(store: PathBuf, socket: PathBuf, nudge: Arc<Notify>, serving: Serving) {
     let Ok(me) = crate::named::me() else {
         return;
@@ -2286,34 +2549,43 @@ async fn serve(store: PathBuf, socket: PathBuf, nudge: Arc<Notify>, serving: Ser
     tokio::spawn(crate::link::keep(hub.clone()));
     loop {
         if let Ok((client, mut events)) = Client::connect(&socket).await {
+            let pool = Arc::new(Pool::new(client.clone(), Some(socket.clone())));
             let host = Arc::new(Host {
-                client: client.clone(),
                 me: me.clone(),
                 store: store.clone(),
                 socket: socket.clone(),
                 hub: hub.clone(),
             });
+            let fallback = client.clone();
             let run = move |call: Value, place: Place| {
-                let host = Arc::clone(&host);
-                async move { run_call(&host, call, place).await }
+                let (host, fallback) = (Arc::clone(&host), Arc::clone(&fallback));
+                async move {
+                    let client = CALL_CLIENT.try_with(Arc::clone).unwrap_or(fallback);
+                    run_call(&host, &client, call, place).await
+                }
             };
-            let reap = || {
-                let hub = hub.clone();
-                tokio::spawn(async move { hub.reap(crate::mcp::IDLE).await });
+            let reap = {
+                let (hub, pool) = (hub.clone(), pool.clone());
+                move || {
+                    pool.close_shards(false, SHARD_IDLE);
+                    let hub = hub.clone();
+                    tokio::spawn(async move { hub.reap(crate::mcp::IDLE).await });
+                }
             };
-            answer_over(&client, &mut events, &serving, &nudge, run, reap).await;
+            answer_over(&pool, &mut events, &serving, &nudge, run, reap).await;
+            pool.close_shards(true, Duration::ZERO);
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
 }
 
-/// Answer the calls that wait on Sonny over `client`, calling `reap` at
-/// each periodic cleanup, until its connection is gone or the calls could
+/// Answer the calls that wait on Sonny over `over`, calling `reap` at each
+/// periodic cleanup, until its primary connection is gone or the calls could
 /// not be listed. The scripts it answered are then let go unanswered: each
-/// asks its daemon over this connection alone, so the next connection
+/// asks its daemon over this pool's connections alone, so the next connection
 /// takes each again, and the script runs on from its journal.
 async fn answer_over<Run, Ran>(
-    client: &Arc<Client>,
+    over: &impl Over,
     events: &mut agent_client::Events,
     serving: &Serving,
     nudge: &Arc<Notify>,
@@ -2323,16 +2595,17 @@ async fn answer_over<Run, Ran>(
     Run: Fn(Value, Place) -> Ran,
     Ran: std::future::Future<Output = Result<Value, (&'static str, String)>> + Send + 'static,
 {
+    let pool = over.pool();
     serving.lock().unwrap().full_sweep = true;
     let mut recovery = Instant::now() + SWEEP;
-    while let Ok(unsent) = look(client, serving, nudge, admit, &run).await {
+    while let Ok(unsent) = look(&pool, serving, nudge, admit, &run).await {
         match next_look(serving, nudge, events, &mut recovery, unsent).await {
             Some(true) => reap(),
             Some(false) => {}
             None => break,
         }
     }
-    serving.lock().unwrap().let_go_scripts();
+    serving.lock().unwrap().let_go_scripts(None);
 }
 
 /// Wait for work and say whether periodic cleanup is due; none once the
@@ -2373,11 +2646,10 @@ async fn next_look(
     Some(true)
 }
 
-/// What the tool host answers calls with: its connection to the daemon,
-/// the program it runs Sonny's tools as, the daemon's store and socket,
-/// and the MCP servers scripts call.
+/// What the tool host answers calls with: the program it runs Sonny's
+/// tools as, the daemon's store and socket, and the MCP servers scripts
+/// call. Each call receives its assigned daemon connection explicitly.
 pub(crate) struct Host {
-    client: Arc<Client>,
     me: PathBuf,
     store: PathBuf,
     socket: PathBuf,
@@ -2388,11 +2660,11 @@ pub(crate) struct Host {
 /// call, or as a step of a script's ([`own`]).
 async fn run_call(
     host: &Arc<Host>,
+    client: &Arc<Client>,
     call: Value,
     place: Place,
 ) -> Result<Value, (&'static str, String)> {
     let Host {
-        client,
         me,
         store,
         socket,
@@ -2451,7 +2723,7 @@ const JUDGED_APART: &str = "a gate judges its steps that does not judge your scr
 /// call they are steps of, from a script its `exec`: one a gate names
 /// that does not name `exec` too runs only as its own call, so the gate
 /// that judges it there judges each of its steps.
-fn own(host: &Arc<Host>, record: &Value) -> crate::exec::Own {
+fn own(host: &Arc<Host>, client: &Arc<Client>, record: &Value) -> crate::exec::Own {
     let declared = record["declared"].as_array().map_or(&[][..], Vec::as_slice);
     let gates = record["gates"].as_array().map_or(&[][..], Vec::as_slice);
     let names = |gate: &Value, tool: &str| {
@@ -2499,14 +2771,14 @@ fn own(host: &Arc<Host>, record: &Value) -> crate::exec::Own {
             None => format!("{digest}{apart}"),
         }
     });
-    let host = Arc::clone(host);
+    let (host, client) = (Arc::clone(host), Arc::clone(client));
     crate::exec::Own {
         digest,
         tools: tools.into(),
         held: held.into(),
         run: Arc::new(move |call: Value| {
-            let host = Arc::clone(&host);
-            Box::pin(async move { run_call(&host, call, Place::Free).await })
+            let (host, client) = (Arc::clone(&host), Arc::clone(&client));
+            Box::pin(async move { run_call(&host, &client, call, Place::Free).await })
         }),
     }
 }
@@ -2624,10 +2896,10 @@ enum Dispatch {
 }
 
 /// Check admission and start `call` with `run`, or leave it waiting on the
-/// process budget. Shared by the full `tool_calls` [`sweep`] and the direct
-/// `tool_started` path in [`look`].
+/// process budget. Shared by the full `tool_calls` [`sweep_over`] and the
+/// direct `tool_started` path in [`look_over`].
 async fn dispatch_call<Admit, Run, Ran>(
-    client: &Arc<Client>,
+    pool: &Arc<Pool>,
     serving: &Serving,
     nudge: &Arc<Notify>,
     call: &Value,
@@ -2647,7 +2919,7 @@ where
             return Dispatch::Done;
         }
     }
-    let owner = owner_of(client, call).await;
+    let owner = owner_of(&pool.primary, call).await;
     let mut calls = serving.lock().unwrap();
     // A call a pause halted while the listing was read may be on
     // it: the next sweep reads one the pause came before.
@@ -2701,7 +2973,7 @@ where
     if lifted {
         calls.lifted.insert(key.clone());
     }
-    take(client, serving, nudge, call, place, run, &mut calls, key);
+    take(pool, serving, nudge, call, place, run, &mut calls, key);
     Dispatch::Done
 }
 
@@ -2709,7 +2981,7 @@ where
 /// for, or run a full [`sweep`] from `after: 0` on startup, reconnect,
 /// resume, freed place, truncated arguments, or periodic recovery.
 async fn look<Admit, Run, Ran>(
-    client: &Arc<Client>,
+    over: &impl Over,
     serving: &Serving,
     nudge: &Arc<Notify>,
     admit: Admit,
@@ -2720,6 +2992,7 @@ where
     Run: Fn(Value, Place) -> Ran,
     Ran: std::future::Future<Output = Result<Value, (&'static str, String)>> + Send + 'static,
 {
+    let pool = over.pool();
     let full = {
         let mut calls = serving.lock().unwrap();
         let full = std::mem::replace(&mut calls.full_sweep, false);
@@ -2729,16 +3002,16 @@ where
         full
     };
     if full {
-        return sweep(client, serving, nudge, admit, run).await;
+        return sweep(&pool, serving, nudge, admit, run).await;
     }
-    hand_in_unsent(client, serving).await;
+    hand_in_unsent(&pool.primary, serving).await;
     let (stops, ready) = {
         let mut calls = serving.lock().unwrap();
         (calls.stops, std::mem::take(&mut calls.ready))
     };
     for call in &ready {
         if matches!(
-            dispatch_call(client, serving, nudge, call, stops, &admit, &run).await,
+            dispatch_call(&pool, serving, nudge, call, stops, &admit, &run).await,
             Dispatch::Halted
         ) {
             break;
@@ -2757,7 +3030,7 @@ where
 /// be handed in again soon. Whether results remain unsent; an error when
 /// the calls could not be listed.
 async fn sweep<Admit, Run, Ran>(
-    client: &Arc<Client>,
+    over: &impl Over,
     serving: &Serving,
     nudge: &Arc<Notify>,
     admit: Admit,
@@ -2768,7 +3041,8 @@ where
     Run: Fn(Value, Place) -> Ran,
     Ran: std::future::Future<Output = Result<Value, (&'static str, String)>> + Send + 'static,
 {
-    hand_in_unsent(client, serving).await;
+    let pool = over.pool();
+    hand_in_unsent(&pool.primary, serving).await;
     let (stops, look) = {
         let mut calls = serving.lock().unwrap();
         calls.looks += 1;
@@ -2780,7 +3054,8 @@ where
     // The scripts waiting, whose journals are kept.
     let mut scripts = HashSet::new();
     'pages: loop {
-        let page = client
+        let page = pool
+            .primary
             .request(
                 "tool_calls",
                 json!({"tag": TAG, "after": after, "limit": 256}),
@@ -2792,7 +3067,7 @@ where
             if call["name"] == EXEC {
                 scripts.insert(key);
             }
-            match dispatch_call(client, serving, nudge, call, stops, &admit, &run).await {
+            match dispatch_call(&pool, serving, nudge, call, stops, &admit, &run).await {
                 Dispatch::Done => {}
                 Dispatch::Waited(owner) => {
                     left = true;
@@ -2847,7 +3122,7 @@ where
 /// Take `call` and run it in `place`, as the job `key` of `calls`.
 #[allow(clippy::too_many_arguments)]
 fn take<Run, Ran>(
-    client: &Arc<Client>,
+    pool: &Arc<Pool>,
     serving: &Serving,
     nudge: &Arc<Notify>,
     call: &Value,
@@ -2863,12 +3138,14 @@ fn take<Run, Ran>(
     let yield_asked = calls.asked.remove(&key).is_some() || call["yield_asked"] == true;
     {
         let call = call.clone();
-        let (client, serving, held) = (client.clone(), serving.clone(), key.clone());
+        let (serving, held) = (serving.clone(), key.clone());
         let nudge = nudge.clone();
         let freed = Freed {
             serving: serving.clone(),
             nudge: nudge.clone(),
         };
+        let lease = pool.lease(&str_of(&call["bot"]));
+        let initial_conn = lease.initial.as_ref().map(|(id, _)| *id);
         let begun = First::default();
         let ran = FIRST.scope(begun.clone(), run(call.clone(), place));
         let base = json!({"bot": call["bot"], "turn": call["turn"], "call_id": call["call_id"]});
@@ -2876,9 +3153,10 @@ fn take<Run, Ran>(
         let journals = calls.journals.clone();
         let again = call["name"] == EXEC && journals.is_some();
         let job = tokio::spawn(async move {
-            // Its place goes with the job, whichever way it ends, and only
-            // then is the next look woken: locals drop in reverse.
+            // Its place and shard lease go with the job, whichever way it ends,
+            // and only then is the next look woken: locals drop in reverse.
             let _freed = freed;
+            let mut lease = lease;
             let ran = ran;
             // A bot's margin calls are answered one at a time, each handed
             // in before the next reads the margin.
@@ -2889,6 +3167,24 @@ fn take<Run, Ran>(
                         .await,
                 ),
                 false => None,
+            };
+            let client = match lease.initial.take() {
+                Some((_, client)) => client,
+                None => {
+                    let (id, client) = lease.pool.connect_slot(lease.slot, &serving, &nudge).await;
+                    let mut calls = serving.lock().unwrap();
+                    if client.is_closed() {
+                        calls.leave(&key);
+                        calls.full_sweep = true;
+                        drop(calls);
+                        nudge.notify_one();
+                        return;
+                    }
+                    if let Some(Job::Running { conn, .. }) = calls.jobs.get_mut(&key) {
+                        *conn = Some(id);
+                    }
+                    client
+                }
             };
             // Taken before it runs, so it runs at most once: a call another
             // host took, or this one before it restarted, may have done its
@@ -2906,8 +3202,10 @@ fn take<Run, Ran>(
                 _ => None,
             };
             let answer = match taken {
-                Ok(_) => ran.await,
-                Err(_) if matches!(again, Some(crate::exec::Again::Replay)) => ran.await,
+                Ok(_) => CALL_CLIENT.scope(client.clone(), ran).await,
+                Err(_) if matches!(again, Some(crate::exec::Again::Replay)) => {
+                    CALL_CLIENT.scope(client.clone(), ran).await
+                }
                 // Looked at again soon: the host running it may be on its
                 // way out.
                 Err(_) if matches!(again, Some(crate::exec::Again::Elsewhere)) => {
@@ -2934,6 +3232,11 @@ fn take<Run, Ran>(
                         calls.retire(&key);
                     } else {
                         calls.leave(&key);
+                        if error.code == "daemon_disconnected" {
+                            calls.full_sweep = true;
+                            drop(calls);
+                            nudge.notify_one();
+                        }
                     }
                     return;
                 }
@@ -2986,6 +3289,7 @@ fn take<Run, Ran>(
                 asked: base,
                 again,
                 begun,
+                conn: initial_conn,
             },
         );
     }
@@ -3131,7 +3435,7 @@ async fn script(
     }
     // Sonny's own tools are its steps too, each decided and run as the
     // model's own call of it.
-    let steps = steps.with_own(own(host, &record));
+    let steps = steps.with_own(own(host, client, &record));
     // What it is given is recorded as it runs, so a host that takes the
     // call again after this one stops runs it on from there.
     let journal = again.or_else(|| crate::exec::begun(&journals, call));
@@ -5675,7 +5979,6 @@ mod tests {
         .await;
         let hub = crate::mcp::Hub::new(None);
         let host = Arc::new(Host {
-            client,
             me,
             store: dir.join("state.sqlite"),
             socket: dir.join("daemon.sock"),
@@ -5687,7 +5990,7 @@ mod tests {
         declared.push(json!({"name": "notes", "description": "Another client's.",
             "answered_by": "other"}));
         let record = json!({"name": "calc.lead", "declared": declared, "declared_digest": "d9"});
-        let mine = own(&host, &record);
+        let mine = own(&host, &client, &record);
         assert_eq!(mine.digest.as_deref(), Some("d9"));
         let names: Vec<&str> = (mine.tools.iter())
             .map(|tool| tool["name"].as_str().unwrap())
@@ -5729,7 +6032,7 @@ mod tests {
         let gated = |tools: Value| {
             let mut record = record.clone();
             record["gates"] = json!([{"tag": "manual", "tools": tools}]);
-            own(&host, &record)
+            own(&host, &client, &record)
         };
         let apart = gated(json!([BROWSER]));
         assert!(!apart.tools.iter().any(|tool| tool["name"] == BROWSER));
@@ -5741,7 +6044,7 @@ mod tests {
         // allowed list leaves them out, as the daemon's would.
         let mut narrowed = record.clone();
         narrowed["allowed"] = json!([EXEC]);
-        let fork = own(&host, &narrowed);
+        let fork = own(&host, &client, &narrowed);
         assert!(fork.tools.is_empty(), "{:?}", fork.tools);
         assert!(
             fork.held.iter().all(|(held, _)| held == EXEC),
@@ -5750,7 +6053,7 @@ mod tests {
         );
         assert_ne!(fork.digest, mine.digest);
         narrowed["allowed"] = json!([EXEC, MEMORY]);
-        let fork = own(&host, &narrowed);
+        let fork = own(&host, &client, &narrowed);
         let names: Vec<_> = fork.tools.iter().map(|tool| &tool["name"]).collect();
         assert_eq!(names, [MEMORY]);
         // Each run as the tool host runs the model's own call of it.
@@ -5815,7 +6118,6 @@ mod tests {
             "arguments": {"input": "1"}});
         let hub = crate::mcp::Hub::new(None);
         let host = Arc::new(Host {
-            client: client.clone(),
             me: none.into(),
             store: none.into(),
             socket: none.into(),
@@ -6297,5 +6599,332 @@ mod tests {
         }
         assert_eq!(sweeps.load(Ordering::SeqCst), 3);
         assert!(answered.lock().unwrap().contains(&"missed".to_owned()));
+    }
+
+    struct MockPoolDaemon {
+        dir: PathBuf,
+        socket: PathBuf,
+        accepted: Arc<std::sync::atomic::AtomicUsize>,
+        live: Arc<std::sync::atomic::AtomicUsize>,
+        cuts: Arc<Mutex<HashMap<usize, Arc<Notify>>>>,
+    }
+
+    impl MockPoolDaemon {
+        fn start(
+            answer: impl Fn(usize, &Value) -> Value + Send + Sync + 'static,
+        ) -> MockPoolDaemon {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+            let dir = std::env::temp_dir().join(crate::unique("sonny-pool-test"));
+            std::fs::create_dir_all(&dir).unwrap();
+            let socket = dir.join("agent.sock");
+            let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+            let accepted = Arc::new(AtomicUsize::new(0));
+            let live = Arc::new(AtomicUsize::new(0));
+            let cuts: Arc<Mutex<HashMap<usize, Arc<Notify>>>> = Default::default();
+            let answer = Arc::new(answer);
+            let (acc, liv, cts) = (accepted.clone(), live.clone(), cuts.clone());
+            tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let id = acc.fetch_add(1, Ordering::SeqCst);
+                    let cut = Arc::new(Notify::new());
+                    cts.lock().unwrap().insert(id, cut.clone());
+                    liv.fetch_add(1, Ordering::SeqCst);
+                    let (liv, answer) = (liv.clone(), answer.clone());
+                    tokio::spawn(async move {
+                        struct Live(Arc<AtomicUsize>);
+                        impl Drop for Live {
+                            fn drop(&mut self) {
+                                self.0.fetch_sub(1, Ordering::SeqCst);
+                            }
+                        }
+                        let _live = Live(liv);
+                        let (read, mut write) = stream.into_split();
+                        let ready = json!({"event": "ready", "protocol": agent_client::PROTOCOL});
+                        if write
+                            .write_all(format!("{ready}\n").as_bytes())
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                        let mut lines = BufReader::new(read).lines();
+                        loop {
+                            let line = tokio::select! {
+                                line = lines.next_line() => line,
+                                () = cut.notified() => return,
+                            };
+                            let Ok(Some(line)) = line else { return };
+                            let Ok(asked) = serde_json::from_str::<Value>(&line) else {
+                                return;
+                            };
+                            if asked["op"] == "hello" {
+                                continue;
+                            }
+                            let reply = json!({"id": asked["id"], "result": answer(id, &asked)});
+                            if write
+                                .write_all(format!("{reply}\n").as_bytes())
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                    });
+                }
+            });
+            MockPoolDaemon {
+                dir,
+                socket,
+                accepted,
+                live,
+                cuts,
+            }
+        }
+
+        fn cut(&self, conn_id: usize) {
+            if let Some(cut) = self.cuts.lock().unwrap().get(&conn_id).cloned() {
+                cut.notify_one();
+            }
+        }
+    }
+
+    impl Drop for MockPoolDaemon {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    async fn wait_for(mut cond: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !cond() {
+            assert!(std::time::Instant::now() < deadline, "timed out waiting");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn pool_stays_on_primary_for_one_bot_shards_lazily_per_bot_and_reaps_idle() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let ops: Arc<Mutex<Vec<(usize, String, String)>>> = Default::default();
+        let listed: Arc<Mutex<Vec<Value>>> = Default::default();
+        let answered: Arc<Mutex<HashSet<String>>> = Default::default();
+        let daemon = {
+            let (ops, listed, answered) = (ops.clone(), listed.clone(), answered.clone());
+            MockPoolDaemon::start(move |conn, asked| {
+                let op = str_of(&asked["op"]);
+                if op == "tool_calls" {
+                    let done = answered.lock().unwrap();
+                    let calls: Vec<Value> = (listed.lock().unwrap().iter())
+                        .filter(|c| !done.contains(&str_of(&c["call_id"])))
+                        .cloned()
+                        .collect();
+                    return json!({"calls": calls, "next_after": null});
+                }
+                let cid = str_of(&asked["call_id"]);
+                ops.lock().unwrap().push((conn, op.clone(), cid.clone()));
+                if op == "tool_result" {
+                    answered.lock().unwrap().insert(cid);
+                }
+                json!({})
+            })
+        };
+        let (primary, _events) = Client::connect(&daemon.socket).await.unwrap();
+        let pool = Arc::new(Pool::new(primary.clone(), Some(daemon.socket.clone())));
+        let (serving, nudge) = (Serving::default(), Arc::new(Notify::new()));
+        assert_eq!(pool.open_shards(), 0);
+        assert_eq!(daemon.accepted.load(Ordering::SeqCst), 1);
+
+        let (gate, entered, hold) = (
+            Arc::new(Notify::new()),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let run = {
+            let (primary, gate, entered, hold) =
+                (primary.clone(), gate.clone(), entered.clone(), hold.clone());
+            move |call: Value, _: Place| {
+                let (primary, gate, entered, hold) =
+                    (primary.clone(), gate.clone(), entered.clone(), hold.clone());
+                async move {
+                    let client = CALL_CLIENT.try_with(Arc::clone).unwrap_or(primary);
+                    entered.fetch_add(1, Ordering::SeqCst);
+                    if hold.load(Ordering::SeqCst) {
+                        gate.notified().await;
+                    }
+                    client
+                        .request(
+                            "run_step",
+                            json!({"bot": call["bot"], "turn": call["turn"], "call_id": call["call_id"]}),
+                        )
+                        .await
+                        .unwrap();
+                    Ok(json!("ok"))
+                }
+            }
+        };
+
+        // 1 active bot, 5 rapid sequential calls: zero extra shards opened.
+        for n in 1..=5 {
+            let id = format!("seq-{n}");
+            *listed.lock().unwrap() =
+                vec![json!({"bot": "solo", "turn": n, "call_id": id, "name": EXEC})];
+            sweep(&pool, &serving, &nudge, free, run.clone())
+                .await
+                .unwrap();
+            wait_for(|| answered.lock().unwrap().contains(&id)).await;
+        }
+        assert_eq!(pool.open_shards(), 0);
+        assert_eq!(daemon.accepted.load(Ordering::SeqCst), 1);
+        assert!(ops.lock().unwrap().iter().all(|(conn, ..)| *conn == 0));
+
+        // 1 active bot with 2 concurrent calls: still zero extra shards, same conn.
+        hold.store(true, Ordering::SeqCst);
+        entered.store(0, Ordering::SeqCst);
+        *listed.lock().unwrap() = vec![
+            json!({"bot": "solo", "turn": 10, "call_id": "par-1", "name": EXEC}),
+            json!({"bot": "solo", "turn": 10, "call_id": "par-2", "name": EXEC}),
+        ];
+        sweep(&pool, &serving, &nudge, free, run.clone())
+            .await
+            .unwrap();
+        wait_for(|| entered.load(Ordering::SeqCst) == 2).await;
+        assert_eq!(pool.open_shards(), 0);
+        gate.notify_waiters();
+        wait_for(|| {
+            let done = answered.lock().unwrap();
+            done.contains("par-1") && done.contains("par-2")
+        })
+        .await;
+        assert_eq!(daemon.accepted.load(Ordering::SeqCst), 1);
+
+        // 20 concurrent distinct bots: lazily scales up to SHARDS (16), never past it,
+        // and each bot's take_call + run_step + tool_result stays on one connection.
+        ops.lock().unwrap().clear();
+        entered.store(0, Ordering::SeqCst);
+        *listed.lock().unwrap() = (0..20)
+            .map(|i| json!({"bot": format!("bot-{i}"), "turn": 100 + i, "call_id": format!("c-{i}"), "name": EXEC}))
+            .collect();
+        sweep(&pool, &serving, &nudge, free, run.clone())
+            .await
+            .unwrap();
+        wait_for(|| entered.load(Ordering::SeqCst) == 20).await;
+        assert_eq!(pool.open_shards(), SHARDS - 1);
+        assert_eq!(daemon.accepted.load(Ordering::SeqCst), SHARDS);
+        // Active shards are never reaped while calls hold leases on them.
+        pool.close_shards(false, Duration::ZERO);
+        assert_eq!(pool.open_shards(), SHARDS - 1);
+
+        hold.store(false, Ordering::SeqCst);
+        gate.notify_waiters();
+        wait_for(|| {
+            let done = answered.lock().unwrap();
+            (0..20).all(|i| done.contains(&format!("c-{i}")))
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let recorded = ops.lock().unwrap().clone();
+        let mut used_conns = HashSet::new();
+        for i in 0..20 {
+            let cid = format!("c-{i}");
+            let call_ops: Vec<_> = recorded.iter().filter(|(_, _, id)| id == &cid).collect();
+            let names: Vec<&str> = call_ops.iter().map(|(_, op, _)| op.as_str()).collect();
+            assert_eq!(names, ["take_call", "run_step", "tool_result"], "{cid}");
+            let conns: HashSet<usize> = call_ops.iter().map(|(c, ..)| *c).collect();
+            assert_eq!(conns.len(), 1, "{cid} split across connections: {conns:?}");
+            used_conns.extend(conns);
+        }
+        assert_eq!(used_conns.len(), SHARDS);
+
+        // Once idle, reaping closes all extra shards and returns live connections to 1.
+        pool.close_shards(false, Duration::ZERO);
+        assert_eq!(pool.open_shards(), 0);
+        wait_for(|| daemon.live.load(Ordering::SeqCst) == 1).await;
+        primary.hang_up();
+    }
+
+    #[tokio::test]
+    async fn dropped_shard_recovers_only_its_scripts_and_primary_drop_closes_shards() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let taken_1 = Arc::new(AtomicUsize::new(0));
+        let daemon = {
+            let taken_1 = taken_1.clone();
+            MockPoolDaemon::start(move |conn, asked| match asked["op"].as_str() {
+                Some("tool_calls") => json!({
+                    "calls": [
+                        {"bot": "b0", "turn": 1, "call_id": "c0", "name": EXEC},
+                        {"bot": "b1", "turn": 2, "call_id": "c1", "name": EXEC},
+                    ],
+                    "next_after": null
+                }),
+                Some("take_call") if asked["bot"] == "b1" && conn == 1 => {
+                    taken_1.fetch_add(1, Ordering::SeqCst);
+                    json!({})
+                }
+                _ => json!({}),
+            })
+        };
+        let (primary, mut events) = Client::connect(&daemon.socket).await.unwrap();
+        let pool = Arc::new(Pool::new(primary.clone(), Some(daemon.socket.clone())));
+        let serving: Serving = Arc::new(Mutex::new(Calls {
+            journals: Some(PathBuf::from("/nonexistent")),
+            ..Default::default()
+        }));
+        let nudge = Arc::new(Notify::new());
+
+        let (runs_0, runs_1) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (stopped_0, stopped_1) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let run = {
+            let (r0, r1, s0, s1) = (
+                runs_0.clone(),
+                runs_1.clone(),
+                stopped_0.clone(),
+                stopped_1.clone(),
+            );
+            move |call: Value, _: Place| {
+                let is_zero = call["bot"] == "b0";
+                (if is_zero { &r0 } else { &r1 }).fetch_add(1, Ordering::SeqCst);
+                let stop = Stopped(if is_zero { s0.clone() } else { s1.clone() });
+                async move {
+                    let _stop = stop;
+                    std::future::pending().await
+                }
+            }
+        };
+
+        let answering = tokio::spawn({
+            let (pool, serving, nudge) = (pool.clone(), serving.clone(), nudge.clone());
+            async move {
+                answer_over(&pool, &mut events, &serving, &nudge, run, || {}).await;
+                pool.close_shards(true, Duration::ZERO);
+            }
+        });
+
+        // Wait until b0 runs on primary (conn 0) and b1 has taken its call on shard 1.
+        wait_for(|| runs_0.load(Ordering::SeqCst) == 1 && taken_1.load(Ordering::SeqCst) == 1)
+            .await;
+        assert_eq!(daemon.live.load(Ordering::SeqCst), 2);
+
+        // Drop ONLY shard 1 while primary stays alive: b1 recovers on shard 2, b0 untouched.
+        daemon.cut(1);
+        wait_for(|| runs_1.load(Ordering::SeqCst) == 2).await;
+        assert_eq!(stopped_1.load(Ordering::SeqCst), 1);
+        assert_eq!(stopped_0.load(Ordering::SeqCst), 0);
+        assert_eq!(runs_0.load(Ordering::SeqCst), 1);
+        assert_eq!(pool.open_shards(), 1);
+        assert_eq!(daemon.accepted.load(Ordering::SeqCst), 3);
+
+        // Drop primary conn 0: exits answer_over, stops all scripts, closes replacement shard.
+        daemon.cut(0);
+        tokio::time::timeout(Duration::from_secs(5), answering)
+            .await
+            .expect("primary drop exits answer_over")
+            .unwrap();
+        assert_eq!(pool.open_shards(), 0);
+        assert!(serving.lock().unwrap().jobs.is_empty());
+        wait_for(|| daemon.live.load(Ordering::SeqCst) == 0).await;
+        assert_eq!(stopped_0.load(Ordering::SeqCst), 1);
+        assert_eq!(stopped_1.load(Ordering::SeqCst), 2);
     }
 }
