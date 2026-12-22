@@ -114,7 +114,7 @@ pub enum Kind {
         /// the turn kept and went on past: the reply read may be its end.
         cut: bool,
         /// It ended on calls whose results carried the daemon's end mark,
-        /// such as `end_turn`: it has no reply, so none is read.
+        /// such as `end_turn`, with no reply, so none is read.
         #[serde(default)]
         by_call: bool,
     },
@@ -502,14 +502,15 @@ impl Activity {
                     .filter(|_| status != "completed")
                     .map(str::to_owned);
                 out.push(Out::Read(pending(Kind::Reply {
-                    node: data["checkpoint"].as_i64(),
+                    // A turn that ended by closing its agent names its reply.
+                    node: (data["reply_node"].as_i64()).or(data["checkpoint"].as_i64()),
                     completed: status == "completed",
                     status,
                     error,
                     done,
                     asked_by,
                     cut: data["cut"].as_i64().is_some_and(|cut| cut > 0),
-                    by_call: data["ended_by_call"] == true,
+                    by_call: data["ended_by_call"] == true && data["reply_node"].is_null(),
                 })));
             }
             _ => {}
@@ -1593,6 +1594,22 @@ mod tests {
             made.from.as_deref(),
             Some("calc.ui ended to the person, completed")
         );
+    }
+
+    #[test]
+    fn a_turn_that_closed_its_agent_reads_the_reply_its_end_names() {
+        let mut activity = Activity::new("calc.lead");
+        let end = json!({"status": "completed", "checkpoint": 9, "ended_by_call": true,
+            "reply_node": 7});
+        let ended = reads(activity.event(&ev("calc.ui", 4, "turn_finished", end), None, 1));
+        assert!(matches!(
+            &ended[0].kind,
+            Kind::Reply {
+                node: Some(7),
+                by_call: false,
+                ..
+            }
+        ));
     }
 
     #[test]

@@ -19023,20 +19023,23 @@ impl Database {
         let mut started: Option<i64> = None;
         let mut cut: i64 = 0;
         // A turn that completed on a round whose every result carried the
-        // end mark ended on those calls: it has no final message, whatever
-        // the model wrote beside them, as Codex drops the commentary
-        // around a worker's stop.
+        // end mark ended on those calls: it has no reply, whatever the model
+        // wrote beside them. One that closed its own bot has: the bot is done
+        // with, so the last text it wrote in the turn is what it hands back.
         let by_call = status == "completed" && ended_by_call(&tx, &bot.name)?;
+        let unsaid = by_call && bot.closed_ms.is_none();
+        let mut reply: Option<i64> = None;
         let limit: Option<String> = tx
             .prepare_cached(&format!(
                 "UPDATE turns SET status=?1,finished_ms=?2,
                     reply_node=CASE WHEN ?5 THEN NULL ELSE {REPLY_NODE} END,
                     limited=CASE WHEN ?1='completed' THEN limited END,error=?4
-                  WHERE id=?3 RETURNING limited,started_ms,cut"
+                  WHERE id=?3 RETURNING limited,started_ms,cut,reply_node"
             ))?
-            .query_row(params![status, finished, turn, failure, by_call], |r| {
+            .query_row(params![status, finished, turn, failure, unsaid], |r| {
                 started = r.get(1)?;
                 cut = r.get(2)?;
+                reply = r.get(3)?;
                 r.get(0)
             })?;
         // An expiring bot's clock starts again from this turn's end. It
@@ -19086,6 +19089,9 @@ impl Database {
         }
         if by_call {
             data["ended_by_call"] = json!(true);
+            if let Some(reply) = reply {
+                data["reply_node"] = json!(reply);
+            }
         }
         // The turn's last summary did not apply: why, as it was recorded.
         let failed: Option<String> = tx
@@ -20191,9 +20197,13 @@ impl Database {
             .optional()?
             .and_then(|data| serde_json::from_str::<Value>(&data).ok())
             .and_then(|data| data["node"].as_i64());
-        // One that ended on calls carrying the end mark has no final text,
-        // whatever its model wrote beside them.
-        let text = match last.filter(|_| outcome["ended_by_call"] != true) {
+        // One that ended on calls carrying the end mark ends on no message:
+        // its end names its reply, if it has one.
+        let last = match outcome["ended_by_call"] == true {
+            true => outcome["reply_node"].as_i64(),
+            false => last,
+        };
+        let text = match last {
             Some(node) => {
                 let item: Vec<u8> = self.conn.query_row(
                     concat!("SELECT ", unpacked!(), " FROM nodes WHERE id=?"),
