@@ -20800,3 +20800,81 @@ over the daemon Unix socket:
 
 Zero store-work-per-turn increases, zero failures, and zero warnings
 (`bench.perf_gate` daemon checks: 0 failed, 0 warned).
+
+## Client `configure` off the run loop and single reader-pool `inspect`, 2026-12-22
+
+`Command::Configure` previously ran `switch_begin` (`store.op("inspect")`), a
+second `store.op("inspect")`, optional `spawn_blocking(confine)`, and
+`store.op("configure")` sequentially while holding the daemon's single-threaded
+run loop. Client configures now run beside the run loop in an unordered
+`Configuring` `JoinSet` (tracking in-flight bots so same-bot requests drain
+only that bot's configure and `ends_turns()` requests drain all configures),
+never head-of-line blocking unrelated writes on `writing.lane`, and reusing a
+single SQLite reader-pool `store.read("inspect")` instead of 1–2 writer-thread
+`inspect` jobs.
+
+Matched full-release builds against base `e249524` (same `sonny` release
+binary on `e249524` across both sides):
+
+### `bench.ends --end high` (32 windows, spread, 10,000 stored bots, 3 alternating ABBA rounds)
+
+| Measure | Base (`e249524`) | Head | Change |
+| --- | ---: | ---: | ---: |
+| `loop_held_ms["configure"]` | `11,546–11,805 ms` | **`17–24 ms`** | **-99.8% (575×)** |
+| `writes_behind_ms` | `33,685–36,429 ms` | **`5,267–5,636 ms`** | **-84.2%** |
+| `writes_behind_most_ms` | `66–84 ms` | **`8–13 ms`** | **-86%** |
+| `scripts_finished` | `333–359` | **`487–499`** | **+42.0%** |
+| `turns_finished` | `4,422–4,569` | **`4,871–5,006`** | **+10.3%** |
+| Daemon RSS, MiB | `41.0–41.3` | `40.5–41.1` | even |
+
+### `bench.ends --end high --windows 16 --layout spread --scripts 48` (2 alternating ABBA rounds)
+
+| Measure | Base (`e249524`) | Head | Change |
+| --- | ---: | ---: | ---: |
+| `loop_held_ms["configure"]` | `9,350–9,621 ms` | **`9–15 ms`** | **-99.9%** |
+| `writes_behind_ms` | `161,292–178,532 ms` | **`30,195–30,446 ms`** | **-82.2%** |
+| `writes_behind_most_ms` | `83–84 ms` | **`26–28 ms`** | **-68%** |
+| `scripts_finished` | `1,437–1,443` | **`1,594–1,693`** | **+14.1%** |
+| `key_ms` p99 | `20.11–22.72 ms` | **`11.67–12.36 ms`** | **-44%** |
+| `window_start_ms` p99 | `519.0–520.8 ms` | **`425.1–496.1 ms`** | **-11%** |
+
+### `bench.tool_host_start` (`AGENTS=50,500 IN_USE=0.1`, 2 alternating ABBA rounds)
+
+| Agents | Measure | Base (`e249524`) | Head | Change |
+| ---: | --- | ---: | ---: | ---: |
+| 50 | `first_read_ms` p50 | `4.01–4.51 ms` | **`1.03–1.20 ms`** | **-74%** |
+| 50 | `first_read_ms` p99 | `10.32–11.77 ms` | **`3.23–4.68 ms`** | **-64%** |
+| 500 | `first_read_ms` p50 | `4.03–4.70 ms` | **`0.87–0.88 ms`** | **-80% (5.0×)** |
+| 500 | `first_read_ms` p99 | `13.66–15.00 ms` | **`2.54–2.82 ms`** | **-81% (5.3×)** |
+| 500 | `daemon_rss_mib` | `28.9–29.2 MiB` | `26.3–27.5 MiB` | -7% |
+
+### Counter-workload: `bench.ends --end low` (10 agents, 1 window, 2 alternating ABBA rounds)
+
+| Measure | Base (`e249524`) | Head |
+| --- | ---: | ---: |
+| `window_start_s` | `0.495–0.587 s` | `0.484–0.550 s` |
+| `key_ms` p99 | `1.71–3.10 ms` | `1.41–2.40 ms` |
+| `turn_ms` p50 | `21.6–21.9 ms` | `19.1–19.8 ms` |
+| Idle daemon CPU / RSS | `0.0%` / `25.0–25.2 MiB` | `0.0%` / `25.1–25.3 MiB` |
+
+### Matched daemon `bench.perf_gate` screen
+
+2 alternating rounds per side (`base/head`, `head/base`), same binaries
+(`sonny` screen omitted as no Sonny code changed):
+
+| Bench | Measure | Base (`e249524`) | Head | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 72.741 | 64.249 | -11.7% |
+| admission | burst submit p99, ms | 16.411 | 24.049 | +46.5% (overlapping rounds; 0 warnings) |
+| completion | release to terminal p99, ms | 35.333 | 35.302 | -0.1% |
+| footprint | idle RSS, MiB | 20.781 | 20.484 | -1.4% |
+| footprint | per idle bot, KiB | 2.246 | 2.408 | +7.2% |
+| footprint | RSS after a turn each, MiB | 32.311 | 32.504 | +0.6% |
+| footprint | CPU per turn, ms | 1.277 | 1.246 | -2.4% |
+| footprint | written to disk per turn, KiB | 31.048 | 32.084 | +3.3% |
+| lifecycle | CPU, s | 1.065 | 1.160 | +8.9% |
+| lifecycle | p95 turn, ms | 640.873 | 639.743 | -0.2% |
+| lifecycle | peak RSS, MiB | 31.004 | 30.141 | -2.8% |
+
+Zero store-work-per-turn increases, zero daemon failures, and zero warnings
+(`bench.perf_gate` daemon checks: 0 failed, 0 warned).
