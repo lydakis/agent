@@ -20542,3 +20542,32 @@ The busy runs' history readers served 1,650 to 1,830 a second on 0.12.18 against
 | 10,000 | 24.6 | 22.4 |
 
 - Even: the steps' ranges lie over each other at every size, and the earlier run on 9ea5c59 was even at 50 and 5,000 too.
+
+## Progress of a store's upgrade in the `starting` line, 2026-12-22
+
+A daemon that upgrades its store says how far it has come. It samples 1,000
+rows of each table a new index reads, builds that index over them, and counts
+SQLite's operations from there against the estimate.
+
+Synthetic 0.12.17 stores opened by main (`0a4a6c1`) and by the change, both
+release builds, on a 4-core Linux container: 136 to 138, which adds
+`nodes_permissions` and `audit_steps`. "Cold" drops the page cache first.
+Medians, then ranges, of the time to `ready`:
+
+| Store | Runs a side | main, s | change, s |
+| --- | ---: | ---: | ---: |
+| 2 million items, 1 million audit rows, 2.4 GB, warm | 5 | 0.9 (0.8 to 1.0) | 0.9 (0.9 to 1.0) |
+| the same, cold | 3 | 2.1 (1.9 to 2.1) | 2.2 (2.0 to 2.2) |
+| 8 million items, 4 million audit rows, 9 GB, cold | 7, 8 | 7.9 (7.6 to 8.7) | 8.6 (8.0 to 9.2) |
+
+The big store's first cold run on main, 55.8 s, is left out: every
+later run, on either build, took under 10 s with the page cache dropped the
+same way, so the disk under the container was slow that once.
+
+- Peak RSS is even: 20.5 to 21.3 MB against 21.0 to 21.5 MB on the big store.
+- The change is 0.7 s slower on the big store by the medians, its range
+  overlapping main's. The sample's reads alone take 0.15 s, cold.
+- The percentage follows the time. On the big store, in the 8.9 s run: 25% at
+  2 s, 51% at 4 s, 77% at 6 s and 95% at 8 s. Counted by operations alone, a
+  slower run read 51% with 6 of its 62 s left, since a row of `nodes` is five
+  times one of `audit`; so each table counts by its size.
