@@ -37336,8 +37336,9 @@ mod tests {
         app.count_agents().await;
         assert_eq!(counted(&mut app).await, 1);
         calls.lock().unwrap().clear();
-        // Nothing moved: no one is read, though the lead works on.
-        app.counted_at = Some(Instant::now() - MOVED_COUNT);
+        // Nothing moved: no one is read, though the lead works on. The pause
+        // is as long as the last count took, which a busy machine draws out.
+        app.counted_at = Some(Instant::now() - app.count_pause);
         app.count_agents().await;
         assert!(app.counting.is_none());
         // One started, with the pause over: counted at once, by name.
