@@ -3769,9 +3769,13 @@ it, as Codex's worker stopping itself ends its turn; so does the fixed
 `answered_by`). The bot counts its open round's results still to carry
 the mark (`ending`, schema 123), so a turn cut off after such a round ends
 at the next start rather than calling the model again. Such a turn has no
-final message, whatever the model wrote beside the calls, as Codex drops
-the commentary around a stop: its `turn_finished` says
-`"ended_by_call": true`, and `wait` gives it no text (protocol 117).
+reply, whatever the model wrote beside the calls: its `turn_finished` says
+`"ended_by_call": true`, and `wait` gives it no text (protocol 117). One
+whose bot is closed as it ends hands back the last text it wrote in that
+turn, beside a call or in an earlier round, whichever call ended it: a
+helper that answers and then closes itself has answered. Its
+`turn_finished` names that text's node as `reply_node`, and `wait` gives
+the text; one that wrote none has neither (protocol 147).
 
 `spawn_agent` and `close_agent` make and close agents the same way, as
 Codex's `spawn_agent` and `close_agent` do, and `interrupt_agent` stops
