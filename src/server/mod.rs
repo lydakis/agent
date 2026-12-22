@@ -3761,20 +3761,35 @@ pub async fn run(config: Configuration) -> Result<()> {
             .mode(0o700)
             .create(&exits)?;
     }
-    // Listed with the person's other daemons, so each keeps this one's
-    // store and socket out of its sandboxes as this one keeps theirs. One
-    // that cannot list itself, as one inside a sandbox cannot write
-    // `~/.agent`, doesn't start: no other daemon's sandbox would keep it.
-    if let (Some(folder), Some(store)) = (&daemon.known, &daemon.store) {
+    // Listed with the person's other daemons, whatever home each runs
+    // from, so each keeps this one's store, socket and kept folders from
+    // its sandboxes as this one keeps theirs. One that cannot list itself,
+    // as one inside a sandbox cannot write the list, doesn't start: no
+    // other daemon's sandbox would keep it. The list is walled off from
+    // every sandbox, made before it is read, and kept and read by the real
+    // path its wall names: by another, a link above it that a bot may swap
+    // would point the reads at a list of the bot's own.
+    if let (Some(folder), Some(store)) = (daemon.known.clone(), &daemon.store) {
         let known = agent_runtime::sandbox::known::Known {
             store: store.clone(),
             socket: daemon.socket.clone(),
+            unreadable: daemon.unreadable.clone(),
+            walled: daemon.walled.clone(),
+            protected: daemon.protected_paths.clone(),
         };
-        if let Err(error) = agent_runtime::sandbox::known::record(folder, &known) {
-            return fail_with(
-                "daemon_not_listed",
-                format!("{}: {error}", folder.display()),
-            );
+        let listed = agent_runtime::sandbox::known::record(&folder, &known)
+            .and_then(|()| std::fs::canonicalize(&folder));
+        match listed {
+            Ok(real) => {
+                daemon.walled.push(real.clone());
+                daemon.known = Some(real);
+            }
+            Err(error) => {
+                return fail_with(
+                    "daemon_not_listed",
+                    format!("{}: {error}", folder.display()),
+                );
+            }
         }
     }
     // A sandboxed command that made a call leaving its call's
