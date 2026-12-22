@@ -561,6 +561,65 @@ class ServedToolTests(ServedFixture):
         [memory] = [r for r in steps if r['tool'] == 'memory']
         self.assertEqual(memory['kind'], 'file')
 
+    def test_a_script_s_wrong_arguments_are_refused_as_a_direct_call_s_are(self):
+        # Sonny's own declarations of the four tools whose calls take steps
+        # of their own, called both ways: with code mode off and a server
+        # there, `exec` stands beside them, and a linked machine lends its
+        # browser and desktop.
+        server = Path(__file__).with_name('mcp_server.py')
+        (self.path / '.agent/links').mkdir(parents=True)
+        (self.path / '.agent/config.toml').write_text(
+            f'[sonny]\ncode_mode = false\n'
+            f'[sonny.mcp_servers.test]\ncommand = {json.dumps(sys.executable)}\nargs = [{json.dumps(str(server))}]\n')
+        (self.path / '.agent/links/laptop.json').write_text(json.dumps({'browser': True, 'desktop': True}))
+        host = self.host()
+        while json.loads(host.stdout.readline())['event'] != 'moved_onto_sets':
+            pass
+        self.daemon.request('create', bot='calc.lead', workspace=str(self.path), model='openai/synthetic-model',
+                            instructions='Lead.', sets=['sonny.exec', 'sonny.acts', 'sonny.agent'])
+        laptop = {'machine': 'laptop'}
+        wrong = [('automations', {'remove': {'name': 'nightly'}}, 'remove: must be a string'),
+                 ('automations', {'removes': 'nightly'}, 'no field removes'),
+                 ('automations', {'add': {'every': '30m'}}, 'add: message is required'),
+                 ('follows', {'remove': ['ci']}, 'remove: must be a string'),
+                 ('follows', {'sources': ['memory']}, 'no field sources'),
+                 ('follows', {'add': {'sources': ['memory']}}, 'add: name is required')]
+        for name in ('browser', 'desktop'):
+            wrong += [(name, {**laptop, 'commands': 'skills list'}, 'commands: must be an array'),
+                      (name, {**laptop, 'commands': ['skills list'], 'wait': 1}, 'no field wait'),
+                      (name, laptop, 'commands is required')]
+        # One it has, its definition written as an add writes it: an add
+        # needs the machine's scheduler, which a test may not have.
+        lead = self.daemon.request('inspect', bot='calc.lead')['result']['bot_id']
+        job = self.path / '.agent/automations/jobs/nightly.json'
+        job.parent.mkdir(parents=True)
+        job.write_text(json.dumps({'program': [
+            str(self.sonny), '--trigger-fire', '--name', 'nightly', '--bot', 'calc.lead', '--bot-id', str(lead),
+            '--generation', '1', '--when', 'every 30m', '--store', str(self.store),
+            '--store-id', self.daemon.ready['store']['lineage'], '--', 'Check.']}))
+        code = (f'for (const [name, args] of {json.dumps([[name, args] for name, args, _ in wrong])}) {{\n'
+                '  try { text(`ran ${JSON.stringify(await tools[name](args))}`); } catch (e) { text(e.message); }\n'
+                '}')
+        said = self.call('calc.lead', 'exec', code, wait=30)
+        self.assertEqual(said.split('Output:\n', 1)[1].splitlines(),
+                         [f'tools.{name}: invalid_arguments: {name}: {why}' for name, _, why in wrong], said)
+        for name, args, why in wrong:
+            self.assertEqual(json.loads(self.call('calc.lead', name, args)),
+                             {'error': 'invalid_arguments', 'detail': f'{name}: {why}'})
+        # What fits runs as it did: the automation is still there, and goes.
+        code = ('text((await tools.automations()).automations.map(a => a.name).join());\n'
+                'text(JSON.stringify(await tools.automations({remove: "nightly"})));\n'
+                'text(JSON.stringify((await tools.follows({})).follows));\n'
+                'for (const name of ["browser", "desktop"]) {\n'
+                '  try { await tools[name]({machine: "laptop", commands: ["skills list"]}); }'
+                ' catch (e) { text(e.message); }\n'
+                '}')
+        said = self.call('calc.lead', 'exec', code, wait=30)
+        out = said.split('Output:\n', 1)[1].splitlines()
+        self.assertEqual(out[:3], ['nightly', '{"removed":"nightly"}', '[]'], said)
+        for line in out[3:]:
+            self.assertNotIn('invalid_arguments', line)
+
     @unittest.skipUnless(shutil.which('bwrap') or sys.platform == 'darwin', 'sandboxes need bubblewrap')
     def test_sonny_mcp_exec_in_an_agent_s_sandbox_runs_as_its_own_exec(self):
         server = Path(__file__).with_name('mcp_server.py')
