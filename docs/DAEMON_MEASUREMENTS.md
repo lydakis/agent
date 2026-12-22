@@ -20800,3 +20800,85 @@ over the daemon Unix socket:
 
 Zero store-work-per-turn increases, zero failures, and zero warnings
 (`bench.perf_gate` daemon checks: 0 failed, 0 warned).
+
+## Cached immutable node metadata for `window_read` and `plan_elision`
+
+Observed 2026-12-22 on Linux x86_64 (4 cores), matched release builds
+(`CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16`)
+comparing `main` (`33f8d65` / `c043c8b`, same `agent` tree) against
+`perf/daemon-window-read`, with the same `sonny` binary (`e249524`).
+
+On the 60 GB production profile (`bench/load_profile.json`), `window` was one
+of the top reader-pool consumers (`10,635` calls, `108.2 s` total `ran_ms`,
+`10.17 ms` mean, `1,383 ms` max) because `nodes.item` (`3,195 B` mean row
+payload, 17.34 GB table) sits ahead of all 11 scalar accounting columns in
+SQLite's record layout, so every round re-walked the entire active window
+across overflow chains and sorted it with a redundant `ORDER BY depth DESC`
+temp B-tree. Because all 11 columns read by `window_read` and `plan_elision`
+are immutable after insert and `node_sequence` ensures deleted node IDs are
+never reused, `Shared::node_metas` keeps a lazily allocated bounded LRU
+(`NODE_METAS = 32,768`, 0 B idle, ~5 MiB hard cap) of committed `NodeMeta`
+entries. `Database::walk_nodes` walks cached ancestors in one lock, fetches up
+to 4 newly appended head nodes by PK lookup, and falls back to an
+`ORDER BY`-free recursive CTE on cold walks; uncommitted writer groups never
+populate the cache.
+
+### Direct `Database::window_read` / `elision_plan` matched release ABBA
+
+3 alternating ABBA rounds (`base, head, head, base, base, head`) on identical
+seeded stores (bit-for-bit identical output checksums on every workload):
+
+| Workload | Base (`c043c8b`) | Head | Change | Ranges |
+| --- | ---: | ---: | ---: | --- |
+| `n50_4k` warm + 2 new nodes, µs | 657.5 | 111.1 | -83.1% (5.9x) | 639.5–678.5 vs 109.3–112.5 (no overlap) |
+| `n200_4k` warm + 2 new nodes, µs | 1,785.8 | 139.4 | -92.2% (12.8x) | 1,733.6–1,812.3 vs 136.8–143.4 (no overlap) |
+| `n200_16k` warm + 2 new nodes, µs | 1,860.6 | 131.3 | -92.9% (14.2x) | 1,758.5–2,017.1 vs 128.8–135.0 (no overlap) |
+| `n500_4k` warm + 2 new nodes, µs | 4,000.8 | 192.5 | -95.2% (20.8x) | 3,919.0–4,071.1 vs 182.9–202.1 (no overlap) |
+| `n50_4k` warm `elision_plan`, µs | 432.7 | 21.4 | -95.1% (20.2x) | 425.0–446.3 vs 20.8–22.3 (no overlap) |
+| `n200_4k` warm `elision_plan`, µs | 981.4 | 31.0 | -96.8% (31.7x) | 977.9–984.6 vs 30.3–31.7 (no overlap) |
+| `n200_16k` warm `elision_plan`, µs | 1,000.2 | 38.0 | -96.2% (26.3x) | 980.0–1,036.5 vs 35.5–41.5 (no overlap) |
+| `n500_4k` warm `elision_plan`, µs | 3,289.2 | 61.0 | -98.1% (53.9x) | 3,222.8–3,393.0 vs 58.8–62.4 (no overlap) |
+| `conc_4t_120x200_4k` (4 readers, 120 active bots), ms / ops/s | 640.4 / 1,502.9 | 50.3 / 19,128.1 | -92.1% / 12.7x | 598.3–677.2 vs 47.9–52.8 ms (no overlap) |
+| Counter: `n50_4k` cold 0%-hit, µs | 1,658.0 | 1,759.2 | +6.1% | 1,649.6–1,670.2 vs 1,653.8–1,813.6 (overlap) |
+| Counter: `n200_4k` cold 0%-hit, µs | 2,974.3 | 2,872.9 | -3.4% | 2,883.0–3,024.3 vs 2,814.3–2,915.5 (overlap) |
+| Counter: `n200_16k` cold 0%-hit, µs | 2,302.5 | 2,302.2 | 0.0% | 2,227.6–2,357.3 vs 2,281.4–2,342.6 (overlap) |
+| Counter: `n500_4k` cold 0%-hit, µs | 4,306.3 | 4,311.3 | +0.1% | 4,210.9–4,400.2 vs 4,214.6–4,391.8 (overlap) |
+| Counter: `thrash_200x200_4k` (40k nodes > 32,768 cap, 100% miss), µs | 1,037.3 | 1,103.3 | +6.4% (+66 µs) | 1,028.6–1,048.2 vs 1,095.3–1,115.9 (no overlap) |
+
+### End-to-end `bench.ends --end high --windows 16 --layout spread --scripts 48`
+
+3 alternating ABBA rounds (`base1, head1, head2, base2, base3, head3`), 10,000
+stored agents, 16 Sonny windows, 30 busy + 48 script agents, `windows_undrawn=0`:
+
+| Measure | Base (`c043c8b`) | Head | Change | Ranges |
+| --- | ---: | ---: | ---: | --- |
+| Reader thread CPU (`agent-storage-r`), % | 25.93 | 18.55 | -28.5% | 24.59–28.09 vs 17.97–18.88 (no overlap) |
+| Daemon total CPU, % | 80.65 | 75.46 | -6.4% | 78.07–83.98 vs 74.67–76.40 (no overlap) |
+| Turns finished (20 s) | 3,497.3 | 3,704.7 | +5.9% | 3,382–3,694 vs 3,643–3,744 (slight overlap) |
+| Scripts finished (20 s) | 1,350.0 | 1,438.0 | +6.5% | 1,311–1,424 vs 1,397–1,478 (slight overlap) |
+| Daemon CPU per finished turn, %/turn | 0.02306 | 0.02037 | -11.7% | reader CPU/turn -32.5% |
+| Daemon RSS, MiB | 46.6 | 49.2 | +2.6 MiB | 46.3–46.8 vs 48.7–49.5 (bounded by `NODE_METAS`) |
+| `key_ms` p99, ms | 21.23 | 26.30 | +23.9% | 15.09–28.16 vs 23.95–30.54 (overlap; `over_100ms=0`) |
+
+### Matched daemon `bench.perf_gate` screen
+
+2 alternating rounds per side (`base/head`, `head/base`), same binaries
+(`sonny` screen omitted as no Sonny code changed):
+
+| Bench | Measure | Base (`c043c8b`) | Head | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 72.117 | 68.551 | -4.9% |
+| admission | burst submit p99, ms | 22.408 | 17.958 | -19.9% |
+| completion | release to terminal p99, ms | 36.181 | 35.518 | -1.8% |
+| footprint | idle RSS, MiB | 21.785 | 22.713 | +4.3% |
+| footprint | per idle bot, KiB | 2.644 | 2.418 | -8.5% |
+| footprint | RSS after a turn each, MiB | 35.211 | 36.320 | +3.2% |
+| footprint | CPU per turn, ms | 1.406 | 1.348 | -4.1% |
+| footprint | written to disk per turn, KiB | 30.158 | 30.896 | +2.4% |
+| lifecycle | CPU, s | 1.210 | 1.220 | +0.8% |
+| lifecycle | p95 turn, ms | 637.372 | 638.977 | +0.3% |
+| lifecycle | peak RSS, MiB | 33.480 | 34.451 | +2.9% |
+
+`store_jobs_per_turn` is identical (`6.007` vs `6.007`); zero daemon failures
+and zero warnings.
+

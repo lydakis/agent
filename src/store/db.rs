@@ -4032,6 +4032,10 @@ pub type CallEnds = Box<dyn Fn(i64, String) + Send>;
 pub struct Shared {
     held: std::sync::Mutex<Arc<HashMap<i64, Held>>>,
     identities: std::sync::Mutex<Identities>,
+    /// Immutable node metadata walked by `window_read` and `plan_elision`.
+    /// Node IDs are monotonic and never reused (`node_sequence`), and none of
+    /// these columns change after insert, so committed entries never go stale.
+    node_metas: std::sync::Mutex<NodeMetas>,
     /// The tool sets as of the last commit, read at open and replaced by
     /// a commit that changed one, and what each bot's choice of them
     /// resolved to, by the digests it depends on (`Choice::resolve`).
@@ -4188,7 +4192,245 @@ impl Identities {
 /// recently used entry is evicted so hot bots stay cached without a full-table
 /// miss cliff.
 const IDENTITIES: usize = 8192;
+
+/// Immutable per-node accounting walked by `window_read` and `plan_elision`.
+/// Every column here is written once at `INSERT INTO nodes` and never updated
+/// at runtime; `node_sequence` ensures deleted node IDs are never reused.
+#[derive(Clone)]
+struct NodeMeta {
+    id: i64,
+    parent: Option<i64>,
+    depth: i64,
+    total_bytes: i64,
+    total_elided: i64,
+    elided: i64,
+    thinking: i64,
+    turn_seq: Option<i64>,
+    pictured: i64,
+    pictures: i64,
+    effort: Option<Arc<str>>,
+    permissions: Option<i64>,
+}
+
+impl NodeMeta {
+    fn sent_total(&self, saved: i64) -> i64 {
+        self.total_bytes - self.total_elided.min(saved)
+    }
+
+    fn sent_pictured(&self, elided_floor: i64) -> i64 {
+        if self.id <= elided_floor && self.elided > 0 {
+            0
+        } else {
+            self.pictured
+        }
+    }
+
+    fn sent_pictures(&self, elided_floor: i64) -> i64 {
+        if self.id <= elided_floor && self.elided > 0 {
+            0
+        } else {
+            self.pictures
+        }
+    }
+}
+
+#[derive(Copy, Clone)]
+enum ChainStop {
+    /// Walk back to `start_depth` inclusive (`depth > start_depth` continues).
+    Depth(i64),
+    /// Walk back while cumulative sent bytes and items stay within budget.
+    Budget {
+        total: i64,
+        context_bytes: i64,
+        depth: i64,
+        context_items: i64,
+        saved: i64,
+    },
+}
+
+impl ChainStop {
+    fn keep_going(self, meta: &NodeMeta) -> bool {
+        match self {
+            Self::Depth(start_depth) => meta.depth > start_depth,
+            Self::Budget {
+                total,
+                context_bytes,
+                depth,
+                context_items,
+                saved,
+            } => {
+                total - meta.sent_total(saved) <= context_bytes
+                    && depth - meta.depth <= context_items
+            }
+        }
+    }
+}
+
+struct NodeSlot {
+    meta: NodeMeta,
+    prev: u32,
+    next: u32,
+}
+
+struct NodeMetas {
+    known: HashMap<i64, u32>,
+    slots: Vec<NodeSlot>,
+    head: u32,
+    tail: u32,
+}
+
+impl Default for NodeMetas {
+    fn default() -> Self {
+        Self {
+            known: HashMap::new(),
+            slots: Vec::new(),
+            head: NO_SLOT,
+            tail: NO_SLOT,
+        }
+    }
+}
+
+impl NodeMetas {
+    fn unlink(&mut self, idx: u32) {
+        let (prev, next) = (self.slots[idx as usize].prev, self.slots[idx as usize].next);
+        if prev != NO_SLOT {
+            self.slots[prev as usize].next = next;
+        } else {
+            self.head = next;
+        }
+        if next != NO_SLOT {
+            self.slots[next as usize].prev = prev;
+        } else {
+            self.tail = prev;
+        }
+        self.slots[idx as usize].prev = NO_SLOT;
+        self.slots[idx as usize].next = NO_SLOT;
+    }
+
+    fn push_front(&mut self, idx: u32) {
+        let old_head = self.head;
+        self.slots[idx as usize].prev = NO_SLOT;
+        self.slots[idx as usize].next = old_head;
+        if old_head != NO_SLOT {
+            self.slots[old_head as usize].prev = idx;
+        } else {
+            self.tail = idx;
+        }
+        self.head = idx;
+    }
+
+    fn get(&mut self, id: i64) -> Option<NodeMeta> {
+        let &idx = self.known.get(&id)?;
+        if idx != self.head {
+            self.unlink(idx);
+            self.push_front(idx);
+        }
+        Some(self.slots[idx as usize].meta.clone())
+    }
+
+    fn insert(&mut self, meta: NodeMeta) {
+        let id = meta.id;
+        if let Some(&idx) = self.known.get(&id) {
+            if idx != self.head {
+                self.unlink(idx);
+                self.push_front(idx);
+            }
+            return;
+        }
+        let idx = if self.slots.len() >= NODE_METAS {
+            let victim = self.tail;
+            debug_assert!(victim != NO_SLOT);
+            let old_id = self.slots[victim as usize].meta.id;
+            self.known.remove(&old_id);
+            self.unlink(victim);
+            self.slots[victim as usize].meta = meta;
+            victim
+        } else {
+            let idx = self.slots.len() as u32;
+            self.slots.push(NodeSlot {
+                meta,
+                prev: NO_SLOT,
+                next: NO_SLOT,
+            });
+            idx
+        };
+        self.push_front(idx);
+        self.known.insert(id, idx);
+    }
+
+    fn walk(
+        &mut self,
+        cur: &mut Option<i64>,
+        out: &mut Vec<NodeMeta>,
+        keep_going: impl Fn(&NodeMeta) -> bool,
+    ) {
+        while let Some(id) = *cur {
+            let Some(meta) = self.get(id) else {
+                break;
+            };
+            *cur = if keep_going(&meta) { meta.parent } else { None };
+            out.push(meta);
+        }
+    }
+}
+
+/// Bounded LRU capacity for committed `NodeMeta` entries (~5 MiB max when full;
+/// allocates lazily so idle stores use zero memory). Covers ~120 active bots
+/// with ~270-node windows without re-walking wide `nodes` rows on SQLite.
+const NODE_METAS: usize = 32_768;
+
 impl Shared {
+    fn node_metas(&self) -> std::sync::MutexGuard<'_, NodeMetas> {
+        self.node_metas.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn node_meta(&self, id: i64) -> Option<NodeMeta> {
+        self.node_metas().get(id)
+    }
+
+    fn walk_node_metas(
+        &self,
+        cur: &mut Option<i64>,
+        out: &mut Vec<NodeMeta>,
+        keep_going: impl Fn(&NodeMeta) -> bool,
+    ) {
+        self.node_metas().walk(cur, out, keep_going);
+    }
+
+    /// Cache committed `NodeMeta` slices from `rows` (newest first), inserting
+    /// oldest-first so the newest nodes sit at the MRU front and capping at
+    /// `NODE_METAS` entries without an intermediate clone buffer.
+    fn keep_node_metas(&self, rows: &[NodeMeta], ranges: &[std::ops::Range<usize>]) {
+        let mut cache = self.node_metas();
+        let mut remaining = NODE_METAS;
+        let total: usize = ranges
+            .iter()
+            .map(|r| r.len())
+            .sum::<usize>()
+            .min(NODE_METAS);
+        let grow = total.saturating_sub(cache.known.len());
+        if grow > 0 {
+            cache.known.reserve(grow);
+            cache.slots.reserve(grow);
+        }
+        // Keep up to NODE_METAS newest entries across `ranges` (which are in
+        // newest-first order), inserting oldest-first so the newest end up MRU.
+        let mut kept: Vec<std::ops::Range<usize>> = Vec::with_capacity(ranges.len());
+        for range in ranges {
+            if remaining == 0 {
+                break;
+            }
+            let take = range.len().min(remaining);
+            kept.push(range.start..range.start + take);
+            remaining -= take;
+        }
+        for range in kept.into_iter().rev() {
+            for meta in rows[range].iter().rev() {
+                cache.insert(meta.clone());
+            }
+        }
+    }
+
     /// Until a turn of a bot with packed items ends (at once if one has
     /// since this was last awaited).
     pub async fn woken(&self) {
@@ -9134,6 +9376,126 @@ impl Database {
             ])?;
         Ok(())
     }
+    /// Walk committed node metadata newest-first from `head` until `stop` ends
+    /// the walk. Serves cached ancestors from `Shared::node_metas` in one lock;
+    /// falls back to a few point lookups for newly appended head nodes and then
+    /// to an `ORDER BY`-free recursive CTE on cold walks.
+    fn walk_nodes(&self, head: i64, cacheable: bool, stop: ChainStop) -> Result<Vec<NodeMeta>> {
+        /// Point lookups before switching a cold walk to a single recursive CTE.
+        /// Covers a normal turn round's newly appended nodes (prompt, output,
+        /// up to 3 tool results) while keeping cold-walk fallback overhead minimal.
+        const COLD_FALLBACK: usize = 4;
+        let read_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<NodeMeta> {
+            Ok(NodeMeta {
+                id: r.get(0)?,
+                parent: r.get(1)?,
+                depth: r.get(2)?,
+                total_bytes: r.get(3)?,
+                total_elided: r.get(4)?,
+                elided: r.get(5)?,
+                thinking: r.get(6)?,
+                turn_seq: r.get(7)?,
+                pictured: r.get(8)?,
+                pictures: r.get(9)?,
+                effort: r.get::<_, Option<String>>(10)?.map(Arc::from),
+                permissions: r.get(11)?,
+            })
+        };
+        let mut rows = Vec::new();
+        let mut fetched_ranges: Vec<std::ops::Range<usize>> = Vec::new();
+        let push_range = |ranges: &mut Vec<std::ops::Range<usize>>, start: usize, end: usize| {
+            if start == end {
+                return;
+            }
+            if let Some(last) = ranges.last_mut()
+                && last.end == start
+            {
+                last.end = end;
+            } else {
+                ranges.push(start..end);
+            }
+        };
+        let mut cur = Some(head);
+        let mut misses = 0usize;
+        while cur.is_some() {
+            self.shared
+                .walk_node_metas(&mut cur, &mut rows, |m| stop.keep_going(m));
+            let Some(miss) = cur else {
+                break;
+            };
+            if misses < COLD_FALLBACK {
+                let meta = self
+                    .conn
+                    .prepare_cached(
+                        "SELECT id,parent,depth,total_bytes,total_elided,elided,thinking,
+                            turn_seq,pictured,pictures,effort,permissions
+                         FROM nodes WHERE id=?1",
+                    )?
+                    .query_row([miss], read_row)?;
+                cur = if stop.keep_going(&meta) {
+                    meta.parent
+                } else {
+                    None
+                };
+                let start = rows.len();
+                rows.push(meta);
+                if cacheable {
+                    push_range(&mut fetched_ranges, start, rows.len());
+                }
+                misses += 1;
+            } else {
+                // Walking `id -> parent` already visits rows in strictly
+                // descending depth order, so no `ORDER BY depth DESC` temp
+                // B-tree is needed.
+                let start = rows.len();
+                let batch: Vec<NodeMeta> = match stop {
+                    ChainStop::Depth(start_depth) => self
+                        .conn
+                        .prepare_cached(
+                            "WITH RECURSIVE chain(id,parent,depth,total_bytes,total_elided,elided,thinking,turn_seq,pictured,pictures,effort,permissions) AS (
+                                SELECT id,parent,depth,total_bytes,total_elided,elided,thinking,turn_seq,pictured,pictures,effort,permissions
+                                FROM nodes WHERE id=?1
+                                UNION ALL SELECT n.id,n.parent,n.depth,n.total_bytes,n.total_elided,n.elided,n.thinking,n.turn_seq,n.pictured,n.pictures,n.effort,n.permissions
+                                FROM nodes n JOIN chain c ON n.id=c.parent WHERE c.depth>?2)
+                             SELECT id,parent,depth,total_bytes,total_elided,elided,thinking,turn_seq,pictured,pictures,effort,permissions FROM chain",
+                        )?
+                        .query_map(params![miss, start_depth], read_row)?
+                        .collect::<rusqlite::Result<_>>()?,
+                    ChainStop::Budget {
+                        total,
+                        context_bytes,
+                        depth,
+                        context_items,
+                        saved,
+                    } => self
+                        .conn
+                        .prepare_cached(
+                            "WITH RECURSIVE chain(id,parent,depth,total_bytes,total_elided,elided,thinking,turn_seq,pictured,pictures,effort,permissions) AS (
+                                SELECT id,parent,depth,total_bytes,total_elided,elided,thinking,turn_seq,pictured,pictures,effort,permissions
+                                FROM nodes WHERE id=?1
+                                UNION ALL SELECT n.id,n.parent,n.depth,n.total_bytes,n.total_elided,n.elided,n.thinking,n.turn_seq,n.pictured,n.pictures,n.effort,n.permissions
+                                FROM nodes n JOIN chain c ON n.id=c.parent
+                                WHERE ?2 - (c.total_bytes - MIN(c.total_elided, ?6)) <= ?3 AND ?4 - c.depth <= ?5)
+                             SELECT id,parent,depth,total_bytes,total_elided,elided,thinking,turn_seq,pictured,pictures,effort,permissions FROM chain",
+                        )?
+                        .query_map(
+                            params![miss, total, context_bytes, depth, context_items, saved],
+                            read_row,
+                        )?
+                        .collect::<rusqlite::Result<_>>()?,
+                };
+                rows.extend(batch);
+                if cacheable {
+                    push_range(&mut fetched_ranges, start, rows.len());
+                }
+                break;
+            }
+        }
+        if !fetched_ranges.is_empty() {
+            self.shared.keep_node_metas(&rows, &fetched_ranges);
+        }
+        Ok(rows)
+    }
     /// Read-only counterpart of [`Database::window_under`], safe on a reader
     /// connection. Returns `Some(WindowStart)` only when `bots.context_start`
     /// was unset or the window slid and needs persisting on the writer.
@@ -9144,6 +9506,9 @@ impl Database {
         context_items: i64,
         floor: Option<i64>,
     ) -> Result<Option<(Window, Option<WindowStart>)>> {
+        // Only cache committed rows: readers always see committed WAL data, and
+        // the writer outside an open group transaction does too.
+        let cacheable = self.reading || !self.in_group();
         self.snapshot(|| {
             // Heads only append and forks clear context_start, so the saved start
             // remains in this bot's ancestry. Read its accounting without walking
@@ -9266,97 +9631,30 @@ impl Database {
             // One walk from the head: back to the saved start, or, without one,
             // over what could still fit. Sizes come from the cumulative columns;
             // no item is read here.
-            struct Row {
-                id: i64,
-                parent: Option<i64>,
-                depth: i64,
-                /// Cumulative bytes as sent, through this node, with pictures
-                /// at their weight.
-                total: i64,
-                thinking: i64,
-                turn_seq: Option<i64>,
-                /// What its pictures add beyond their weight, and how many it
-                /// has, unless it goes as its stub.
-                pictured: i64,
-                pictures: i64,
-                effort: Option<String>,
-                permissions: Option<i64>,
-            }
-            let row = |r: &rusqlite::Row<'_>| {
-                Ok(Row {
-                    id: r.get(0)?,
-                    parent: r.get(1)?,
-                    depth: r.get(2)?,
-                    total: r.get(3)?,
-                    thinking: r.get(4)?,
-                    turn_seq: r.get(5)?,
-                    pictured: r.get(6)?,
-                    pictures: r.get(7)?,
-                    effort: r.get(8)?,
-                    permissions: r.get(9)?,
-                })
+            let stop = match state.start {
+                Some(_) => ChainStop::Depth(state.start_depth),
+                None => ChainStop::Budget {
+                    total: state.total,
+                    context_bytes,
+                    depth: state.depth,
+                    context_items,
+                    saved: state.saved,
+                },
             };
-            let rows: Vec<Row> = match state.start {
-                Some(_) => self
-                    .conn
-                    .prepare_cached(
-                        "WITH RECURSIVE chain(id,parent,depth,total_bytes,thinking,turn_seq,pictured,pictures,effort,permissions) AS (
-                            SELECT id,parent,depth,total_bytes-MIN(total_elided,?3),thinking,turn_seq,
-                                CASE WHEN id<=?4 AND elided>0 THEN 0 ELSE pictured END,
-                                CASE WHEN id<=?4 AND elided>0 THEN 0 ELSE pictures END,
-                                effort,permissions
-                            FROM nodes WHERE id=?1
-                            UNION ALL SELECT n.id,n.parent,n.depth,n.total_bytes-MIN(n.total_elided,?3),
-                                n.thinking,n.turn_seq,CASE WHEN n.id<=?4 AND n.elided>0 THEN 0 ELSE n.pictured END,
-                                CASE WHEN n.id<=?4 AND n.elided>0 THEN 0 ELSE n.pictures END,
-                                n.effort,n.permissions
-                            FROM nodes n JOIN chain c ON n.id=c.parent WHERE c.depth>?2)
-                         SELECT id,parent,depth,total_bytes,thinking,turn_seq,pictured,pictures,effort,permissions FROM chain ORDER BY depth DESC",
-                    )?
-                    .query_map(
-                        params![head, state.start_depth, state.saved, state.elided],
-                        row,
-                    )?
-                    .collect::<rusqlite::Result<_>>()?,
-                None => self
-                    .conn
-                    .prepare_cached(
-                        "WITH RECURSIVE chain(id,parent,depth,total_bytes,thinking,turn_seq,pictured,pictures,effort,permissions) AS (
-                            SELECT id,parent,depth,total_bytes-MIN(total_elided,?6),thinking,turn_seq,
-                                CASE WHEN id<=?7 AND elided>0 THEN 0 ELSE pictured END,
-                                CASE WHEN id<=?7 AND elided>0 THEN 0 ELSE pictures END,
-                                effort,permissions
-                            FROM nodes WHERE id=?1
-                            UNION ALL SELECT n.id,n.parent,n.depth,n.total_bytes-MIN(n.total_elided,?6),
-                                n.thinking,n.turn_seq,CASE WHEN n.id<=?7 AND n.elided>0 THEN 0 ELSE n.pictured END,
-                                CASE WHEN n.id<=?7 AND n.elided>0 THEN 0 ELSE n.pictures END,
-                                n.effort,n.permissions
-                            FROM nodes n JOIN chain c ON n.id=c.parent
-                            WHERE ?2 - c.total_bytes <= ?3 AND ?4 - c.depth <= ?5)
-                         SELECT id,parent,depth,total_bytes,thinking,turn_seq,pictured,pictures,effort,permissions FROM chain ORDER BY depth DESC",
-                    )?
-                    .query_map(
-                        params![
-                            head,
-                            state.total,
-                            context_bytes,
-                            state.depth,
-                            context_items,
-                            state.saved,
-                            state.elided
-                        ],
-                        row,
-                    )?
-                    .collect::<rusqlite::Result<_>>()?,
-            };
+            let rows = self.walk_nodes(head, cacheable, stop)?;
             // Bytes before the oldest row: the saved start's parent, or else
             // the parent of wherever the walk stopped.
             let before = match (state.start, rows.last().and_then(|r| r.parent)) {
                 (Some(_), _) => state.before,
-                (None, Some(parent)) => self
-                    .conn
-                    .prepare_cached("SELECT total_bytes-MIN(total_elided,?2) FROM nodes WHERE id=?1")?
-                    .query_row(params![parent, state.saved], |r| r.get(0))?,
+                (None, Some(parent)) => match self.shared.node_meta(parent) {
+                    Some(meta) => meta.sent_total(state.saved),
+                    None => self
+                        .conn
+                        .prepare_cached(
+                            "SELECT total_bytes-MIN(total_elided,?2) FROM nodes WHERE id=?1",
+                        )?
+                        .query_row(params![parent, state.saved], |r| r.get(0))?,
+                },
                 (None, None) => 0,
             };
             // Newest first: what each row sends, and what a window starting at
@@ -9364,8 +9662,11 @@ impl Database {
             let mut sent = Vec::with_capacity(rows.len());
             let mut through = Vec::with_capacity(rows.len());
             for (index, row) in rows.iter().enumerate() {
-                sent.push(row.total - rows.get(index + 1).map_or(before, |r| r.total));
-                through.push(state.total - rows.get(index + 1).map_or(before, |r| r.total));
+                let prev = rows
+                    .get(index + 1)
+                    .map_or(before, |r| r.sent_total(state.saved));
+                sent.push(row.sent_total(state.saved) - prev);
+                through.push(state.total - prev);
             }
             let saved_start = rows.len() - 1;
             // A saved start inside a turn is a compaction's cut: that turn's
@@ -9531,7 +9832,12 @@ impl Database {
             }
             sizes.extend(sent[..=chosen].iter().rev().map(|&b| clamp(b)));
             thinking.extend(window.iter().rev().map(|r| clamp(r.thinking)));
-            pictured.extend(window.iter().rev().map(|r| signed(r.pictured)));
+            pictured.extend(
+                window
+                    .iter()
+                    .rev()
+                    .map(|r| signed(r.sent_pictured(state.elided))),
+            );
             // The view since the summary includes the prompt it keeps in full,
             // and the messages kept beside it.
             let mut unsummarized = state.unsummarized;
@@ -9572,7 +9878,10 @@ impl Database {
                     history: state.history,
                     compaction,
                     elided: state.elided,
-                    pictures: window.iter().map(|r| r.pictures).sum::<i64>()
+                    pictures: window
+                        .iter()
+                        .map(|r| r.sent_pictures(state.elided))
+                        .sum::<i64>()
                         + pinned.map_or(0, |p| p.pictured.count)
                         + pins
                             .iter()
@@ -9616,6 +9925,7 @@ impl Database {
         min_saving: i64,
         keep_pictures: Option<(i64, i64)>,
     ) -> Result<Option<ElisionPlan>> {
+        let cacheable = self.reading || !self.in_group();
         let state: Option<(i64, i64, i64, i64, i64)> = self
             .conn
             .prepare_cached(
@@ -9635,23 +9945,18 @@ impl Database {
         // and its pictures as sent: how many, and their bytes beyond weight.
         type Row = (i64, i64, i64, i64, i64);
         let rows: Vec<Row> = self
-            .conn
-            .prepare_cached(
-                "WITH RECURSIVE chain(id,parent,depth,total_bytes,elided,pictures,pictured) AS (
-                    SELECT id,parent,depth,total_bytes-MIN(total_elided,?3),elided,
-                        CASE WHEN id<=?4 AND elided>0 THEN 0 ELSE pictures END,
-                        CASE WHEN id<=?4 AND elided>0 THEN 0 ELSE pictured END
-                    FROM nodes WHERE id=?1
-                    UNION ALL SELECT n.id,n.parent,n.depth,n.total_bytes-MIN(n.total_elided,?3),n.elided,
-                        CASE WHEN n.id<=?4 AND n.elided>0 THEN 0 ELSE n.pictures END,
-                        CASE WHEN n.id<=?4 AND n.elided>0 THEN 0 ELSE n.pictured END
-                    FROM nodes n JOIN chain c ON n.id=c.parent WHERE c.depth>?2)
-                 SELECT id,total_bytes,elided,pictures,pictured FROM chain ORDER BY depth DESC",
-            )?
-            .query_map(params![head, start_depth, saved, elided], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-            })?
-            .collect::<rusqlite::Result<_>>()?;
+            .walk_nodes(head, cacheable, ChainStop::Depth(start_depth))?
+            .into_iter()
+            .map(|m| {
+                (
+                    m.id,
+                    m.sent_total(saved),
+                    m.elided,
+                    m.sent_pictures(elided),
+                    m.sent_pictured(elided),
+                )
+            })
+            .collect();
         // The newest model output: results after it are still unanswered.
         // A result with a stub is a result, so only the others are read.
         let mut item =
@@ -33601,6 +33906,60 @@ mod tests {
             assert_eq!(guard.slots.len(), IDENTITIES);
             assert!(guard.free.is_empty());
         }
+    }
+
+    #[test]
+    fn node_metas_lru_preserves_hot_entries_and_caps_memory() {
+        let shared = Shared::default();
+        let make = |id: i64| NodeMeta {
+            id,
+            parent: (id > 1).then_some(id - 1),
+            depth: id,
+            total_bytes: id * 100,
+            total_elided: 0,
+            elided: 0,
+            thinking: 0,
+            turn_seq: (id % 2 == 1).then_some((id + 1) / 2),
+            pictured: 0,
+            pictures: 0,
+            effort: None,
+            permissions: None,
+        };
+        let seed = [make(2), make(1)];
+        shared.keep_node_metas(&seed, std::slice::from_ref(&(0..seed.len())));
+
+        let total = (NODE_METAS as i64) + 500;
+        let batch: Vec<NodeMeta> = (3..=total).rev().map(make).collect();
+        // Insert in chunks while touching 1 and 2 so they stay hot past capacity.
+        for chunk in batch.chunks(1024) {
+            shared.keep_node_metas(chunk, std::slice::from_ref(&(0..chunk.len())));
+            assert_eq!(shared.node_meta(1).unwrap().id, 1);
+            assert_eq!(shared.node_meta(2).unwrap().id, 2);
+        }
+
+        // Hot entries survive past NODE_METAS; size never exceeds NODE_METAS.
+        assert_eq!(shared.node_meta(1).unwrap().id, 1);
+        assert_eq!(shared.node_meta(2).unwrap().id, 2);
+        assert!(shared.node_meta(total).is_some());
+        {
+            let guard = shared.node_metas();
+            assert_eq!(guard.known.len(), NODE_METAS);
+            assert_eq!(guard.slots.len(), NODE_METAS);
+        }
+
+        // Oversized single batch (> NODE_METAS, newest-first) keeps the newest
+        // NODE_METAS entries without exceeding capacity.
+        let oversized: Vec<NodeMeta> = (total + 1..=total + (NODE_METAS as i64) + 200)
+            .rev()
+            .map(make)
+            .collect();
+        shared.keep_node_metas(&oversized, std::slice::from_ref(&(0..oversized.len())));
+        assert!(shared.node_meta(oversized[0].id).is_some());
+        assert!(shared.node_meta(oversized[NODE_METAS - 1].id).is_some());
+        assert!(shared.node_meta(oversized[NODE_METAS].id).is_none());
+        let guard = shared.node_metas();
+        assert_eq!(guard.known.len(), NODE_METAS);
+        assert_eq!(guard.slots.len(), NODE_METAS);
     }
 
     #[test]

@@ -374,6 +374,28 @@ class QueryPlanTests(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_window_walks_avoid_temp_btree_sort(self):
+        # walk_nodes point lookups and recursive CTEs must seek nodes by PK
+        # without a redundant TEMP B-TREE sort for ORDER BY depth DESC.
+        root = Path(__file__).resolve().parent.parent
+        source = (root / 'src/store/db.rs').read_text().split('#[cfg(test)]', 1)[0]
+        ddl = source.split('tx.execute_batch("', 1)[1].split('")?;', 1)[0]
+        all_queries = list(statements(source))
+        conn = connect(':memory:')
+        try:
+            conn.executescript(ddl)
+            walks = [q for q in all_queries
+                     if 'WITH RECURSIVE chain(id,parent,depth,total_bytes,total_elided,' in q]
+            self.assertEqual(len(walks), 2)
+            for query in walks:
+                params = (10, 1) if 'WHERE c.depth>?2' in query else (10, 1000, 1000, 10, 100, 0)
+                steps = [row[3] for row in conn.execute('EXPLAIN QUERY PLAN ' + query, params)]
+                self.assertIn('SEARCH nodes USING INTEGER PRIMARY KEY (rowid=?)', steps)
+                self.assertIn('SEARCH n USING INTEGER PRIMARY KEY (rowid=?)', steps)
+                self.assertFalse(any('TEMP B-TREE' in s for s in steps), steps)
+        finally:
+            conn.close()
+
 
 if __name__ == '__main__':
     unittest.main()

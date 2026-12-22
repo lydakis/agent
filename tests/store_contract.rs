@@ -33217,3 +33217,186 @@ fn items_sent_batches_stubs_packed_and_edge_cases_match_item_by_item() {
     }
     drop(conn);
 }
+
+#[test]
+fn window_read_and_elision_plan_reuse_cached_node_metadata() {
+    let (_root, path) = store_path();
+    let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+    let shared = db.shared();
+    let reader = Database::reader(Connection::open(&path).unwrap(), shared.clone()).unwrap();
+    let cold_reader = || {
+        Database::reader(
+            Connection::open(&path).unwrap(),
+            std::sync::Arc::new(agent_runtime::store::Shared::default()),
+        )
+        .unwrap()
+    };
+
+    let ws = path.parent().unwrap().to_string_lossy().into_owned();
+    db.create("Lead", Some(&ws), binding()).unwrap();
+
+    let assert_same_window = |name: &str, bytes: i64, items: i64, floor: Option<i64>| {
+        let warm = reader.window_read(name, bytes, items, floor).unwrap();
+        let cold = cold_reader()
+            .window_read(name, bytes, items, floor)
+            .unwrap();
+        let (Some((w_win, w_start)), Some((c_win, c_start))) = (warm, cold) else {
+            panic!("expected window for {name}");
+        };
+        assert_eq!(w_start, c_start);
+        assert_eq!(w_win.ids, c_win.ids);
+        assert_eq!(w_win.sizes, c_win.sizes);
+        assert_eq!(w_win.thinking, c_win.thinking);
+        assert_eq!(w_win.pictured, c_win.pictured);
+        assert_eq!(w_win.efforts, c_win.efforts);
+        assert_eq!(w_win.permissions, c_win.permissions);
+        assert_eq!(w_win.item_bytes, c_win.item_bytes);
+        assert_eq!(w_win.omitted_items, c_win.omitted_items);
+        assert_eq!(w_win.omitted_turns, c_win.omitted_turns);
+        assert_eq!(w_win.omitted_in_turn, c_win.omitted_in_turn);
+        assert_eq!(w_win.elided, c_win.elided);
+        assert_eq!(w_win.pictures, c_win.pictures);
+        w_win
+    };
+
+    // Build 12 turns (each with prompt + tool call + large tool output + reply = 4 nodes/turn = 48 nodes).
+    for i in 0..12 {
+        let turn = db
+            .begin(
+                "Lead",
+                &format!("req-{i}"),
+                &format!("prompt {i}"),
+                true,
+                &TurnOptions::default(),
+                allow_provider,
+            )
+            .unwrap()
+            .turn;
+        let call = ToolCall {
+            name: "read".into(),
+            call_id: format!("c-{i}"),
+            arguments: r#"{"path":"a.txt"}"#.into(),
+            custom: false,
+            links: Default::default(),
+        };
+        let call_item = json!({"type":"function_call","call_id":call.call_id,"name":"read","arguments":call.arguments});
+        db.append(
+            turn,
+            vec![serde_json::to_vec(&call_item).unwrap().into()],
+            std::slice::from_ref(&call),
+            None,
+        )
+        .unwrap();
+        db.tool_start(turn, &call, false, false).unwrap();
+        db.tool_finish(turn, &call.call_id, &Outcome::text("x".repeat(4096)))
+            .unwrap();
+        let reply_item = json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":format!("done {i}")}]});
+        db.append(
+            turn,
+            vec![serde_json::to_vec(&reply_item).unwrap().into()],
+            &[],
+            None,
+        )
+        .unwrap();
+        db.finish(turn, None).unwrap();
+    }
+
+    // 1. Cold walk with state.start == None (budget walk -> CTE fallback > COLD_FALLBACK).
+    let w0 = assert_same_window("Lead", 1_000_000, 1_000, None);
+    assert!(w0.ids.len() >= 36);
+    // Persist context_start via window, then exercise warm state.start == Some(_).
+    db.window("Lead", 1_000_000, 1_000).unwrap();
+    let w1 = assert_same_window("Lead", 1_000_000, 1_000, None);
+    assert_eq!(w1.ids, w0.ids);
+
+    // 2. Append 2 new nodes (warm delta path: misses <= COLD_FALLBACK, hits cached suffix).
+    let turn = db
+        .begin(
+            "Lead",
+            "req-warm",
+            "next prompt",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    let reply_item = json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"warm reply"}]});
+    db.append(
+        turn,
+        vec![serde_json::to_vec(&reply_item).unwrap().into()],
+        &[],
+        None,
+    )
+    .unwrap();
+    db.finish(turn, None).unwrap();
+    let w2 = assert_same_window("Lead", 1_000_000, 1_000, None);
+    assert_eq!(w2.ids.len(), w1.ids.len() + 2);
+
+    // 3. Sliding window under tight budget (state.start == Some(_) that does not fit).
+    let _ = assert_same_window("Lead", 12_000, 1_000, None);
+
+    // 4. Elision plan and explicit floor reuse cached metadata identically to cold reads.
+    let warm_plan = reader.elision_plan("Lead", 8_000, 1).unwrap();
+    let cold_plan = cold_reader().elision_plan("Lead", 8_000, 1).unwrap();
+    assert_eq!(
+        warm_plan.as_ref().map(|p| (p.through, p.saved_bytes)),
+        cold_plan.as_ref().map(|p| (p.through, p.saved_bytes))
+    );
+    if let Some(plan) = warm_plan {
+        let _ = assert_same_window("Lead", 1_000_000, 1_000, Some(plan.through));
+        db.elide("Lead", &plan).unwrap();
+        let _ = assert_same_window("Lead", 1_000_000, 1_000, None);
+    }
+
+    // 5. Fork inherits parent's cached lineage and matches cold reads.
+    db.fork("Lead", "Copy", Fork::default()).unwrap();
+    let _ = assert_same_window("Copy", 1_000_000, 1_000, None);
+
+    // 6. Uncommitted nodes read inside an open group transaction that rolls back
+    //    must never pollute Shared::node_metas if the same rowid is later committed
+    //    with different size/content.
+    db.begin_group().unwrap();
+    let _rolled_turn = db
+        .begin(
+            "Copy",
+            "req-rollback",
+            &"A".repeat(2048),
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    let rolled_win = db
+        .window_read("Copy", 1_000_000, 1_000, None)
+        .unwrap()
+        .unwrap()
+        .0;
+    let rolled_id = *rolled_win.ids.last().unwrap();
+    let rolled_size = *rolled_win.sizes.last().unwrap();
+    db.abandon_group().unwrap();
+
+    // Commit a much smaller prompt on Copy (reusing the rolled-back node ID).
+    let committed_turn = db
+        .begin(
+            "Copy",
+            "req-committed",
+            "hi",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    db.finish(committed_turn, None).unwrap();
+    let committed_win = assert_same_window("Copy", 1_000_000, 1_000, None);
+    if let Some(pos) = committed_win.ids.iter().position(|&id| id == rolled_id) {
+        assert!(
+            committed_win.sizes[pos] < rolled_size,
+            "rolled-back node metadata leaked into cache: got {} >= {}",
+            committed_win.sizes[pos],
+            rolled_size
+        );
+    }
+}
