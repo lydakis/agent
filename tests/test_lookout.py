@@ -116,7 +116,7 @@ class LookoutTests(ModelFixture):
         self.daemon.request('submit', bot='calc.fix', request_id='b', prompt='script', origin='tasks')
         woke = self.note_for('calc.lead', having='Fixed the lexer.')
         self.assertIsNotNone(woke, 'the lead was not told the answer')
-        self.assertIn('[tasks · calc.fix · calc.fix replied to tasks, completed]\nFixed the lexer.', woke)
+        self.assertIn('[tasks · calc.fix · calc.fix replied to tasks, completed, closed itself]\nFixed the lexer.', woke)
         self.assertEqual(woke.count('Fixed the lexer.'), 1, woke)
 
     def start(self):
