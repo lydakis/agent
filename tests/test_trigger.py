@@ -502,6 +502,48 @@ class TriggerFireTests(ModelFixture):
         self.assertIn('added again', old['checked']['detail'])
         self.assertFalse((self.path / 'escaped').exists())
 
+    def test_a_gate_whose_sandbox_failed_runs_once_more(self):
+        self.agent('run', *self.common, '--new', '--bot', 'p.task', 'hello')
+        by = ['--if-by', 'p.task', '--if-by-id', str(self.bot_id('p.task')), '--dir', str(self.path)]
+        # An Agent whose `sandbox` exits as each line of `exits` says, in
+        # turn, then runs its command.
+        exits, runs = self.path / 'exits', self.path / 'runs'
+        agent = self.path / 'agent-sandbox'
+        agent.write_text(f"""#!/bin/sh
+echo >> '{runs}'
+code=$(sed -n "$(wc -l < '{runs}')p" '{exits}')
+[ -z "$code" ] || {{ echo "exits $code" >&2; exit "$code"; }}
+while [ "$1" != -- ]; do shift; done
+shift
+exec "$@"
+""")
+        agent.chmod(0o755)
+
+        def once(*codes):
+            runs.unlink(missing_ok=True)
+            exits.write_text(''.join(f'{code}\n' for code in codes))
+            fired = self.fire('p.task', 'x', at=int(time.time()), extra=['--if', 'true', *by],
+                              env={'AGENT_BIN': str(agent)})
+            return fired, len(runs.read_text().splitlines()) if runs.exists() else 0
+
+        # A one-off whose sandbox failed once has its check run, and sends.
+        sent, ran = once(125)
+        self.assertEqual((sent['last']['outcome'], sent['checked']['gate'], ran), ('sent', 'go', 2), sent)
+        self.settle('p.task')
+        # Failed twice, it could not check, and ends saying so.
+        failed, ran = once(125, 125)
+        self.assertEqual((failed['last']['outcome'], ran), ('failed', 2), failed)
+        self.assertEqual(failed['checked']['detail'], '--if: exit status: 125: exits 125')
+        self.assertFalse(job(self.home, 'p.task').exists())
+        # Any other exit is the check's own answer: a no, or a check that broke.
+        self.assertEqual(once(1), (None, 1))
+        broke, ran = once(2)
+        self.assertEqual((broke['checked']['detail'], ran), ('--if: exit status: 2: exits 2', 1), broke)
+        # The person's has no sandbox to fail: its 125 is its own.
+        own = self.path / 'own'
+        self.fire('p.task', 'x', extra=['--if', f'echo >> {own}; exit 125', '--dir', str(self.path)])
+        self.assertEqual(len(own.read_text().splitlines()), 1)
+
     def test_a_definition_says_where_agent_is_and_its_row_when_it_is_gone(self):
         # The scheduler's own environment may name no AGENT_BIN (a box whose Sonny came from a shell that
         # set it): each definition names the Agent its fires run an agent's `--if` with.
