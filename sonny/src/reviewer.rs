@@ -14,7 +14,8 @@ use agent_client::Error;
 use agent_client::{
     Client,
     approver::{
-        self as policy, Allowed, By, Intent, Planned, Refused, State, Transcript, Verdict, Words,
+        self as policy, Allowed, By, Intent, Planned, Refused, Shown, State, Transcript, Verdict,
+        Words,
     },
     judge::{self, Failed, Usage},
 };
@@ -188,19 +189,6 @@ pub fn main(settings: Settings) -> Result<i32> {
         .block_on(serve(settings))
 }
 
-/// What a judge request came back with.
-enum Judged {
-    /// An assessment for every call, by its id.
-    Answers { answers: Value, usage: Usage },
-    /// Why, and the start of a reply that could not be read.
-    Failed {
-        why: String,
-        reply: Option<String>,
-        timing: Option<judge::Timing>,
-        hung: Option<Box<Value>>,
-    },
-}
-
 /// The judge's reply: held to the verdict's schema by its provider, then
 /// read whole, an assessment for each call asked and no other.
 const VERDICT: judge::Reply = judge::Reply {
@@ -216,41 +204,129 @@ struct Judge {
     /// What the state may take, in bytes, for the judge model's window
     /// ([`policy::state_bytes`]).
     budget: usize,
+    /// How long a conversation can be gone on from: as long as the judge
+    /// model's provider keeps it cached.
+    life: Duration,
+    /// The conversation each bot's last finished review left, by the bot's
+    /// name. A slot is locked while a review picks what to go on from and
+    /// forks it, and while one that finished takes its place, so none is
+    /// deleted as it is forked; never while the judge answers.
+    kept: Mutex<HashMap<String, Slot>>,
+}
+
+type Slot = Arc<tokio::sync::Mutex<Option<Kept>>>;
+
+/// A reviewed bot's conversation with the judge.
+struct Kept {
+    conversation: judge::Conversation,
+    shown: Shown,
+    /// What it took after its first review, in tokens.
+    first: u64,
+    /// When its provider's cache of it may be gone.
+    until: Instant,
+}
+
+impl Kept {
+    fn cached(&self) -> bool {
+        Instant::now() < self.until
+    }
+
+    /// Whether going on from it costs less than starting anew. Once what
+    /// was added has outgrown the first review, rereading it all each time
+    /// costs more than a first review does again.
+    fn worth(&self) -> bool {
+        self.cached() && self.conversation.tokens < 2 * self.first
+    }
 }
 
 impl Judge {
-    /// The judge's answers for a round of a bot working in `workspace`,
-    /// where a model judge with tools starts to look.
+    /// `bot`'s slot; those of bots whose conversations have lapsed, which
+    /// the daemon deletes, are let go.
+    fn slot(&self, bot: &str) -> Slot {
+        let mut kept = self.kept.lock().unwrap();
+        kept.retain(|_, slot| {
+            Arc::strong_count(slot) > 1
+                || (slot.try_lock()).is_ok_and(|held| held.as_ref().is_some_and(Kept::cached))
+        });
+        kept.entry(bot.to_owned()).or_default().clone()
+    }
+
+    /// The judge's answers for a round of `bot`, or none when its calls are
+    /// too long to show. The review goes on from the last one that finished
+    /// and is sent only what is new since, as Codex's guardian does; or it
+    /// starts anew, sent everything. Reviews side by side go on from the
+    /// same one, and the first to finish is gone on from. A review that
+    /// failed is not, nor is what it went on from.
     async fn ask(
         &self,
         client: &Client,
-        state: &Value,
+        bot: &str,
+        intent: &Intent,
         ids: &[&str],
-        workspace: Option<&str>,
         deadline: Instant,
-    ) -> Judged {
-        let prompt = policy::model_prompt(state, ids);
-        let answered = self
-            .base
-            .ask_with(client, &prompt, ids, &VERDICT, workspace, deadline)
+    ) -> Option<std::result::Result<(judge::Answers, Usage), Failed>> {
+        let slot = self.slot(bot);
+        let mut held = slot.lock().await;
+        let prompt = |mut shown: Shown| match policy::build(intent, self.budget, &mut shown) {
+            State::TooLong => None,
+            State::Built(state) => Some((policy::model_prompt(&state, ids), shown)),
+        };
+        // Its window holds the conversation and the prompt both, at 4 bytes
+        // a token as the budget counts.
+        let follows = (held.as_ref())
+            .filter(|kept| kept.worth() && kept.shown.follows(intent))
+            .and_then(|kept| Some((kept, prompt(kept.shown.clone())?)))
+            .filter(|(kept, (text, _))| {
+                kept.conversation.tokens as usize * 4 + text.len() <= self.budget
+            })
+            .map(|(_, prompt)| prompt);
+        let (text, shown) = match follows {
+            Some(follows) => follows,
+            None => {
+                if let Some(old) = held.take() {
+                    old.conversation.remove(client).await;
+                }
+                prompt(Shown::default())?
+            }
+        };
+        let from = held.as_ref().map(|kept| kept.conversation.name.clone());
+        let first = held.as_ref().map(|kept| kept.first);
+        let until = Instant::now() + self.life;
+        let started = (self.base)
+            .start(
+                client,
+                held.as_ref().map(|kept| &kept.conversation),
+                &text,
+                &VERDICT,
+                intent.workspace.as_deref(),
+                self.life,
+            )
             .await;
-        match answered {
-            Ok((answers, usage)) => Judged::Answers {
-                answers: Value::Object(answers),
-                usage,
-            },
-            Err(Failed {
-                why,
-                reply,
-                timing,
-                hung,
-            }) => Judged::Failed {
-                why,
-                reply,
-                timing,
-                hung,
-            },
+        drop(held);
+        let answered = match started {
+            Ok(check) => check.answer(client, ids, &VERDICT, deadline).await,
+            Err(failed) => Err(failed),
+        };
+        let mut held = slot.lock().await;
+        let last = held.as_ref().map(|kept| &kept.conversation.name) == from.as_ref();
+        let (answered, done) = match answered {
+            Ok((answers, usage, conversation)) => {
+                let kept = Kept {
+                    first: first.unwrap_or(conversation.tokens),
+                    conversation,
+                    shown,
+                    until,
+                };
+                let done = if last { held.replace(kept) } else { Some(kept) };
+                (Ok((answers, usage)), done)
+            }
+            Err(failed) => (Err(failed), if last { held.take() } else { None }),
+        };
+        drop(held);
+        if let Some(done) = done {
+            done.conversation.remove(client).await;
         }
+        Some(answered)
     }
 }
 
@@ -433,6 +509,8 @@ async fn ready(
             base,
             deadline_ms: settings.timeout_ms.unwrap_or(policy::DEADLINE_MS),
             budget: policy::state_bytes(window),
+            life: judge::cache_life(named),
+            kept: Mutex::default(),
         },
         tag,
         lease,
@@ -827,30 +905,21 @@ async fn judge(
         }
         Ok(Ok(intent)) => intent,
     };
-    let state = match policy::build(&intent, shared.judge.budget) {
-        State::TooLong => return Err(long("the calls are too long to show")),
-        State::Built(state) => state,
-    };
     let ids: Vec<&str> = intent.planned.iter().map(|call| call.id.as_str()).collect();
     let deadline = Instant::now() + left.judging;
     let judged = shared
         .judge
-        .ask(
-            &shared.client,
-            &state,
-            &ids,
-            intent.workspace.as_deref(),
-            deadline,
-        )
-        .await;
+        .ask(&shared.client, bot, &intent, &ids, deadline)
+        .await
+        .ok_or_else(|| long("the calls are too long to show"))?;
     left.judging = deadline.saturating_duration_since(Instant::now());
     match judged {
-        Judged::Failed {
+        Err(Failed {
             why,
             reply,
             timing,
             hung,
-        } => {
+        }) => {
             spent.judged(timing.as_ref());
             let reply = reply.map(|reply| logged_reply(&reply));
             report(
@@ -859,7 +928,7 @@ async fn judge(
             );
             Err(Unreviewed::Failed(why))
         }
-        Judged::Answers { answers, usage } => {
+        Ok((answers, usage)) => {
             spent.judged(usage.timing.as_ref());
             let verdicts = intent
                 .planned
@@ -1245,7 +1314,7 @@ async fn intent(
                 by: by_origin(prompt),
                 text,
                 refused: refused(&prompt["refused"]),
-                message: None,
+                message: prompt["message"].as_i64(),
             }),
             Some(from) => {
                 persons_above(
@@ -1262,7 +1331,7 @@ async fn intent(
                     by: By::Model,
                     text,
                     refused: refused(&prompt["refused"]),
-                    message: None,
+                    message: prompt["message"].as_i64(),
                 });
             }
         }
@@ -1386,6 +1455,7 @@ async fn intent(
             expanded += arguments.to_string().len();
         }
         allowed.push(Allowed {
+            call: call["call_id"].as_str().unwrap_or_default().to_owned(),
             tool,
             arguments,
             status: match (call["done"] == true, call["failed"] == true) {
@@ -1463,22 +1533,16 @@ async fn intent(
         .flatten()
         .flat_map(|prompt| {
             let quotes = quoted(prompt["quotes"].clone(), prompt);
-            // A prompt shown whole is one `persons_words` need not repeat;
-            // a quote is another message's words.
-            let message = (prompt["truncated"] != true)
-                .then(|| prompt["message"].as_i64())
-                .flatten();
-            std::iter::once((prompt.clone(), message))
-                .chain(quotes.into_iter().map(|quote| (quote, None)))
+            std::iter::once(prompt.clone()).chain(quotes)
         })
-        .map(|(prompt, message)| Words {
+        .map(|prompt| Words {
             by: match prompt.get("from") {
                 Some(_) => By::Model,
                 None => by_origin(&prompt),
             },
             text: prompt_text(&prompt),
             refused: refused(&prompt["refused"]),
-            message,
+            message: prompt["message"].as_i64(),
         })
         .collect();
     let judged: Vec<&str> = calls
@@ -1486,6 +1550,7 @@ async fn intent(
         .filter_map(|call| call["call_id"].as_str())
         .collect();
     let inspected = client.request("inspect", json!({"bot":bot})).await?;
+    let agent = inspected["bot_id"].as_i64().ok_or(Unjudged::Failed)?;
     let line = made_by_line(client, &inspected).await?;
     // The asks of the agents above it count for it, as Codex's reviewer of
     // a child agent reads its root thread, however their go-ahead reached
@@ -1602,6 +1667,8 @@ async fn intent(
         _ => Vec::new(),
     };
     Ok(Intent {
+        agent,
+        turn,
         note: shared.note.clone(),
         workspace: workspace.map(|w| w.to_string_lossy().into_owned()),
         sandbox,
@@ -1773,7 +1840,7 @@ fn with_replies(prompts: Vec<Value>) -> Vec<Value> {
     let mut words = Vec::with_capacity(prompts.len());
     for mut prompt in prompts {
         if let Some(text) = prompt["reply"]["text"].as_str() {
-            words.push(json!({"text":text,"origin":"reply"}));
+            words.push(json!({"text":text,"origin":"reply","message":prompt["message"]}));
         }
         let quotes = prompt.as_object_mut().and_then(|p| p.remove("quotes"));
         let parent = prompt.clone();
@@ -1798,7 +1865,7 @@ fn quoted(quotes: Value, parent: &Value) -> Vec<Value> {
     quotes
         .into_iter()
         .map(|quote| {
-            let mut words = json!({"text":quote["text"]});
+            let mut words = json!({"text":quote["text"],"message":parent["message"]});
             if quote["truncated"] == true {
                 words["truncated"] = json!(true);
             }
@@ -1911,7 +1978,7 @@ async fn persons_above(
                 by: by_origin(&prompt),
                 text: prompt_text(&prompt),
                 refused: refused(&prompt["refused"]),
-                message: None,
+                message: prompt["message"].as_i64(),
             }),
         }
     }

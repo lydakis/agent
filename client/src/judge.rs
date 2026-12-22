@@ -1,7 +1,8 @@
 //! The reviewer model `sonny reviewer` asks about planned calls: which
 //! one, picked in one order, and how it answers. It is a `provider/model`
-//! the daemon runs, as a fork of an idle base bot that takes one turn, so
-//! checks run at once and none sees another. Its reply follows a JSON
+//! the daemon runs, as a fork that takes one turn, so checks run at once:
+//! of an idle base bot, or of the conversation an earlier check left, as
+//! Codex's guardian goes on from its last review. Its reply follows a JSON
 //! Schema the provider enforces, and is checked whole before it counts.
 use crate::{Client, Error};
 use serde_json::{Map, Value, json};
@@ -268,17 +269,29 @@ pub fn excerpt(text: &str) -> &str {
     &text[..cut]
 }
 
-/// How long a judge's fork may sit idle before the daemon deletes it. Each
-/// is deleted once it answers; this is for a judge that stopped mid-check.
-const FORK_EXPIRE_MS: u64 = 60_000;
+/// How long `model`'s provider keeps a prompt it cached, from when it was
+/// last read: five minutes for Claude, unless asked for longer, and half an
+/// hour for OpenAI's.
+pub fn cache_life(model: &str) -> Duration {
+    let named = model.rsplit('/').next().unwrap_or(model);
+    let minutes = match crate::models::claude_model(named).starts_with("claude-") {
+        true => 5,
+        false => 30,
+    };
+    Duration::from_secs(minutes * 60)
+}
+
+/// How long past its last answer a conversation is used the daemon still
+/// has it, so none is deleted as a check goes on from it.
+const EXPIRE_MARGIN: Duration = Duration::from_secs(60);
 
 /// The tools of a judge that may look before it answers: read-only, as
 /// Codex's guardian runs, in a read-only sandbox with no network.
 pub const LOOKING: [&str; 2] = ["shell", "read"];
 
 /// A model the daemon runs, as an idle base bot holding the judge's model,
-/// instructions, and tools: none, or `LOOKING`. Each check forks it, takes
-/// one turn, and deletes the fork once it answers.
+/// instructions, and tools: none, or `LOOKING`. A check forks it, or the
+/// conversation an earlier check left, and takes one turn.
 pub struct Base {
     pub name: String,
     /// The base's identity, which each fork names as its creator.
@@ -401,19 +414,20 @@ impl Base {
         }
     }
 
-    /// One check whose reply follows `reply`'s schema, which the provider
-    /// enforces, and is read by its parse as answers to every id. Its fork
+    /// Start a check whose answer follows `reply`'s schema, which the
+    /// provider enforces: a turn on a fork of `from`, else of the base. It
     /// starts in `workspace` (else `/`), where a judge with tools looks. A
-    /// workspace since removed starts it in `/`.
-    pub async fn ask_with(
+    /// workspace since removed starts it in `/`. The daemon deletes the
+    /// fork once it has been idle past `kept`.
+    pub async fn start(
         &self,
         client: &Client,
+        from: Option<&Conversation>,
         prompt: &str,
-        ids: &[&str],
         reply: &Reply,
         workspace: Option<&str>,
-        deadline: Instant,
-    ) -> Result<(Answers, Usage), Failed> {
+        kept: Duration,
+    ) -> Result<Check, Failed> {
         let name = format!(
             "{}.{}.{}.{}",
             self.name,
@@ -430,12 +444,13 @@ impl Base {
         let first = json!({"request_id": name, "prompt": prompt, "delivery": "queue",
             "origin": "reviewer", "output_schema": schema});
         let submitted_ms = epoch_ms();
+        let source = from.map_or(&self.name, |from| &from.name);
         let fork = |workspace: &str| {
             client.request(
                 "fork",
-                json!({"source": self.name, "bot": name, "workspace": workspace,
+                json!({"source": source, "bot": name, "workspace": workspace,
                     "created_by": self.name, "created_by_id": self.id,
-                    "expire_ms": FORK_EXPIRE_MS, "submit": first}),
+                    "expire_ms": (kept + EXPIRE_MARGIN).as_millis() as u64, "submit": first}),
             )
         };
         let forked = match fork(workspace.unwrap_or("/")).await {
@@ -448,11 +463,82 @@ impl Base {
         };
         let forked = forked
             .map_err(|error| failed(format!("the reviewer could not start: {}", error.code)))?;
-        let submitted = &forked["submitted"];
-        let (answered, running) =
-            turn_with(client, &name, submitted, submitted_ms, ids, reply, deadline).await;
-        remove(client, &name, &forked["bot_id"], running).await;
-        answered
+        Ok(Check {
+            submitted: forked["submitted"].clone(),
+            submitted_ms,
+            id: forked["bot_id"].clone(),
+            name,
+        })
+    }
+}
+
+/// A judge's fork that has answered, for a later check to go on from.
+pub struct Conversation {
+    pub name: String,
+    id: Value,
+    /// What a check that goes on from it reads of it, in tokens.
+    pub tokens: u64,
+}
+
+impl Conversation {
+    pub async fn remove(&self, client: &Client) {
+        remove(client, &self.name, &self.id, None).await;
+    }
+}
+
+/// A check a judge's fork is answering.
+pub struct Check {
+    name: String,
+    id: Value,
+    /// Its turn, as `submit` answers.
+    submitted: Value,
+    submitted_ms: i64,
+}
+
+impl Check {
+    /// Its answers to every id, read by `reply`'s parse, by `deadline`, and
+    /// the conversation that gave them. One that failed is deleted.
+    pub async fn answer(
+        self,
+        client: &Client,
+        ids: &[&str],
+        reply: &Reply,
+        deadline: Instant,
+    ) -> Result<(Answers, Usage, Conversation), Failed> {
+        let Self {
+            name,
+            id,
+            submitted,
+            submitted_ms,
+        } = self;
+        let (answered, running) = turn_with(
+            client,
+            &name,
+            &submitted,
+            submitted_ms,
+            ids,
+            reply,
+            deadline,
+        )
+        .await;
+        let read = match &answered {
+            Ok(_) => client.request("inspect", json!({"bot": name})).await,
+            Err(_) => Ok(Value::Null),
+        };
+        match (
+            answered,
+            read.ok().and_then(|bot| bot["context_tokens"].as_u64()),
+        ) {
+            (Ok((answers, usage)), Some(tokens)) => {
+                Ok((answers, usage, Conversation { name, id, tokens }))
+            }
+            (answered, _) => {
+                remove(client, &name, &id, running).await;
+                Err(answered
+                    .err()
+                    .unwrap_or_else(|| failed("the reviewer was deleted")))
+            }
+        }
     }
 }
 
@@ -618,7 +704,7 @@ async fn usage(client: &Client, bot: &str, turn: i64, submitted_ms: i64) -> Usag
 
 /// Delete a judge's fork, ending its turn first if it still runs. One that
 /// stays expires on its own.
-pub async fn remove(client: &Client, name: &str, id: &Value, running: Option<i64>) {
+async fn remove(client: &Client, name: &str, id: &Value, running: Option<i64>) {
     if let Some(turn) = running {
         let _ = client
             .request("interrupt", json!({"bot": name, "turn": turn}))
