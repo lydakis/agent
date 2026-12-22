@@ -34212,13 +34212,9 @@ mod tests {
         emulated: bool,
     ) -> (Arc<Client>, Events) {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-        // Tests start stand-ins at once, within the same millisecond.
-        static STARTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "sonny-daemon-{}-{}",
-            unique("t"),
-            STARTED.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-        ));
+        // Short: a socket's path holds 103 bytes on macOS, where the
+        // temporary directory takes 49 of them.
+        let dir = std::env::temp_dir().join(unique("sonny"));
         std::fs::create_dir_all(&dir).unwrap();
         let socket = dir.join("agent.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
