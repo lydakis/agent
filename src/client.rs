@@ -3313,8 +3313,23 @@ fn whole_arguments(connection: &mut Connection, calls: &mut [Value]) -> Result<(
 /// `--dry-run`, as JSON on stdout, and nothing else), then the shrink,
 /// whose result is printed once it is done.
 fn store(options: &Options) -> Result<i32> {
-    if options.positional.iter().map(String::as_str).ne(["shrink"]) {
-        return fail_with("usage", "store needs shrink");
+    let asked: Vec<&str> = options.positional.iter().map(String::as_str).collect();
+    match (&asked[..], options.dry_run) {
+        (["shrink"], _) => {}
+        // Asked of a build before its daemon runs, so of no daemon.
+        (["upgrade"], true) => {
+            let (from, takes) = agent_runtime::store::estimate_upgrade(&options.store)?;
+            let told = json!({"from": from, "to": agent_runtime::store::Database::SCHEMA,
+                "estimate_ms": takes.as_millis() as u64});
+            print_json(&told, options.pretty)?;
+            return Ok(0);
+        }
+        _ => {
+            return fail_with(
+                "usage",
+                "store needs shrink, or upgrade --dry-run: a daemon upgrades its store as it starts",
+            );
+        }
     }
     let mut connection = ensure_existing_daemon(options)?;
     let plan = connection.request("store_shrink", json!({"dry_run": true}))?;

@@ -18,6 +18,7 @@
 //! versions its tools list.
 //! Open windows reopen on the new Sonny themselves as they reconnect
 //! ([`installed_since`]). A line says each step, and the last the version.
+use crate::store_upgrade;
 use std::path::{Path, PathBuf};
 
 pub const USAGE: &str = "usage: sonny upgrade [--download] [--store PATH] [--socket PATH]\n\
@@ -185,7 +186,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
                 .into(),
         );
     }
-    let _lock = Lock::take()?;
+    let lock = Lock::take()?;
     let (store, socket) = crate::daemon_paths(store, socket)?;
     if let Some(from) = installed {
         return finish(Last::From(&from), &store, &socket);
@@ -214,10 +215,16 @@ pub fn cli(args: &[String]) -> Result<(), String> {
             updated
         }
         Install::Nightly { prefix } => nightly(prefix)?,
-        Install::Tarball { prefix, os, arch } => match tarball(prefix, os, arch, download)? {
+        Install::Tarball { prefix, os, arch } => match tarball(prefix, os, arch, download, &store)?
+        {
             Fetched::Downloaded(version) => {
                 // The next window opens on it, with auto update on.
                 crate::auto_update::staged(&version);
+                return Ok(());
+            }
+            Fetched::PutOff(version) => {
+                crate::auto_update::put_off(&lock, &version);
+                println!("Staying on {VERSION}; sonny upgrade asks again");
                 return Ok(());
             }
             Fetched::Linked(link) => Some(link),
@@ -370,6 +377,8 @@ enum Fetched {
     Downloaded(String),
     /// Linked, by `PREFIX/opt/sonny/bin/sonny`.
     Linked(PathBuf),
+    /// Unpacked, and put off for the time its upgrade of the store takes.
+    PutOff(String),
 }
 
 /// The latest release's tarball, as install.sh installs it: downloaded,
@@ -378,7 +387,13 @@ enum Fetched {
 /// `PREFIX/opt/sonny-VERSION-OS-ARCH`, then `PREFIX/opt/sonny` and
 /// `PREFIX/bin/sonny` linked to it. Earlier versions stay, as install.sh
 /// leaves them. One a `--download` unpacked already is not fetched again.
-fn tarball(prefix: &Path, os: &str, arch: &str, download: bool) -> Result<Fetched, String> {
+fn tarball(
+    prefix: &Path,
+    os: &str,
+    arch: &str,
+    download: bool,
+    store: &Path,
+) -> Result<Fetched, String> {
     println!("Checking for a new release...");
     let latest = latest_release()?;
     match is_newer(&latest, VERSION) {
@@ -408,6 +423,18 @@ fn tarball(prefix: &Path, os: &str, arch: &str, download: bool) -> Result<Fetche
             "Downloaded {latest} without switching to it; sonny upgrade switches, as does the next window with auto update on"
         );
         return Ok(Fetched::Downloaded(latest));
+    }
+    if let Some(takes) = store_upgrade::long(&unpacked.join("libexec/agent"), store) {
+        // A linked machine upgrades this one with nobody here to ask.
+        if !crate::setup::interactive() {
+            return Err(format!(
+                "{latest} has to upgrade the store, {}, every agent stopped until it is done; run sonny upgrade in a terminal here to choose when",
+                store_upgrade::about(takes)
+            ));
+        }
+        if !store_upgrade::agreed(&latest, VERSION, takes)? {
+            return Ok(Fetched::PutOff(latest));
+        }
     }
     let linked = link_release(prefix, &name)?;
     println!(
@@ -774,7 +801,17 @@ async fn switch_daemon(
     };
     let replace = installed || version.as_deref() != Some(own.as_str());
     if replace {
-        let _line = crate::store_upgrade::Line::new();
+        // Homebrew installed the release whole, so there is no putting its
+        // upgrade off: only how long it takes to say.
+        if self::installed() == "brew"
+            && let Some(takes) = store_upgrade::long(&agent, store)
+        {
+            println!(
+                "Upgrading the store: {}, every agent stopped until it is done",
+                store_upgrade::about(takes)
+            );
+        }
+        let _line = store_upgrade::Line::new();
         crate::start_daemon_replacing(store, socket).map_err(|e| format!("{e}; {UNCHECKED}"))?;
         println!(
             "Daemon: {} stopped and {own} started; its running turns continue on {own}",
