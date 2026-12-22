@@ -2096,10 +2096,15 @@ async fn answered(
     let mut nodes: Vec<i64> = calls.iter().map(|(node, _)| *node).collect();
     nodes.dedup();
     let mut entries = entries(client, bot, nodes).await?;
-    let steps = (steps.into_iter())
+    let steps: crate::needs::Asked = (steps.into_iter())
         .filter_map(|(node, call)| Some((node, call.to_owned(), *turns.get(&node)?)))
         .collect();
-    let steps = (crate::needs::asks_at(client, bot, steps).await).ok_or(Unjudged::Failed)?;
+    // It keeps a record for each agent it is asked of: none for one whose
+    // scripts put no ask.
+    let steps = match steps.is_empty() {
+        true => Vec::new(),
+        false => (crate::needs::asks_at(client, bot, steps).await).ok_or(Unjudged::Failed)?,
+    };
     let asks: HashMap<String, crate::asks::Ask> = (calls.into_iter())
         .filter_map(|(node, call)| {
             let id = crate::asks::id(*turns.get(&node)?, call);
