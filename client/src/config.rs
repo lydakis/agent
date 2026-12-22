@@ -643,24 +643,14 @@ fn named_home(given: &std::ffi::OsStr, home: Option<&Path>) -> Option<PathBuf> {
     }
 }
 
-/// The agent's home, then the other of `~/.agent` and `~/.sonny` where it
-/// is there: a person who runs agent alone and Sonny too has both, and no
-/// agent of either reaches into the other's, whichever daemon runs.
+/// The agent's home, then agent's own default home `~/.agent` where
+/// `AGENT_HOME` names another and `~/.agent` is there: a client that keeps
+/// a home of its own still keeps agent's settings and keys from its bots.
 pub fn homes() -> Vec<PathBuf> {
-    match std::env::var_os("HOME").filter(|home| !home.is_empty()) {
-        Some(person) => homes_in(Path::new(&person)),
-        None => home().into_iter().collect(),
-    }
-}
-
-/// [`homes`] for a person whose `$HOME` is `person`.
-pub fn homes_in(person: &Path) -> Vec<PathBuf> {
-    let mut homes = vec![home_in(person)];
-    for other in [".agent", ".sonny"].map(|name| person.join(name)) {
-        if !homes.contains(&other) && other.is_dir() {
-            homes.push(other);
-        }
-    }
+    let mut homes: Vec<PathBuf> = home().into_iter().collect();
+    let default = (std::env::var_os("HOME").filter(|home| !home.is_empty()))
+        .map(|home| PathBuf::from(home).join(".agent"));
+    homes.extend(default.filter(|default| !homes.contains(default) && default.is_dir()));
     homes
 }
 

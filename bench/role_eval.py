@@ -63,7 +63,11 @@ from .targets import SONNY_HOMES, sonny_settings
 OUT = Path(__file__).resolve().parents[1] / '.local/role-eval'
 RUNS = OUT / 'runs'
 MODEL = 'chatgpt/gpt-6.1-sol'
-LOGIN = Path(os.environ.get('AGENT_CHATGPT_LOGIN') or Path.home() / '.agent/keys/chatgpt.json')
+# The person's ChatGPT sign-in: Sonny's (`sonny agent login chatgpt`) where
+# there is one, else agent's.
+LOGIN = Path(os.environ.get('AGENT_CHATGPT_LOGIN') or next(
+    (login for login in (Path.home() / home / 'keys/chatgpt.json' for home in ('.sonny', '.agent'))
+     if login.exists()), Path.home() / '.agent/keys/chatgpt.json'))
 # The key variable each built-in provider reads.
 KEYS = {'openai': 'OPENAI_API_KEY', 'anthropic': 'ANTHROPIC_API_KEY'}
 # Each run's root, outside temporary storage: the sandbox writes /tmp and
