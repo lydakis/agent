@@ -11128,7 +11128,7 @@ impl Database {
                 let item = r.get_ref(0)?.as_blob().map_err(rusqlite::Error::from)?;
                 let item = match r.get::<_, Option<i64>>(1)? {
                     Some(len) => {
-                        let len = len as usize;
+                        let len = super::pack::stored_len(len)?;
                         super::pack::unpack_into(&mut unpacker, item, len, &mut unpacked)?
                     }
                     None => item,
@@ -20919,7 +20919,7 @@ impl Database {
                 item.query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))?;
             match packed {
                 Some(len) => {
-                    let plain = super::pack::unpack(&stored, len as usize)?;
+                    let plain = super::pack::unpack(&stored, super::pack::stored_len(len)?)?;
                     read += plain.len();
                     batch.items.push((id, stored, plain));
                 }
