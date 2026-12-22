@@ -127,6 +127,13 @@ class LookoutTests(ModelFixture):
         self.assertEqual(json.loads(service.stdout.readline())['event'], 'watching')
         return service
 
+    def direct(self):
+        """Code mode off, before the tool host starts: the test's model
+        calls Sonny's tools itself, where code mode keeps them for scripts
+        from the host's first look at the config, midway through a test."""
+        (self.path / '.agent').mkdir(exist_ok=True)
+        (self.path / '.agent/config.toml').write_text('[sonny]\ncode_mode = false\n')
+
     def host(self):
         """The tool host, which answers Sonny's tools and tells the lookout
         when a call changed what it reads."""
@@ -361,6 +368,7 @@ class LookoutTests(ModelFixture):
         # answers, to its own file only.
         tool = {'name': 'follows', 'description': 'Follow.', 'answered_by': 'sonny', 'steps': True,
                 'parameters': {'type': 'object', 'properties': {'add': {'type': 'object'}}}}
+        self.direct()
         self.make('reviewer', declare=[tool])
         self.make('ops.deploy')
         self.start()
@@ -418,6 +426,7 @@ class LookoutTests(ModelFixture):
     def test_a_changed_subscription_is_said_once_read_and_its_listing_says_when(self):
         tool = {'name': 'follows', 'description': 'Follow.', 'answered_by': 'sonny', 'steps': True,
                 'parameters': {'type': 'object', 'properties': {'add': {'type': 'object'}}}}
+        self.direct()
         self.make('reviewer', declare=[tool])
         self.make('ops.deploy')
         self.start()
@@ -592,6 +601,26 @@ class LookoutTests(ModelFixture):
         self.assertIsNotNone(self.note_for('calc.lead', having='reply:read it again'), 'the lead was not told')
         self.assertIsNone(self.note_for('calc.fix', timeout=2, having='read it again'))
         self.assertIsNotNone(self.daemon.request('inspect', bot='calc.fix')['result']['closed_ms'])
+
+    def test_a_report_a_lead_writes_on_a_lookout_note_reaches_who_follows_the_lead(self):
+        self.make('ws.lead', 'ws.asked', 'calc.lead', 'calc.fix')
+        folder = self.path / 'state.sqlite.lookout'
+        folder.mkdir(exist_ok=True)
+        for bot, follow in (('calc.lead', {'agents': ['calc.fix']}), ('ws.lead', {'agents': ['calc.lead']}),
+                            ('ws.asked', {'agents': ['calc.lead'],
+                                          'filter': {'asked_by': [{'anything-but': 'lookout'}]}})):
+            (folder / f'{bot}.json').write_text(json.dumps({'subscriptions': [{'name': 'f', **follow}]}))
+        self.model.reply_for = lambda _, user: 'The lexer is fixed.' if 'calc.fix replied' in user else None
+        self.start()
+        time.sleep(1)
+        self.daemon.request('submit', bot='calc.fix', request_id='b', prompt='fix the lexer', origin='tasks')
+        # The task's end wakes the lead, whose report is that turn's reply.
+        report = '[tasks · calc.lead · calc.lead replied to lookout, completed]\nThe lexer is fixed.'
+        self.assertIsNotNone(self.note_for('ws.lead', having=report), 'the lead\'s report never reached its follower')
+        # A turn someone asked for reaches both; the other was filtered out.
+        self.daemon.request('submit', bot='calc.lead', request_id='q', prompt='what is next', origin='tasks')
+        self.assertIsNotNone(self.note_for('ws.asked', having='reply:what is next'))
+        self.assertFalse([note for note in self.notes('ws.asked') if 'to lookout' in note])
 
     def test_an_agent_that_made_another_before_the_upgrade_follows_it_after(self):
         self.make('calc.lead')

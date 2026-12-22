@@ -390,8 +390,10 @@ type Named = (String, Option<i64>);
 struct Talked {
     /// What it means ([`TALKED`]) and the daemon's store it was read from.
     stamp: String,
-    /// The last event of the past read.
+    /// The last event of the past read, and when, Unix ms.
     cursor: i64,
+    #[serde(default)]
+    at: i64,
     talks: Vec<(Named, Named)>,
     said: Vec<(i64, Named, Named)>,
 }
@@ -406,8 +408,7 @@ impl Talked {
 
     /// Its file, beside the reads kept of the store at `store`.
     fn file(store: &std::path::Path) -> PathBuf {
-        let store = agent_client::socket::canonical_store(store).unwrap_or_else(|_| store.into());
-        crate::reads_dir(&store).join(".sky-talked.json")
+        beside(store, ".sky-talked.json")
     }
 
     /// What the sky before kept of the daemon `identity` names.
@@ -419,10 +420,70 @@ impl Talked {
     }
 }
 
+/// Every agent a sky found in the store, each with who made it, kept
+/// beside the store so the next sky asks only for those open or run since:
+/// a store keeps every agent it ever made, nearly all of them done, and
+/// what the sky shows of one done is its place in the tree and one more in
+/// the footer's count.
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+struct Roster {
+    /// What it means ([`ROSTER`]) and the daemon's store it was read from.
+    stamp: String,
+    /// When its listing began, Unix ms.
+    at: i64,
+    agents: Vec<(Named, Option<Named>)>,
+}
+
+/// Bumped when what [`Roster`] keeps comes to mean something else.
+const ROSTER: u32 = 1;
+
+impl Roster {
+    fn stamp(identity: Option<&str>) -> String {
+        format!("{ROSTER} {}", identity.unwrap_or(""))
+    }
+
+    /// Its file, beside the reads kept of the store at `store`.
+    fn file(store: &std::path::Path) -> PathBuf {
+        beside(store, ".sky-roster.json")
+    }
+
+    /// What the sky before kept of the daemon `identity` names.
+    fn kept(store: &std::path::Path, identity: Option<&str>) -> Option<Roster> {
+        let bytes = std::fs::read(Roster::file(store)).ok()?;
+        serde_json::from_slice::<Roster>(&bytes)
+            .ok()
+            .filter(|roster| roster.stamp == Roster::stamp(identity))
+    }
+
+    /// Keep it for the next sky.
+    fn keep(&self, store: &std::path::Path) {
+        if let Ok(bytes) = serde_json::to_vec(self) {
+            crate::keep_beside(&Roster::file(store), &bytes);
+        }
+    }
+}
+
+/// The file `name` among the reads kept beside the store at `store`.
+fn beside(store: &std::path::Path, name: &str) -> PathBuf {
+    let store = agent_client::socket::canonical_store(store).unwrap_or_else(|_| store.into());
+    crate::reads_dir(&store).join(name)
+}
+
 /// What the follow brings the view.
 enum Feed {
     /// Every agent there is now: who is listed is here, who isn't is gone.
     Roll(Vec<Value>),
+    /// Every agent the sky before found, each with who made it: done, until
+    /// [`Feed::Open`] says who isn't.
+    Roster(Vec<(Named, Option<Named>)>),
+    /// Every agent open or run since the view last heard who is here: any
+    /// other is done.
+    Open(Vec<Value>),
+    /// Some of every agent there is, read while the sky shows, for those
+    /// [`Feed::Open`] left out.
+    Found(Vec<Value>),
+    /// Every agent was found: who was neither open nor found is gone.
+    AllFound,
     Past(Value),
     /// The calls waiting for the person when the past was read, each with
     /// its agent: what is answered after, live events let go.
@@ -571,6 +632,9 @@ struct Agent {
     /// When it last did anything, in Unix ms: its last turn's end, or its
     /// making if it never ran; none when not known.
     rested: Option<i64>,
+    /// Whether the daemon named it since the last [`Feed::Open`]: one that
+    /// is not, once every agent is found, is gone.
+    listed: bool,
     /// When it was last lit.
     lit: Option<Instant>,
     twinkle: Option<(Instant, Color, Work)>,
@@ -1578,17 +1642,55 @@ impl View {
                         agent.gone = !listed.contains(agent.name.as_str());
                     }
                     for bot in &bots {
-                        // Its last turn's end says whether it failed, as
-                        // that turn's event would: the past kept is not
-                        // read again.
-                        if let Some(at) = self.seat(bot)
-                            && bot["running_turn"].is_null()
-                            && let last = &bot["last"]
-                            && last.is_object()
-                        {
-                            self.agents[at].failed =
-                                last["status"] == "failed" && last["error"] != "empty_completion";
+                        self.seat_listed(bot);
+                    }
+                }
+                Feed::Roster(agents) => {
+                    for ((name, id), by) in agents {
+                        let (made_by, made_by_id) = by.unzip();
+                        self.index.insert(name.clone(), self.agents.len());
+                        self.agents.push(Agent {
+                            name,
+                            id,
+                            made_by,
+                            made_by_id: made_by_id.flatten(),
+                            closed: true,
+                            ..Agent::default()
+                        });
+                    }
+                    self.laid = false;
+                }
+                Feed::Open(bots) => {
+                    self.inherited.clear();
+                    self.pending_roles.clear();
+                    for agent in &mut self.agents {
+                        agent.listed = false;
+                    }
+                    for bot in &bots {
+                        self.seat_listed(bot);
+                    }
+                    for agent in self.agents.iter_mut().filter(|agent| !agent.listed) {
+                        self.laid &= !agent.in_sky();
+                        (agent.closed, agent.setting, agent.running) = (true, false, None);
+                        let name = agent.name.clone();
+                        agent.waits.asked(&name, Vec::new());
+                    }
+                }
+                Feed::Found(bots) => {
+                    for bot in &bots {
+                        // One listed as open, or made since, has been
+                        // followed since: its row says nothing new.
+                        let known = bot["name"].as_str().and_then(|name| self.agent(name));
+                        if !known.is_some_and(|at| {
+                            self.agents[at].listed && self.agents[at].id == bot["bot_id"].as_i64()
+                        }) {
+                            self.seat_listed(bot);
                         }
+                    }
+                }
+                Feed::AllFound => {
+                    for agent in &mut self.agents {
+                        agent.gone |= !agent.listed;
                     }
                 }
                 Feed::Past(event) => self.event(&event, now, false),
@@ -2429,14 +2531,23 @@ impl View {
         }
     }
 
+    /// Seat an agent as the daemon lists it. Its last turn's end says
+    /// whether it failed, as that turn's event would: the past kept is not
+    /// read again.
+    fn seat_listed(&mut self, bot: &Value) {
+        if let Some(at) = self.seat(bot)
+            && bot["running_turn"].is_null()
+            && let last = &bot["last"]
+            && last.is_object()
+        {
+            self.agents[at].failed =
+                last["status"] == "failed" && last["error"] != "empty_completion";
+        }
+    }
+
     fn seat(&mut self, bot: &Value) -> Option<usize> {
         let name = bot["name"].as_str()?;
-        // The sky holds what the person made: Sonny's own bots, by their
-        // mark, are no stars, and what they do is no one's. The
-        // reviewer's verdicts streak from the edge onto the agent whose
-        // call it was.
-        // Nor are a workflow's workers: the agent that runs it shines.
-        if crate::project::is_internal(name) || crate::workflow::is_worker(name) {
+        if !starred(name) {
             return None;
         }
         // A copy the daemon throws away once idle is no star of its own:
@@ -2473,7 +2584,7 @@ impl View {
         };
         let was = self.agents[at].in_sky();
         let agent = &mut self.agents[at];
-        agent.gone = false;
+        (agent.gone, agent.listed) = (false, true);
         agent.id = bot["bot_id"].as_i64();
         agent.made_by = (bot["created_by"].as_str())
             .filter(|by| !by.is_empty())
@@ -3255,6 +3366,7 @@ impl View {
         let talked = Talked {
             stamp: Talked::stamp(identity.as_deref()),
             cursor,
+            at: clock,
             talks: (self.talks.iter())
                 .map(|&(by, at)| (self.naming(by), self.naming(at)))
                 .collect(),
@@ -5186,6 +5298,14 @@ fn cut(text: &str, room: usize) -> String {
     out + "…"
 }
 
+/// Whether the agent `name` is a star. The sky holds what the person made:
+/// Sonny's own bots, by their mark, are no stars, and what they do is no
+/// one's. The reviewer's verdicts streak from the edge onto the agent whose
+/// call it was. Nor are a workflow's workers: the agent that runs it shines.
+fn starred(name: &str) -> bool {
+    !crate::project::is_internal(name) && !crate::workflow::is_worker(name)
+}
+
 /// A radial tree of `nodes` nodes: each root's arm as wide as the leaves
 /// under it, the roots on the inner ring, each generation a ring further
 /// out, the outermost reaching the rim. Only the nodes `here` take places
@@ -6097,6 +6217,7 @@ async fn follow(socket: PathBuf, store: PathBuf, send: Feeder) {
     // Who told whom before, so only the past since is read.
     let identity = client.identity().map(str::to_owned);
     let talked = Talked::kept(&store, identity.as_deref());
+    let roster = Roster::kept(&store, identity.as_deref());
     if send.send(Feed::Daemon(identity)).is_err() {
         return;
     }
@@ -6118,16 +6239,44 @@ async fn follow(socket: PathBuf, store: PathBuf, send: Feeder) {
     {
         return;
     }
-    if !roll(&client, &send).await {
+    // Every agent, as the sky before found them and who is open or has run
+    // since; the first sky of a store lists them all.
+    let mut since = wall_ms();
+    let told = match roster {
+        Some(Roster { at, agents, .. }) => {
+            send.send(Feed::Roster(agents)).is_ok() && told(opened(&client, &send, at).await, &send)
+        }
+        None => told(rolled(&client, &send).await, &send),
+    };
+    if !told {
         return;
     }
     // Who told whom, from what the sky before kept, once those agents are
     // seated.
     let after = talked.as_ref().map_or(0, |talked| talked.cursor);
+    let hour = wall_ms() - HOUR_MS;
+    let recent = (talked.as_ref()).is_some_and(|talked| talked.at >= hour);
     if let Some(talked) = talked
         && send.send(Feed::Talked(talked)).is_err()
     {
         return;
+    }
+    // Of the past before the hour the web shows only who last told whom:
+    // the daemon says that by pair, not turn by turn.
+    if !recent {
+        match prior(&client, hour, after).await {
+            Ok(prior) => {
+                for event in prior.told.into_values() {
+                    if send.send(Feed::Past(event)).is_err() {
+                        return;
+                    }
+                }
+            }
+            Err(error) => {
+                let _ = send.send(Feed::Down(error));
+                return;
+            }
+        }
     }
     // The past may be long: a sky that falls behind reading it reads on,
     // on a new connection, from the last event it took, rather than start
@@ -6135,13 +6284,11 @@ async fn follow(socket: PathBuf, store: PathBuf, send: Feeder) {
     let mut cursor = after;
     let mut resumed = None;
     loop {
-        if let Err(error) = client
-            .request(
-                "follow",
-                json!({"bot": "*", "after": cursor, "kinds": PAST}),
-            )
-            .await
-        {
+        let asked = match recent || cursor > after {
+            true => json!({"bot": "*", "after": cursor, "kinds": PAST}),
+            false => json!({"bot": "*", "since_ms": hour, "kinds": PAST}),
+        };
+        if let Err(error) = client.request("follow", asked).await {
             let _ = send.send(Feed::Down(error.to_string()));
             return;
         }
@@ -6238,7 +6385,45 @@ async fn follow(socket: PathBuf, store: PathBuf, send: Feeder) {
         // follow's events arrive.
         let mut handoff = resumed.is_none().then(BTreeMap::new);
         let mut fell = false;
-        while let Some((event, bytes)) = events.recv_sized().await {
+        let mut finding = None::<Finding>;
+        loop {
+            // Every agent is read a page at a time, whenever no event
+            // waits: what came before a page is told first, and what comes
+            // after moves the agents it found.
+            let next = match &mut finding {
+                None => events.recv_sized().await,
+                Some(found) => match events.try_recv_sized() {
+                    Ok(next) => Some(next),
+                    Err(mpsc::error::TryRecvError::Disconnected) => None,
+                    Err(mpsc::error::TryRecvError::Empty) => {
+                        match told_again(found.page(&client, &send).await, &send) {
+                            Some(true) => {}
+                            Some(false) => return,
+                            None => {
+                                fell = true;
+                                break;
+                            }
+                        }
+                        if found.after.is_null() {
+                            let roster = Roster {
+                                stamp: Roster::stamp(client.identity()),
+                                at: found.at,
+                                agents: std::mem::take(&mut found.agents),
+                            };
+                            finding = None;
+                            if send.send(Feed::AllFound).is_err() {
+                                return;
+                            }
+                            let store = store.clone();
+                            tokio::task::spawn_blocking(move || roster.keep(&store));
+                        }
+                        continue;
+                    }
+                },
+            };
+            let Some((event, bytes)) = next else {
+                break;
+            };
             match event["event"].as_str() {
                 Some("follow_live") => {
                     for (at, (event, room)) in handoff.take().into_iter().flatten() {
@@ -6248,11 +6433,17 @@ async fn follow(socket: PathBuf, store: PathBuf, send: Feeder) {
                         }
                     }
                     // Who is here and who works may have changed while the
-                    // past was read, removals among it, which no replay
-                    // brings: the roll again says so, now that what follows
-                    // it is kept.
-                    match rolled_again(&client, &send).await {
-                        Some(true) if send.send(Feed::Ready).is_ok() => continue,
+                    // past was read: who is open or has run since says so,
+                    // now that what follows it is kept. The sky shows, and
+                    // every agent is read behind it: removals, which no
+                    // replay brings, and those done the view never heard of.
+                    let at = wall_ms();
+                    match told_again(opened(&client, &send, since).await, &send) {
+                        Some(true) if send.send(Feed::Ready).is_ok() => {
+                            since = at;
+                            finding = Some(Finding::default());
+                            continue;
+                        }
                         Some(_) => return,
                         None => {
                             fell = true;
@@ -6551,7 +6742,7 @@ async fn tape(socket: PathBuf, from: i64, send: Feeder) {
             }
         };
         if cursor.is_none() {
-            match prior(&client, from).await {
+            match prior(&client, from, 0).await {
                 Ok(prior) => {
                     if send.send(Feed::Prior(prior)).is_err() {
                         return;
@@ -6563,7 +6754,7 @@ async fn tape(socket: PathBuf, from: i64, send: Feeder) {
                 }
             }
         }
-        if cursor.is_none() && !roll(&client, &send).await {
+        if cursor.is_none() && !told(rolled(&client, &send).await, &send) {
             return;
         }
         let asked = match cursor {
@@ -6593,7 +6784,7 @@ async fn tape(socket: PathBuf, from: i64, send: Feeder) {
             // is read again, as `follow` reads the roll again. What came
             // while it was read goes on the tape before the replay starts,
             // so an agent made then, listed already, waits for its making.
-            match rolled_again(&client, &send).await {
+            match told_again(rolled(&client, &send).await, &send) {
                 Some(true) => {}
                 Some(false) => return,
                 None => {
@@ -6629,9 +6820,10 @@ async fn tape(socket: PathBuf, from: i64, send: Feeder) {
     }
 }
 
-/// Walk the retained sends newest first. Once the web is full, no older
-/// message can add a pair or replace the latest send of one already seen.
-async fn prior(client: &Client, from: i64) -> Result<Prior, String> {
+/// Walk the retained sends before `from` (Unix ms), newest first, down to
+/// the event `after`. Once the web is full, no older message can add a pair
+/// or replace the latest send of one already seen.
+async fn prior(client: &Client, from: i64, after: i64) -> Result<Prior, String> {
     let mut prior = Prior::default();
     let mut before = None::<i64>;
     loop {
@@ -6653,6 +6845,9 @@ async fn prior(client: &Client, from: i64) -> Result<Prior, String> {
             ) else {
                 return Err("invalid message pair".into());
             };
+            if at as i64 <= after {
+                return Ok(prior);
+            }
             if let std::collections::hash_map::Entry::Vacant(pair) =
                 prior.pairs.entry((to.into(), by.into()))
             {
@@ -6664,51 +6859,117 @@ async fn prior(client: &Client, from: i64) -> Result<Prior, String> {
                 }
             }
         }
-        before = page["next_before"].as_i64();
+        before = page["next_before"].as_i64().filter(|&at| at > after);
         if before.is_none() {
             return Ok(prior);
         }
     }
 }
 
-/// Every agent the daemon keeps, page after page, as one roll; false when
-/// the view is gone or the daemon couldn't say.
-async fn roll(client: &Client, send: &Feeder) -> bool {
-    match rolled(client, send).await {
-        Ok(sent) => sent,
-        Err(error) => {
-            let _ = send.send(Feed::Down(error.to_string()));
-            false
-        }
-    }
+/// Whether the view was told who is here; the daemon not saying is told
+/// it as [`Feed::Down`].
+fn told(told: Result<bool, agent_client::Error>, send: &Feeder) -> bool {
+    told.unwrap_or_else(|error| {
+        let _ = send.send(Feed::Down(error.to_string()));
+        false
+    })
 }
 
-/// [`roll`] once a follow is live again: a connection let go for falling
-/// behind (`Ok(None)`) reads on from its cursor, as the follow does.
-async fn rolled_again(client: &Client, send: &Feeder) -> Option<bool> {
-    match rolled(client, send).await {
-        Ok(sent) => Some(sent),
+/// [`told`] once a follow is live: a connection let go for falling behind
+/// (none) reads on from its cursor, as the follow does.
+fn told_again(again: Result<bool, agent_client::Error>, send: &Feeder) -> Option<bool> {
+    match again {
         Err(error) if error.code == "daemon_disconnected" => None,
-        Err(error) => {
-            let _ = send.send(Feed::Down(error.to_string()));
-            Some(false)
-        }
+        again => Some(told(again, send)),
     }
 }
 
 /// Every agent the daemon keeps, as one roll: whether the view took it.
 async fn rolled(client: &Client, send: &Feeder) -> Result<bool, agent_client::Error> {
-    let mut bots = Vec::new();
-    let mut after: Option<String> = None;
-    loop {
-        let page = client
-            .request("bots", json!({"after": after, "limit": 256}))
-            .await?;
-        bots.extend(page["bots"].as_array().cloned().unwrap_or_default());
-        match page["next_after"].as_str() {
-            Some(next) => after = Some(next.to_owned()),
-            None => return Ok(send.send(Feed::Roll(bots)).is_ok()),
+    let bots = listed(client, json!({})).await?;
+    Ok(send.send(Feed::Roll(bots)).is_ok())
+}
+
+/// Every agent open, or whose turn runs or ended at `since` (Unix ms) or
+/// after: any other the daemon keeps is done, and was by then. The open
+/// are read first: one that opens and ends a turn between the two is found
+/// by its turn.
+async fn opened(client: &Client, send: &Feeder, since: i64) -> Result<bool, agent_client::Error> {
+    let mut bots = listed(client, json!({"open": true})).await?;
+    let mut at: HashMap<String, usize> = (bots.iter().enumerate())
+        .filter_map(|(at, bot)| Some((bot["name"].as_str()?.to_owned(), at)))
+        .collect();
+    for bot in listed(client, json!({"turn_since_ms": since})).await? {
+        let name = bot["name"].as_str().unwrap_or_default().to_owned();
+        match at.entry(name) {
+            // Read later, it is newer.
+            std::collections::hash_map::Entry::Occupied(at) => bots[*at.get()] = bot,
+            std::collections::hash_map::Entry::Vacant(at) => {
+                at.insert(bots.len());
+                bots.push(bot);
+            }
         }
+    }
+    Ok(send.send(Feed::Open(bots)).is_ok())
+}
+
+/// Every agent `filter` names, page after page.
+async fn listed(client: &Client, mut filter: Value) -> Result<Vec<Value>, agent_client::Error> {
+    let mut bots = Vec::new();
+    filter["limit"] = json!(256);
+    loop {
+        let mut page = client.request("bots", filter.clone()).await?;
+        if let Some(Value::Array(page)) = page.get_mut("bots") {
+            bots.append(page);
+        }
+        match page["next_after"].take() {
+            Value::Null => return Ok(bots),
+            next => filter["after"] = next,
+        }
+    }
+}
+
+/// Every agent the daemon keeps, read a page at a time while the sky shows.
+struct Finding {
+    /// When it began, Unix ms.
+    at: i64,
+    after: Value,
+    agents: Vec<(Named, Option<Named>)>,
+}
+
+impl Default for Finding {
+    fn default() -> Finding {
+        Finding {
+            at: wall_ms(),
+            after: Value::Null,
+            agents: Vec::new(),
+        }
+    }
+}
+
+impl Finding {
+    /// The next page, the last leaving no `after`: whether the view took it.
+    async fn page(&mut self, client: &Client, send: &Feeder) -> Result<bool, agent_client::Error> {
+        let asked = json!({"after": self.after, "limit": 256});
+        let mut page = client.request("bots", asked).await?;
+        let bots = match page["bots"].take() {
+            Value::Array(bots) => bots,
+            _ => Vec::new(),
+        };
+        self.agents.extend(
+            (bots.iter())
+                .filter(|bot| bot["expire_ms"].is_null())
+                .filter_map(|bot| {
+                    let by = bot["created_by"].as_str().filter(|by| !by.is_empty());
+                    let name = bot["name"].as_str().filter(|name| starred(name))?;
+                    Some((
+                        (name.to_owned(), bot["bot_id"].as_i64()),
+                        by.map(|by| (by.to_owned(), bot["created_by_id"].as_i64())),
+                    ))
+                }),
+        );
+        self.after = page["next_after"].take();
+        Ok(send.send(Feed::Found(bots)).is_ok())
     }
 }
 
@@ -7614,7 +7875,7 @@ mod tests {
             _ => unreachable!(),
         })
         .await;
-        let mut prior = prior(&client, 100).await.unwrap();
+        let mut prior = prior(&client, 100, 0).await.unwrap();
         let messages = |p: &Prior| {
             p.told
                 .values()
@@ -9746,6 +10007,92 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_sky_from_what_the_one_before_found_is_the_sky_that_lists_every_agent() {
+        let row = |id: i64, name: &str, by: Option<(&str, i64)>, closed: bool| {
+            json!({"name": name, "bot_id": id, "created_by": by.map(|by| by.0),
+                "created_by_id": by.map(|by| by.1), "closed_ms": closed.then_some(1_000),
+                "last": {"turn": 1, "status": "completed"}})
+        };
+        let lead = Some(("shop.lead", 1));
+        let mut every = vec![row(1, "shop.lead", None, false)];
+        // An arm nearly all done, a task whose maker is done, and one done
+        // but at work still.
+        every.extend((2..60).map(|n| row(n, &format!("shop.t{n}"), lead, n % 10 != 0)));
+        every.push(row(60, "shop.sub", Some(("shop.t3", 3)), false));
+        every[8]["running_turn"] = json!(2);
+        let (mut whole, send) = view();
+        send.send(Feed::Roll(every.clone())).unwrap();
+        send.send(Feed::Ready).unwrap();
+        whole.drain();
+        let named = |bot: &Value, name: &str, id: &str| {
+            Some((bot[name].as_str()?.to_owned(), bot[id].as_i64()))
+        };
+        let mut roster: Vec<_> = (every.iter())
+            .map(|bot| {
+                let made_by = named(bot, "created_by", "created_by_id");
+                (named(bot, "name", "bot_id").unwrap(), made_by)
+            })
+            .collect();
+        // One removed since, which only every agent read again tells.
+        roster.push((("shop.old".into(), Some(61)), None));
+        let open = (every.iter())
+            .filter(|bot| bot["closed_ms"].is_null() || !bot["running_turn"].is_null());
+        let (mut view, send) = view();
+        send.send(Feed::Roster(roster)).unwrap();
+        send.send(Feed::Open(open.cloned().collect())).unwrap();
+        send.send(Feed::Ready).unwrap();
+        view.drain();
+        assert!(!view.opening());
+        let footer = text(&[view.footer(200)]);
+        assert!(
+            footer.contains("8 agents") && footer.contains("53 done"),
+            "{footer}"
+        );
+        send.send(Feed::Found(every)).unwrap();
+        send.send(Feed::AllFound).unwrap();
+        view.drain();
+        assert_eq!(text(&[view.footer(200)]), text(&[whole.footer(200)]));
+        assert_eq!(text(&view.card(150, 46)), text(&whole.card(150, 46)));
+    }
+
+    #[tokio::test]
+    async fn an_agent_no_longer_open_is_done_and_one_never_found_is_gone() {
+        let (mut view, send) = view();
+        let (a, b) = (
+            json!({"name": "a", "bot_id": 1}),
+            json!({"name": "b", "bot_id": 2}),
+        );
+        let bots = vec![a.clone(), b, json!({"name": "c", "bot_id": 3})];
+        send.send(Feed::Roll(bots)).unwrap();
+        send.send(Feed::Open(vec![a.clone()])).unwrap();
+        send.send(Feed::Ready).unwrap();
+        view.drain();
+        assert!(text(&[view.footer(200)]).contains("1 agent · ✓ 2 done"));
+        // Made, and at work again, while every agent is read; what a page
+        // says of one followed since is older than what the sky holds.
+        send.send(Feed::Live(
+            json!({"event": "created", "bot": "d", "data": {"bot_id": 4}}),
+        ))
+        .unwrap();
+        send.send(Feed::Live(
+            json!({"event": "accepted", "bot": "a", "turn": 5, "data": {}}),
+        ))
+        .unwrap();
+        send.send(Feed::Found(vec![
+            a,
+            json!({"name": "b", "bot_id": 2, "closed_ms": 9}),
+        ]))
+        .unwrap();
+        send.send(Feed::AllFound).unwrap();
+        view.drain();
+        let mut names: Vec<_> = view.agents.iter().map(|a| a.name.as_str()).collect();
+        names.sort();
+        assert_eq!(names, ["a", "b", "d"]);
+        assert_eq!(view.agents[view.index["a"]].running, Some(5));
+        assert!(view.agents[view.index["b"]].done());
+    }
+
+    #[tokio::test]
     async fn a_removed_agent_leaves_nothing_behind() {
         let (mut view, send) = view();
         send.send(Feed::Roll(vec![
@@ -9803,9 +10150,21 @@ mod tests {
                 let id = asked["id"].clone();
                 if asked["op"] == "bots" {
                     rolls += 1;
-                    out.push(json!({"id": id, "result": {"bots": [{"name": "a"},
-                        {"name": "b"}, {"name": "c"}]}}));
-                    if rolls == 2 {
+                    out.push(
+                        json!({"id": id, "result": {"bots": [{"name": "a", "bot_id": 1},
+                        {"name": "b", "bot_id": 2, "created_by": "a", "created_by_id": 1},
+                        {"name": "c", "bot_id": 3}]}}),
+                    );
+                    // Who is open, then who ran since the sky before, and
+                    // both again once live; then every agent.
+                    let ran = asked["turn_since_ms"].as_i64();
+                    match rolls {
+                        2 => assert_eq!(ran, Some(77)),
+                        4 => assert!(ran.is_some_and(|ran| ran > 77)),
+                        _ => assert_eq!(ran, None),
+                    }
+                    assert_eq!(asked["open"] == true, rolls == 1 || rolls == 3);
+                    if rolls == 5 {
                         for line in out.drain(..) {
                             write
                                 .write_all(format!("{line}\n").as_bytes())
@@ -9842,16 +10201,27 @@ mod tests {
         let kept = Talked {
             stamp: Talked::stamp(None),
             cursor: 5,
+            at: wall_ms(),
             ..Talked::default()
         };
         crate::keep_beside(&Talked::file(&store), &serde_json::to_vec(&kept).unwrap());
+        let found = Roster {
+            stamp: Roster::stamp(None),
+            at: 77,
+            agents: vec![(("a".into(), Some(1)), None)],
+        };
+        found.keep(&store);
         let (send, mut feed) = Feeder::new();
-        tokio::spawn(follow(socket, store, send));
+        tokio::spawn(follow(socket, store.clone(), send));
         let mut seen = Vec::new();
         while let Some(item) = feed.recv().await {
             seen.push(match item.0 {
                 Feed::Live(event) => event["cursor"].to_string(),
                 Feed::Roll(_) => "roll".into(),
+                Feed::Roster(agents) => format!("roster {}", agents.len()),
+                Feed::Open(bots) => format!("open {}", bots.len()),
+                Feed::Found(bots) => format!("found {}", bots.len()),
+                Feed::AllFound => "all found".into(),
                 Feed::Ready => "ready".into(),
                 Feed::Talked(talked) => format!("talked {}", talked.cursor),
                 Feed::Through(cursor) => format!("through {cursor}"),
@@ -9871,19 +10241,43 @@ mod tests {
         }
         // Who told whom as the sky before kept it, and the past read since
         // through where it ends; then made, then started, once each in the
-        // store's order; then the roll again, then caught up.
+        // store's order; then who is open again, then caught up; then every
+        // agent, kept for the next sky.
         assert_eq!(
             seen,
             [
-                "roll",
+                "roster 1",
+                "open 3",
                 "talked 5",
                 "through 10",
                 "11",
                 "12",
-                "roll",
-                "ready"
+                "open 3",
+                "ready",
+                "found 3",
+                "all found"
             ]
         );
+        let kept = async {
+            loop {
+                let kept = Roster::kept(&store, None).unwrap();
+                if kept.at > 77 {
+                    return kept.agents;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let kept = tokio::time::timeout(Duration::from_secs(10), kept).await;
+        let named = |name: &str, id| (name.to_owned(), Some(id));
+        assert_eq!(
+            kept.unwrap(),
+            [
+                (named("a", 1), None),
+                (named("b", 2), Some(named("a", 1))),
+                (named("c", 3), None)
+            ]
+        );
+        assert!(Roster::kept(&store, Some("another store")).is_none());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -9922,13 +10316,19 @@ mod tests {
                         out.push(json!({"id": id, "result": {"bots": [{"name": "a"}]}}));
                     } else if asked["op"] == "approvals" {
                         out.push(json!({"id": id, "result": {"approvals": []}}));
+                    } else if asked["op"] == "message_pairs" {
+                        // Who last told whom before the hour.
+                        out.push(json!({"id": id, "result": {"next_before": null, "events": [
+                            {"cursor": 5, "bot": "a", "turn": 1, "event": "accepted",
+                                "data": {"from": {"bot": "b"}}}]}}));
                     } else if asked["kinds"] == json!(PAST) {
                         pasts += 1;
                         out.push(json!({"id": id, "result": {}}));
                         if pasts == 1 {
                             // Two events taken, then the sky falls behind
                             // and this connection is let go.
-                            assert_eq!(asked["after"], 0);
+                            let hour = wall_ms() - asked["since_ms"].as_i64().unwrap();
+                            assert!((HOUR_MS..HOUR_MS + 60_000).contains(&hour));
                             out.push(json!({"cursor": 6, "bot": "a", "turn": 1, "event": "accepted", "data": {}}));
                             out.push(json!({"cursor": 7, "bot": "a", "turn": 1, "event": "turn_finished", "data": {}}));
                             out.push(json!({"event": "follow_lagged", "durable": false}));
@@ -9949,7 +10349,7 @@ mod tests {
                         out.push(json!({"id": id, "result": {}}));
                         out.push(json!({"event": "follow_live", "cursor": 9}));
                     }
-                    if rolls == 2 {
+                    if rolls == 3 {
                         for line in out.drain(..) {
                             write
                                 .write_all(format!("{line}\n").as_bytes())
@@ -9978,7 +10378,7 @@ mod tests {
                 _ => {}
             }
         }
-        assert_eq!(seen, ["6", "7", "9", "through 9", "ready"]);
+        assert_eq!(seen, ["5", "6", "7", "9", "through 9", "ready"]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -10043,6 +10443,8 @@ mod tests {
                             Some("approvals") => {
                                 out.push(json!({"id": id, "result": {"approvals": []}}))
                             }
+                            Some("message_pairs") => out.push(json!({"id": id,
+                                "result": {"events": [], "next_before": null}})),
                             _ => {
                                 out.push(json!({"id": id, "result": {}}));
                                 let after = asked["after"].as_i64().unwrap_or(0);

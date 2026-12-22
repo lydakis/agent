@@ -183,13 +183,13 @@ async fn refresh_streams_each_page_and_retries_a_partial_pass() {
     let config = crate::config_file::Config::default();
     let mut pending = Pending::default();
     let mut tally = Tally::default();
-    refresh(&client, &config, None, None, &mut pending, &mut tally).await;
+    refresh(&client, &config, None, None, None, &mut pending, &mut tally).await;
     assert!(pending.rescan);
     assert!(tally.incomplete);
     assert_eq!(tally.read, 1);
     assert_eq!(log.lock().unwrap().as_slice(), ["bots", "inspect", "bots"]);
     let mut retry = Tally::default();
-    refresh(&client, &config, None, None, &mut pending, &mut retry).await;
+    refresh(&client, &config, None, None, None, &mut pending, &mut retry).await;
     assert!(!pending.rescan);
     assert!(!retry.incomplete);
     assert!(pending.busy.is_empty());
@@ -249,11 +249,11 @@ async fn a_failed_inspect_retries_only_that_incarnation() {
     let config = crate::config_file::Config::default();
     let mut pending = Pending::default();
     let mut tally = Tally::default();
-    refresh(&client, &config, None, None, &mut pending, &mut tally).await;
+    refresh(&client, &config, None, None, None, &mut pending, &mut tally).await;
     assert_eq!((tally.failed, tally.read), (1, 1));
     assert_eq!(pending.busy.len(), 1);
     assert!(!pending.rescan);
-    refresh(&client, &config, None, None, &mut pending, &mut tally).await;
+    refresh(&client, &config, None, None, None, &mut pending, &mut tally).await;
     let requests = requests.lock().unwrap();
     assert_eq!(requests.len(), 5);
     assert_eq!(requests[4]["op"], "inspect");
@@ -472,10 +472,10 @@ async fn a_busy_agent_retries_by_identity_and_a_pending_non_sonny_list_is_left_a
     let config = crate::config_file::Config::default();
     let mut pending = Pending::default();
     let mut tally = Tally::default();
-    refresh(&client, &config, None, None, &mut pending, &mut tally).await;
+    refresh(&client, &config, None, None, None, &mut pending, &mut tally).await;
     assert_eq!(pending.busy.len(), 1);
     assert_eq!(pending.busy[0]["bot_id"], 1);
-    refresh(&client, &config, None, None, &mut pending, &mut tally).await;
+    refresh(&client, &config, None, None, None, &mut pending, &mut tally).await;
     assert!(pending.busy.is_empty());
     assert_eq!((tally.busy, tally.configured, tally.read), (1, 1, 3));
     let log = requests.lock().unwrap();
@@ -520,8 +520,81 @@ async fn a_pass_brings_the_agents_in_use_first_and_each_once() {
     let config = crate::config_file::Config::default();
     let mut pending = Pending::default();
     let mut tally = Tally::default();
-    refresh(&client, &config, None, None, &mut pending, &mut tally).await;
+    refresh(&client, &config, None, None, None, &mut pending, &mut tally).await;
     assert_eq!(configured.lock().unwrap().as_slice(), ["m", "z", "r", "a"]);
     assert_eq!((tally.bots, tally.read, tally.configured), (4, 4, 4));
     assert!(pending.busy.is_empty() && !pending.rescan);
+}
+
+#[tokio::test]
+async fn a_pass_giving_what_the_last_one_did_looks_only_at_those_run_since_and_orphans() {
+    let scratch = agent_client::test_home::Scratch::new().unwrap();
+    let file = scratch.path().join("state.sonny-configured");
+    let inspected = Arc::new(Mutex::new(Vec::new()));
+    let seen = inspected.clone();
+    let client = crate::tests::daemon_answering(move |q| match q["op"].as_str() {
+        Some("bots") if q["open"] == true => {
+            json!({"bots": [{"name": "open", "bot_id": 1}], "next_after": null})
+        }
+        Some("bots") if q["turn_since_ms"] == 77 => {
+            json!({"bots": [{"name": "ran", "bot_id": 2}], "next_after": null})
+        }
+        // The makers of the last page's agents: one gone.
+        Some("bots") if q["names"].is_array() => {
+            assert_eq!(q["names"], json!(["gone", "open"]));
+            json!({"bots": [{"name": "open", "bot_id": 1}], "next_after": null})
+        }
+        Some("bots") => json!({"bots": [
+            {"name": "done", "bot_id": 3},
+            {"name": "made", "bot_id": 4, "created_by": "open", "created_by_id": 1},
+            {"name": "open", "bot_id": 1},
+            {"name": "orphan", "bot_id": 5, "created_by": "gone", "created_by_id": 9},
+            {"name": "ran", "bot_id": 2},
+        ], "next_after": null}),
+        Some("inspect") => {
+            let name = q["bot"].as_str().unwrap().to_owned();
+            seen.lock().unwrap().push(name);
+            json!({"declared": []})
+        }
+        _ => unreachable!(),
+    })
+    .await;
+    let mut config = crate::config_file::Config::default();
+    let begins =
+        |config: &crate::config_file::Config| Passed::begins(&client, config, Some(&[]), None);
+    let mut last = begins(&config);
+    assert_eq!(last.since(&file), None);
+    last.at = 77;
+    last.keep(&file);
+    let since = begins(&config).since(&file);
+    assert_eq!(since, Some(77));
+    let (mut pending, mut tally) = (Pending::default(), Tally::default());
+    refresh(
+        &client,
+        &config,
+        None,
+        None,
+        since,
+        &mut pending,
+        &mut tally,
+    )
+    .await;
+    assert_eq!(
+        inspected.lock().unwrap().as_slice(),
+        ["open", "ran", "orphan"]
+    );
+    assert!(!tally.incomplete && tally.failed == 0);
+    // Anything it gives changed: every agent, until a pass ends again, as
+    // one that stops part way leaves some on each.
+    config.hold_ms = Some(5);
+    assert_eq!(begins(&config).since(&file), None);
+    config.hold_ms = None;
+    assert_eq!(begins(&config).since(&file), None);
+    // A pass with no price sheet read gave all but its thresholds: the last
+    // one is no longer what the agents have.
+    last.keep(&file);
+    assert_eq!(begins(&config).since(&file), Some(77));
+    let unpriced = Passed::begins(&client, &config, None, None);
+    assert_eq!(unpriced.since(&file), None);
+    assert_eq!(begins(&config).since(&file), None);
 }
