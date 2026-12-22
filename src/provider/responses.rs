@@ -4,7 +4,8 @@
 //! completion; the terminal output stands in only when none streamed. The
 //! ChatGPT Codex endpoint streams items and leaves the terminal output empty.
 use super::{
-    Completion, Delta, Frame, Speed, ToolCall, Usage, detail_of, unparsed, valid_call_id, writing,
+    Completion, Delta, Frame, Speed, ToolCall, Usage, Writing, detail_of, unparsed, valid_call_id,
+    writing,
 };
 use crate::{Error, Result, fail, fail_with};
 use bytes::Bytes;
@@ -98,27 +99,32 @@ impl State {
                 self.items
                     .push(Bytes::copy_from_slice(item.get().as_bytes()));
                 self.open = None;
-                Ok(Frame::Output)
+                Ok(Frame::Output(None, 0))
             }
             // An item begins: a few bytes before its content streams.
             "response.output_item.added" => {
                 self.first_output
                     .get_or_insert_with(tokio::time::Instant::now);
-                self.writing = event.item.and_then(|item| writing(item.get()));
+                let (kind, name) = event.item.and_then(|item| writing(item.get())).unzip();
+                self.writing = name;
                 self.open = event
                     .item
                     .map(|item| (Bytes::copy_from_slice(item.get().as_bytes()), String::new()));
-                Ok(Frame::Output)
+                Ok(Frame::Output(kind, 0))
             }
             // A call's arguments, or a custom tool's input, as they stream.
             "response.function_call_arguments.delta" | "response.custom_tool_call_input.delta" => {
-                if let (Some((_, written)), Some(part)) = (&mut self.open, event.delta) {
+                let part = event.delta.unwrap_or_default();
+                if let Some((_, written)) = &mut self.open {
                     written.push_str(&part);
                 }
-                Ok(Frame::Output)
+                Ok(Frame::Output(Some(Writing::ToolCall), part.len()))
             }
             // Raw reasoning as it streams, kept by its item once done.
-            "response.reasoning_text.delta" => Ok(Frame::Output),
+            "response.reasoning_text.delta" => Ok(Frame::Output(
+                Some(Writing::Thinking),
+                event.delta.map_or(0, |part| part.len()),
+            )),
             "response.completed" => {
                 // Output that came only with the response came at its end.
                 self.first_output
