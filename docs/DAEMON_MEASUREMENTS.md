@@ -20920,3 +20920,54 @@ work.
 | lifecycle | CPU, s | 0.430 | 0.425 |
 | lifecycle | p95 turn, ms | 574 | 573 |
 | lifecycle | peak RSS, MiB | 32.7 | 33.0 |
+
+## The audit trail indexed by bot, 2026-12-22
+
+One bot's page of the audit trail looked through every row written since its
+last, 4,096 ids at a time. `audit_bot`, an index on the bot's name (schema
+139), finds only its own rows. Synthetic store: 14.1 million rows of 29,021
+bots, about 170 of them active at a time, 4.2 GB; release builds (lto off, 16
+codegen units), one read through the daemon's socket each, on a 4-core Linux
+container. "Cold" drops the page cache before each read, two runs; answers
+identical on both sides.
+
+| Read | main (`c850907`), cold | this, cold | main, warm | this, warm |
+| --- | ---: | ---: | ---: | ---: |
+| 99 rows, ended mid-trail | 49.9 to 51.7 s | 0.014 to 0.015 s | 1.96 s | 0.006 s |
+| 608,056 rows, still active, newest 100 | 0.016 to 0.018 s | 0.009 to 0.013 s | 0.006 s | 0.003 s |
+| the same, its 131 denied calls | 49.4 to 51.5 s | 23.9 to 24.2 s | 1.63 s | 0.79 s |
+| the same, its 318 a person decided (`audit_person`, as before) | 0.049 to 0.054 s | 0.046 to 0.061 s | 0.014 s | 0.020 s |
+| a name not in the trail | 50.5 to 51.2 s | 0.001 s | 1.59 s | 0.001 s |
+
+A rare filter over a long-lived bot still reads each of its rows. Name
+patterns read as before.
+
+- The upgrade: 11.3 s to `ready` with the page cache dropped first, and
+  0.4 GB more store. `store upgrade --dry-run` said 13.1 s cold, 8.4 s warm.
+- A write: one more page of the index a row. In SQLite alone on that store,
+  a commit of one row 18 to 19 -> 19 to 21 µs (synchronous normal) and 14.6 ->
+  18.6 KiB of log; of eight rows of random bots, 62 to 65 -> 98 to 110 µs and
+  28 -> 64 KiB.
+- A trim's piece of 10,000 rows: 12 to 24 -> 23 to 55 ms.
+
+`bench.ends --end high --stored 40000 --windows 16 --layout spread --busy 30
+--scripts 48`, its store given 2 million audit rows (this side's upgraded
+before the runs), 4 alternating pairs, medians and ranges:
+
+| Measure | main | this |
+| --- | ---: | ---: |
+| turns finished | 6,001 (5,657 to 6,874) | 6,141 (5,744 to 6,385) |
+| scripts finished | 3,808 (3,642 to 4,431) | 4,007 (3,515 to 4,246) |
+| key to character p50, ms | 10.4 (8.0 to 11.0) | 10.7 (10.5 to 11.1) |
+| key to character p99, ms | 65.3 (43.2 to 69.9) | 67.4 (59.2 to 73.8) |
+| window start p99, ms | 36.6 (28.7 to 44.8) | 36.3 (33.7 to 42.3) |
+| daemon CPU, % | 183.9 | 183.8 |
+| daemon RSS, MiB | 54.5 | 54.9 |
+
+With this side upgrading its store as each run began (6 pairs), it finished
+5% fewer scripts (3,713 against 3,926) and as many turns.
+
+`bench.perf_gate`'s four daemon screens, 3 alternating rounds: no store work
+added; its text turns write no audit row, and their CPU a turn moved with the
+machine (0.96 to 1.26 ms main, 1.08 to 1.48 this; in 5 more pairs, 1.05 to 1.50
+and 0.93 to 1.43).
