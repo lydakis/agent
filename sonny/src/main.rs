@@ -16249,9 +16249,7 @@ impl App {
             self.settle_asks();
         }
         for answer in read.in_line.into_iter().flatten() {
-            if !self.answers_in_line.contains(&answer) {
-                self.answer_in_line(answer);
-            }
+            self.answer_in_line(answer);
         }
         for ask in read.seen.asks {
             self.pin_open(ask);
@@ -16859,9 +16857,7 @@ impl App {
             }
         }
         for answer in answers {
-            if !self.answers_in_line.contains(&answer) {
-                self.answer_in_line(answer);
-            }
+            self.answer_in_line(answer);
         }
         let mut staged = Vec::new();
         for row in &waiting {
@@ -24718,6 +24714,10 @@ impl App {
     /// there, and each read at its task's newest node.
     fn task_asks_settled(&mut self, settled: Settled) {
         for (key, state) in settled.gone {
+            // Pinned again since it was read, its answer taken back.
+            if state == asks::State::Open && self.asks.iter().any(|ask| ask.key() == key) {
+                continue;
+            }
             self.settle(&key, state);
         }
         for (key, found, head) in settled.watched {
@@ -24795,8 +24795,11 @@ impl App {
             if asks::undelivered(&row) {
                 let answer = self.task_answers.remove(at);
                 // Taken back unread, it answered nothing: not kept here,
-                // and its question open again once listed.
+                // and its question open again once listed, or closed by
+                // its task meanwhile, as it is read once more.
                 self.settled.remove(&answer.key);
+                let card = self.cards.get(&answer.key);
+                self.unsettled.extend(card.map(|(_, ask, _)| ask.clone()));
                 if let Err(error) = self.answered.forget(&answer.key) {
                     self.notice = Some(error);
                 }
@@ -26352,8 +26355,12 @@ impl App {
     }
 
     /// An answer of the person's that waits in this agent's line: its
-    /// question answered, not read yet.
+    /// question answered, not read yet. Kept once, whether a read of the
+    /// line or its event says so first.
     fn answer_in_line(&mut self, answer: asks::InLine) {
+        if self.answers_in_line.contains(&answer) {
+            return;
+        }
         if let Some(reading) = &mut self.asks_reading {
             reading.again = true;
         }
@@ -26369,7 +26376,8 @@ impl App {
 
     /// Message `message` left this agent's line: an answer of the
     /// person's `read` by a turn answers its question, read now; one
-    /// that ended unread leaves it open again, as its history says.
+    /// that ended unread leaves it open again, unless its agent closed it
+    /// meanwhile, which its store is read for.
     fn answer_left_line(&mut self, message: i64, read: bool) {
         // A take-back can beat the first scan to discover this
         // pending answer. A take also carries a settlement event.
@@ -26380,11 +26388,10 @@ impl App {
         if let Some(at) = (self.answers_in_line.iter()).position(|answer| answer.message == message)
         {
             let answer = self.answers_in_line.remove(at);
-            let question = self.own_ask(answer.node, &answer.call);
             // A scan may first see the answer and the off-page
             // question together, so there was never a pin to restore.
-            self.own_asks_unread |= !read && question.is_none();
-            keys.extend(question);
+            self.own_asks_unread |= !read;
+            keys.extend(self.own_ask(answer.node, &answer.call));
         }
         for key in keys {
             let Some(asks::State::InLine(answer)) = self.settled.get(&key).cloned() else {
@@ -26396,8 +26403,7 @@ impl App {
                     self.settled.remove(&key);
                     self.pin_unless_settled(&key);
                     self.draw_card(&key);
-                    // One with no card is pinned again as its store says.
-                    self.own_asks_unread |= !self.cards.contains_key(&key);
+                    self.own_asks_unread = true;
                 }
             }
         }
@@ -33609,6 +33615,7 @@ fn keep_listed_speeds(kept: &mut Value, listing: &Value) {
 
 #[cfg(test)]
 mod tests {
+    mod question_orders;
 
     #[test]
     fn a_listing_that_failed_keeps_the_speeds_it_said_last() {
@@ -34237,13 +34244,9 @@ mod tests {
         emulated: bool,
     ) -> (Arc<Client>, Events) {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-        // Tests start stand-ins at once, within the same millisecond.
-        static STARTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "sonny-daemon-{}-{}",
-            unique("t"),
-            STARTED.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-        ));
+        // Short: a socket's path holds 103 bytes on macOS, where the
+        // temporary directory takes 49 of them.
+        let dir = std::env::temp_dir().join(unique("sonny"));
         std::fs::create_dir_all(&dir).unwrap();
         let socket = dir.join("agent.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
