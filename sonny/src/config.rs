@@ -75,7 +75,7 @@ fn number(setting: &Setting) -> bool {
 fn span(setting: &Setting) -> bool {
     setting.values.is_empty()
         && !number(setting)
-        && agent_client::config::span(setting.key, setting.default).is_ok()
+        && crate::config_file::span(setting.key, setting.default).is_ok()
 }
 
 /// The rows `/config` takes: the blank one and a list's rows.
@@ -772,7 +772,7 @@ impl View {
     }
 
     fn read(&self) -> Result<Vec<Option<String>>, String> {
-        agent_client::config::read(&self.path)?;
+        crate::config_file::read(&self.path)?;
         let text = std::fs::read_to_string(&self.path).unwrap_or_default();
         let table: toml::Table = text.parse().unwrap_or_default();
         Ok(SETTINGS
@@ -819,7 +819,7 @@ impl View {
                 .map_or(toml::Value::String(value), toml::Value::Integer),
             _ => toml::Value::String(value),
         });
-        let written = agent_client::config::write(&self.path, &[(setting.key, value.clone())])
+        let written = crate::config_file::write(&self.path, &[(setting.key, value.clone())])
             .and_then(|()| self.read());
         self.said = Some(match written {
             Ok(values) => {
@@ -1353,7 +1353,7 @@ mod tests {
             "[sonny]\nlookout_trailer = \"\"\n"
         );
         let trailer = |path| {
-            agent_client::config::read(path)
+            crate::config_file::read(path)
                 .unwrap()
                 .sonny
                 .lookout_trailer
@@ -1365,7 +1365,7 @@ mod tests {
         }
         press(&mut view, KeyCode::Enter);
         assert_eq!(view.values[at], None);
-        assert_eq!(trailer(&path), agent_client::config::LOOKOUT_TRAILER);
+        assert_eq!(trailer(&path), crate::config_file::LOOKOUT_TRAILER);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1410,8 +1410,8 @@ mod tests {
         press(&mut view, KeyCode::Right);
         assert_eq!(value(&view).as_deref(), Some("verbose"));
         assert_eq!(
-            agent_client::config::read(&path).unwrap().sonny.view,
-            agent_client::config::View::Verbose
+            crate::config_file::read(&path).unwrap().sonny.view,
+            crate::config_file::View::Verbose
         );
         press(&mut view, KeyCode::Right);
         assert_eq!(value(&view), None);
@@ -1449,7 +1449,7 @@ mod tests {
         find(&mut view, "chime");
         press(&mut view, KeyCode::Right);
         assert_eq!(value(&view).as_deref(), Some("true"));
-        assert!(agent_client::config::read(&path).unwrap().sonny.chime);
+        assert!(crate::config_file::read(&path).unwrap().sonny.chime);
         assert!(
             std::fs::read_to_string(&path)
                 .unwrap()
@@ -1475,7 +1475,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.toml");
-        let voice = || agent_client::config::read(&path).unwrap().sonny.voice;
+        let voice = || crate::config_file::read(&path).unwrap().sonny.voice;
         let mut view = View::at(path.clone());
         view.values = view.read().unwrap();
         find(&mut view, "voice");
@@ -1511,7 +1511,7 @@ mod tests {
         view.shown = Some("work.lead".into());
         view.values = view.read().unwrap();
         find(&mut view, "sonny opens");
-        let opens = || agent_client::config::read(&path).unwrap().sonny.opens;
+        let opens = || crate::config_file::read(&path).unwrap().sonny.opens;
         // The default, whole and muted.
         let row = |view: &View| {
             (view.rows(120, 20).iter())
@@ -1527,7 +1527,7 @@ mod tests {
         press(&mut view, KeyCode::Right);
         assert_eq!(
             opens(),
-            agent_client::config::Opens::Agent("work.lead".into())
+            crate::config_file::Opens::Agent("work.lead".into())
         );
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
@@ -1536,12 +1536,12 @@ mod tests {
         assert!(row(&view).contains("work.lead"), "{}", row(&view));
         // Back to the folder: the key taken out.
         press(&mut view, KeyCode::Right);
-        assert_eq!(opens(), agent_client::config::Opens::Folder);
+        assert_eq!(opens(), crate::config_file::Opens::Folder);
         assert!(!std::fs::read_to_string(&path).unwrap().contains("opens"));
         press(&mut view, KeyCode::Left);
         assert_eq!(
             opens(),
-            agent_client::config::Opens::Agent("work.lead".into())
+            crate::config_file::Opens::Agent("work.lead".into())
         );
         // Another agent set in the file steps to this window's.
         std::fs::write(&path, "[sonny]\nopens = \"other.lead\"\n").unwrap();
@@ -1549,7 +1549,7 @@ mod tests {
         press(&mut view, KeyCode::Right);
         assert_eq!(
             opens(),
-            agent_client::config::Opens::Agent("work.lead".into())
+            crate::config_file::Opens::Agent("work.lead".into())
         );
         assert!(skill().contains("| `sonny.opens` |"));
         std::fs::remove_dir_all(&dir).unwrap();

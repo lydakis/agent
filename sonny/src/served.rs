@@ -5315,7 +5315,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_pause_stops_a_script_s_tool_calls_even_one_answered_right_after_it() {
-        use agent_client::config::McpServer;
+        use crate::config_file::McpServer;
         let dir = std::env::temp_dir().join(format!("sonny-pause-exec-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();

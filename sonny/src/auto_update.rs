@@ -134,7 +134,7 @@ fn change(_lock: &Lock, change: impl FnOnce(&mut State)) {
 /// Whether auto update is on: `[sonny] auto_update`, on by default and
 /// while the config does not read.
 pub(crate) fn enabled() -> bool {
-    agent_client::config::load().map_or(true, |config| config.sonny.auto_update)
+    crate::config_file::load().map_or(true, |config| config.sonny.auto_update)
 }
 
 /// This Sonny's program, its links resolved, and how it was installed.

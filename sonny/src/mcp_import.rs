@@ -64,7 +64,7 @@ pub fn found(
     var: &dyn Fn(&str) -> Option<String>,
     from: &[&str],
 ) -> Vec<Found> {
-    let mine = agent_client::config::load()
+    let mine = crate::config_file::load()
         .map(|config| config.sonny.mcp_servers)
         .unwrap_or_default();
     let mut found: Vec<Found> = Vec::new();
@@ -606,7 +606,7 @@ pub fn bring(mut chosen: Vec<Found>) -> Result<Vec<Found>, String> {
         agent_client::env_file::set(&env, &secrets)?;
     }
     for server in &chosen {
-        agent_client::config::set_table(
+        crate::config_file::set_table(
             &config,
             &format!("sonny.mcp_servers.{}", server.name),
             Some(&server.keys),

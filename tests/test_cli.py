@@ -1886,9 +1886,11 @@ class CliTests(ModelFixture):
             (home / 'config.toml').write_text(invalid)
             # The one-call CLI reads the shared settings but refuses background
             # commands before needing any host sandbox or starting a process.
+            # Sonny runs it with its own table named, so the agent leaves that alone.
             ran = subprocess.run([str(self.binary), 'tool', 'shell',
                                   json.dumps({'command': 'true', 'background': True})],
-                                 env={**clean_env(), 'HOME': str(self.path)}, cwd=self.path,
+                                 env={**clean_env(), 'HOME': str(self.path), 'AGENT_CLIENT_TABLE': 'sonny'},
+                                 cwd=self.path,
                                  capture_output=True, text=True, timeout=10)
             self.assertEqual(ran.returncode, 0, ran.stderr)
             self.assertEqual(json.loads(json.loads(ran.stdout)['output'])['error'], 'tool_refused')
@@ -2890,8 +2892,8 @@ class ModelListTests(ModelFixture):
                           '--provider', f'paged=anthropic,{self.url.removesuffix("/v1")}/paged/v1']
         self.addCleanup(lambda: self.agent('shutdown', *self.store, check=False))
 
-    def agent(self, *args, check=True):
-        result = subprocess.run([str(self.binary), *args], env=dict(clean_env(), HOME=str(self.home)),
+    def agent(self, *args, check=True, env=None):
+        result = subprocess.run([str(self.binary), *args], env=dict(clean_env(), HOME=str(self.home), **(env or {})),
                                 capture_output=True, text=True, timeout=30, cwd=self.path)
         if check:
             self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
@@ -3018,6 +3020,42 @@ class ModelListTests(ModelFixture):
         self.assertNotIn('unresolved', ready['providers']['fixture'])
         # The other provider serves.
         self.agent('run', *self.store, '--model', 'fixture/synthetic-model', '--new', '--bot', 'Bob', 'hello')
+
+    def test_the_client_s_table_is_left_to_it_and_the_rest_still_checked(self):
+        config = self.home / '.agent' / 'config.toml'
+        config.parent.mkdir(exist_ok=True)
+        # Values only Sonny reads, one of them a mistake to Sonny.
+        sonny_part = '[sonny]\nchime = "loud"\n[sonny.projects.calc]\ncolor = "blue"\n'
+        config.write_text(f'provider = "openai=responses,{self.url}"\n{sonny_part}')
+        # With no client named, [sonny] is a table agent does not know.
+        refused = self.agent('ls', *self.store, '--no-spawn', check=False)
+        self.assertEqual(refused.returncode, 1, refused.stderr)
+        self.assertIn('unknown table [sonny]', refused.stderr)
+        client = {'AGENT_CLIENT_TABLE': 'sonny'}
+        self.agent('stats', *self.store, env=client)
+        self.agent('ls', *self.store, '--no-spawn', env=client)
+
+        def providers():
+            with socket.socket(socket.AF_UNIX) as s:
+                s.connect(str(self.state) + '.sock')
+                lines = s.makefile('rw')
+                lines.readline()
+                lines.write(json.dumps({'id': 1, 'op': 'stats'}) + '\n')
+                lines.flush()
+                return next(m for m in map(json.loads, lines) if m.get('id') == 1)['result']['providers']
+
+        # The daemon, started with the client named, reloads an edit beside
+        # the client's table.
+        config.write_text(f'provider = "openai=responses,{self.url} second=responses,{self.url}"\n{sonny_part}')
+        deadline = time.monotonic() + 20
+        while 'second' not in providers():
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.05)
+        # A mistake in agent's own part is still refused by name.
+        config.write_text(f'{sonny_part}[sandbx]\nunreadable = []\n')
+        refused = self.agent('ls', *self.store, '--no-spawn', check=False, env=client)
+        self.assertEqual(refused.returncode, 1, refused.stderr)
+        self.assertIn('unknown table [sandbx]', refused.stderr)
 
     def test_an_edit_to_the_config_s_providers_applies_without_a_restart(self):
         config = self.home / '.agent' / 'config.toml'

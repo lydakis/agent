@@ -35,6 +35,7 @@ mod colors;
 mod commands;
 mod commons;
 mod config;
+mod config_file;
 mod context;
 mod declared;
 mod desktop;
@@ -283,10 +284,10 @@ const REFERENCE_PAGES: usize = 25;
 /// The widest the conversation is written, however wide the window: a
 /// reply reads as a column, not a band across the screen.
 /// `[sonny] text_width` sets it, 100 by default
-/// ([`agent_client::config::TEXT_WIDTH`] says why); 0 lets it fill the
+/// ([`crate::config_file::TEXT_WIDTH`] says why); 0 lets it fill the
 /// window, as Claude Code's does.
 static MEASURE: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(agent_client::config::TEXT_WIDTH as usize);
+    std::sync::atomic::AtomicUsize::new(crate::config_file::TEXT_WIDTH as usize);
 /// The measure of a conversation that fills the window: wider than any
 /// window, and small enough that a column or two added to it is still a
 /// terminal's width. Beside the pane it keeps half the window ([`kept`]).
@@ -333,7 +334,7 @@ fn measure_of(text_width: u64) -> usize {
 /// of a window `window` wide: no narrower than `text_width` may be, and
 /// leaving the margin its least width beside it.
 fn dragged_to(column: u16, window: u16) -> u16 {
-    let least = agent_client::config::TEXT_WIDTH_LEAST as u16;
+    let least = config_file::TEXT_WIDTH_LEAST as u16;
     let most = window.saturating_sub(pane::MARGIN + 1 + 2 * GUTTER);
     (column.saturating_sub(2 * GUTTER)).clamp(least, most.max(least))
 }
@@ -3822,6 +3823,13 @@ fn start_daemon_replacing(
     start_daemon_with(store, socket, false, true)
 }
 
+/// What every agent process Sonny starts is told, Sonny's own process
+/// included: that the config file's `[sonny]` table is Sonny's, which
+/// agent leaves alone.
+fn agent_environment() -> [(&'static str, &'static str); 1] {
+    [(agent_client::config::CLIENT_TABLE, config_file::TABLE)]
+}
+
 fn start_daemon_with(
     store: &std::path::Path,
     socket: &std::path::Path,
@@ -3851,7 +3859,11 @@ fn start_daemon_with(
         false => std::process::Command::new(&daemon),
     };
     if let Some(environment) = login.then(login::environment).flatten() {
-        command.env_clear().envs(environment);
+        // Sonny's own over whatever the person's profile set.
+        command
+            .env_clear()
+            .envs(environment)
+            .envs(agent_environment());
     }
     // systemd-run finds the user manager by its runtime folder.
     if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR").filter(|_| scoped) {
@@ -4008,7 +4020,7 @@ fn parse() -> Result<Options, String> {
         // config that does not read opens the folder's lead, as every
         // setting stands at its default until it reads, and is said there.
         None if bot.is_none() && lead == project::Pick::Last => {
-            let opens = agent_client::config::load().map(|c| c.sonny.opens);
+            let opens = crate::config_file::load().map(|c| c.sonny.opens);
             if let Some(name) = opens.ok().and_then(setting_agent) {
                 remember_agent(&ARGS, &name);
                 bot = Some(name);
@@ -4046,10 +4058,10 @@ fn parse() -> Result<Options, String> {
 
 /// The agent a bare `sonny` opens by `[sonny] opens`, from any folder;
 /// none for the folder's lead.
-fn setting_agent(opens: agent_client::config::Opens) -> Option<String> {
+fn setting_agent(opens: crate::config_file::Opens) -> Option<String> {
     match opens {
-        agent_client::config::Opens::Agent(name) => Some(name),
-        agent_client::config::Opens::Folder => None,
+        crate::config_file::Opens::Agent(name) => Some(name),
+        crate::config_file::Opens::Folder => None,
     }
 }
 
@@ -4135,6 +4147,14 @@ static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 // Two threads, so the daemon's events are read while a picture is drawn:
 // a reader that stops is dropped by the daemon as lagging.
 fn main() -> std::process::ExitCode {
+    // While Sonny is one thread: what every agent process is told, which
+    // each one Sonny starts inherits, and agent's own reads in this one.
+    // SAFETY: no other thread runs yet to read the environment.
+    unsafe {
+        for (name, value) in agent_environment() {
+            std::env::set_var(name, value);
+        }
+    }
     // While Sonny is one thread: the terminal's resume token is kept and
     // goes from the environment, so nothing Sonny starts has it.
     resume::at_start();
@@ -5167,7 +5187,7 @@ async fn create(client: &Client, options: &Options, bot: &str) -> Result<(), Str
         .clone()
         .or_else(|| std::env::var("AGENT_MODEL").ok())
         .map_or_else(
-            || agent_client::config::load().map(|c| c.model),
+            || crate::config_file::load().map(|c| c.agent.model),
             |m| Ok(Some(m)),
         )?
         .ok_or(
@@ -5219,7 +5239,7 @@ pub(crate) fn made(
     workspace: &Path,
     state: Option<&str>,
 ) -> Result<(), String> {
-    let config = agent_client::config::load()?;
+    let config = crate::config_file::load()?;
     // Confined from the start, as the row it is made in confines it, and
     // writing `state`, the state folder of the agent that makes it, or its
     // own.
@@ -5258,7 +5278,7 @@ pub(crate) fn made(
 /// `cache_ttl` and its project's `namespace` go on with the model and name
 /// it is made with.
 pub(crate) fn starts_with(
-    config: &agent_client::config::Config,
+    config: &crate::config_file::Config,
     rules: Option<&agent_client::rules::Policy>,
     mode: &str,
     workspace: &Path,
@@ -8379,9 +8399,9 @@ struct App {
     /// How many notes the agent had put up or changed when the margin was
     /// last looked at, and whether such a note opens it.
     margin_posted: u64,
-    margin_opens: agent_client::config::MarginOpens,
+    margin_opens: crate::config_file::MarginOpens,
     /// Where a click on an agent's name takes the person.
-    agent_opens: agent_client::config::AgentOpens,
+    agent_opens: crate::config_file::AgentOpens,
     /// The pane closed last, with its `/status` or `/background`, which
     /// Ctrl+] opens again.
     closed: Option<(pane::Pane, Option<Watch>)>,
@@ -8601,7 +8621,7 @@ struct App {
     /// what failed: none of the steps between (`[sonny] view = "words"`).
     words_only: bool,
     /// `[sonny] view` as last read: `/verbose` goes back to it.
-    view: agent_client::config::View,
+    view: crate::config_file::View,
     /// The newest plan the words-only view was told, for the margin.
     plan_told: Option<u64>,
     /// The focus the agent is in zen on: only the person's turns and the
@@ -9046,7 +9066,7 @@ struct Fleet {
 struct TaskWindows {
     read: Option<Option<std::time::SystemTime>>,
     most: usize,
-    tabs: agent_client::config::TaskTabs,
+    tabs: crate::config_file::TaskTabs,
 }
 
 impl TaskWindows {
@@ -9059,7 +9079,7 @@ impl TaskWindows {
     /// only those asked for.
     fn every(&mut self) -> bool {
         self.fresh();
-        self.tabs == agent_client::config::TaskTabs::Every
+        self.tabs == crate::config_file::TaskTabs::Every
     }
 
     fn fresh(&mut self) {
@@ -9069,7 +9089,7 @@ impl TaskWindows {
             .and_then(|file| file.modified().ok());
         if self.read != Some(changed) {
             self.read = Some(changed);
-            let sonny = agent_client::config::load()
+            let sonny = crate::config_file::load()
                 .map(|c| c.sonny)
                 .unwrap_or_default();
             self.most = sonny.most_task_tabs as usize;
@@ -10820,7 +10840,7 @@ impl App {
             again: None,
             verbose: false,
             words_only: false,
-            view: agent_client::config::View::Words,
+            view: crate::config_file::View::Words,
             plan_told: None,
             zen: None,
             voice: None,
@@ -12063,8 +12083,8 @@ impl App {
     }
 
     /// The window shows `view`, as `[sonny] view` sets it.
-    fn set_view(&mut self, view: agent_client::config::View) {
-        use agent_client::config::View;
+    fn set_view(&mut self, view: crate::config_file::View) {
+        use crate::config_file::View;
         self.view = view;
         self.verbose = view == View::Verbose;
         // Verbose left with `/verbose` shows the steps.
@@ -14271,7 +14291,7 @@ impl App {
     /// agent_opens` says; `other`, a right click, the one it doesn't. With
     /// no tab, it opens in the pane, landing on what it needs with `land`.
     fn open_agent(&mut self, bot: &str, other: bool, land: bool) {
-        use agent_client::config::AgentOpens;
+        use crate::config_file::AgentOpens;
         // The person looks at it now: back, for it, if it was told they
         // were away.
         crate::away::here(Some(bot));
@@ -19400,7 +19420,7 @@ impl App {
                     // The price sheet as its file says now, so an edit shows
                     // at the next read; a sheet that does not parse prices
                     // nothing.
-                    let prices = agent_client::config::load()
+                    let prices = crate::config_file::load()
                         .and_then(|config| agent_client::config::prices(&config))
                         .unwrap_or_default();
                     woken.notify_one();
@@ -21716,7 +21736,7 @@ impl App {
     /// Code's `reveal` shows a task's output. It never closes by itself,
     /// so one opened to look at stays, empty or not.
     fn margin_back(&mut self) {
-        use agent_client::config::MarginOpens;
+        use crate::config_file::MarginOpens;
         // Drawn in another's pane with no room, it has none for the margin.
         if !self.room_beside() {
             return;
@@ -22520,9 +22540,7 @@ impl App {
         }
         let width = toml::Value::Integer(measure() as i64);
         let written = (agent_client::config::path().ok_or_else(|| "HOME is not set".to_owned()))
-            .and_then(|path| {
-                agent_client::config::write(&path, &[("sonny.text_width", Some(width))])
-            });
+            .and_then(|path| config_file::write(&path, &[("sonny.text_width", Some(width))]));
         if let Err(error) = written {
             self.notice = Some(error);
         }
@@ -25198,7 +25216,7 @@ impl App {
             self.notice = Some("voice off".into());
             return;
         }
-        let config = match agent_client::config::load() {
+        let config = match crate::config_file::load() {
             Ok(config) => config.sonny,
             Err(error) => {
                 self.notice = Some(error);
@@ -25626,7 +25644,7 @@ impl App {
             return;
         }
         if self.listen.helper.is_none() {
-            let started = agent_client::config::load().and_then(|config| {
+            let started = crate::config_file::load().and_then(|config| {
                 let audio = link::voice::audio()?;
                 voice::Voice::start(voice::listen_frame(&config.sonny, &audio))
             });
@@ -27633,7 +27651,7 @@ impl App {
         if !self.staged.is_empty() || !self.asks.is_empty() || self.zen.is_some() {
             return;
         }
-        let Some(ideas) = (agent_client::config::load().ok())
+        let Some(ideas) = (crate::config_file::load().ok())
             .filter(|c| c.sonny.suggest)
             .map(|c| c.sonny.suggest_ideas.then(|| self.tipped.clone()))
         else {
@@ -27729,7 +27747,7 @@ impl App {
             self.notice = Some("this is a side chat already".into());
             return;
         }
-        let tools = match agent_client::config::load() {
+        let tools = match crate::config_file::load() {
             Ok(config) => config.sonny.side_chat,
             Err(error) => {
                 self.notice = Some(format!("no side chat: {error}"));
@@ -27761,7 +27779,7 @@ impl App {
                     "created_by": bot, "created_by_id": source["bot_id"],
                     "expire_ms": SIDE_EXPIRE.as_millis() as u64, "request_id": name});
                 // A fork with no list keeps its source's tools.
-                if tools == agent_client::config::SideChat::Answer {
+                if tools == crate::config_file::SideChat::Answer {
                     fork["allow"] = json!([]);
                 }
                 let forked = (client.request("fork", fork).await)
@@ -29253,7 +29271,7 @@ impl App {
         let live_rows = open_rows.len().max(1) as u16;
         self.flush();
         // Set never to open by itself, it is beside only once opened.
-        let opened = self.margin_opens != agent_client::config::MarginOpens::Never
+        let opened = self.margin_opens != crate::config_file::MarginOpens::Never
             || self.under.is_some()
             || self.pane.as_ref().is_some_and(pane::Pane::is_margin);
         let beside = !self.margin.closed()
@@ -35118,7 +35136,7 @@ mod tests {
     /// the pane landing on what it needs, as it would have at once.
     #[tokio::test]
     async fn a_status_pick_looked_for_in_a_tab_still_lands_in_the_pane() {
-        use agent_client::config::AgentOpens;
+        use crate::config_file::AgentOpens;
         let mut app = app(daemon_answering(|_| json!({})).await);
         app.bot = "shop.lead".into();
         app.project = Some("shop".into());
@@ -52574,7 +52592,7 @@ mod tests {
         fleet.windows = Arc::new(std::sync::Mutex::new(TaskWindows {
             read: Some(read),
             most: 1,
-            tabs: agent_client::config::TaskTabs::Every,
+            tabs: crate::config_file::TaskTabs::Every,
         }));
         let event = |bot: &str, kind: &str, data: Value| json!({"event": kind, "bot": bot, "turn": 1, "data": data});
         let windowed = |fleet: &Fleet| {
@@ -52658,7 +52676,7 @@ mod tests {
         fleet.windows = Arc::new(std::sync::Mutex::new(TaskWindows {
             read: Some(read),
             most: 32,
-            tabs: agent_client::config::TaskTabs::Asked,
+            tabs: crate::config_file::TaskTabs::Asked,
         }));
         let event = |bot: &str, kind: &str, data: Value| json!({"event": kind, "bot": bot, "turn": 1, "data": data});
         let windowed = |fleet: &Fleet| {
@@ -52750,7 +52768,7 @@ mod tests {
         fleet.windows = Arc::new(std::sync::Mutex::new(TaskWindows {
             read: Some(read),
             most: 4,
-            tabs: agent_client::config::TaskTabs::Every,
+            tabs: crate::config_file::TaskTabs::Every,
         }));
         // The person typed in `calc.a`'s window, not in `calc.b`'s.
         fleet.used_when = |bot| (bot == "calc.a").then(std::time::SystemTime::now);
@@ -58930,7 +58948,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_note_opens_the_margin_as_set_and_it_never_closes_by_itself() {
-        use agent_client::config::MarginOpens;
+        use crate::config_file::MarginOpens;
         let mut app = app(daemon_with(json!([])).await);
         let margin = |app: &App| app.pane.as_ref().is_some_and(pane::Pane::is_margin);
         app.margin_back();
@@ -59653,7 +59671,7 @@ mod tests {
 
     #[test]
     fn the_text_width_sets_the_conversations_measure_and_0_fills_the_window() {
-        assert_eq!(measure_of(agent_client::config::TEXT_WIDTH), 100);
+        assert_eq!(measure_of(crate::config_file::TEXT_WIDTH), 100);
         // A wider text keeps its columns, the margin taking the rest.
         let wide = kept_at(300, measure_of(140));
         assert_eq!(pane::margin_width(300, wide), Some(155));
@@ -60381,7 +60399,7 @@ mod tests {
 
     #[test]
     fn a_bare_sonny_opens_the_agent_the_setting_names_and_a_folder_its_lead() {
-        use agent_client::config::Opens;
+        use crate::config_file::Opens;
         assert_eq!(setting_agent(Opens::Folder), None);
         assert_eq!(
             setting_agent(Opens::Agent("work.lead".into())).as_deref(),

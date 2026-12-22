@@ -189,13 +189,13 @@ pub fn task_profile(info: &Value) -> Result<String, String> {
 fn named(
     info: &Value,
     key: &str,
-    config: fn(agent_client::config::Sonny) -> Option<String>,
+    config: fn(crate::config_file::Sonny) -> Option<String>,
     default: &str,
 ) -> Result<String, String> {
     if let Some(name) = info[key].as_str() {
         return Ok(name.to_owned());
     }
-    Ok(config(agent_client::config::load()?.sonny).unwrap_or_else(|| default.to_owned()))
+    Ok(config(crate::config_file::load()?.sonny).unwrap_or_else(|| default.to_owned()))
 }
 
 /// `text`, an agent's composed instructions, with what every agent but a
@@ -1374,7 +1374,7 @@ async fn create(
     let (mut effort, mut speed, model) = (None, None, model.map(str::to_owned));
     // A config that does not read is said as the window opens; until it
     // reads, a lead is made with the defaults.
-    let config = agent_client::config::load().unwrap_or_default();
+    let config = crate::config_file::load().unwrap_or_default();
     let model = match model
         .or_else(|| info["model"].as_str().map(str::to_owned))
         .or_else(|| role.model.clone())
@@ -1401,7 +1401,7 @@ async fn create(
         effort: (config.sonny.lead_effort.clone()).or(effort.filter(|e| !e.is_empty())),
         speed: (config.sonny.lead_speed.clone()).or(speed.filter(|s| !s.is_empty())),
         web_search: config.web_search,
-        web_search_off: config.web_search_off,
+        web_search_off: config.agent.web_search_off,
         ..Default::default()
     };
     if let Some(first) = first {
@@ -1431,7 +1431,7 @@ async fn make(
     let state = lead.as_deref().and_then(crate::state::folder);
     // As in `create`: a config that does not read is said where the lead
     // opens, and the defaults stand until it reads.
-    let config = agent_client::config::load().unwrap_or_default();
+    let config = crate::config_file::load().unwrap_or_default();
     let given = Given {
         config: &config,
         rules: crate::rules::given(),
@@ -1453,7 +1453,7 @@ async fn make(
 /// What a lead is made with that is the person's: their config, their
 /// command rules, the row a new lead's mode is, and the providers' tools.
 struct Given<'a> {
-    config: &'a agent_client::config::Config,
+    config: &'a crate::config_file::Config,
     rules: Option<agent_client::rules::Policy>,
     mode: &'static str,
     providers: &'a Value,
@@ -1531,15 +1531,15 @@ pub async fn add(
             dir.display()
         ));
     }
-    let config = agent_client::config::load()?;
+    let config = crate::config_file::load()?;
     if picks.effort.is_none() {
         picks.effort = config.sonny.lead_effort;
     }
     if picks.speed.is_none() {
         picks.speed = config.sonny.lead_speed;
     }
-    picks.web_search = config.web_search;
-    picks.web_search_off = config.web_search_off;
+    picks.web_search = config.agent.web_search;
+    picks.web_search_off = config.agent.web_search_off;
     let socket = std::env::var_os("AGENT_SOCKET")
         .map(PathBuf::from)
         .ok_or("AGENT_SOCKET is not set")?;
@@ -1652,7 +1652,7 @@ mod tests {
     /// next reads a changed config (#404).
     #[test]
     fn a_new_lead_starts_with_the_person_s_rules_and_model_tables() {
-        let mut config = agent_client::config::Config::default();
+        let mut config = crate::config_file::Config::default();
         config
             .speeds
             .insert("openai/gpt-6.2-*".into(), vec!["fast".into()]);

@@ -130,7 +130,7 @@ fn present_ms() -> Option<i64> {
 fn minutes() -> u64 {
     match crate::kept::config() {
         Ok(config) => config.sonny.away_minutes,
-        Err(_) => agent_client::config::AWAY_MINUTES,
+        Err(_) => crate::config_file::AWAY_MINUTES,
     }
 }
 

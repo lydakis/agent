@@ -51,13 +51,13 @@ pub struct Rule {
 impl Rule {
     /// The person's, or the defaults when the config can't be read.
     pub fn load() -> Self {
-        let sonny = agent_client::config::load()
+        let sonny = crate::config_file::load()
             .map(|config| config.sonny)
             .unwrap_or_default();
         Rule::of(&sonny)
     }
 
-    fn of(sonny: &agent_client::config::Sonny) -> Self {
+    fn of(sonny: &crate::config_file::Sonny) -> Self {
         Rule {
             on: sonny.sky_haikus,
             daily: sonny.sky_haiku_daily,
@@ -72,7 +72,7 @@ impl Rule {
 
 impl Default for Rule {
     fn default() -> Self {
-        Rule::of(&agent_client::config::Sonny::default())
+        Rule::of(&crate::config_file::Sonny::default())
     }
 }
 

@@ -514,7 +514,7 @@ impl rmcp::ClientHandler for Listener {
 }
 
 async fn run(server: &str, named: Option<&str>) -> Result<(), String> {
-    let servers = agent_client::config::load()?.sonny.mcp_servers;
+    let servers = crate::config_file::load()?.sonny.mcp_servers;
     let config = (servers.get(server))
         .filter(|config| config.enabled)
         .ok_or_else(|| format!("no MCP server {server} on"))?;

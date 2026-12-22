@@ -202,7 +202,7 @@ fn install_in(home: &Path, name: &str, text: &str) -> Option<()> {
 /// instead, as Codex runs it. `send` takes the request, as Codex's
 /// `prompt`; the agent gets it with the talk that led to it. There is no
 /// stop: Esc still stops a turn.
-pub fn tools(config: &agent_client::config::Voice) -> Value {
+pub fn tools(config: &crate::config_file::Voice) -> Value {
     if config.live() {
         return json!([]);
     }
@@ -678,7 +678,7 @@ fn cut_middle(text: &str, tokens: usize) -> String {
 /// speaking through `audio` ([`crate::link::voice::audio`]).
 /// With listen set up, it also takes `/listen`'s readings.
 pub fn start_frame(
-    config: &agent_client::config::Sonny,
+    config: &crate::config_file::Sonny,
     instructions: &str,
     audio: &Value,
     name: &str,
@@ -707,7 +707,7 @@ pub fn start_frame(
 /// What `/listen` starts the helper with while voice is off: no voice
 /// model, so no microphone is opened; only the speaker `[sonny.voice]`
 /// names, through `audio`.
-pub fn listen_frame(config: &agent_client::config::Sonny, audio: &Value) -> Value {
+pub fn listen_frame(config: &crate::config_file::Sonny, audio: &Value) -> Value {
     json!({
         "type": "start",
         "protocol": PROTOCOL,
@@ -718,7 +718,7 @@ pub fn listen_frame(config: &agent_client::config::Sonny, audio: &Value) -> Valu
     })
 }
 
-fn listen(config: &agent_client::config::Listen) -> Value {
+fn listen(config: &crate::config_file::Listen) -> Value {
     json!({"voice": config.voice, "region": config.region})
 }
 
@@ -1453,7 +1453,7 @@ mod tests {
 
     #[test]
     fn the_start_frame_carries_the_config_the_profile_and_the_tools() {
-        let config = agent_client::config::Sonny::default();
+        let config = crate::config_file::Sonny::default();
         let lines = instructions_in(&temp("start"), None, config.voice.profile()).unwrap();
         let start = start_frame(&config, &lines, &json!("local"), "shop.lead");
         assert_eq!(start["type"], "start");
@@ -1506,7 +1506,7 @@ mod tests {
         // GPT-Live takes no tools and speaks in its own voice; its own
         // profile says the same as Nova Sonic's, as Codex tells both its
         // voice models the same.
-        let mut live = agent_client::config::Sonny::default();
+        let mut live = crate::config_file::Sonny::default();
         live.voice.model = "openai/gpt-live-1.1".into();
         let lines = instructions_in(&temp("live"), None, live.voice.profile()).unwrap();
         let start = start_frame(&live, &lines, &json!("local"), "shop.lead");

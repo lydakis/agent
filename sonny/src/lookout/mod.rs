@@ -69,8 +69,8 @@ pub const ORIGIN: &str = "lookout";
 fn waiting() -> usize {
     let Ok(sonny) = crate::kept::config().map(|config| config.sonny) else {
         crate::margin::set_limits(
-            agent_client::config::MARGIN_NOTES,
-            agent_client::config::MARGIN_NOTE_LINES,
+            crate::config_file::MARGIN_NOTES,
+            crate::config_file::MARGIN_NOTE_LINES,
         );
         return WAITING;
     };
@@ -83,7 +83,7 @@ fn waiting() -> usize {
 fn trailer() -> String {
     match crate::kept::config() {
         Ok(config) => config.sonny.lookout_trailer,
-        Err(_) => agent_client::config::LOOKOUT_TRAILER.to_owned(),
+        Err(_) => crate::config_file::LOOKOUT_TRAILER.to_owned(),
     }
 }
 
@@ -4549,7 +4549,7 @@ fn told_commons(lead: &str, sent: &[sources::Heard]) {
     let mut told: Vec<(String, Vec<usize>)> = Vec::new();
     for heard in sent {
         let event = &heard.event;
-        if event.source != agent_client::config::COMMONS_SOURCE {
+        if event.source != crate::config_file::COMMONS_SOURCE {
             continue;
         }
         let Some((thread, n)) = (event.id.as_deref())
@@ -4590,7 +4590,7 @@ mod tests {
     #[test]
     fn every_note_ends_with_the_trailer_the_config_names_and_none_when_empty() {
         let note = "[chat · ana]\nPublish.\n[lookout]\n2 more events wait for the next note";
-        let sent = trailed(note.into(), agent_client::config::LOOKOUT_TRAILER);
+        let sent = trailed(note.into(), crate::config_file::LOOKOUT_TRAILER);
         assert_eq!(
             sent.strip_prefix(note),
             Some(
@@ -4616,7 +4616,7 @@ mod tests {
     /// it checks is there.
     fn told(prompt: &str) -> String {
         let untimed = sources::untimed(prompt);
-        let trailer = format!("\n[lookout]\n{}", agent_client::config::LOOKOUT_TRAILER);
+        let trailer = format!("\n[lookout]\n{}", crate::config_file::LOOKOUT_TRAILER);
         match untimed.strip_suffix(&trailer) {
             Some(note) => note.to_owned(),
             None => panic!("no trailer: {untimed}"),
@@ -7572,7 +7572,7 @@ mod tests {
 
     #[test]
     fn the_lookout_s_word_on_a_source_reaches_every_subscription_to_it() {
-        let source = agent_client::config::Source {
+        let source = crate::config_file::Source {
             name: "slack".into(),
             command: "true".into(),
             every: None,
@@ -9005,9 +9005,9 @@ mod tests {
     }
 
     /// The commons source, as `sources::configured` makes it.
-    fn commons_source() -> agent_client::config::Source {
-        agent_client::config::Source {
-            name: agent_client::config::COMMONS_SOURCE.into(),
+    fn commons_source() -> crate::config_file::Source {
+        crate::config_file::Source {
+            name: crate::config_file::COMMONS_SOURCE.into(),
             command: String::new(),
             every: Some("1h".into()),
             digest: None,

@@ -187,7 +187,7 @@ impl Passed {
     /// agent the thresholds it has, so it is told from one that read any.
     pub(super) fn begins(
         client: &Client,
-        config: &agent_client::config::Config,
+        config: &crate::config_file::Config,
         prices: Option<&[(String, agent_client::config::Prices)]>,
         rules: Option<&agent_client::rules::Policy>,
     ) -> Self {
@@ -232,7 +232,7 @@ impl Passed {
 /// existing one-inspect lookahead within each page.
 pub(super) async fn refresh(
     client: &Client,
-    config: &agent_client::config::Config,
+    config: &crate::config_file::Config,
     prices: Option<&[(String, agent_client::config::Prices)]>,
     rules: Option<&agent_client::rules::Policy>,
     since: Option<i64>,

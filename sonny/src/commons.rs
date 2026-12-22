@@ -129,7 +129,7 @@ fn pays(golden: bool) -> u64 {
 /// The two invite settings, read each time: the tool host, which sends a
 /// turn's rounds, outlives a change in `/config`.
 fn settings() -> (u64, u64) {
-    let sonny = agent_client::config::load()
+    let sonny = crate::config_file::load()
         .map(|config| config.sonny)
         .unwrap_or_default();
     (sonny.commons_invites, sonny.commons_invite_tokens)
@@ -143,7 +143,7 @@ const GOLDEN_EVERY: u64 = 10;
 /// each Sonny process.
 pub fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| agent_client::config::load().map_or(true, |config| config.sonny.commons))
+    *ON.get_or_init(|| crate::config_file::load().map_or(true, |config| config.sonny.commons))
 }
 
 /// What a role Sonny ships says of the commons, and what it says without
@@ -1223,7 +1223,7 @@ pub fn to_me(name: &str, owner: Option<i64>) -> crate::lookout::subs::Sub {
         name: TO_ME.to_owned(),
         tasks_of: Vec::new(),
         agents: Vec::new(),
-        sources: vec![agent_client::config::COMMONS_SOURCE.to_owned()],
+        sources: vec![crate::config_file::COMMONS_SOURCE.to_owned()],
         filter: Some(match owner {
             Some(id) => json!({"to": [name], "to_id": [id]}),
             None => json!({"to": [name]}),
@@ -1330,7 +1330,7 @@ fn made_once(home: &Path, store: &Path, to: &str, id: Option<i64>) {
 
 /// `store`'s commons source's own folder, where its cursor is kept.
 fn source_dir(store: &Path) -> PathBuf {
-    crate::lookout::beside(store, ".sources").join(agent_client::config::COMMONS_SOURCE)
+    crate::lookout::beside(store, ".sources").join(crate::config_file::COMMONS_SOURCE)
 }
 
 /// Whether `store`'s lookout would hear news to `to` as it joins [`TO`]:
@@ -2452,7 +2452,7 @@ const BM25_B: f64 = 0.75;
 pub fn pointer_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     on() && *ON.get_or_init(|| {
-        agent_client::config::load().map_or(true, |config| config.sonny.commons_pointer)
+        crate::config_file::load().map_or(true, |config| config.sonny.commons_pointer)
     })
 }
 
@@ -3276,11 +3276,11 @@ pub fn subscribed(
         .find(|sub| sub.name == name)
         .unwrap_or_else(|| crate::lookout::subs::Sub::commons(thread, id));
     let source = crate::kept::config().map_or_else(
-        |_| Some(agent_client::config::COMMONS_DIGEST.to_owned()),
+        |_| Some(crate::config_file::COMMONS_DIGEST.to_owned()),
         |config| {
             config
                 .sonny
-                .own_source(agent_client::config::COMMONS_SOURCE)
+                .own_source(crate::config_file::COMMONS_SOURCE)
                 .digest
         },
     );
@@ -6359,7 +6359,7 @@ mod tests {
         let home = home("addressed");
         let store = home.join("store");
         let cursor =
-            crate::lookout::beside(&store, ".sources").join(agent_client::config::COMMONS_SOURCE);
+            crate::lookout::beside(&store, ".sources").join(crate::config_file::COMMONS_SOURCE);
         std::fs::create_dir_all(&home).unwrap();
         // Addressed before the store's source first looked, which tells
         // none of the past: it waits, and is news once that look is made.
@@ -6421,7 +6421,7 @@ mod tests {
         // Another store sharing the commons, with an agent of the same
         // name, hears none of it.
         let other = crate::lookout::beside(&home.join("other"), ".sources")
-            .join(agent_client::config::COMMONS_SOURCE);
+            .join(crate::config_file::COMMONS_SOURCE);
         assert!(look(&home, &other).is_empty());
         assert!(address(&home, &store, &addressed("asked", "b.y", 5)));
         assert!(look(&home, &other).is_empty());
@@ -6473,7 +6473,7 @@ mod tests {
         std::fs::create_dir_all(&home).unwrap();
         // The store's commons source has looked once.
         let cursor =
-            crate::lookout::beside(&store, ".sources").join(agent_client::config::COMMONS_SOURCE);
+            crate::lookout::beside(&store, ".sources").join(crate::config_file::COMMONS_SOURCE);
         assert!(look(&home, &cursor).is_empty());
         // A lookout runs for the store.
         let lock = std::fs::File::create(crate::lookout::beside(&store, ".lookout.lock")).unwrap();
