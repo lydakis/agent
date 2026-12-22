@@ -6824,6 +6824,30 @@ impl Database {
     }
     /// A bot's row and its instructions, read from `texts`.
     const COLUMNS: &str = "name,head,workspace,status,running_turn,provider,family,model,it.text,reasoning,budget_tokens,tokens_used,tools,input_tokens,cached_input_tokens,bots.id,created_by,created_by_id,compaction,ct.text,compaction_model,cache_bot,thinking_prefix,thinking_floor,fallback,elision,thinking_from,thinking_to,thinking_elided,gates,denials,allowed,closed,settings,expire_ms,expires_at,sent_bytes,sent_tokens,compact_asked,declared,work,work_read,budget_counts,depth,started_ms,waiting_on,last_turn,last_status,last_started_ms,last_finished_ms,last_error,configure_pending,closed_ms,profile,tool_choice,context_tokens,context_window";
+    fn inspect_by_id_sql() -> &'static str {
+        static SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+            format!(
+                "SELECT {} FROM bots JOIN bot_instructions i USING(id)
+                 JOIN texts it ON it.id=i.instructions
+                 LEFT JOIN texts ct ON ct.id=i.compaction_instructions
+                 WHERE bots.id=?",
+                Database::COLUMNS
+            )
+        });
+        &SQL
+    }
+    fn inspect_by_name_sql() -> &'static str {
+        static SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+            format!(
+                "SELECT {} FROM bots JOIN bot_instructions i USING(id)
+                 JOIN texts it ON it.id=i.instructions
+                 LEFT JOIN texts ct ON ct.id=i.compaction_instructions
+                 WHERE name=?",
+                Database::COLUMNS
+            )
+        });
+        &SQL
+    }
     /// Validate the caller's captured identity in the same transaction that
     /// creates the child. Never resolve a stale shell's name to a new bot.
     /// Its id and depth, read in the same query.
@@ -6965,45 +6989,53 @@ impl Database {
         self.with_snapshot(|| {
             // Cached: parsing this many columns costs more than the read.
             self.conn
-                .prepare_cached(&format!(
-                    "SELECT {} FROM bots JOIN bot_instructions i USING(id)
-                     JOIN texts it ON it.id=i.instructions
-                     LEFT JOIN texts ct ON ct.id=i.compaction_instructions
-                     WHERE bots.id=?",
-                    Self::COLUMNS
-                ))?
+                .prepare_cached(Self::inspect_by_id_sql())?
                 .query_row([id], Self::row_held)
                 .optional()?
                 .ok_or(Error::new("bot_not_found"))
                 .and_then(|read| self.with_tools(read))
         })
     }
-    /// `inspect`, first checking that `name` still holds identity
-    /// `bot_id`, both in one snapshot.
+    /// `inspect`, checking that `name` still holds identity `bot_id` from the
+    /// same row without a second query or extra transaction.
     pub fn inspect_held(&self, name: &str, bot_id: Option<i64>) -> Result<Bot> {
-        // Read only; dropping it ends it.
-        let _snapshot = self.conn.unchecked_transaction()?;
-        if bot_id.is_some() {
-            self.identity(name, bot_id)?;
+        let bot = self.inspect(name)?;
+        if let Some(expected) = bot_id {
+            if bot.status == "deleting" {
+                return fail_with("bot_not_found", format!("{name} is being deleted"));
+            }
+            if bot.bot_id != expected {
+                return fail_with(
+                    "bot_not_found",
+                    format!(
+                        "{name} is identity {}; identity {expected} no longer exists",
+                        bot.bot_id
+                    ),
+                );
+            }
         }
-        self.inspect(name)
+        Ok(bot)
     }
     pub fn inspect(&self, name: &str) -> Result<Bot> {
         self.with_snapshot(|| {
             // Cached: parsing this many columns costs more than the read.
             self.conn
-                .prepare_cached(&format!(
-                    "SELECT {} FROM bots JOIN bot_instructions i USING(id)
-                     JOIN texts it ON it.id=i.instructions
-                     LEFT JOIN texts ct ON ct.id=i.compaction_instructions
-                     WHERE name=?",
-                    Self::COLUMNS
-                ))?
+                .prepare_cached(Self::inspect_by_name_sql())?
                 .query_row([name], Self::row_held)
                 .optional()?
                 .ok_or(Error::new("bot_not_found"))
                 .and_then(|read| self.with_tools(read))
         })
+    }
+    /// Read a bot's `(id, head)` without joining `bot_instructions`/`texts` or
+    /// decoding settings and tool lists. Matches `inspect`'s `bot_not_found`
+    /// behavior for read paths that only check existence or walk lineage.
+    fn bot_head(&self, name: &str) -> Result<(i64, Option<i64>)> {
+        self.conn
+            .prepare_cached("SELECT id,head FROM bots WHERE name=?")?
+            .query_row([name], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?
+            .ok_or(Error::new("bot_not_found"))
     }
     /// Read a bot with its tools. Its list is most often in use already
     /// and read from memory; when it is read from the store, a configure
@@ -18110,7 +18142,7 @@ impl Database {
             })
             .optional()?;
         let Some((status, workspace, words)) = row else {
-            self.inspect(name)?;
+            self.bot_head(name)?;
             return fail("turn_not_found");
         };
         // With steers, the prompt and what it answers take at most half:
@@ -22024,7 +22056,7 @@ impl Database {
         Ok(low - 1)
     }
     pub fn events(&self, name: &str, after: i64, limit: usize) -> Result<Value> {
-        self.inspect(name)?;
+        self.bot_head(name)?;
         self.event_page(Some(name), None, None, after, limit)
     }
     /// Every bot's durable events after a store-wide cursor: what a fleet
@@ -22957,7 +22989,7 @@ impl Database {
             return fail_with("invalid_history_limit", "limit must be 1 to 400");
         }
         let snapshot = self.conn.unchecked_transaction()?;
-        let head = self.inspect(name)?.head;
+        let (_, head) = self.bot_head(name)?;
         let mut next = from.or(head);
         let range_head = next;
         let floor = min_node.unwrap_or(0);
@@ -23138,8 +23170,10 @@ impl Database {
         limit: usize,
     ) -> Result<Value> {
         let snapshot = self.conn.unchecked_transaction()?;
-        let bot = self.inspect(name)?;
-        let page = self.steps_page(&bot, at, call_id, names, after, limit, None, false)?;
+        let (bot_id, head) = self.bot_head(name)?;
+        let page = self.steps_page(
+            name, bot_id, head, at, call_id, names, after, limit, None, false,
+        )?;
         snapshot.commit()?;
         Ok(json!({"steps":page.steps,"next_after":page.next}))
     }
@@ -23160,8 +23194,8 @@ impl Database {
             return fail_with("invalid_step_calls", "calls names 1 to 400 calls");
         }
         let snapshot = self.conn.unchecked_transaction()?;
-        let bot = self.inspect(name)?;
-        if !self.all_in_lineage(bot.head, calls.iter().map(|(node, _)| *node))? {
+        let (bot_id, head) = self.bot_head(name)?;
+        if !self.all_in_lineage(head, calls.iter().map(|(node, _)| *node))? {
             return fail("item_not_in_bot_history");
         }
         let mut room = STEP_PAGE_BYTES;
@@ -23171,7 +23205,18 @@ impl Database {
             let mut named = json!({"node":node,"call_id":call_id,"steps":[],"next_after":i64::MIN});
             room = room.saturating_sub(crate::output::encoded_len(&named)? + 1);
             let at = StepsOf::Node(*node);
-            let page = self.steps_page(&bot, at, call_id, names, None, limit, Some(room), true)?;
+            let page = self.steps_page(
+                name,
+                bot_id,
+                head,
+                at,
+                call_id,
+                names,
+                None,
+                limit,
+                Some(room),
+                true,
+            )?;
             room -= page.bytes;
             named["steps"] = json!(page.steps);
             named["next_after"] = json!(page.next);
@@ -23188,7 +23233,9 @@ impl Database {
     #[allow(clippy::too_many_arguments)]
     fn steps_page(
         &self,
-        bot: &Bot,
+        bot_name: &str,
+        bot_id: i64,
+        head: Option<i64>,
         at: StepsOf,
         call_id: &str,
         names: Option<&[String]>,
@@ -23197,7 +23244,6 @@ impl Database {
         room: Option<usize>,
         lineage_verified: bool,
     ) -> Result<StepsPage> {
-        let head = bot.head;
         let turn = match at {
             StepsOf::Node(node) => {
                 if !lineage_verified && !self.in_lineage(head, node)? {
@@ -23212,7 +23258,7 @@ impl Database {
                 let own = self
                     .conn
                     .prepare_cached("SELECT 1 FROM turns WHERE id=? AND bot=?")?
-                    .exists(params![turn, bot.name])?;
+                    .exists(params![turn, bot_name])?;
                 if !own {
                     return fail("turn_not_found");
                 }
@@ -23323,7 +23369,7 @@ impl Database {
             .collect();
         let mut related = match named.is_empty() {
             true => HashMap::new(),
-            false => self.relations_on_steps(bot.bot_id, head, from, turn, call_id, &named)?,
+            false => self.relations_on_steps(bot_id, head, from, turn, call_id, &named)?,
         };
         for (mut kept, size) in read {
             let relations = kept["call_id"]
@@ -23364,14 +23410,12 @@ impl Database {
             }
         }
         let snapshot = self.conn.unchecked_transaction()?;
-        let bot = self.inspect(name)?;
-        let head = bot.head;
+        let (bot_id, head) = self.bot_head(name)?;
         if !self.all_in_lineage(head, wanted.iter().copied())? {
             return fail("item_not_in_bot_history");
         }
         // What the history holds said of each, read for the page at once.
-        let (mut related, more) =
-            self.relations_on(bot.bot_id, head, wanted, relations::PER_ENTRY)?;
+        let (mut related, more) = self.relations_on(bot_id, head, wanted, relations::PER_ENTRY)?;
         let mut items = Vec::new();
         let mut bytes = 0;
         let maximum = crate::output::MAX_EVENT - 1024;
@@ -23557,7 +23601,7 @@ impl Database {
         limit: usize,
         newest: bool,
     ) -> Result<Value> {
-        self.inspect(name)?;
+        self.bot_head(name)?;
         if after < 0 || before.is_some_and(|b| b < 1) || !(1..=256).contains(&limit) {
             return fail_with(
                 "invalid_turn_page",
@@ -23652,7 +23696,7 @@ impl Database {
         // No name holds `*`, `?` or `[`: without them it is one bot's.
         let one = !bot.contains(['*', '?', '[']);
         if one {
-            self.inspect(bot)?;
+            self.bot_head(bot)?;
         }
         if after < 0
             || before.is_some_and(|b| b < 1)
@@ -34460,5 +34504,179 @@ mod tests {
         );
         assert!(tc_dup < tc400);
         let _ = (ts100, ts200, ts400);
+    }
+
+    #[test]
+    fn bot_head_reads_skip_instructions_and_inspect_held_preserves_errors() {
+        let mut db = Database::initialize(Connection::open_in_memory().unwrap()).unwrap();
+        let big_instructions = "x".repeat(40_960);
+        fn make_binding<'a>(instructions: &'a str) -> Binding<'a> {
+            Binding {
+                provider: "openai",
+                family: Family::Responses,
+                model: "gpt-5",
+                instructions,
+                effort: None,
+                budget_tokens: None,
+                budget_counts: Default::default(),
+                tools: &[],
+                created_by: None,
+                created_by_id: None,
+                compaction_instructions: None,
+                compaction_model: None,
+                fallback: None,
+                gate: None,
+                settings: Default::default(),
+                declared: None,
+                sets: None,
+                select: None,
+                request_id: None,
+                starts_line: false,
+                profile: None,
+                metadata: None,
+            }
+        }
+        let (bot, _) = db
+            .create("Lead", Some("/tmp"), make_binding(&big_instructions))
+            .unwrap();
+        let (tiny, _) = db
+            .create("Tiny", Some("/tmp"), make_binding("small"))
+            .unwrap();
+        let turn = db
+            .begin(
+                "Lead",
+                "req-1",
+                "hi",
+                true,
+                &TurnOptions::default(),
+                |_, _| Ok(()),
+            )
+            .unwrap()
+            .turn;
+        let head = db.inspect("Lead").unwrap().head.unwrap();
+
+        // Warm cached statements so VmStep counters measure only subsequent calls.
+        let _ = db.inspect("Lead").unwrap();
+        let _ = db.identity("Lead", Some(bot.bot_id)).unwrap();
+        let vm_steps = |sql: &str| -> i32 {
+            db.conn
+                .prepare_cached(sql)
+                .unwrap()
+                .get_status(rusqlite::StatementStatus::VmStep)
+        };
+
+        let inspect_before = vm_steps(Database::inspect_by_name_sql());
+        let head_before = vm_steps("SELECT id,head FROM bots WHERE name=?");
+
+        db.history_nodes("Lead", None, 10, None, false).unwrap();
+        db.history_items("Lead", &[head]).unwrap();
+        db.step_calls("Lead", StepsOf::Node(head), "c1", None, None, 10)
+            .unwrap();
+        db.calls_steps("Lead", &[(head, "c1".into())], None, 10)
+            .unwrap();
+        db.messages(&Messages {
+            bot: "Lead",
+            after: 0,
+            before: None,
+            since_ms: None,
+            until_ms: None,
+            from: None,
+            limit: 10,
+            newest: true,
+            waiting: false,
+            words: false,
+        })
+        .unwrap();
+        db.turns("Lead", 0, None, 10, true).unwrap();
+        db.events("Lead", 0, 10).unwrap();
+
+        assert_eq!(
+            vm_steps(Database::inspect_by_name_sql()),
+            inspect_before,
+            "history/step/message/turn/event reads must not invoke full inspect"
+        );
+        assert!(
+            vm_steps("SELECT id,head FROM bots WHERE name=?") > head_before,
+            "read paths must use lightweight bot_head query"
+        );
+
+        // Missing bot returns exact `bot_not_found` across all switched read paths.
+        assert_eq!(
+            db.history_nodes("Missing", None, 10, None, false)
+                .unwrap_err()
+                .code,
+            "bot_not_found"
+        );
+        assert_eq!(
+            db.history_items("Missing", &[head]).unwrap_err().code,
+            "bot_not_found"
+        );
+        assert_eq!(
+            db.step_calls("Missing", StepsOf::Node(head), "c1", None, None, 10)
+                .unwrap_err()
+                .code,
+            "bot_not_found"
+        );
+        assert_eq!(
+            db.calls_steps("Missing", &[(head, "c1".into())], None, 10)
+                .unwrap_err()
+                .code,
+            "bot_not_found"
+        );
+        assert_eq!(
+            db.turns("Missing", 0, None, 10, true).unwrap_err().code,
+            "bot_not_found"
+        );
+        assert_eq!(
+            db.events("Missing", 0, 10).unwrap_err().code,
+            "bot_not_found"
+        );
+        assert_eq!(
+            db.messages(&Messages {
+                bot: "Missing",
+                after: 0,
+                before: None,
+                since_ms: None,
+                until_ms: None,
+                from: None,
+                limit: 10,
+                newest: true,
+                waiting: false,
+                words: false,
+            })
+            .unwrap_err()
+            .code,
+            "bot_not_found"
+        );
+
+        // `inspect_held` does not execute the separate `identity` query and preserves
+        // exact `bot_not_found` / identity-mismatch / deleting errors.
+        let ident_before = vm_steps("SELECT id,status FROM bots WHERE name=?");
+        let held = db.inspect_held("Lead", Some(bot.bot_id)).unwrap();
+        assert_eq!(held.bot_id, bot.bot_id);
+        assert_eq!(
+            vm_steps("SELECT id,status FROM bots WHERE name=?"),
+            ident_before,
+            "inspect_held must not issue a separate identity() query"
+        );
+        let mismatch = db.inspect_held("Lead", Some(tiny.bot_id)).unwrap_err();
+        assert_eq!(mismatch.code, "bot_not_found");
+        assert!(mismatch.detail.unwrap().contains("no longer exists"));
+        assert_eq!(
+            db.inspect_held("Missing", Some(bot.bot_id))
+                .unwrap_err()
+                .code,
+            "bot_not_found"
+        );
+
+        // Deleting status: `bot_id = None` still returns the row, `bot_id = Some(id)` rejects.
+        db.conn
+            .execute("UPDATE bots SET status='deleting' WHERE name='Tiny'", [])
+            .unwrap();
+        assert_eq!(db.inspect_held("Tiny", None).unwrap().status, "deleting");
+        let del_err = db.inspect_held("Tiny", Some(tiny.bot_id)).unwrap_err();
+        assert_eq!(del_err.code, "bot_not_found");
+        assert!(del_err.detail.unwrap().contains("is being deleted"));
+        let _ = turn;
     }
 }

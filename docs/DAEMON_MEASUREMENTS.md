@@ -20576,3 +20576,53 @@ added; one completion run in ten counted a pacing note, none in ten more.
 `bench.footprint`: idle RSS 24.6–25.4 MiB for main, #2081 and this in one
 session (3 rounds of 2 runs), and 27.9–28.7 (main) against 21.4–22.0 (this)
 in another; CPU per turn overlapping.
+
+## Lightweight `bot_head` lookups and single-query `inspect_held` (`perf/daemon-bot-head`), 2026-12-22
+
+Observed 2026-12-22 on Linux x86_64 (`perf/daemon-bot-head`, based on
+`203b6b9`, matched release `--locked` builds: base `04649d3e4b169242` vs head
+`3664d95fcac0f5f9`). Anchored to `bench/load_profile.json`, where `texts`
+averages **41,202 bytes** per row (370 MiB total across 8,980 rows), yet
+read-only history/step/message/turn/event paths (`step_calls` #6 129.6 s /
+70,946 calls, `history_items` #4 151.2 s / 18,839 calls, `history_nodes` #5
+139.4 s / 14,058 calls, `messages` #13 33.1 s / 4,833 calls, plus `turns`,
+`events`, and `prompts` miss) were all calling full 57-column 4-table
+`self.inspect(name)?` solely to check bot existence or read `(id, head)`.
+
+Three focused changes in ~40 net production lines in `src/store/db.rs` (zero
+schema changes, zero store-job count changes):
+
+1. `Database::bot_head(name)` (`SELECT id,head FROM bots WHERE name=?`) replaces
+   full `self.inspect(name)?` in `history_items`, `history_nodes`, `step_calls`,
+   `calls_steps`, `messages`, `turns`, `events`, and `prompts` (on miss),
+   matching `history_read` / `omitted_turns` / `history_search`.
+2. `Database::inspect_held(name, bot_id)` validates `status == "deleting"` and
+   `bot.bot_id != expected` on the single row returned by `self.inspect(name)`
+   instead of opening an extra `unchecked_transaction()` and running a separate
+   `self.identity(name, bot_id)` query.
+3. `inspect` and `inspect_id` initialize their SQL string once via `LazyLock`
+   (keeping `Database::COLUMNS` intact for `bench/query_plans.py`) instead of
+   heap-allocating via `format!` on every call.
+
+### Matched release ABBA (8 alternating rounds `B,H,H,B,B,H,H,B`, warm cache)
+
+Measured against both a realistic Sonny lead bot (41.2 KiB instructions, 20-tool
+set, compaction instructions) and a minimal counter-workload (`Tiny`: 21-byte
+instructions, 0 tool sets). Output hashes match identically across base and head
+on all 12 workloads:
+
+| Workload | Base (`203b6b9`) med | Head med | Speedup | Base range | Head range |
+| --- | ---: | ---: | ---: | --- | --- |
+| `lead_step_calls` | 34.2 µs | 7.4 µs | **4.63x (-78.4%)** | 34.0–38.7 µs | 7.2–7.5 µs |
+| `lead_history_nodes_10` | 72.5 µs | 40.6 µs | **1.79x (-44.0%)** | 68.9–79.7 µs | 39.9–41.5 µs |
+| `lead_calls_steps_16` | 75.1 µs | 47.0 µs | **1.60x (-37.4%)** | 73.7–82.6 µs | 46.9–47.4 µs |
+| `lead_events_10` | 91.3 µs | 59.6 µs | **1.53x (-34.7%)** | 89.2–99.4 µs | 57.9–67.9 µs |
+| `lead_turns_10` | 243.2 µs | 193.7 µs | **1.26x (-20.4%)** | 224.2–245.3 µs | 189.6–205.3 µs |
+| `lead_history_items_10` | 184.4 µs | 153.0 µs | **1.20x (-17.0%)** | 182.7–193.9 µs | 150.3–157.1 µs |
+| `lead_messages_10` | 198.1 µs | 177.6 µs | **1.12x (-10.3%)** | 193.4–212.6 µs | 176.2–181.8 µs |
+| `lead_inspect_held_id` | 33.9 µs | 30.7 µs | **1.10x (-9.4%)** | 33.3–34.2 µs | 30.4–34.1 µs |
+| `tiny_step_calls` (counter) | 12.8 µs | 7.5 µs | **1.72x (-41.4%)** | 12.8–13.0 µs | 7.3–8.4 µs |
+| `tiny_history_nodes` (counter) | 32.8 µs | 26.4 µs | **1.24x (-19.5%)** | 32.5–33.7 µs | 26.0–29.8 µs |
+| `tiny_inspect_held_id` (counter) | 12.3 µs | 10.1 µs | **1.22x (-17.9%)** | 12.2–12.4 µs | 9.8–11.0 µs |
+| `tiny_history_items` (counter) | 87.5 µs | 79.6 µs | **1.10x (-9.0%)** | 87.0–93.3 µs | 78.9–92.1 µs |
+
