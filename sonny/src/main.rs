@@ -215,6 +215,13 @@ const DRAW_EVERY: Duration = Duration::from_millis(33);
 /// clocks count seconds, and what it reads now and then (counts, tasks,
 /// the margin's files) shows within one.
 const IDLE_FRAME: Duration = Duration::from_secs(1);
+/// How long after the footer's count ends an agent that moved since is
+/// counted, at the least: moves in a burst are read in one request, and the
+/// first after a quiet spell at once.
+const MOVED_COUNT: Duration = Duration::from_millis(250);
+/// How often agents that only work on, with no event to say so, are read
+/// again for the footer's count.
+const RUNNING_COUNT: Duration = Duration::from_secs(3);
 /// How often at most the window looks at the config for the sources a
 /// template's blanks read: a margin's file poll's pace.
 const SOURCES_FRESH: Duration = Duration::from_secs(1);
@@ -8454,9 +8461,17 @@ struct App {
     /// Those of them that need the person, with the questions each row
     /// counted ([`status::open`]).
     status_open: status::Open,
-    /// The footer's own read of them, under way, and when the last began.
+    /// The footer's own read of them, under way, and when the last began,
+    /// then ended.
     counting: Option<tokio::task::JoinHandle<Option<Counted>>>,
     counted_at: Option<Instant>,
+    /// How long the next waits after it: as long as it took, so a count
+    /// that runs long never fills the window's time.
+    count_pause: Duration,
+    /// When one last read the agents that only work on.
+    counted_running: Option<Instant>,
+    /// When the loop is woken to count what moved ([`MOVED_COUNT`]).
+    count_wakes: Option<Instant>,
     /// What the listing said where each agent stands, when last counted:
     /// the agents are counted again only once it changes.
     counted_mark: Option<u64>,
@@ -10755,6 +10770,9 @@ impl App {
             status_open: HashMap::new(),
             counting: None,
             counted_at: None,
+            count_pause: MOVED_COUNT,
+            counted_running: None,
+            count_wakes: None,
             counted_mark: None,
             counted_local: None,
             counted_needs: None,
@@ -15805,12 +15823,12 @@ impl App {
     /// row. While `/status` is open, its own reads count them.
     async fn count_agents(&mut self) {
         if let Some(job) = self.counting.take_if(|job| job.is_finished()) {
-            // The next count waits its seconds from this one's end, so a
-            // window whose count runs long never counts back to back.
+            let took = self.counted_at.map(|at| at.elapsed()).unwrap_or_default();
+            self.count_pause = took.max(MOVED_COUNT);
             self.counted_at = Some(Instant::now());
             let Ok(Some(counted)) = job.await else {
-                // The listing went with it: start over.
-                self.follower = None;
+                // The listing went with it: start over, in a while.
+                (self.follower, self.counted_running) = (None, self.counted_at);
                 return;
             };
             self.counted_mark = counted.mark;
@@ -15825,7 +15843,7 @@ impl App {
                     (self.listed, self.rows_mark) = (Some(listed), Some(mark));
                 }
                 // A read failed: what moved is unknown, so start over.
-                None => self.follower = None,
+                None => (self.follower, self.counted_running) = (None, self.counted_at),
             }
             if let Some(tasks) = counted.tasks {
                 self.tasks_read(tasks);
@@ -15845,9 +15863,27 @@ impl App {
                 }
             }
         }
-        if self.counting.is_some()
-            || (self.counted_at).is_some_and(|at| at.elapsed() < Duration::from_secs(3))
+        if self.counting.is_some() {
+            return;
+        }
+        // An agent that moved is counted once the pause is over; without
+        // one, only every few seconds is anyone read again.
+        let running_due = self.counted_at.is_none()
+            || (self.counted_running).is_none_or(|at| at.elapsed() >= RUNNING_COUNT);
+        let moved = self
+            .follower
+            .as_ref()
+            .is_some_and(standing::Follower::waits);
+        if !running_due && !moved {
+            return;
+        }
+        if let Some(due) = self.counted_at.map(|at| at + self.count_pause)
+            && Instant::now() < due
         {
+            if moved && self.count_wakes != Some(due) {
+                self.count_wakes = Some(due);
+                self.wake_at(due);
+            }
             return;
         }
         let scope = self.scope();
@@ -15897,6 +15933,7 @@ impl App {
         // already include the head, even for a closed agent still running.
         // Events after take() stay with the follow for the next count.
         let refresh_running = !whole
+            && running_due
             && listed
                 .iter()
                 .any(|bot| bot.running_turn.is_some() && !moved.contains(&bot.name));
@@ -15920,6 +15957,9 @@ impl App {
         self.counted_local = Some(local);
         self.counted_needs = needs_at;
         self.counted_at = Some(Instant::now());
+        if whole || running_due {
+            self.counted_running = self.counted_at;
+        }
         let client = self.client.clone();
         let (store, bot) = (self.options.store.clone(), self.bot.clone());
         let lone = self.project.is_none();
@@ -37233,6 +37273,73 @@ mod tests {
         assert_eq!(app.status_read.len(), 2);
         assert!(app.reads_taken);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_footer_counts_an_agent_that_moved_at_once_and_a_burst_together() {
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let asked = calls.clone();
+        let client = daemon_answering(move |ask| match ask["op"].as_str() {
+            Some("bots") => {
+                asked.lock().unwrap().push(ask.clone());
+                let row = |name: &str, running: bool| match running {
+                    true => json!({"name": name, "running_turn": 2, "status": "running"}),
+                    false => json!({"name": name, "last": {"turn": 1, "status": "completed"}}),
+                };
+                match ask["names"].as_array() {
+                    Some(names) => json!({"bots": (names.iter())
+                        .map(|name| row(name.as_str().unwrap(), true))
+                        .collect::<Vec<_>>()}),
+                    None => json!({"bots": [row("shop.a", false), row("shop.b", false),
+                        row("shop.lead", true)]}),
+                }
+            }
+            Some("approvals") => json!({"approvals": []}),
+            _ => json!({}),
+        })
+        .await;
+        let scratch = agent_client::test_home::Scratch::new().unwrap();
+        let mut app = app(client);
+        app.bot = "shop.lead".into();
+        app.options.store = scratch.path().join("state.sqlite");
+        fn started(app: &mut App, bot: &str) {
+            let event = json!({"event": "accepted", "bot": bot, "following": "shop.*"});
+            assert!(app.follower.as_mut().unwrap().heard(&event));
+        }
+        async fn counted(app: &mut App) -> usize {
+            while !app.counting.as_ref().unwrap().is_finished() {
+                tokio::task::yield_now().await;
+            }
+            app.count_agents().await;
+            app.counts.as_ref().unwrap().working
+        }
+        app.count_agents().await;
+        snapshot_in(&mut app).await;
+        app.count_agents().await;
+        assert_eq!(counted(&mut app).await, 1);
+        calls.lock().unwrap().clear();
+        // Nothing moved: no one is read, though the lead works on.
+        app.counted_at = Some(Instant::now() - MOVED_COUNT);
+        app.count_agents().await;
+        assert!(app.counting.is_none());
+        // One started, with the pause over: counted at once, by name.
+        started(&mut app, "shop.a");
+        app.count_agents().await;
+        assert_eq!(counted(&mut app).await, 2);
+        // Others right after wait it out together, and the loop is woken.
+        started(&mut app, "shop.b");
+        started(&mut app, "shop.a");
+        app.count_agents().await;
+        assert!(app.counting.is_none());
+        while Instant::now() < app.count_wakes.unwrap() {
+            app.woken.notified().await;
+        }
+        app.count_agents().await;
+        assert_eq!(counted(&mut app).await, 3);
+        let names: Vec<Value> = (calls.lock().unwrap().iter())
+            .map(|ask| ask["names"].clone())
+            .collect();
+        assert_eq!(names, [json!(["shop.a"]), json!(["shop.a", "shop.b"])]);
     }
 
     #[tokio::test]
