@@ -2780,6 +2780,9 @@ struct Service {
     wakes: Wakes,
     /// Newest steer seen per turn, and whether a wake is already in line.
     steer_wakes: HashMap<i64, (i64, bool)>,
+    /// Bots whose attached message lapsed into a steer while their opening
+    /// submission was still settling in `admissions`, drained on `spawn`.
+    lapsed_steers: std::collections::HashSet<String>,
     /// Turns a pool woke for a place on its ramp while they were still
     /// parking: each resumes as soon as its park lands.
     pool_woken: std::collections::HashSet<i64>,
@@ -3112,6 +3115,9 @@ struct Active {
     /// Set to the error the cancelled turn ends with.
     cancel: watch::Sender<Option<&'static str>>,
     steers: Arc<std::sync::atomic::AtomicBool>,
+    /// Monotonic for this task: true if a steer or attach may have been
+    /// queued before or during the task, so parking must check `steered_park`.
+    steered: bool,
     /// A client asked for a summary at the turn's next round boundary.
     compact: Arc<std::sync::atomic::AtomicBool>,
     /// Armed by a `steer` alone, never by other deliveries.
@@ -3995,6 +4001,7 @@ pub async fn run(config: Configuration) -> Result<()> {
         chores: Commands::noting(slow),
         wakes,
         steer_wakes,
+        lapsed_steers: Default::default(),
         pool_woken: Default::default(),
         draining: Arc::default(),
         paused,
@@ -5713,6 +5720,7 @@ impl Service {
             if started.joins {
                 active.lift.arm(turn::Steerer::by(started.person));
             }
+            self.active.mark_steered(&bot);
         }
         // A steer for a turn parked on `wait` wakes it; the handles it
         // waits on are reported pending and stay valid.
@@ -5907,6 +5915,16 @@ impl Service {
                 if lapse.joins {
                     active.lift.arm(turn::Steerer::by(lapse.person));
                 }
+                self.active.mark_steered(&lapse.bot);
+            } else if lapse.status == "queued"
+                && self.admissions.iter().any(|admission| {
+                    matches!(
+                        &admission.pending,
+                        Pending::Submit { bot: queued, .. } if *queued == lapse.bot
+                    )
+                })
+            {
+                self.lapsed_steers.insert(lapse.bot.clone());
             }
             if let Some((parked, steer)) = lapse.parked {
                 self.wake_for_steer(lapse.bot.clone(), parked, steer);
@@ -6609,6 +6627,19 @@ impl Service {
         let (cancel, cancelled) = watch::channel(None);
         self.next_task += 1;
         let task_id = self.next_task;
+        let lapsed = self.lapsed_steers.remove(&bot);
+        let in_flight_steer = self.admissions.iter().any(|admission| {
+            matches!(
+                &admission.pending,
+                Pending::Submit {
+                    bot: queued,
+                    delivery: Delivery::Steer | Delivery::Attach,
+                    ..
+                } if *queued == bot
+            )
+        });
+        let steers = steers || lapsed;
+        let steered = steers || lifted.is_some() || in_flight_steer;
         // The job that started this turn said whether a steer waits for it;
         // afterwards only a steer for this bot sets the flag.
         let steers = Arc::new(std::sync::atomic::AtomicBool::new(steers));
@@ -6626,6 +6657,7 @@ impl Service {
                 task: task_id,
                 cancel,
                 steers: steers.clone(),
+                steered,
                 compact: compact.clone(),
                 lift: lift.clone(),
                 slot,
@@ -6749,9 +6781,11 @@ impl Service {
         // A slot opening needs no look for ready work: the hint is cleared
         // only when a look finds none, and stays set while a full daemon
         // keeps ready work waiting.
-        if self.active.get(&bot).is_some_and(|a| a.task == task) {
-            self.active.remove(&bot);
-        }
+        let reaped = if self.active.get(&bot).is_some_and(|a| a.task == task) {
+            self.active.remove(&bot)
+        } else {
+            None
+        };
         self.storage_backoff = Duration::ZERO;
         match exit {
             Reaped::Finished { next_ready } => {
@@ -6786,8 +6820,17 @@ impl Service {
         }
         // A steer committed while the turn was parking on `wait` found it
         // still running, so its wake-up comes from here; a wait with a
-        // gated call after it parks until that lapses. A failed read leaves
-        // the steer for the wait's end, as before.
+        // gated call after it parks until that lapses. A task that neither
+        // started with a steer nor received a steer/attach before parking
+        // needs no store read on the run loop; likewise one already resumed
+        // under a newer task.
+        let check_steer = match reaped {
+            Some(active) => active.steered,
+            None => !self.active.get(&bot).is_some_and(|a| a.turn == turn),
+        };
+        if !check_steer {
+            return Ok(());
+        }
         let name = bot.clone();
         if let Ok(Some((parked, steer))) = self
             .store
@@ -10369,6 +10412,9 @@ impl Service {
         if let Some(wait) = wait_ms {
             self.lapse_by(tokio::time::Instant::now() + Duration::from_millis(wait));
         }
+        if matches!(delivery, Delivery::Steer | Delivery::Attach) {
+            self.active.mark_steered(&bot);
+        }
         self.admissions.push_back(Admission {
             session,
             output: output.clone(),
@@ -11009,6 +11055,7 @@ mod tests {
             task: 1,
             cancel,
             steers: Arc::default(),
+            steered: false,
             compact: Arc::default(),
             lift: Arc::default(),
             slot: Slot::alone(),
@@ -11391,6 +11438,7 @@ mod tests {
                 task: 1,
                 cancel: watch::channel(None).0,
                 steers: Arc::default(),
+                steered: false,
                 compact: Arc::default(),
                 lift: Arc::default(),
                 slot,
@@ -11415,6 +11463,7 @@ mod tests {
             chores: Commands::default(),
             wakes: Wakes::default(),
             steer_wakes: HashMap::new(),
+            lapsed_steers: Default::default(),
             pool_woken: Default::default(),
             draining: Arc::default(),
             paused: None,
@@ -11490,6 +11539,7 @@ mod tests {
             task: 1,
             cancel,
             steers: Arc::default(),
+            steered: false,
             compact: Arc::default(),
             lift: Arc::default(),
             slot: Slot::alone(),
@@ -11629,6 +11679,7 @@ mod tests {
                 task: 1,
                 cancel,
                 steers: Arc::default(),
+                steered: false,
                 compact: Arc::default(),
                 lift: Arc::default(),
                 slot,
@@ -11653,6 +11704,7 @@ mod tests {
             chores: Commands::default(),
             wakes: Wakes::default(),
             steer_wakes: HashMap::new(),
+            lapsed_steers: Default::default(),
             pool_woken: Default::default(),
             draining: Arc::default(),
             paused: None,
@@ -11962,6 +12014,7 @@ mod tests {
                     task: 0,
                     cancel: watch::channel(None).0,
                     steers: Arc::default(),
+                    steered: false,
                     compact: Arc::default(),
                     lift: Arc::default(),
                     slot,
@@ -11987,6 +12040,7 @@ mod tests {
             chores: Commands::default(),
             wakes: Wakes::default(),
             steer_wakes: HashMap::new(),
+            lapsed_steers: Default::default(),
             pool_woken: Default::default(),
             draining: Arc::default(),
             paused: None,
@@ -12254,6 +12308,7 @@ mod tests {
             chores: Commands::default(),
             wakes: Wakes::default(),
             steer_wakes: HashMap::new(),
+            lapsed_steers: Default::default(),
             pool_woken: Default::default(),
             draining: Arc::default(),
             paused: None,
@@ -12505,6 +12560,7 @@ mod tests {
             task: 2,
             cancel: watch::channel(None).0,
             steers: Arc::default(),
+            steered: false,
             compact: Arc::default(),
             lift: Arc::default(),
             slot,
@@ -12551,6 +12607,7 @@ mod tests {
             task: 1,
             cancel: watch::channel(None).0,
             steers: Arc::default(),
+            steered: false,
             compact: Arc::default(),
             lift: Arc::default(),
             slot,
@@ -12573,6 +12630,106 @@ mod tests {
         service.wakes.cancel(bob);
         service.pool_wake("Bob".into(), bob);
         assert_eq!(service.wakes.next(), None);
+        drop(service);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn unsteered_park_skips_steered_park_read_while_steered_parks_wake() {
+        let dir =
+            std::env::temp_dir().join(format!("agent-steered-park-skip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (store, _publications) = Store::open(&dir.join("state.sqlite")).await.unwrap();
+        let bob = parked_on_wait(&store).await;
+        let mut service = bare_service(&store);
+        let steered_reads = || {
+            store.stats()["operations"]["steered_park"]["count"]
+                .as_u64()
+                .unwrap_or(0)
+        };
+
+        // 1. Unsteered park (Parked and Paced) performs zero `steered_park` reads.
+        for (task, exit) in [
+            (1u64, Reaped::Parked),
+            (2u64, Reaped::Paced(now_ms() + 60_000)),
+        ] {
+            service.active.start("Bob".into(), |slot| Active {
+                turn: bob,
+                task,
+                cancel: watch::channel(None).0,
+                steers: Arc::default(),
+                steered: false,
+                compact: Arc::default(),
+                lift: Arc::default(),
+                slot,
+                given_rules: Default::default(),
+                given_readable: Default::default(),
+                progress: Default::default(),
+            });
+            service
+                .complete("Bob".into(), bob, task, Ok(exit))
+                .await
+                .unwrap();
+            assert_eq!(steered_reads(), 0);
+        }
+
+        // 2. Stale reap when a newer task already runs `turn` also skips `steered_park`.
+        service.active.start("Bob".into(), |slot| Active {
+            turn: bob,
+            task: 4,
+            cancel: watch::channel(None).0,
+            steers: Arc::default(),
+            steered: false,
+            compact: Arc::default(),
+            lift: Arc::default(),
+            slot,
+            given_rules: Default::default(),
+            given_readable: Default::default(),
+            progress: Default::default(),
+        });
+        service
+            .complete("Bob".into(), bob, 3, Ok(Reaped::Parked))
+            .await
+            .unwrap();
+        assert_eq!(steered_reads(), 0);
+
+        // 3. Queue a steer on the parked turn; `mark_steered` forces `complete`
+        //    to run `steered_park` and schedule `steer_wakes`.
+        let steer_id = store
+            .op("submit_steer_test", move |db| {
+                Ok(db
+                    .begin(
+                        "Bob",
+                        "steer-1",
+                        "hi",
+                        false,
+                        &TurnOptions {
+                            delivery: Delivery::Steer,
+                            ..TurnOptions::default()
+                        },
+                        |_, _| Ok(()),
+                    )?
+                    .turn)
+            })
+            .await
+            .unwrap();
+        service.active.mark_steered("Bob");
+        service
+            .complete("Bob".into(), bob, 4, Ok(Reaped::Parked))
+            .await
+            .unwrap();
+        assert_eq!(steered_reads(), 1);
+        assert_eq!(service.steer_wakes.get(&bob), Some(&(steer_id, true)));
+
+        // 4. `lapsed_steers` recorded before `spawn` arms both `steers` and `steered`.
+        service.lapsed_steers.insert("Bob".into());
+        service.spawn("Bob".into(), bob, None, false, None);
+        let active = service.active.get("Bob").unwrap();
+        assert!(active.steered);
+        assert!(active.steers.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(!service.lapsed_steers.contains("Bob"));
+
         drop(service);
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);

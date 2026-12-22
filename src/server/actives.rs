@@ -90,6 +90,13 @@ impl Actives {
         Some(active)
     }
 
+    /// Note that a steer or attach arrived while `bot`'s current turn ran.
+    pub(super) fn mark_steered(&mut self, bot: &str) {
+        if let Some(active) = self.map.get_mut(bot) {
+            active.steered = true;
+        }
+    }
+
     /// Every live turn, leaving none.
     pub(super) fn drain(&mut self) -> impl Iterator<Item = Active> {
         let map = std::mem::take(&mut self.map);
@@ -141,6 +148,7 @@ mod tests {
             task: 0,
             cancel: tokio::sync::watch::channel(None).0,
             steers: Arc::default(),
+            steered: false,
             compact: Arc::default(),
             lift: Arc::default(),
             slot,

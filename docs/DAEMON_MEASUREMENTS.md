@@ -20800,3 +20800,54 @@ over the daemon Unix socket:
 
 Zero store-work-per-turn increases, zero failures, and zero warnings
 (`bench.perf_gate` daemon checks: 0 failed, 0 warned).
+
+## Skip `steered_park` on the run loop for unsteered parked turns (`Service::complete`)
+
+Observed 2026-12-22 on Linux x86_64 (4 cores), matched release builds
+(`CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16`)
+comparing `main` (`33f8d65` / `9f2b1e1`, same `agent` tree) against
+`perf/daemon-reap-steered-park` with the same `sonny` binary (`e249524`).
+
+On the 60 GB production profile (`bench/load_profile.json`), `steered_park`
+ran `3,241` times (`9,931 ms` total `answered_ms`, `128 ms` max), synchronously
+holding the daemon's single-threaded run loop on every `Reaped::Parked` and
+`Reaped::Paced` turn completion — even when no steer or attach existed at
+`spawn` or arrived while the turn ran. Tracking a monotonic `Active::steered`
+flag (armed from `steers`, `lifted`, in-flight `Steer`/`Attach` admissions,
+`Service::submit`, and `Service::lapse_now` / `lapsed_steers`) eliminates the
+run-loop store read for all unsteered parks and stale reaps of already-resumed
+turns while preserving exact wake semantics for every steered park.
+
+### End-to-end fleet `bench.ends --end high --layout spread --agents 16 --seconds 15` (3 alternating ABBA rounds)
+
+Measured over 6 alternating runs (`base, head, head, base, base, head`):
+
+| Measure | Base (`33f8d65`) | Head | Change | Ranges |
+| --- | ---: | ---: | ---: | --- |
+| `loop_held_ms["reap"]`, ms | 270.00 | 12.00 | **-95.6% (22.5x)** | 234–286 vs 12–13 (no overlap) |
+| `reap_ms` per 1k turns, ms | 75.06 | 3.37 | **-95.5%** | 65.58–87.30 vs 3.18–3.68 (no overlap) |
+| `scripts_finished` | 268 | 287 | **+7.1%** | 237–274 vs 285–301 (no overlap) |
+| `turns_finished` | 3568 | 3559 | -0.3% | 3276–3597 vs 3529–3769 (overlap) |
+| Daemon CPU, % | 68.83 | 71.19 | +3.4% | 67.72–68.87 vs 69.25–73.12 (drives +7.1% scripts) |
+| `key_ms` p99, ms | 19.82 | 18.80 | -5.1% | 18.66–21.65 vs 18.62–20.51 (overlap) |
+
+### Matched daemon `bench.perf_gate` screen
+
+2 alternating rounds per side (`base/head`, `head/base`), same binaries
+(`sonny` screen omitted as no Sonny code changed):
+
+| Bench | Measure | Base (`33f8d65`) | Head | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 71.040 | 70.059 | -1.4% |
+| admission | burst submit p99, ms | 20.976 | 20.682 | -1.4% |
+| completion | release to terminal p99, ms | 34.228 | 33.538 | -2.0% |
+| footprint | idle RSS, MiB | 21.756 | 21.715 | -0.2% |
+| footprint | per idle bot, KiB | 2.860 | 2.646 | -7.5% |
+| footprint | RSS after a turn each, MiB | 35.650 | 35.832 | +0.5% |
+| footprint | CPU per turn, ms | 1.416 | 1.405 | -0.8% |
+| footprint | written to disk per turn, KiB | 31.166 | 31.476 | +1.0% |
+| lifecycle | CPU, s | 1.210 | 1.230 | +1.7% |
+| lifecycle | p95 turn, ms | 640.983 | 639.822 | -0.2% |
+| lifecycle | peak RSS, MiB | 33.699 | 33.539 | -0.5% |
+
+Zero store-work-per-turn increases, zero daemon failures, and zero warnings.
