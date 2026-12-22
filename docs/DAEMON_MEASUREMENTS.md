@@ -20570,13 +20570,25 @@ workflow runs its daemon benches.
 | lifecycle | p95 turn, ms | 591.425 | 588.160 | -0.6% |
 | lifecycle | peak RSS, MiB | 34.904 | 34.146 | -2.2% |
 
-Store work per turn is the same on both sides (6.01 jobs). RSS after turns
-and disk written follow how many commits the turns fell into, which moved
-between 0.21 and 0.43 a turn on both builds: in the four footprint rounds
-before these, disk written was 42 to 56 KiB a turn on the base and 41 to 54
-on the head. Those rounds are left out of the table because the base's
-binary file had been written another way, which alone moved its idle RSS by
-3 MiB; the table's are of both files copied afresh.
+RSS after turns and disk written read higher in that short screen, so
+`bench.footprint` was repeated: main, the same main binary under a second
+name as the noise floor, and head, five rounds in rotating order, 20
+measured runs each. Medians, with the lowest and highest run; the changes
+carry 95% bootstrap intervals.
+
+| Measure | Main | Main again | Head | Main again against main | Head against both |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| RSS after a turn each, MiB | 39.7 (36.8 to 48.3) | 40.4 (37.3 to 49.9) | 39.5 (37.0 to 46.8) | +1.6% (-2.1 to +5.4) | -1.3% (-3.2 to +2.2) |
+| Written to disk per turn, KiB | 48.6 (41.2 to 57.3) | 47.6 (41.2 to 56.4) | 44.0 (39.6 to 55.7) | -2.0% (-9.7 to +7.2) | -9.0% (-11.6 to -2.2) |
+| CPU per turn, ms | 1.07 (0.95 to 1.21) | 1.03 (0.92 to 1.47) | 0.97 (0.90 to 1.10) | -3.7% (-10.3 to +5.9) | -7.3% (-11.8 to +0.9) |
+| Per idle bot, KiB | 2.34 (2.08 to 2.57) | 2.30 (2.17 to 2.58) | 2.29 (2.06 to 2.45) | -1.6% (-4.7 to +4.0) | -1.7% (-5.5 to +1.0) |
+| Idle RSS, MiB | 21.9 (19.8 to 22.1) | 21.9 (19.7 to 22.1) | 22.0 (21.8 to 22.3) | +0.3% (-0.2 to +0.6) | +0.5% (+0.2 to +0.9) |
+| Store jobs per turn | 6.01 | 6.01 | 6.01 | 0.0% | 0.0% |
+
+The higher readings did not repeat. Disk written follows how many commits a
+run's turns fell into (0.21 to 0.43 a turn, correlation 0.97), which moves
+from run to run on every build; the head's lower disk figure is that too,
+not a saving. Idle RSS is about 0.1 MiB higher.
 
 ### Many small events
 
