@@ -71,15 +71,42 @@ impl Project {
     /// Its count of what needs the person, its state and its agents'
     /// groups as `waiting` says: the agents of it waiting on the person,
     /// each with the questions it has open ([`View::told`]). An agent no
-    /// longer waiting leaves the pane, as one at rest does. One held on a
-    /// cause the person fixes (a key, a sign-in), which the follow does
-    /// not tell, still needs them as its row was read.
-    fn told(&mut self, waiting: &HashMap<&str, usize>) {
+    /// longer waiting leaves the pane, as one at rest does, and one that
+    /// waits since joins it. One held on a cause the person fixes (a key,
+    /// a sign-in), which the follow does not tell, still needs them as its
+    /// row was read.
+    fn told(&mut self, asking: &[&Waiting]) {
+        let waiting: HashMap<&str, usize> = (asking.iter())
+            .map(|agent| (agent.bot.as_str(), agent.open))
+            .collect();
         let listed = std::mem::take(&mut self.agents.listed);
         let (mut moved, mut held) = (Vec::new(), 0);
         self.agents.listed = (listed.into_iter())
-            .filter_map(|agent| listed_told(agent, waiting, &mut moved, &mut held))
+            .filter_map(|agent| listed_told(agent, &waiting, &mut moved, &mut held))
             .collect();
+        // One the pane did not list was at rest, or a task's helper, which
+        // no group counted: its name until a read has its title.
+        let project = crate::project::lead_project(&self.lead).unwrap_or(&self.name);
+        let joined: Vec<status::Listed> = (asking.iter())
+            .filter(|agent| !self.agents.steps().any(|listed| listed.bot == agent.bot))
+            .map(|agent| {
+                if !agent.helper {
+                    moved.push((Group::Idle, Group::NeedsYou));
+                }
+                status::Listed {
+                    bot: agent.bot.clone(),
+                    name: crate::short(&agent.bot, project, &self.lead),
+                    state: status::NEEDS_YOU.to_owned(),
+                    group: Group::NeedsYou,
+                    ..Default::default()
+                }
+            })
+            .collect();
+        // Before the other tasks, as those that need the person are listed.
+        let at = (self.agents.listed.iter())
+            .position(|agent| !agent.lead && agent.run.is_none())
+            .unwrap_or(self.agents.listed.len());
+        self.agents.listed.splice(at..at, joined);
         let needs_you = held
             + waiting
                 .values()
@@ -132,6 +159,18 @@ impl Project {
     pub fn is_project(&self) -> bool {
         self.lead.ends_with(".lead")
     }
+}
+
+/// An agent waiting on the person, as the store's one follow has it.
+pub struct Waiting {
+    pub bot: String,
+    /// The questions it has open: none while only a call is held.
+    pub open: usize,
+    /// The lead whose row counts it, found as a read finds it (`lead_of`).
+    pub lead: String,
+    /// Whether another task made it: a read counts it only while it waits
+    /// or failed.
+    pub helper: bool,
 }
 
 /// The state of the most pressing of `rows`, in **States**' order, the
@@ -373,19 +412,17 @@ impl View {
 
     /// The rows as `base` counted them (a read's, or kept from one), told
     /// what waits on the person as the store's one follow says it now
-    /// ([`crate::elsewhere`]): each agent waiting, the questions it has
-    /// open, and the lead whose row counts it, found as a read finds it
-    /// (`lead_of`). Each time from `base`, never from rows told before, so
-    /// a question answered since `base` was counted is counted nowhere,
-    /// however often the follow changed, and one asked since is counted
-    /// in its row, until a read counts them again.
-    pub fn told(&mut self, base: &[Project], waiting: &[(String, usize, String)], now: u64) {
-        let mut each: HashMap<&str, HashMap<&str, usize>> = HashMap::new();
-        for (bot, open, lead) in waiting {
-            each.entry(lead).or_default().insert(bot, *open);
+    /// ([`crate::elsewhere`]). Each time from `base`, never from rows told
+    /// before, so a question answered since `base` was counted is counted
+    /// nowhere, however often the follow changed, and one asked since is
+    /// counted in its row, until a read counts them again.
+    pub fn told(&mut self, base: &[Project], waiting: &[Waiting], now: u64) {
+        let mut each: HashMap<&str, Vec<&Waiting>> = HashMap::new();
+        for agent in waiting {
+            each.entry(&agent.lead).or_default().push(agent);
         }
         let every: HashMap<&str, usize> = (waiting.iter())
-            .map(|(bot, open, _)| (bot.as_str(), *open))
+            .map(|agent| (agent.bot.as_str(), agent.open))
             .collect();
         let mut projects = base.to_vec();
         for project in &mut projects {
@@ -1394,6 +1431,50 @@ mod tests {
         }
     }
 
+    fn waiting(bot: &str, open: usize, helper: bool) -> Waiting {
+        Waiting {
+            bot: bot.into(),
+            open,
+            lead: "calc.lead".into(),
+            helper,
+        }
+    }
+
+    /// An idle task that asks since the rows were counted is listed in the
+    /// pane, above the tasks that work, and leaves the idle count; a
+    /// helper, which no group counted, is listed and leaves none.
+    #[test]
+    fn a_task_that_asks_since_the_rows_were_counted_is_listed_and_idle_no_more() {
+        let mut calc = project("calc.lead", "Calculator", "/h/calc", (0, 0, 1));
+        calc.counts.idle = 2;
+        calc.agents = status::Agents {
+            project: "Calculator".into(),
+            counts: calc.counts,
+            listed: vec![listed("calc.lead", "idle"), listed("calc.b", "working")],
+        };
+        let mut view = View::new("calc.lead");
+        view.set(vec![calc], NOW);
+        let base = view.projects.clone();
+        let asks = [waiting("calc.a", 1, false), waiting("calc.b.h", 2, true)];
+        view.told(&base, &asks, NOW);
+        let row = &view.projects[0];
+        assert_eq!(
+            (row.counts.needs_you, row.counts.working, row.counts.idle),
+            (3, 1, 1)
+        );
+        assert_eq!(row.agents.counts, row.counts);
+        let pane: Vec<_> = (status::agents_drawn(&row.agents, None, 40).iter())
+            .map(|(line, _)| line.to_string())
+            .collect();
+        assert_eq!(
+            pane,
+            [" ○ Calculator  lead", "   ? a", "   ? b.h", "   ● b"]
+        );
+        // Answered: as it was counted.
+        view.told(&base, &[], NOW);
+        assert_eq!(view.projects, base);
+    }
+
     /// Rows kept from an earlier read show what the follow says waits on
     /// the person now: questions answered since count no more, in the
     /// row, the head, the pane's agents and a pin, and an agent the row
@@ -1436,7 +1517,7 @@ mod tests {
             ]
         );
         let base = view.projects.clone();
-        let calc = |bot: &str, open| (bot.to_owned(), open, "calc.lead".to_owned());
+        let calc = |bot: &str, open| waiting(bot, open, false);
         // a1 asked again, two open; the others answered; calc.b's call is
         // held for the person; calc.k is still held on its key, which the
         // follow does not tell.
