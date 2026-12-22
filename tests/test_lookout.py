@@ -131,8 +131,8 @@ class LookoutTests(ModelFixture):
         """Code mode off, before the tool host starts: the test's model
         calls Sonny's tools itself, where code mode keeps them for scripts
         from the host's first look at the config, midway through a test."""
-        (self.path / '.agent').mkdir(exist_ok=True)
-        (self.path / '.agent/config.toml').write_text('[sonny]\ncode_mode = false\n')
+        (self.path / '.sonny').mkdir(exist_ok=True)
+        (self.path / '.sonny/config.toml').write_text('[sonny]\ncode_mode = false\n')
 
     def host(self):
         """The tool host, which answers Sonny's tools and tells the lookout
