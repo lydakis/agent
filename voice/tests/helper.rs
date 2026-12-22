@@ -292,7 +292,18 @@ fn a_newer_audio_half_takes_the_mic_and_the_older_one_says_whose_window_took_it(
         older_out.read_to_end(&mut out).unwrap();
         out
     });
-    std::thread::sleep(Duration::from_millis(500));
+    // Each half writes its pid once it holds the lock. Started before the
+    // older one holds it, the newer would take it first and then be the one
+    // to move, and the older never end.
+    let lock = home.join(".agent/sonny/voice.lock");
+    let holds = |pid: u32| {
+        let until = std::time::Instant::now() + Duration::from_secs(30);
+        while std::fs::read_to_string(&lock).unwrap_or_default() != pid.to_string() {
+            assert!(std::time::Instant::now() < until, "{pid} holds the lock");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    };
+    holds(older.id());
     let mut newer = audio("planner");
     let newer_in = newer.stdin.take().unwrap();
     // The older one lets go and ends by itself, its pipe still open.
@@ -300,16 +311,7 @@ fn a_newer_audio_half_takes_the_mic_and_the_older_one_says_whose_window_took_it(
     assert!(status.success(), "{status:?}");
     let words = audio_words(&heard.join().unwrap());
     assert_eq!(words, vec![json!({"type": "moved", "to": "planner"})]);
-    // The newer one writes its pid once it holds the lock.
-    let lock = home.join(".agent/sonny/voice.lock");
-    let until = std::time::Instant::now() + Duration::from_secs(3);
-    while std::fs::read_to_string(&lock).unwrap() != newer.id().to_string() {
-        assert!(
-            std::time::Instant::now() < until,
-            "the newer half holds the lock"
-        );
-        std::thread::sleep(Duration::from_millis(25));
-    }
+    holds(newer.id());
     drop(older_in);
     drop(newer_in);
     newer.wait().unwrap();

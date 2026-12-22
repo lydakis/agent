@@ -11065,56 +11065,66 @@ impl Database {
         anchor: Option<(i64, &[u8])>,
         joined: &mut Joined,
     ) -> Result<Vec<u8>> {
-        let mut statement = self.conn.prepare_cached(concat!(
-            "SELECT ",
-            unpacked!(),
-            ",thinking FROM nodes WHERE id=?"
-        ))?;
+        let mut statement = self
+            .conn
+            .prepare_cached("SELECT item,packed,thinking FROM nodes WHERE id=?")?;
         // A stub replaces its result without the result's row being read.
         let mut stubs = self
             .conn
             .prepare_cached("SELECT item FROM stubs WHERE node=?")?;
+        // Packed items unpack through one zstd context for the batch.
+        let (mut unpacker, mut unpacked) = (None, Vec::new());
         let mut out = Vec::new();
-        for &id in ids {
-            if let Ok(at) = marks.binary_search_by_key(&id, |(id, _)| *id) {
-                joined.send(&mut out, &marks[at].1);
-            }
-            // The anchor's mark goes into its item, or as spaces when the
-            // item can't take it, so the item's length counts it either way.
-            let mark = anchor.and_then(|(at, mark)| (at == id).then_some(mark));
-            let send = |joined: &mut Joined, out: &mut Vec<u8>, item: &[u8]| match mark {
-                Some(mark) => joined.send(out, &super::context::anchored(item, mark)),
-                None => joined.send(out, item),
-            };
-            // A digest replaces its result as a stub does
-            // ([`CompactionPlan::digests`]).
-            if let Some((_, item)) = replaced.iter().find(|(node, _)| *node == id) {
-                send(joined, &mut out, item);
-                continue;
-            }
-            if id <= elided
-                && let Some(stub) = stubs
-                    .query_row([id], |r| Ok(r.get_ref(0)?.as_blob()?.to_vec()))
-                    .optional()?
-            {
-                send(joined, &mut out, &stub);
-                continue;
-            }
-            let padding = mark.map_or(0, <[u8]>::len);
-            statement.query_row([id], |r| {
-                let item = r.get_ref(0)?.as_blob()?;
+        // One read transaction for the batch, not one per item.
+        self.snapshot(|| {
+            for &id in ids {
+                if let Ok(at) = marks.binary_search_by_key(&id, |(id, _)| *id) {
+                    joined.send(&mut out, &marks[at].1);
+                }
+                // The anchor's mark goes into its item, or as spaces when the
+                // item can't take it, so the item's length counts it either way.
+                let mark = anchor.and_then(|(at, mark)| (at == id).then_some(mark));
+                let send = |joined: &mut Joined, out: &mut Vec<u8>, item: &[u8]| match mark {
+                    Some(mark) => joined.send(out, &super::context::anchored(item, mark)),
+                    None => joined.send(out, item),
+                };
+                // A digest replaces its result as a stub does
+                // ([`CompactionPlan::digests`]).
+                if let Some((_, item)) = replaced.iter().find(|(node, _)| *node == id) {
+                    send(joined, &mut out, item);
+                    continue;
+                }
+                if id <= elided
+                    && let Some(stub) = stubs
+                        .query_row([id], |r| Ok(r.get_ref(0)?.as_blob()?.to_vec()))
+                        .optional()?
+                {
+                    send(joined, &mut out, &stub);
+                    continue;
+                }
+                let padding = mark.map_or(0, <[u8]>::len);
+                let mut rows = statement.query([id])?;
+                let r = rows.next()?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+                let item = r.get_ref(0)?.as_blob().map_err(rusqlite::Error::from)?;
+                let item = match r.get::<_, Option<i64>>(1)? {
+                    Some(len) => {
+                        let len = len as usize;
+                        super::pack::unpack_into(&mut unpacker, item, len, &mut unpacked)?
+                    }
+                    None => item,
+                };
                 if reasoning && strip.strips(id) && super::context::reasoning(item) {
                     out.resize(out.len() + padding, b' ');
-                    return Ok(());
+                    continue;
                 }
-                let item = match (strip.strips(id) && r.get::<_, i64>(1)? > 0)
+                let item = match (strip.strips(id) && r.get::<_, i64>(2)? > 0)
                     .then(|| super::without_thinking(item))
                     .flatten()
                 {
                     // Thinking was all it held: left out.
                     Some(kept) if kept.is_empty() => {
                         out.resize(out.len() + padding, b' ');
-                        return Ok(());
+                        continue;
                     }
                     Some(kept) => std::borrow::Cow::Owned(kept),
                     None => std::borrow::Cow::Borrowed(item),
@@ -11124,9 +11134,9 @@ impl Database {
                     Some(kept) => send(joined, &mut out, &kept),
                     None => send(joined, &mut out, &item),
                 }
-                Ok(())
-            })?;
-        }
+            }
+            Ok(())
+        })?;
         Ok(out)
     }
     /// Every companion, by name, as `put_companion` kept it.
