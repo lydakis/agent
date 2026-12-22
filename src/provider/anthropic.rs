@@ -2,7 +2,7 @@
 //! content-block events and stored as one native item, including thinking
 //! signatures so tool-using turns can continue.
 use super::{
-    Completion, Delta, Frame, ModelTokens, Speed, ToolCall, Usage, detail_of, unparsed,
+    Completion, Delta, Frame, ModelTokens, Speed, ToolCall, Usage, Writing, detail_of, unparsed,
     valid_call_id,
 };
 use crate::{Error, Result, fail, fail_with};
@@ -178,8 +178,15 @@ impl State {
                     }
                     _ => return fail("unsupported_content"),
                 };
+                let writing = match &started {
+                    Block::Text { .. } => Some(Writing::Text),
+                    Block::Thinking { .. } | Block::Redacted(_) => Some(Writing::Thinking),
+                    Block::ToolUse { .. } | Block::ServerTool { .. } => Some(Writing::ToolCall),
+                    // Not the model's own words.
+                    Block::Fallback(_) | Block::ServerResult(_) => None,
+                };
                 self.blocks.push(started);
-                Ok(Frame::Output)
+                Ok(Frame::Output(writing, 0))
             }
             Some("content_block_delta") => {
                 let delta = &event["delta"];
@@ -203,7 +210,7 @@ impl State {
                         return match self.block(&event["index"])? {
                             Block::Text { citations, .. } => {
                                 citations.push(citation);
-                                Ok(Frame::Output)
+                                Ok(Frame::Output(Some(Writing::Text), 0))
                             }
                             _ => fail("invalid_content"),
                         };
@@ -223,14 +230,14 @@ impl State {
                     }
                     ("signature_delta", Block::Thinking { signature, .. }) => {
                         signature.push_str(&part);
-                        Ok(Frame::Output)
+                        Ok(Frame::Output(Some(Writing::Thinking), part.len()))
                     }
                     (
                         "input_json_delta",
                         Block::ToolUse { input, .. } | Block::ServerTool { input, .. },
                     ) => {
                         input.push_str(&part);
-                        Ok(Frame::Output)
+                        Ok(Frame::Output(Some(Writing::ToolCall), part.len()))
                     }
                     _ => fail("invalid_content"),
                 }
