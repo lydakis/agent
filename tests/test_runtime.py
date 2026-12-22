@@ -473,9 +473,13 @@ class Model(http.server.BaseHTTPRequestHandler):
                               for name, arguments in calls]
                     for n, item in enumerate(output):
                         item['call_id'] = f'script-{done}' + (f'.{n}' if n else '')
-                    # `script_says`: words the model writes beside the calls.
-                    if getattr(self.server, 'script_says', None):
-                        text = self.server.script_says
+                    # `script_says`: words the model writes beside the calls,
+                    # the same each round or a list of one a round.
+                    says = getattr(self.server, 'script_says', None)
+                    if isinstance(says, list):
+                        says = says[done]
+                    if says:
+                        text = says
                         output.insert(0, {'type': 'message', 'role': 'assistant',
                                           'content': [{'type': 'output_text', 'text': text}]})
                 else:
