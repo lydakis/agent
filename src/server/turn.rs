@@ -317,7 +317,8 @@ fn batches(ids: &[i64], sizes: &[u32], pictured: &[i32]) -> Vec<Vec<i64>> {
 
 /// Stored items read batch by batch and joined by commas, each batch after
 /// the items the ones before it held. A batch can come back empty when
-/// every item in it held only replayed thinking.
+/// every item in it held only replayed thinking. `tailed` is whether the
+/// request sends a message after them.
 #[allow(clippy::too_many_arguments)]
 fn item_chunks(
     store: Store,
@@ -328,6 +329,7 @@ fn item_chunks(
     marks: Arc<[(i64, Bytes)]>,
     replaced: Arc<[(i64, Bytes)]>,
     anchor: Option<(i64, Bytes)>,
+    tailed: bool,
 ) -> impl futures_util::Stream<Item = std::io::Result<Bytes>> + Send + 'static {
     stream::unfold((0, Joined::default()), move |(index, joined)| {
         let (store, chunks, marks, replaced) = (
@@ -353,6 +355,7 @@ fn item_chunks(
                         &marks,
                         &replaced,
                         anchor.as_ref().map(|(id, mark)| (*id, &mark[..])),
+                        (&chunks[index + 1..], tailed),
                         &mut joined,
                     )?;
                     Ok((bytes, joined))
@@ -1866,6 +1869,7 @@ impl Turn {
                 marks.clone(),
                 Arc::from([]),
                 anchor.clone(),
+                !tail.is_empty(),
             ));
             if tail.is_empty() {
                 items.boxed()
@@ -4053,6 +4057,7 @@ impl Turn {
                         Arc::from([]),
                         digests.clone(),
                         None,
+                        true,
                     ))
                     .chain(stream::iter([Ok(tail.clone())]))
                     .boxed()

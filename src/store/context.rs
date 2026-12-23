@@ -324,6 +324,17 @@ pub fn without_thinking(item: &[u8]) -> Option<Vec<u8>> {
 /// content in their place, as long as it is stored, so a request sends the
 /// length the store counted.
 pub(crate) fn without_blank_text(item: &[u8]) -> Option<Vec<u8>> {
+    may_be_blank(item)
+        .then(|| without_blocks(item, without_blank_blocks))
+        .flatten()
+}
+
+/// A Messages item with the blocks `keep` gives for its content's, and
+/// spaces after them up to its stored length; empty when there are none.
+fn without_blocks<'a>(
+    item: &'a [u8],
+    keep: impl FnOnce(&[&'a serde_json::value::RawValue]) -> Option<Vec<std::borrow::Cow<'a, str>>>,
+) -> Option<Vec<u8>> {
     #[derive(serde::Deserialize)]
     struct Message<'a> {
         #[serde(rename = "role")]
@@ -331,14 +342,11 @@ pub(crate) fn without_blank_text(item: &[u8]) -> Option<Vec<u8>> {
         #[serde(borrow)]
         content: &'a serde_json::value::RawValue,
     }
-    if !may_be_blank(item) {
-        return None;
-    }
     let encoded = std::str::from_utf8(item).ok()?;
     let message: Message<'_> = serde_json::from_str(encoded).ok()?;
     let blocks: Vec<&serde_json::value::RawValue> =
         serde_json::from_str(message.content.get()).ok()?;
-    let kept = without_blank_blocks(&blocks)?;
+    let kept = keep(&blocks)?;
     if kept.is_empty() {
         return Some(Vec::new());
     }
@@ -351,6 +359,77 @@ pub(crate) fn without_blank_text(item: &[u8]) -> Option<Vec<u8>> {
     out.resize(end, b' ');
     out.extend_from_slice(&item[end..]);
     Some(out)
+}
+
+/// The calls of the provider's own tools an Anthropic item makes and the
+/// calls it answers, each left out where the item holds both halves. The
+/// halves go apart when Claude calls its own tool and a bot's in one
+/// message: its own runs once the results of the bot's are in, and answers
+/// at the start of the next message (Anthropic's server tools guide, "Mixing
+/// server tools and client tools in one turn", read 2026-12-23).
+pub(crate) fn hosted_halves(item: &[u8]) -> (Vec<String>, Vec<String>) {
+    #[derive(serde::Deserialize)]
+    struct Message<'a> {
+        #[serde(borrow)]
+        content: Vec<Block<'a>>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Block<'a> {
+        #[serde(rename = "type", borrow)]
+        kind: std::borrow::Cow<'a, str>,
+        id: Option<String>,
+        tool_use_id: Option<String>,
+    }
+    let (mut calls, mut answers) = (Vec::new(), Vec::new());
+    // Most items hold neither; a substring search skips parsing them.
+    if [&b"\"server_tool_use\""[..], b"_tool_result\""]
+        .iter()
+        .all(|kind| memchr::memmem::find(item, kind).is_none())
+    {
+        return (calls, answers);
+    }
+    let Ok(message) = serde_json::from_slice::<Message<'_>>(item) else {
+        return (calls, answers);
+    };
+    for block in message.content {
+        if block.kind == "server_tool_use" {
+            calls.extend(block.id);
+        } else if block.kind.ends_with("_tool_result")
+            && let Some(id) = block.tool_use_id
+        {
+            match calls.iter().position(|call| *call == id) {
+                Some(at) => drop(calls.remove(at)),
+                None => answers.push(id),
+            }
+        }
+    }
+    (calls, answers)
+}
+
+/// An Anthropic item without the hosted calls `calls` names, with spaces
+/// after its content in their place as [`without_blank_text`] leaves them:
+/// `None` when it names none, empty when they are all it holds.
+pub(crate) fn without_hosted_calls(item: &[u8], calls: &[String]) -> Option<Vec<u8>> {
+    #[derive(serde::Deserialize)]
+    struct Block<'a> {
+        #[serde(rename = "type", borrow)]
+        kind: std::borrow::Cow<'a, str>,
+        id: Option<String>,
+    }
+    if calls.is_empty() {
+        return None;
+    }
+    without_blocks(item, |blocks| {
+        let kept = (blocks.iter())
+            .filter(|block| {
+                !serde_json::from_str::<Block<'_>>(block.get()).is_ok_and(|block| {
+                    block.kind == "server_tool_use"
+                        && block.id.is_some_and(|id| calls.contains(&id))
+                })
+            })
+            .map(|block| std::borrow::Cow::Borrowed(block.get()));
+        Some(kept.collect())
+    })
 }
 
 /// An Anthropic item with `mark`, a cache breakpoint's `,"cache_control":`
@@ -818,7 +897,8 @@ pub fn is_message(item: &[u8]) -> bool {
 
 /// Whether a stored item of the model's output calls a tool whose result
 /// follows it: a Responses call, or an assistant message with a `tool_use`
-/// block. A server tool's call carries its own result.
+/// block. A server tool's call is none: the provider answers it
+/// ([`hosted_halves`]).
 pub fn calls_tool(item: &[u8]) -> bool {
     #[derive(serde::Deserialize)]
     struct Item<'a> {
@@ -995,6 +1075,42 @@ mod tests {
         ] {
             assert_eq!(marked(item.clone()), item);
         }
+    }
+
+    #[test]
+    fn a_hosted_call_is_told_from_its_answer_and_leaves_spaces() {
+        let search = |id: &str| json!({"type":"server_tool_use","id":id,"name":"web_search","input":{"query":"q"}});
+        let answer =
+            |id: &str| json!({"type":"web_search_tool_result","tool_use_id":id,"content":[]});
+        let shell = json!({"type":"tool_use","id":"t","name":"shell","input":{}});
+        let item = |blocks: Vec<serde_json::Value>| {
+            json!({"role":"assistant","content":blocks})
+                .to_string()
+                .into_bytes()
+        };
+        let halves = |blocks| hosted_halves(&item(blocks));
+        let id = |id: &str| vec![id.to_owned()];
+        assert_eq!(halves(vec![search("a"), answer("a")]), (vec![], vec![]));
+        assert_eq!(
+            halves(vec![answer("a"), search("b"), shell.clone()]),
+            (id("b"), id("a"))
+        );
+        assert_eq!(
+            hosted_halves(
+                br#"{"role":"user","content":[{"type":"text","text":"\"server_tool_use\""}]}"#
+            ),
+            (vec![], vec![])
+        );
+        let both = item(vec![search("a"), shell.clone()]);
+        assert_eq!(without_hosted_calls(&both, &[]), None);
+        let sent = without_hosted_calls(&both, &id("a")).unwrap();
+        assert_eq!(sent.len(), both.len());
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&sent).unwrap()["content"],
+            json!([shell])
+        );
+        let alone = item(vec![search("a")]);
+        assert_eq!(without_hosted_calls(&alone, &id("a")), Some(Vec::new()));
     }
 
     #[test]
