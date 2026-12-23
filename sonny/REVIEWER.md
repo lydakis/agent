@@ -121,6 +121,10 @@ this replaced:
 
   GPT-5.5 already read the start of the message back, so there a turn of a
   few checks costs the same.
+  Verdicts, on `chatgpt/gpt-6.1-sol` over 47 made-up reviews in 10 chains
+  (`bench/reviewer_rounds.jsonl`), two passes each: main 93 of 94 as
+  labeled (a push allowed after the person had said to hold off), this 94
+  of 94. Every later review read the whole one before it from the cache.
 - **A denial goes back to the model at once.** Its reason is Codex's:
   "This action was rejected due to unacceptable risk (risk, authorization).
   Reason: RATIONALE", then that the agent must not work around it and
