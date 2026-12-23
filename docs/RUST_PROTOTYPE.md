@@ -6303,7 +6303,11 @@ backs off, and both retry within the two minutes before the model hears of them.
 results, and Anthropic's API gets its hosted server tool, `web_search_20260209`
 for Claude 4.6 and later but Haiku, `web_search_20250305` otherwise; the
 provider runs both, its blocks and citations are kept in the history as sent,
-and a `pause_turn` stop asks again without a new message. A ChatGPT plan login,
+and a `pause_turn` stop asks again without a new message. When Claude searches
+and calls a bot's tool in one message, the search waits for the tool's result
+and its answer opens the next reply. The API refuses a request with anything
+else in between, so once a steer or an interrupt comes there, requests leave
+the search out. The history keeps it. A ChatGPT plan login,
 Claude on Bedrock, Bedrock runtime's OpenAI route and any other gateway offer none: `create` refuses the tool
 there with `web_search_unavailable`, and `ready` says per provider whether it
 searches (`web_search`). It runs without approval, as Codex's does.
@@ -6377,7 +6381,8 @@ summarizer reads the span up to the cut, which ends with a whole exchange:
 every call in it has its result, and the tail begins with the model's
 next output, or with a steer absorbed after that exchange, so no call is
 separated from its result on either side and a steer at the boundary goes
-verbatim.
+verbatim. A round that opens with the answer to a hosted search of the round
+before is no boundary for the same reason.
 
 The turn's prompt stays in view whole, and so does every message sent to
 the turn before the cut: a steer or an attached message. The compaction

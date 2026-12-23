@@ -21192,6 +21192,36 @@ and zero warnings.
 `store_jobs_per_turn` is identical (`6.007` vs `6.007`); zero daemon failures
 and zero warnings.
 
+## A hosted search left open, 2026-12-23
+
+A request now leaves out a hosted search of Claude's that something other
+than tool results follows before its answer. Reading the history for a
+request adds two substring searches per stored item, on the storage thread:
+0.9 ms over 2,000 items of 4 KB (8 MB), the best of 50 passes. Only an item
+with a search still open is parsed again, and only then are the items after
+it read ahead, up to the first that is not a tool result. No store job, task
+or per-bot memory is added.
+
+Matched screen on a 4-core Linux x86_64 container against `a63ae21`, two
+alternating rounds, daemon benches only:
+
+| Bench | Measure | Base | Head | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 44.707 | 43.309 | -3.1% |
+| admission | burst submit p99, ms | 6.979 | 7.708 | +10.4% |
+| completion | release to terminal p99, ms | 16.345 | 14.451 | -11.6% |
+| footprint | idle RSS, MiB | 19.9 | 21.607 | +8.6% |
+| footprint | per idle bot, KiB | 2.396 | 2.32 | -3.2% |
+| footprint | RSS after a turn each, MiB | 38.623 | 38.508 | -0.3% |
+| footprint | CPU per turn, ms | 1.306 | 1.341 | +2.7% |
+| footprint | written to disk per turn, KiB | 49.97 | 53.214 | +6.5% |
+| lifecycle | CPU, s | 0.755 | 0.825 | +9.3% |
+| lifecycle | p95 turn, ms | 581.51 | 594.897 | +2.3% |
+| lifecycle | peak RSS, MiB | 32.709 | 33.551 | +2.6% |
+
+Store work per turn did not rise, and no measure passed the screen's
+warning line.
+
 ## The audit trail indexed by bot, 2026-12-22
 
 One bot's page of the audit trail looked through every row written since its

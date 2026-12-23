@@ -821,6 +821,21 @@ def thinking_binding(request, before, host):
     return 'sig:' + hashlib.sha256(json.dumps(bound, sort_keys=True).encode()).hexdigest()[:16]
 
 
+def open_searches(messages):
+    """The hosted searches a request leaves open, which run once every call
+    beside them is answered, and those that can't: anything but tool results
+    follows the message, as the API refuses it."""
+    waiting, refused = [], []
+    for index, message in enumerate(messages):
+        answered = {b['tool_use_id'] for m in messages[index:index + 1] + [
+            next((m for m in messages[index + 1:] if m['role'] == 'assistant'), {'content': []})]
+            for b in m['content'] if b['type'] == 'web_search_tool_result'}
+        calls = [b['id'] for b in message['content'] if b['type'] == 'server_tool_use' and b['id'] not in answered]
+        only_results = all(b['type'] == 'tool_result' for m in messages[index + 1:] for b in m['content'])
+        (waiting if only_results else refused).extend(calls)
+    return waiting, refused
+
+
 class AnthropicModel(http.server.BaseHTTPRequestHandler):
     """Synthetic Anthropic Messages endpoint: thinking, text, tool_use, tool_result.
     With `bind_thinking` set on the server, signatures bind to the conversation
@@ -861,6 +876,17 @@ class AnthropicModel(http.server.BaseHTTPRequestHandler):
             assert request['model'] in ('synthetic-claude', 'synthetic-claude-2', 'synthetic-claude-3',
                                         'claude-opus-5-5', 'claude-opus-4-8',
                                         *getattr(self.server, 'more_models', ())) and request['stream']
+            searching, refused = open_searches(request['messages'])
+            if refused:
+                body = json.dumps({'type': 'error', 'error': {'type': 'invalid_request_error', 'message':
+                    f'`web_search` tool use with id `{refused[0]}` was found without a corresponding '
+                    '`web_search_tool_result` block'}}).encode()
+                self.send_response(400)
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                self.wfile.flush()
+                return
             # The API refuses blank text wherever a message holds it.
             if any(b['type'] == 'text' and not b['text'].strip()
                    for m in request['messages'] for b in m['content']):
@@ -1077,6 +1103,11 @@ class AnthropicModel(http.server.BaseHTTPRequestHandler):
                 # A paused turn, resent as it stood: finish the answer.
                 blocks.append({'type': 'text', 'text': 'resumed'})
                 stop = 'end_turn'
+            elif searching:
+                # The search left open runs now, and answers first.
+                blocks = [{'type': 'web_search_tool_result', 'tool_use_id': searching[0], 'content': []},
+                          {'type': 'text', 'text': 'found'}]
+                stop = 'end_turn'
             elif last['content'][0]['type'] == 'tool_result':
                 # A result that says 'silent' is answered with nothing at all,
                 # as a reply after a reaction with nothing to add.
@@ -1123,6 +1154,14 @@ class AnthropicModel(http.server.BaseHTTPRequestHandler):
                 elif user.startswith('shell:'):
                     blocks.append({'type': 'tool_use', 'id': 'toolu_1', 'name': 'shell',
                                    'input': {'command': user[6:]}})
+                    stop = 'tool_use'
+                elif user.startswith('both:'):
+                    # A hosted search and a command in one message: the
+                    # search waits for the command's result.
+                    blocks += [{'type': 'server_tool_use', 'id': 'srvtoolu_1', 'name': 'web_search',
+                                'input': {'query': 'rust'}},
+                               {'type': 'tool_use', 'id': 'toolu_1', 'name': 'shell',
+                                'input': {'command': user[5:]}}]
                     stop = 'tool_use'
                 elif user.startswith('search:'):
                     # The hosted search runs here, and the server pauses the
@@ -1932,6 +1971,44 @@ class AnthropicRuntimeTests(unittest.TestCase):
         # Nothing ran here, and the search needed no approval.
         events = client.request('events', bot='Bob', after=0, limit=64)['result']['events']
         self.assertFalse([e for e in events if e['event'].startswith('tool_')])
+
+    def test_a_search_beside_a_command_is_sent_until_a_message_comes_before_its_answer(self):
+        # Claude's search waits for the command called beside it, and the API
+        # takes only that command's result before the search's answer. A
+        # steer or an interrupt in between leaves the search out, there and
+        # in every request after it, so the bot goes on.
+        kinds = lambda message: [b['type'] for b in message['content']]
+        for between in (None, 'steer', 'interrupt'):
+            with self.subTest(between=between):
+                client, model, path = self.start()
+                client.request('create', bot='Bob', workspace=str(path), effort='low',
+                               tools=['echo', 'shell', 'web_search'])
+                gate = path / 'gate'
+                command = f'touch {path}/began; until [ -e {gate} ]; do sleep .02; done'
+                turn = client.request('submit', bot='Bob', request_id='b1', prompt=f'both:{command}')['result']['message']
+                deadline = time.monotonic() + 5
+                while not (path / 'began').exists() and time.monotonic() < deadline:
+                    time.sleep(.02)
+                if between == 'steer':
+                    client.request('submit', bot='Bob', request_id='b2', prompt='and this', delivery='steer')
+                elif between == 'interrupt':
+                    client.request('interrupt', bot='Bob', turn=turn)
+                gate.touch()
+                end = client.finished(turn)['data']
+                self.assertEqual(end['status'], 'interrupted' if between == 'interrupt' else 'completed', end)
+                turn = client.request('submit', bot='Bob', request_id='b3', prompt='hello')['result']['message']
+                self.assertEqual(client.finished(turn)['data']['status'], 'completed')
+                _, *after = [model.requests.get(timeout=1) for _ in range(model.requests.qsize())]
+                self.assertEqual(len(after), 1 if between == 'interrupt' else 2)
+                called = ['thinking', 'tool_use'] if between else ['thinking', 'server_tool_use', 'tool_use']
+                self.assertEqual([kinds(r['messages'][1]) for r in after], [called] * len(after))
+                if not between:
+                    self.assertEqual(kinds(after[-1]['messages'][3]), ['web_search_tool_result', 'text'])
+                # The history keeps the call as the model made it.
+                events = client.request('events', bot='Bob', after=0, limit=256)['result']['events']
+                first = next(e for e in events if e['event'] == 'message')
+                item = node_item(client, 'Bob', first['data']['node'])['result']
+                self.assertEqual(kinds(item), ['thinking', 'server_tool_use', 'tool_use'])
 
     def test_a_hosted_search_kept_for_steps_is_not_declared(self):
         client, model, path = self.start()

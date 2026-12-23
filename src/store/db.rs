@@ -3049,6 +3049,8 @@ enum Part {
     Message,
     /// The model's output that calls a tool, whose result follows it.
     Call,
+    /// The model's output that answers a hosted call of the round before.
+    Answer,
     /// The model's other output: a reply, or its reasoning.
     Output,
 }
@@ -3058,6 +3060,8 @@ impl Part {
             Part::Result
         } else if !super::context::model_output(item) {
             Part::Message
+        } else if !super::context::hosted_halves(item).1.is_empty() {
+            Part::Answer
         } else if super::context::calls_tool(item) {
             Part::Call
         } else {
@@ -3069,20 +3073,20 @@ impl Part {
             Part::Result => "result",
             Part::Message => "message",
             Part::Call => "call",
-            Part::Output => "output",
+            Part::Answer | Part::Output => "output",
         }
     }
     /// Whether a cut may fall at `next`, the item after this one: the
     /// start of a round, after a tool result and not one, so no call is
-    /// parted from its result; or a message someone sent the bot after
-    /// another message or after the model's reply (a steer or note after
-    /// the prompt, another note, or the words the model answered with), so
-    /// a turn of notes and replies with no rounds can be split, as Pi cuts
-    /// at any message but a tool result.
+    /// parted from its result, a hosted one included; or a message someone
+    /// sent the bot after another message or after the model's reply (a
+    /// steer or note after the prompt, another note, or the words the model
+    /// answered with), so a turn of notes and replies with no rounds can be
+    /// split, as Pi cuts at any message but a tool result.
     fn starts(self, next: Part) -> bool {
         match self {
-            Part::Result => next != Part::Result,
-            Part::Message | Part::Output => next == Part::Message,
+            Part::Result => !matches!(next, Part::Result | Part::Answer),
+            Part::Message | Part::Answer | Part::Output => next == Part::Message,
             Part::Call => false,
         }
     }
@@ -11128,6 +11132,7 @@ impl Database {
             &[],
             &[],
             None,
+            (&[], false),
             &mut Joined::default(),
         )
     }
@@ -11138,7 +11143,10 @@ impl Database {
     /// the item it goes before, is an item of its own sent ahead of it.
     /// Each of `replaced`, by the id of the item it stands for, is sent in
     /// that item's place. The item `anchor` names takes its cache
-    /// breakpoint ([`super::context::anchored`]).
+    /// breakpoint ([`super::context::anchored`]). `after` is what the
+    /// request sends after these: the ids to come, and whether a message
+    /// follows the last. A hosted call goes only with its answer, or while
+    /// nothing but tool results follows it ([`Self::unanswered`]).
     #[allow(clippy::too_many_arguments)]
     pub fn items_sent(
         &self,
@@ -11149,6 +11157,7 @@ impl Database {
         marks: &[(i64, bytes::Bytes)],
         replaced: &[(i64, bytes::Bytes)],
         anchor: Option<(i64, &[u8])>,
+        after: (&[Vec<i64>], bool),
         joined: &mut Joined,
     ) -> Result<Vec<u8>> {
         let mut statement = self
@@ -11163,7 +11172,7 @@ impl Database {
         let mut out = Vec::new();
         // One read transaction for the batch, not one per item.
         self.snapshot(|| {
-            for &id in ids {
+            for (index, &id) in ids.iter().enumerate() {
                 if let Ok(at) = marks.binary_search_by_key(&id, |(id, _)| *id) {
                     joined.send(&mut out, &marks[at].1);
                 }
@@ -11215,6 +11224,19 @@ impl Database {
                     Some(kept) => std::borrow::Cow::Owned(kept),
                     None => std::borrow::Cow::Borrowed(item),
                 };
+                let (mut calls, _) = super::context::hosted_halves(&item);
+                if !calls.is_empty() {
+                    let later = ids[index + 1..].iter().chain(after.0.iter().flatten());
+                    calls = self.unanswered(calls, later, after.1)?;
+                }
+                let item = match super::context::without_hosted_calls(&item, &calls) {
+                    Some(kept) if kept.is_empty() => {
+                        joined.skip(&mut out, item.len() + padding);
+                        continue;
+                    }
+                    Some(kept) => kept.into(),
+                    None => item,
+                };
                 match super::context::without_blank_text(&item) {
                     Some(kept) if kept.is_empty() => joined.skip(&mut out, item.len() + padding),
                     Some(kept) => send(joined, &mut out, &kept),
@@ -11224,6 +11246,35 @@ impl Database {
             Ok(())
         })?;
         Ok(out)
+    }
+    /// Those of a message's hosted `calls` a request can't send: the API
+    /// runs one when only tool results follow its message, and refuses the
+    /// request when anything else comes before its answer. A steer or an
+    /// interrupt between the two leaves one so for good.
+    fn unanswered<'a>(
+        &self,
+        mut calls: Vec<String>,
+        later: impl Iterator<Item = &'a i64>,
+        message_follows: bool,
+    ) -> Result<Vec<String>> {
+        let mut item =
+            self.conn
+                .prepare_cached(concat!("SELECT ", unpacked!(), " FROM nodes WHERE id=?"))?;
+        for id in later {
+            let answers = item.query_row([id], |r| {
+                let item = r.get_ref(0)?.as_blob()?;
+                Ok((!super::context::is_tool_result(item))
+                    .then(|| super::context::hosted_halves(item).1))
+            })?;
+            if let Some(answers) = answers {
+                calls.retain(|call| !answers.contains(call));
+                return Ok(calls);
+            }
+        }
+        if !message_follows {
+            calls.clear();
+        }
+        Ok(calls)
     }
     /// Every companion, by name, as `put_companion` kept it.
     pub fn companions(&self) -> Result<Vec<(String, String)>> {
