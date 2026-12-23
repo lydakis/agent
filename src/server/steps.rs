@@ -34,8 +34,8 @@ use agent_runtime::{
     fail_with,
     output::{self, Output},
     store::{
-        ArtifactLines, Capture, ProcessKind, Resumed, Retained, StepAsk, StepOpened, Stepped,
-        Store, WaitEnd,
+        ArtifactLines, Capture, DeferredStep, ProcessKind, Resumed, Retained, StepAsk, StepOpened,
+        StepPlanned, Stepped, Store, WaitEnd,
     },
     tools::{Metrics, Outcome, POLL_YIELD_MS, Prepared, ReadSource, Slot},
 };
@@ -133,6 +133,10 @@ pub(super) struct Steps {
     /// Steps counted since start, for `stats`.
     pub(super) ran: u64,
     pub(super) refused: u64,
+    /// Calls with a `tool_result` write currently in flight on the writer:
+    /// read-only steps for those calls route through `step_open` on the writer
+    /// so they serialize strictly behind the in-flight answer.
+    answering: HashMap<Call, usize>,
     /// Steps whose terminal polls are parked, by their waiters.
     parked: HashMap<Waiter, (Key, u64)>,
 }
@@ -156,6 +160,11 @@ struct Flight {
     /// Rejoined while its end was being kept, its reply perhaps framed for
     /// the asker before: told its end as the store keeps it instead.
     retold: bool,
+    /// Planned on the reader pool for a pure read-only step; nothing is
+    /// written to the store until `close_step` commits `step_run`.
+    deferred: Option<DeferredStep>,
+    /// True once `close_step` dispatches `step_run` for this flight.
+    deferred_commit: bool,
 }
 
 impl Flight {
@@ -184,6 +193,8 @@ impl Flight {
             stopped: None,
             orphaned: false,
             retold: false,
+            deferred: None,
+            deferred_commit: false,
         }
     }
 }
@@ -494,6 +505,7 @@ impl Service {
                 "no step runs while the daemon is held; ask again after resume",
             );
         }
+        self.calls_ended();
         self.steps.fly(
             Flight::new(session, output, request, ask, Some(prepared), State::Asked),
             self.registry.wide(turn::PARALLEL_CALLS),
@@ -576,7 +588,9 @@ impl Service {
             flight.state = State::Deciding;
             steps.storing += 1;
             let (asked, serial) = (flight.ask.clone(), flight.serial);
-            let captured = steps.captured.get(&call_of(&key)).cloned();
+            let call = call_of(&key);
+            let defer = read_only(flight.prepared.as_ref()) && !steps.answering.contains_key(&call);
+            let captured = steps.captured.get(&call).cloned();
             let store = self.store.clone();
             steps.jobs.spawn(async move {
                 let mut asked = asked;
@@ -590,18 +604,50 @@ impl Service {
                         db.step_open(&asked, captured, handles_now())
                     })
                 };
-                let opened = match open(asked.clone(), captured).await {
-                    Ok(StepOpened::Learn { capture }) => {
-                        learn_links(&capture, &mut asked).await;
-                        match open(asked, Some(capture)).await {
-                            Ok(StepOpened::Learn { .. }) => Err(Error::with(
-                                "invalid_step",
-                                "the step's links could not be read",
-                            )),
-                            opened => opened,
+                let open_with_links = |mut asked: StepAsk, captured| async move {
+                    match open(asked.clone(), captured).await {
+                        Ok(StepOpened::Learn { capture }) => {
+                            learn_links(&capture, &mut asked).await;
+                            match open(asked, Some(capture)).await {
+                                Ok(StepOpened::Learn { .. }) => Err(Error::with(
+                                    "invalid_step",
+                                    "the step's links could not be read",
+                                )),
+                                opened => opened,
+                            }
                         }
+                        opened => opened,
                     }
-                    opened => opened,
+                };
+                let opened = if defer {
+                    let plan = |asked: StepAsk, captured| {
+                        store.read("step_plan", move |db| {
+                            db.step_plan(&asked, captured, handles_now())
+                        })
+                    };
+                    match plan(asked.clone(), captured.clone()).await {
+                        Ok(StepPlanned::Deferred(deferred)) => Ok(StepOpened::Deferred(deferred)),
+                        Ok(StepPlanned::Learn { capture }) => {
+                            learn_links(&capture, &mut asked).await;
+                            match plan(asked.clone(), Some(capture.clone())).await {
+                                Ok(StepPlanned::Deferred(deferred)) => {
+                                    Ok(StepOpened::Deferred(deferred))
+                                }
+                                Ok(StepPlanned::Learn { .. }) => Err(Error::with(
+                                    "invalid_step",
+                                    "the step's links could not be read",
+                                )),
+                                // Refused, gated, confined, or error: decide authoritatively on the writer.
+                                Ok(StepPlanned::Open) | Err(_) => {
+                                    open_with_links(asked, Some(capture)).await
+                                }
+                            }
+                        }
+                        // Refused, gated, confined, or error: decide authoritatively on the writer.
+                        Ok(StepPlanned::Open) | Err(_) => open_with_links(asked, captured).await,
+                    }
+                } else {
+                    open_with_links(asked, captured).await
                 };
                 (key, serial, Done::Opened(opened))
             });
@@ -641,10 +687,28 @@ impl Service {
                 }
                 let flight = self.steps.take(&key).expect("a flight");
                 let closed = match flight.stopped {
-                    Some(why) if closed.is_ok() => Err(stopped(why)),
+                    Some(why)
+                        if closed.is_ok()
+                            || (flight.deferred_commit
+                                && closed.as_ref().is_err_and(call_gone)) =>
+                    {
+                        Err(stopped(why))
+                    }
                     _ => closed,
                 };
-                self.steps.ran += 1;
+                if flight.deferred_commit
+                    && let Err(ref error) = closed
+                    && flight.stopped.is_none()
+                {
+                    let owner = (self.steps.captured.get(&call_of(&key)))
+                        .is_none_or(|capture| capture.bot.name == flight.ask.bot);
+                    if owner && call_gone(error) {
+                        self.steps.forget(&call_of(&key));
+                    }
+                    self.steps.refused += 1;
+                } else {
+                    self.steps.ran += 1;
+                }
                 match closed {
                     Ok(Answer::Line(_)) if flight.retold && !flight.orphaned => {
                         let (bot, id, store) =
@@ -688,6 +752,7 @@ impl Service {
                 | StepOpened::Refused { capture, .. }
                 | StepOpened::Pending { capture, .. },
             ) => Some(capture.clone()),
+            Ok(StepOpened::Deferred(deferred)) => Some(deferred.capture.clone()),
             // Taken up in the job that asked, never brought back here.
             Ok(StepOpened::Learn { .. }) | Err(_) => None,
         };
@@ -702,6 +767,11 @@ impl Service {
         }
         match opened {
             Ok(StepOpened::Run { capture, confined }) => self.line_step(key, capture, confined),
+            Ok(StepOpened::Deferred(deferred)) => {
+                let capture = deferred.capture.clone();
+                self.steps.flights.get_mut(&key).expect("a flight").deferred = Some(deferred);
+                self.line_step(key, capture, false);
+            }
             Ok(StepOpened::Learn { .. }) => unreachable!("links are read in the job that asked"),
             Ok(StepOpened::Refused { reply: refused, .. }) => {
                 let flight = self.steps.take(&key).expect("a flight");
@@ -759,15 +829,7 @@ impl Service {
                 let flight = self.steps.take(&key).expect("a flight");
                 let owner = (self.steps.captured.get(&call_of(&key)))
                     .is_none_or(|capture| capture.bot.name == flight.ask.bot);
-                if owner
-                    && matches!(
-                        error.code.as_str(),
-                        "no_pending_call"
-                            | "call_already_answered"
-                            | "stale_turn"
-                            | "turn_not_found"
-                    )
-                {
+                if owner && call_gone(&error) {
                     self.steps.forget(&call_of(&key));
                 }
                 self.steps.refused += 1;
@@ -828,6 +890,14 @@ impl Service {
             flight.stopped = held;
         }
         if let Some(why) = flight.stopped {
+            // A deferred read-only step has written nothing to the store yet:
+            // drop it directly, as `State::Asked` does.
+            if flight.deferred.is_some() {
+                let flight = self.steps.take(&key).expect("a flight");
+                reply(&mut self.steps, &flight, Err(stopped(why)));
+                self.pump_steps();
+                return;
+            }
             flight.state = State::Ending;
             self.close_step(key, Err(stopped(why)));
             return;
@@ -1090,6 +1160,16 @@ impl Service {
         if let State::Running { command: true, .. } = flight.state {
             self.steps.commands -= 1;
         }
+        // A deferred read-only step stopped before committing wrote nothing to
+        // SQLite and had no side effects: drop it directly.
+        if flight.deferred.is_some()
+            && let Some(why) = flight.stopped
+        {
+            let flight = self.steps.take(&key).expect("a flight");
+            reply(&mut self.steps, &flight, Err(stopped(why)));
+            self.pump_steps();
+            return;
+        }
         flight.state = State::Ending;
         self.close_step(key, ran);
         self.pump_steps();
@@ -1098,7 +1178,12 @@ impl Service {
     /// End a step that was marked started: its outputs kept, its end
     /// committed, then its reply.
     fn close_step(&mut self, key: Key, ran: Result<Outcome>) {
-        let flight = self.steps.flights.get(&key).expect("a flight");
+        let flight = self.steps.flights.get_mut(&key).expect("a flight");
+        let deferred = flight.deferred.take();
+        if deferred.is_some() {
+            flight.deferred_commit = true;
+        }
+        let ask = deferred.is_some().then(|| flight.ask.clone());
         let (turn, id, serial) = (key.0, flight.ask.id(), flight.serial);
         // The reply's id, as encoded, is part of what its pictures share.
         let envelope = ENVELOPE
@@ -1203,11 +1288,24 @@ impl Service {
                 Ok(built) => built,
                 Err(error) => return (key, serial, Done::Closed(Err(error), None)),
             };
-            let closed = store
-                .op("step_close", move |db| {
-                    db.step_close(turn, &id, &outcome, error.as_deref(), handles_now())
-                })
-                .await;
+            let closed = match deferred {
+                Some(deferred) => {
+                    let ask = ask.expect("ask for deferred step");
+                    store
+                        .op("step_run", move |db| {
+                            db.step_run(&ask, &deferred, &outcome, error.as_deref(), handles_now())
+                        })
+                        .await
+                        .map(|()| None)
+                }
+                None => {
+                    store
+                        .op("step_close", move |db| {
+                            db.step_close(turn, &id, &outcome, error.as_deref(), handles_now())
+                        })
+                        .await
+                }
+            };
             let (closed, resumed) = match closed {
                 Ok(resumed) => (Ok(reply), resumed),
                 Err(error) => (Err(error), None),
@@ -1239,6 +1337,14 @@ impl Service {
                 reply(&mut self.steps, &flight, Err(stopped(why)));
             }
             State::Lined { .. } => {
+                if flight.deferred.is_some() {
+                    let flight = self.steps.take(key).expect("a flight");
+                    let flights = &self.steps.flights;
+                    (self.steps.line).left(|entry| Steps::lined(flights, entry));
+                    reply(&mut self.steps, &flight, Err(stopped(why)));
+                    self.pump_steps();
+                    return;
+                }
                 flight.state = State::Ending;
                 let flights = &self.steps.flights;
                 (self.steps.line).left(|entry| Steps::lined(flights, entry));
@@ -1276,6 +1382,29 @@ impl Service {
         if owner.is_none_or(|owner| owner == bot) {
             self.call_ended(turn, call_id, "the call was answered");
         }
+    }
+
+    /// Note that a `tool_result` write for `(turn, call_id)` is in flight on
+    /// the writer so concurrent read-only steps serialize behind it.
+    pub(super) fn answering_call(&mut self, turn: i64, call_id: &str) {
+        *self
+            .steps
+            .answering
+            .entry((turn, call_id.into()))
+            .or_default() += 1;
+    }
+
+    /// A `tool_result` write for `(turn, call_id)` landed: release its
+    /// in-flight marker and drain ended-call notices.
+    pub(super) fn answered_call(&mut self, turn: i64, call_id: Box<str>) {
+        let call: Call = (turn, call_id);
+        if let Some(count) = self.steps.answering.get_mut(&call) {
+            *count -= 1;
+            if *count == 0 {
+                self.steps.answering.remove(&call);
+            }
+        }
+        self.calls_ended();
     }
 
     /// An answered call ended: its steps stopped, and what it captured let
@@ -1372,6 +1501,29 @@ impl Service {
 /// How a step the daemon stopped answers.
 fn stopped(why: &'static str) -> Error {
     Error::with("step_stopped", why)
+}
+
+/// Pure read-only daemon step tools that have no side effects, hold no
+/// process slot, never pause their call, and never park, so ungated
+/// unconfined calls can plan on the reader pool and commit once in `step_run`.
+fn read_only(prepared: Option<&Prepared>) -> bool {
+    matches!(
+        prepared,
+        Some(
+            Prepared::Read { .. }
+                | Prepared::Echo(_)
+                | Prepared::History { .. }
+                | Prepared::HistoryAudit(_)
+                | Prepared::HistorySearch { .. }
+        )
+    )
+}
+
+fn call_gone(error: &Error) -> bool {
+    matches!(
+        error.code.as_str(),
+        "no_pending_call" | "call_already_answered" | "stale_turn" | "turn_not_found"
+    )
 }
 
 fn failed_task() -> Error {
@@ -2367,6 +2519,8 @@ mod tests {
                 stopped: None,
                 orphaned: false,
                 retold: false,
+                deferred: None,
+                deferred_commit: false,
             },
         );
         (steps.by_session.entry(1).or_default()).insert(key.clone());
