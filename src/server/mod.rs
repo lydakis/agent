@@ -6872,13 +6872,6 @@ impl Service {
             task.enter_ahead().await;
             let mut exit = contained(task.execute(cancelled.clone())).await;
             task.leave_ahead().await;
-            // Read here, not by the service, which every other turn waits on.
-            let steer = match &exit {
-                turn::Exit::Finished(_) => None,
-                turn::Exit::Parked | turn::Exit::Paced(_) => {
-                    steer_at_park(&task.store, &bot, id).await
-                }
-            };
             // An interrupt that came as the turn parked, after it last
             // looked, still ends it: its requester was told it would.
             if !matches!(exit, turn::Exit::Finished(_))
@@ -6916,14 +6909,19 @@ impl Service {
                 }
                 turn::Exit::Parked => {
                     task.drop_after();
+                    // Let go first: an interrupt during the read ends the
+                    // parked turn itself, and answers that it did.
+                    drop(cancelled);
+                    let steer = steer_at_park(&task.store, &bot, id).await;
                     Ok(Reaped::Parked { steer })
                 }
                 turn::Exit::Paced(at) => {
                     task.drop_after();
+                    drop(cancelled);
+                    let steer = steer_at_park(&task.store, &bot, id).await;
                     Ok(Reaped::Paced { at: *at, steer })
                 }
             };
-            drop(cancelled);
             (bot, id, task_id, result)
         });
     }
