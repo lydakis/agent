@@ -109,7 +109,7 @@ fn epoch_ms() -> i64 {
 const USAGE: &str = "usage: sonny reviewer [--tag TAG] [--model PROVIDER/MODEL] [--effort LEVEL] [--speed SPEED] [--note FILE] [--store PATH] [--socket PATH]";
 
 /// `sonny reviewer`: the flags over the person's `[reviewer]` in
-/// ~/.agent/config.toml, then `AGENT_MODEL` for the model, and
+/// ~/.sonny/config.toml, then `AGENT_MODEL` for the model, and
 /// `AGENT_REVIEWER_NOTE` for the note.
 pub fn run(args: &[String]) -> std::result::Result<(), String> {
     let env = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
@@ -280,7 +280,7 @@ async fn serve(settings: Settings) -> Result<i32> {
         judge::pick(settings.model.as_deref(), settings.caller.as_deref()).ok_or_else(|| {
             Error::with(
                 "model_required",
-                "auto needs a reviewer model: pass --model PROVIDER/MODEL, or set [reviewer] model in ~/.agent/config.toml or AGENT_MODEL",
+                "auto needs a reviewer model: pass --model PROVIDER/MODEL, or set [reviewer] model in ~/.sonny/config.toml or AGENT_MODEL",
             )
         })?;
     // An approver the daemon refuses the tag never replaces the base of
@@ -950,14 +950,27 @@ fn own_home(given: &[String]) -> Option<policy::Home> {
 fn own_home_in(home: PathBuf, given: &[String]) -> policy::Home {
     // Each kept place as `$HOME` spells it, and its real path where that
     // differs.
+    // The agent's home is each of the person's (the other one too, where
+    // it is there: its settings and rules are as much the person's).
     let places: Vec<(PathBuf, Option<PathBuf>, policy::Kept)> = (policy::KEPT.iter())
-        .map(|(name, kept)| {
-            let place = match kept {
-                policy::Kept::Agent => agent_client::config::home_in(&home),
-                policy::Kept::Agents => home.join(name),
+        .flat_map(|(name, kept)| {
+            let places = match kept {
+                policy::Kept::Agent => {
+                    let mut homes = vec![agent_client::config::home_in(&home)];
+                    for other in [".agent", ".sonny"].map(|name| home.join(name)) {
+                        if !homes.contains(&other) && other.is_dir() {
+                            homes.push(other);
+                        }
+                    }
+                    homes
+                }
+                policy::Kept::Agents => vec![home.join(name)],
             };
+            places.into_iter().map(|place| (place, *kept))
+        })
+        .map(|(place, kept)| {
             let real = agent_client::files::real(&place).filter(|real| *real != place);
-            (place, real, *kept)
+            (place, real, kept)
         })
         .collect();
     let mut folders = Vec::new();
@@ -2478,6 +2491,31 @@ mod tests {
             reaches_home(&linked, "write", &arguments, &changed, Some(&folder), true),
             Some(policy::Kept::Agents)
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_write_to_the_other_homes_settings_is_the_persons_to_allow() {
+        let dir = std::env::temp_dir().join(format!("sonny-other-home-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let other = dir.join(".sonny");
+        std::fs::create_dir_all(&other).unwrap();
+        // This test binary's agent home is `~/.agent`; the person runs
+        // Sonny too, so `~/.sonny` is theirs as much.
+        let home = own_home_in(dir.clone(), &[]);
+        for path in [
+            dir.join(".agent/config.toml"),
+            other.join("config.toml"),
+            other.join("rules/x"),
+        ] {
+            let arguments = json!({"path": path, "content": "x"});
+            let changed = changed_paths("write", &arguments);
+            assert_eq!(
+                reaches_home(&home, "write", &arguments, &changed, Some(&dir), true),
+                Some(policy::Kept::Agent),
+                "{path:?}"
+            );
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

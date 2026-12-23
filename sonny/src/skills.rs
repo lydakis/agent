@@ -1,14 +1,14 @@
 //! Sonny's skills and roles, written into the person's `~/.agents/skills`
 //! and `~/.agents/agents`, where every agent finds them and the person can
-//! edit them, and the scripts in `~/.agent` they run.
+//! edit them, and the scripts in `~/.sonny` they run.
 use std::path::{Path, PathBuf};
 
 /// What every agent of Sonny's leans on: the lead's and tasks' roles (and
 /// the superlead's, which a project opts into; and the voice's, which
 /// `/voice` tells its voice model, in `~/.agents/voice`), the memory, plan, margin, zen,
 /// coordination, commons (with boards), workflow and automation skills, the nightly cleanup's,
-/// agent-browser's and agent-desktop's own when they are installed, and `~/.agent/memory` and
-/// `~/.agent/automation`, which run this Sonny. Written at each start, so they
+/// agent-browser's and agent-desktop's own when they are installed, and `~/.sonny/memory` and
+/// `~/.sonny/automation`, which run this Sonny. Written at each start, so they
 /// lead to this copy.
 pub fn install_own() {
     for (name, text) in crate::project::builtins() {
@@ -62,7 +62,7 @@ pub fn install_own() {
             eprintln!("sonny: {error}");
         }
     }
-    // An older Sonny's `~/.agent/project`, for what the new_project tool
+    // An older Sonny's `~/.sonny/project`, for what the new_project tool
     // does now.
     let project = state.join("project");
     if std::fs::read_to_string(&project).is_ok_and(|text| {
@@ -189,7 +189,7 @@ fn install_files(name: &str, files: &[(&str, &str, u32)]) -> Option<PathBuf> {
 /// Where Sonny notes what it last wrote of each skill: a line of
 /// `FINGERPRINT FILE` for each file.
 fn records(home: &Path) -> PathBuf {
-    crate::own::folder_in(home).join("skills")
+    agent_client::config::home_in(home).join("skills")
 }
 
 /// The fingerprints Sonny last wrote of `name`'s files, if it noted any.
@@ -377,7 +377,9 @@ pub fn install_role(name: &str, text: &str) -> Option<PathBuf> {
 /// file Sonny never noted, or a link, is the person's.
 fn install_role_in(home: &Path, name: &str, text: &str) -> Option<PathBuf> {
     let path = home.join(".agents/agents").join(format!("{name}.md"));
-    let record = crate::own::folder_in(home).join("agents").join(name);
+    let record = agent_client::config::home_in(home)
+        .join("agents")
+        .join(name);
     let noted = format!("{}\n", crate::project::fingerprint(text));
     let now = match std::fs::symlink_metadata(&path) {
         Ok(meta) if meta.file_type().is_symlink() => return None,
@@ -450,13 +452,13 @@ pub const UPGRADE_ORIGIN: &str = "sonny.upgrade";
 
 /// Where Sonny sets its new text of a skill or role the person edited.
 fn upgrades(home: &Path) -> PathBuf {
-    crate::own::folder_in(home).join("upgrades")
+    agent_client::config::home_in(home).join("upgrades")
 }
 
 /// Where Sonny keeps whole what it last wrote of each, which is what an
 /// edited one started from.
 fn shipped(home: &Path) -> PathBuf {
-    crate::own::folder_in(home).join("shipped")
+    agent_client::config::home_in(home).join("shipped")
 }
 
 /// The skills and roles set beside the person's edits that no bot was
@@ -574,7 +576,7 @@ const FEATURES: &str = include_str!("../FEATURES.md");
 
 /// Where this Sonny's register is, for agents to read.
 fn register(home: &Path) -> PathBuf {
-    crate::own::folder_in(home).join("FEATURES.md")
+    agent_client::config::home_in(home).join("FEATURES.md")
 }
 
 /// The register as the person last heard of it.
@@ -585,7 +587,7 @@ fn heard(home: &Path) -> PathBuf {
 /// The setup steps an upgrade offered the person, a line each, so none is
 /// offered twice.
 fn offered(home: &Path) -> PathBuf {
-    crate::own::folder_in(home).join("offered")
+    agent_client::config::home_in(home).join("offered")
 }
 
 fn offered_in(home: &Path) -> Vec<String> {
@@ -595,7 +597,7 @@ fn offered_in(home: &Path) -> Vec<String> {
 /// The upgrade steps a bot was asked to do, a line `ID KEY` each, KEY
 /// naming the Sonny that asked, so none is asked twice of one Sonny.
 fn tried(home: &Path) -> PathBuf {
-    crate::own::folder_in(home).join("tried")
+    agent_client::config::home_in(home).join("tried")
 }
 
 /// Which Sonny asks: its register, which every feature's change edits.
@@ -637,7 +639,10 @@ fn queue_news(
     offers: &[crate::setup::Step],
     steps: &[crate::upgrade::Step],
 ) {
-    keep(&crate::own::folder_in(home), &[("FEATURES.md", features)]);
+    keep(
+        &agent_client::config::home_in(home),
+        &[("FEATURES.md", features)],
+    );
     match std::fs::read_to_string(heard(home)) {
         Err(_) => {
             keep(&shipped(home), &[("FEATURES.md", features)]);
@@ -1202,14 +1207,14 @@ mod tests {
         assert!(install_role_in(&home, "lead", "three").is_none());
         assert!(install_in(&home, "plan", &files("two")).is_none());
         assert_eq!(std::fs::read_to_string(&role).unwrap(), "two, mine");
-        let staged = home.join(".agent/sonny/upgrades/agents/lead.md");
+        let staged = agent_client::config::home_in(&home).join("upgrades/agents/lead.md");
         assert_eq!(std::fs::read_to_string(&staged).unwrap(), "three");
         let upgrades = upgraded_in(&home).unwrap();
         // Claimed: a second Sonny starting at once has none to tell.
         assert!(upgraded_in(&home).is_none());
         let note = upgrades.note();
         assert!(note.starts_with(UPGRADED), "{note}");
-        let before = home.join(".agent/sonny/shipped/agents/lead.md");
+        let before = agent_client::config::home_in(&home).join("shipped/agents/lead.md");
         assert_eq!(std::fs::read_to_string(&before).unwrap(), "two");
         assert!(
             note.contains(&format!(
@@ -1230,7 +1235,7 @@ mod tests {
                     "skill",
                     "plan".to_owned(),
                     home.join(".agents/skills/plan"),
-                    home.join(".agent/sonny/upgrades/skills/plan")
+                    agent_client::config::home_in(&home).join("upgrades/skills/plan")
                 ),
             ]
         );
@@ -1258,7 +1263,7 @@ mod tests {
         assert!(upgraded_in(&home).is_none());
         // A claim a Sonny left as it stopped goes back after a while.
         install_role_in(&home, "lead", "five, offered");
-        let left = home.join(".agent/sonny/upgrades/claims/1");
+        let left = agent_client::config::home_in(&home).join("upgrades/claims/1");
         take(&pending(&home), &left);
         assert!(upgraded_in(&home).is_none());
         let old = std::time::SystemTime::now() - CLAIM * 2;
@@ -1413,7 +1418,7 @@ mod tests {
             note.contains("This upgrade needs you to do these"),
             "{note}"
         );
-        let copy = home.join(".agent/sonny/upgrades/before/move");
+        let copy = agent_client::config::home_in(&home).join("upgrades/before/move");
         assert!(
             note.contains(&format!(
                 "- do move; copy a file of the person's to {} before you change it:\n  \

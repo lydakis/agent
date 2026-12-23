@@ -2500,8 +2500,8 @@ class CliTests(ModelFixture):
         if cmdline.exists():
             args = cmdline.read_text().split('\0')
             self.assertEqual([args[i + 1] for i, arg in enumerate(args) if arg == '--unreadable'],
-                             [str(home/'.agent'/'keys'), str(home/'.agent'/'sonny'/'programs'),
-                              str(home/'.agent'/'sonny'/'secrets'), str(home/'cookies'),
+                             [str(home/'.agent'/'keys'), str(home/'.agent'/'programs'),
+                              str(home/'.agent'/'secrets'), str(home/'cookies'),
                               str(home/'later'/'keys')])
         # A folder named from neither / nor ~/ is refused by name.
         config.write_text('[sandbox]\nunreadable = ["cookies"]\n')
@@ -2514,7 +2514,7 @@ class CliTests(ModelFixture):
         # The programs Sonny's tool host runs as the person: a command given
         # their folder, or Sonny's above it, neither reads nor replaces one.
         home = self.path/'home'
-        programs = home/'.agent'/'sonny'/'programs'
+        programs = home/'.agent'/'programs'
         program = programs/'agent-browser'/'bin'/'agent-browser-linux-x64'
         program.parent.mkdir(parents=True)
         program.write_text('#!/bin/sh\necho pinned\n')
@@ -2723,7 +2723,7 @@ class CliTests(ModelFixture):
         # from every sandbox: a sandboxed bot's write runs Agent by the
         # path its starter named, not by that name.
         home = self.path/'named-home'
-        names = home/'.agent'/'sonny'/'programs'/'names'
+        names = home/'.agent'/'programs'/'names'
         names.mkdir(parents=True)
         daemon = names/'sonny-daemon'
         try:

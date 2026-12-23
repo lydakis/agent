@@ -74,6 +74,7 @@ from bench.lookout_scale import cpu_seconds, rss_mib  # noqa: E402
 from bench.project_workspace import project_workspace  # noqa: E402
 from bench.sonny_screen import Screen, Tap  # noqa: E402
 from bench.synthetic_model import start  # noqa: E402
+from bench.targets import sonny_settings  # noqa: E402
 
 SIZES = {50: (5, 10), 5000: (50, 100), 10000: (100, 100)}
 LEFT, RIGHT, UP, DOWN, ESC, ENTER = b'\x1b[D', b'\x1b[C', b'\x1b[A', b'\x1b[B', b'\x1b', b'\r'
@@ -285,8 +286,7 @@ class Fleet:
         self.work = work
         work.mkdir(mode=0o700, parents=True)
         self.home, self.store, self.sock = work / 'home', work / 'state.sqlite', work / 'd.sock'
-        (self.home / '.agent').mkdir(parents=True)
-        (self.home / '.agent/config.toml').write_text('[sonny]\nchime = false\nsuggest = false\n')
+        sonny_settings(self.home, '[sonny]\nchime = false\nsuggest = false\n')
         self.env = {'PATH': os.environ['PATH'], 'HOME': str(self.home), 'TERM': 'xterm-256color',
                     'LANG': 'en_US.UTF-8'}
         self.folders = [work / 'w' / f'p{n}' for n in range(self.projects)]

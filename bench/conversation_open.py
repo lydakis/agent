@@ -70,6 +70,7 @@ from bench.lookout_scale import Conn  # noqa: E402
 from bench.project_workspace import project_workspace  # noqa: E402
 from bench.slow_socket import SlowSocket  # noqa: E402
 from bench.ui_loads import WORK, Fleet, evict, has, quiet  # noqa: E402
+from bench.targets import SONNY_HOMES, sonny_settings  # noqa: E402
 
 EXEC = {'name': 'exec', 'description': 'Run a script.',
         'parameters': {'type': 'object', 'properties': {}, 'additionalProperties': True},
@@ -321,8 +322,9 @@ def settled(window):
 def no_scheduler(fleet, screens):
     """Nothing reached for a scheduler: no job or unit in HOME, and no
     window said it tried."""
-    made = [p for p in (fleet.home / '.agent/automations/jobs', fleet.home / '.config/systemd/user',
-                        fleet.home / 'Library/LaunchAgents') if p.exists() and any(p.iterdir())]
+    made = [p for p in (*(fleet.home / home / 'automations/jobs' for home in SONNY_HOMES),
+                        fleet.home / '.config/systemd/user', fleet.home / 'Library/LaunchAgents')
+            if p.exists() and any(p.iterdir())]
     said = [line for lines in screens for line in lines if 'automations_unsupported' in line or 'systemd' in line]
     if made or said:
         raise RuntimeError(f'a window reached for a scheduler: {made} {said[:3]}')
@@ -361,8 +363,7 @@ def run(build, args, rich):
     fleet.sonny = build['sonny']
     # Nothing in this HOME reaches for a scheduler: no away scheduling, no
     # start at boot, and no user manager to find.
-    config = fleet.home / '.agent/config.toml'
-    config.write_text(config.read_text() + 'away_minutes = 0\nstart_at_boot = false\nauto_update = false\n')
+    sonny_settings(fleet.home, 'away_minutes = 0\nstart_at_boot = false\nauto_update = false\n')
     (fleet.work / 'run').mkdir(mode=0o700)
     fleet.env['XDG_RUNTIME_DIR'] = str(fleet.work / 'run')
     result = {'build': build['name'], 'cold': [], 'laps': [], 'switches': []}

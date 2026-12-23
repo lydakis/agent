@@ -26,7 +26,13 @@ from bench.link_wire import PROTOCOL, encode_binary, encode_json, read_frame
 from bench.targets import clean_env
 
 
-def probes(path, stop, pipe):
+def serving(links):
+    """The one of `links` the relay serves from, once it does."""
+    return next((link for link in links if (link / 'm.json').exists()), None)
+
+
+def probes(links, stop, pipe):
+    path = str(serving(links) / 'm.sock')
     samples = []
     with pipe:
         while not stop.is_set():
@@ -46,8 +52,9 @@ def probes(path, stop, pipe):
 
 def run(binary, size, calls):
     with tempfile.TemporaryDirectory(prefix='sonny-link-') as home:
-        link = Path(home) / '.agent/links'
-        path = str(link / 'm.sock')
+        # Where the build keeps its links: `~/.sonny`, or `~/.agent` for one
+        # from before Sonny had a home of its own. Known once it serves.
+        links = [Path(home) / name / 'links' for name in ('.sonny', '.agent')]
         with subprocess.Popen([binary, 'link', 'serve', 'm'], stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE, env={**clean_env(), 'HOME': home}) as server:
             # wait4 includes the child's pre-exec footprint. Start the relay
@@ -86,13 +93,15 @@ def run(binary, size, calls):
             ctx = multiprocessing.get_context('spawn')
             stop = ctx.Event()
             results, child = ctx.Pipe(duplex=False)
-            probe = ctx.Process(target=probes, args=(path, stop, child))
+            probe = ctx.Process(target=probes, args=(links, stop, child))
             try:
                 assert 'hello' in read_frame(server.stdout)[0]
                 server.stdin.write(encode_json({'hello': {'protocol': PROTOCOL, 'lends': {'calls': 16}}}))
                 server.stdin.flush()
-                while not (link / 'm.json').exists():
+                while not serving(links):
                     time.sleep(.001)
+                link = serving(links)
+                path = str(link / 'm.sock')
                 transfer(1)
                 probe.start()
                 child.close()

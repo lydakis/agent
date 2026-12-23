@@ -1,5 +1,5 @@
 //! What the person set in Sonny, kept for every folder it opens: the
-//! chime, the view and the text's width in `~/.agent/config.toml`'s
+//! chime, the view and the text's width in `~/.sonny/config.toml`'s
 //! `[sonny]`, as `/config` shows them. A missing or unreadable file is the
 //! defaults.
 

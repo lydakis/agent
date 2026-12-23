@@ -1,4 +1,4 @@
-//! Sonny's part of the person's `~/.agent/config.toml`: the one table,
+//! Sonny's part of the person's `~/.sonny/config.toml`: the one table,
 //! `[sonny]`, that agent leaves to Sonny. Sonny reads the whole file, the
 //! rest as agent does, and checks this table with its own rules, so a
 //! mistake in it stops Sonny alone. Every agent process Sonny starts is
@@ -591,7 +591,7 @@ pub struct Sonny {
     pub away_minutes: u64,
     /// Which tasks open in a tab of their own in the lead's multiplexer.
     pub task_tabs: TaskTabs,
-    /// How many task folders a store keeps in `~/.agent/worktrees`, as
+    /// How many task folders a store keeps in `~/.sonny/worktrees`, as
     /// Codex's app keeps its newest worktrees: past it, a new task's start
     /// removes the least recently active, as `remove_task` does, never one
     /// working, needing the person or holding uncommitted work. At least 1.
@@ -2052,7 +2052,7 @@ fn replace(path: &Path, text: &str) -> Result<(), String> {
     parse(text).map_err(|reason| format!("config_invalid: {}: {reason}", path.display()))?;
     if let Some(dir) = path.parent() {
         use std::os::unix::fs::DirBuilderExt;
-        // `~/.agent` is its owner's alone when a client makes it, as when
+        // `~/.sonny` is its owner's alone when a client makes it, as when
         // the daemon does; one that exists keeps its mode.
         std::fs::DirBuilder::new()
             .recursive(true)
@@ -2061,7 +2061,7 @@ fn replace(path: &Path, text: &str) -> Result<(), String> {
             .map_err(|e| unwritable(&e))?;
     }
     // The file keeps the mode it has (a person's `0600` stays theirs
-    // alone); a new one is its owner's alone, as `~/.agent` is.
+    // alone); a new one is its owner's alone, as `~/.sonny` is.
     let mode = std::fs::metadata(path)
         .map(|found| std::os::unix::fs::PermissionsExt::mode(&found.permissions()) & 0o777)
         .unwrap_or(0o600);

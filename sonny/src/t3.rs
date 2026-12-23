@@ -211,7 +211,7 @@ pub fn request(prompt: &str) -> &str {
 /// Where Sonny keeps what threads are which bots, and the tasks waiting
 /// for theirs.
 fn dir(of: &str) -> Option<PathBuf> {
-    Some(crate::own::folder()?.join("t3").join(of))
+    Some(agent_client::config::home()?.join("t3").join(of))
 }
 
 fn file_name(bot: &str) -> String {

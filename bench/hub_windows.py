@@ -34,6 +34,7 @@ from bench.lookout_scale import cpu_seconds, rss_mib  # noqa: E402
 from bench.project_workspace import project_workspace  # noqa: E402
 from bench.sonny_screen import Screen, Tap  # noqa: E402
 from bench.synthetic_model import start  # noqa: E402
+from bench.targets import sonny_settings  # noqa: E402
 
 LEFT, ESC = b'\x1b[D', b'\x1b'
 
@@ -79,8 +80,7 @@ def main():
 def run(args, work):
     agent, sonny = (str(Path(p).resolve()) for p in (args.agent, args.sonny))
     home, store, sock, tapped = work / 'home', work / 'state.sqlite', work / 'd.sock', work / 't.sock'
-    (home / '.agent').mkdir(parents=True)
-    (home / '.agent/config.toml').write_text('[sonny]\nchime = false\nsuggest = false\n')
+    sonny_settings(home, '[sonny]\nchime = false\nsuggest = false\n')
     server, url = start()
     env = {'PATH': os.environ['PATH'], 'HOME': str(home), 'TERM': 'xterm-256color', 'LANG': 'en_US.UTF-8'}
     folders = [work / f'p{n}' for n in range(args.projects)]

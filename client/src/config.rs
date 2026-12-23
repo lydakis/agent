@@ -643,19 +643,30 @@ fn named_home(given: &std::ffi::OsStr, home: Option<&Path>) -> Option<PathBuf> {
     }
 }
 
+/// The agent's home, then agent's own default home `~/.agent` where
+/// `AGENT_HOME` names another and `~/.agent` is there: a client that keeps
+/// a home of its own still keeps agent's settings and keys from its bots.
+pub fn homes() -> Vec<PathBuf> {
+    let mut homes: Vec<PathBuf> = home().into_iter().collect();
+    let default = (std::env::var_os("HOME").filter(|home| !home.is_empty()))
+        .map(|home| PathBuf::from(home).join(".agent"));
+    homes.extend(default.filter(|default| !homes.contains(default) && default.is_dir()));
+    homes
+}
+
 /// Where Sonny installs the pinned programs its tool host runs as the
-/// person, outside every sandbox, `sonny/programs` in the agent's home:
+/// person, outside every sandbox, `programs` in the agent's home:
 /// kept from agents ([`crate::hidden`]), so no bot, even one given the
 /// folder by name, replaces what runs next as the person.
 pub fn programs() -> Option<PathBuf> {
-    home().map(|home| home.join("sonny/programs"))
+    home().map(|home| home.join("programs"))
 }
 
-/// Where Sonny keeps the secrets the person gives agents,
-/// `sonny/secrets` in the agent's [`home`]: kept from agents ([`crate::hidden`]), each of
-/// which reads its own part of it again by its `readable` setting.
+/// Where Sonny keeps the secrets the person gives agents, `secrets` in the
+/// agent's home: kept from agents ([`crate::hidden`]), each of which reads
+/// its own part of it again by its `readable` setting.
 pub fn secrets() -> Option<PathBuf> {
-    home().map(|home| home.join("sonny/secrets"))
+    home().map(|home| home.join("secrets"))
 }
 
 /// Where the agent's clients keep the sockets of programs they run outside
@@ -1315,7 +1326,7 @@ mod tests {
         assert_eq!(home(), Some(person.join(".agent")));
         assert_eq!(home_in(Path::new("/h")), Path::new("/h/.agent"));
         assert_eq!(path(), Some(person.join(".agent/config.toml")));
-        assert_eq!(secrets(), Some(person.join(".agent/sonny/secrets")));
+        assert_eq!(secrets(), Some(person.join(".agent/secrets")));
         // Named: `~` read as the home, a relative path from here.
         let named = |given: &str| named_home(std::ffi::OsStr::new(given), Some(Path::new("/h")));
         assert_eq!(named("~/apps/.sonny"), Some("/h/apps/.sonny".into()));
