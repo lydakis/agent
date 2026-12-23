@@ -18435,6 +18435,7 @@ fn a_round_larger_than_a_catch_up_step_goes_whole_then_with_its_largest_results_
             &[],
             &digests,
             None,
+            (&[], false),
             &mut Default::default(),
         )
         .unwrap();
@@ -18963,6 +18964,7 @@ fn requests_leave_out_blank_text_at_the_length_the_store_counted() {
                     &[],
                     &[],
                     None,
+                    (&[], false),
                     &mut joined,
                 )
                 .unwrap();
@@ -18975,6 +18977,7 @@ fn requests_leave_out_blank_text_at_the_length_the_store_counted() {
                     &[],
                     &[],
                     None,
+                    (&[], false),
                     &mut joined,
                 )
                 .unwrap(),
@@ -18999,6 +19002,7 @@ fn requests_leave_out_blank_text_at_the_length_the_store_counted() {
                     &[],
                     &[],
                     anchor,
+                    (&[], false),
                     &mut Joined::default(),
                 )
                 .unwrap();
@@ -20287,6 +20291,150 @@ fn a_cut_inside_a_turn_may_start_at_a_steer_that_follows_a_result() {
         sent(&db, &window)[1]["content"][0]["text"],
         "use the other table"
     );
+}
+
+/// A running Anthropic turn whose first reply calls the hosted search and
+/// the shell, with the shell's result in: the turn, the prompt, the reply
+/// and the result.
+fn searching_turn(db: &mut Database) -> (i64, i64, i64, i64) {
+    db.create(
+        "Bob",
+        Some("/synthetic"),
+        Binding {
+            family: Family::Anthropic,
+            ..binding()
+        },
+    )
+    .unwrap();
+    let turn = db
+        .begin(
+            "Bob",
+            "r1",
+            "long task",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    let prompt = db.inspect("Bob").unwrap().head.unwrap();
+    let blocks = [
+        json!({"type":"server_tool_use","id":"s1","name":"web_search","input":{"query":"q"}}),
+        json!({"type":"tool_use","id":"c1","name":"shell","input":{}}),
+    ];
+    let (asked, result) = anthropic_round(db, turn, "c1", &blocks);
+    (turn, prompt, asked, result)
+}
+
+/// One reply of `blocks`, which call the shell as `call_id`, and that
+/// call's result.
+fn anthropic_round(db: &mut Database, turn: i64, call_id: &str, blocks: &[Value]) -> (i64, i64) {
+    let call = ToolCall {
+        custom: false,
+        name: "shell".into(),
+        call_id: call_id.into(),
+        arguments: "{}".into(),
+        links: Default::default(),
+    };
+    let reply = json!({"role":"assistant","content":blocks});
+    let entries = db
+        .append(
+            turn,
+            vec![serde_json::to_vec(&reply).unwrap().into()],
+            std::slice::from_ref(&call),
+            None,
+        )
+        .unwrap();
+    let asked = entries
+        .iter()
+        .find_map(|entry| entry["data"]["node"].as_i64())
+        .unwrap();
+    db.tool_start(turn, &call, false, false).unwrap();
+    let (_, entry) = db.tool_finish(turn, call_id, &result("ok")).unwrap();
+    (asked, entry["data"]["node"].as_i64().unwrap())
+}
+
+#[test]
+fn a_hosted_call_is_sent_only_while_its_answer_can_still_come() {
+    let mut db = db();
+    let (turn, prompt, asked, result) = searching_turn(&mut db);
+    let (answered, _) = anthropic_round(
+        &mut db,
+        turn,
+        "c2",
+        &[
+            json!({"type":"web_search_tool_result","tool_use_id":"s1","content":[]}),
+            json!({"type":"tool_use","id":"c2","name":"shell","input":{}}),
+        ],
+    );
+    let stored = db.items_by_ids(&[asked], 0, 0).unwrap().len();
+    // The search is sent while only results follow it and with its answer,
+    // whichever batch that comes in, and never once a message is between.
+    for (later, message_follows, searches) in [
+        (vec![], false, true),
+        (vec![], true, false),
+        (vec![vec![result]], false, true),
+        (vec![vec![result]], true, false),
+        (vec![vec![result], vec![answered]], true, true),
+        (vec![vec![result, prompt], vec![answered]], false, false),
+    ] {
+        let sent = db
+            .items_sent(
+                &[asked],
+                Strip::default(),
+                false,
+                0,
+                &[],
+                &[],
+                None,
+                (&later, message_follows),
+                &mut Joined::default(),
+            )
+            .unwrap();
+        let case = format!("later={later:?} message_follows={message_follows}");
+        assert_eq!(sent.len(), stored, "{case}");
+        let item: Value = serde_json::from_slice(&sent).unwrap();
+        let kinds: Vec<&str> = (item["content"].as_array().unwrap().iter())
+            .map(|block| block["type"].as_str().unwrap())
+            .collect();
+        let expected: &[&str] = if searches {
+            &["server_tool_use", "tool_use"]
+        } else {
+            &["tool_use"]
+        };
+        assert_eq!(kinds, expected, "{case}");
+    }
+}
+
+#[test]
+fn a_cut_inside_a_turn_keeps_a_hosted_call_with_its_answer() {
+    // The answer opens the reply after the call's round, so the cut that
+    // would fall between the two goes to the round after.
+    for answers in [false, true] {
+        let mut db = db();
+        let (turn, prompt, _, _) = searching_turn(&mut db);
+        let shell = |id: &str| json!({"type":"tool_use","id":id,"name":"shell","input":{}});
+        let mut blocks = vec![shell("c2")];
+        if answers {
+            blocks.insert(
+                0,
+                json!({"type":"web_search_tool_result","tool_use_id":"s1","content":[]}),
+            );
+        }
+        let (second, _) = anthropic_round(&mut db, turn, "c2", &blocks);
+        let plan = compaction_plan(&db, "Bob", 1, 64 << 10, 256).unwrap();
+        if answers {
+            assert!(plan.is_none(), "a cut parted the search from its answer");
+            let (third, _) = anthropic_round(&mut db, turn, "c3", &[shell("c3")]);
+            let plan = compaction_plan(&db, "Bob", 1, 64 << 10, 256)
+                .unwrap()
+                .unwrap();
+            assert_eq!((plan.cut, plan.pinned), (third, Some(prompt)));
+        } else {
+            let plan = plan.unwrap();
+            assert_eq!((plan.cut, plan.pinned), (second, Some(prompt)));
+        }
+    }
 }
 
 #[test]
@@ -33109,6 +33257,7 @@ fn items_sent_batches_stubs_packed_and_edge_cases_match_item_by_item() {
                     &marks,
                     &replaced,
                     anchor,
+                    (&[], false),
                     &mut joined,
                 )
                 .unwrap(),
@@ -33133,6 +33282,7 @@ fn items_sent_batches_stubs_packed_and_edge_cases_match_item_by_item() {
                         &marks,
                         &replaced,
                         anchor,
+                        (&[], false),
                         &mut Joined::default(),
                     )
                     .unwrap();
@@ -33153,6 +33303,7 @@ fn items_sent_batches_stubs_packed_and_edge_cases_match_item_by_item() {
                             &marks,
                             &replaced,
                             anchor,
+                            (&[], false),
                             &mut joined,
                         )
                         .unwrap(),
@@ -33175,6 +33326,7 @@ fn items_sent_batches_stubs_packed_and_edge_cases_match_item_by_item() {
             &marks,
             &replaced,
             None,
+            (&[], false),
             &mut Joined::default(),
         )
         .unwrap();
