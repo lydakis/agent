@@ -2130,17 +2130,33 @@ impl Screen {
             false => query.to_owned(),
         };
         let mut hits = Vec::new();
-        // Each line's text, read whole over its rows; only a line the
-        // query is in is read again for where its characters are drawn.
+        // On a line of printable ASCII each byte takes one cell. Keep
+        // where its rows start to place even a match across a wrap
+        // without mapping every grapheme to a cell.
         let mut text = String::new();
+        let mut starts = Vec::<(usize, usize, usize)>::new();
         let mut first = 0;
         for row in 0..=self.shown.len() {
             let shown = self.shown.get(row);
             if shown.is_none_or(|shown| shown.joins.is_none()) {
                 if text.contains(&query) {
-                    self.place(&query, fold, first..row, &mut hits);
+                    let mut spans = self.shown[first..row].iter().flat_map(|r| &r.line.spans);
+                    if spans.all(|s| s.content.bytes().all(|b| (b' '..=b'~').contains(&b))) {
+                        let spot = |byte| {
+                            let end = starts.partition_point(|&(start, _, _)| start <= byte);
+                            let (start, row, lead) = starts[end - 1];
+                            (row, lead + (byte - start))
+                        };
+                        for (from, found) in text.match_indices(&query) {
+                            let (row, col) = spot(from + found.len() - 1);
+                            hits.push((spot(from), (row, col + 1)));
+                        }
+                    } else {
+                        self.place(&query, fold, first..row, &mut hits);
+                    }
                 }
                 text.clear();
+                starts.clear();
                 first = row;
             }
             let Some(shown) = shown else {
@@ -2156,6 +2172,7 @@ impl Screen {
             // Past the row's lead, as its cells are below.
             let mut column = 0;
             let lead = shown.joins.unwrap_or(0);
+            starts.push((text.len(), row, lead));
             for span in spans {
                 let content = span.content.as_ref();
                 if column >= lead && content.is_ascii() {
@@ -4855,6 +4872,24 @@ mod tests {
             assert_eq!(screen.found(), Some((1, 1)), "{query}");
             let (start, end) = screen.finding.as_ref().unwrap().hits[0];
             assert_eq!(screen.text(start, end), text);
+        }
+    }
+
+    #[test]
+    fn find_places_matches_as_the_cells_do_across_spans_and_wraps() {
+        let line = Line::from(vec![
+            Span::raw("One two th"),
+            Span::raw("ree four One two three four"),
+        ]);
+        for width in 12..=36 {
+            let (screen, _) = screen(vec![line.clone()], width, 6);
+            for query in ["o", "One", "one two", "three", "four", "two three four"] {
+                let mut expected = Vec::new();
+                let fold = !query.chars().any(char::is_uppercase);
+                screen.place(query, fold, 0..screen.shown.len(), &mut expected);
+                assert!(!expected.is_empty(), "{width} {query}");
+                assert_eq!(screen.hits(query), expected, "{width} {query}");
+            }
         }
     }
 
