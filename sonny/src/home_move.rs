@@ -51,6 +51,9 @@ type Detached<'a> = dyn Fn(&Path) -> Result<Vec<String>, String> + 'a;
 /// End the processes holding a lock, but this one.
 type End<'a> = dyn Fn(&Path) -> Result<(), String> + 'a;
 
+/// Whether the fire of an automation, by its name, waits out a pause.
+type Waits<'a> = dyn Fn(&str) -> bool + 'a;
+
 /// The pause held on a store, as who pulled it and why, if one is.
 type Paused<'a> = dyn Fn(&Path) -> Result<Option<String>, String> + 'a;
 
@@ -502,17 +505,22 @@ fn move_now(homes: &Homes, outside: &Outside, mine: Option<(u64, u64)>) -> Resul
         (outside.put_back)();
         not_moved(why)
     };
-    // A paused daemon holds every fire until a person resumes it, which
-    // the move would wait out in vain. Those fires have sent nothing: each
-    // ends and is asked for again, so it goes from the new home, where the
-    // pause, kept in the store, holds it as before.
-    let mut paused = false;
-    for (store, _) in &listed {
-        if !paused && within(store) && held(store) {
-            paused = (outside.paused)(store).map_err(&refused)?.is_some();
+    // A paused daemon holds every fire on it until a person resumes it,
+    // which the move would wait out in vain. Those fires have sent
+    // nothing: each ends and is asked for again, so it goes from the new
+    // home, where the pause, kept in the store, holds it as before. A fire
+    // on a daemon not paused is waited for.
+    let mut paused = Vec::new();
+    for (store, socket) in &listed {
+        if within(store) && held(store) && (outside.paused)(store).map_err(&refused)?.is_some() {
+            paused.push((same(store), same(socket)));
         }
     }
-    let end = paused.then_some(outside.end);
+    let waits = |name: &str| {
+        let (store, socket) = target(&homes.old, name);
+        (paused.iter()).any(|(s, k)| store.as_ref() == Some(s) || socket.as_ref() == Some(k))
+    };
+    let end = (!paused.is_empty()).then_some((&waits as &Waits, outside.end));
     let ended = fires(&homes.old, mine, end).map_err(&refused)?;
     let automations = homes.old.join("automations");
     let places = crate::trigger::Places {
@@ -813,7 +821,11 @@ fn fire_lock(fd: i32) -> Option<(u64, u64)> {
 
 /// Wait for the automations' fires running now to end, but this one's:
 /// each holds its lock until it does.
-fn fires(old: &Path, mine: Option<(u64, u64)>, end: Option<&End>) -> Result<Vec<String>, String> {
+fn fires(
+    old: &Path,
+    mine: Option<(u64, u64)>,
+    end: Option<(&Waits, &End)>,
+) -> Result<Vec<String>, String> {
     use std::os::unix::fs::MetadataExt;
     let deadline = std::time::Instant::now() + FIRES;
     let locks = old.join("automations/.scheduler");
@@ -828,7 +840,10 @@ fn fires(old: &Path, mine: Option<(u64, u64)>, end: Option<&End>) -> Result<Vec<
             continue;
         }
         let name = path.file_stem().unwrap_or_default().to_string_lossy();
-        if let (Some(end), Err(std::fs::TryLockError::WouldBlock)) = (end, file.try_lock()) {
+        if let Some((waits, end)) = end
+            && waits(&name)
+            && let Err(std::fs::TryLockError::WouldBlock) = file.try_lock()
+        {
             end(&path)?;
             ended.push(name.clone().into_owned());
         }
@@ -842,6 +857,33 @@ fn fires(old: &Path, mine: Option<(u64, u64)>, end: Option<&End>) -> Result<Vec<
         }
     }
     Ok(ended)
+}
+
+/// A path as the file system names it, for comparing two spellings.
+fn same(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned())
+}
+
+/// The store and socket the automation `name` of the home `old` fires at,
+/// from its definition's `--store` and `--socket`.
+fn target(old: &Path, name: &str) -> (Option<PathBuf>, Option<PathBuf>) {
+    let job = old.join("automations/jobs").join(format!("{name}.json"));
+    let program = std::fs::read_to_string(job)
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .map(|job| job["program"].clone());
+    let args: Vec<&str> = (program
+        .as_ref()
+        .and_then(|p| p.as_array())
+        .into_iter()
+        .flatten())
+    .filter_map(|arg| arg.as_str())
+    .collect();
+    let given = |flag: &str| {
+        let at = args.iter().position(|arg| *arg == flag)?;
+        args.get(at + 1).map(|value| same(Path::new(value)))
+    };
+    (given("--store"), given("--socket"))
 }
 
 /// The name a file of Sonny's folder takes in the new home: its own, but
@@ -1935,13 +1977,29 @@ mod tests {
         running(&home, &asked);
         *asked.paused.borrow_mut() = Some("george: saving tokens".into());
         firing(&home, &asked, "a");
+        // A fire on another daemon, not paused, is waited for.
+        let other = home.0.join("other.sqlite").display().to_string();
+        home.put(
+            ".agent/automations/jobs/b.json",
+            &serde_json::json!({"program": ["/bin/sonny", "--trigger-fire", "--name", "b",
+                "--store", other, "--", "hi"]})
+            .to_string(),
+        );
+        let lock = std::fs::File::create(home.old().join("automations/.scheduler/b.lock")).unwrap();
+        lock.lock().unwrap();
+        let fire = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            drop(lock);
+        });
         let started = std::time::Instant::now();
         moved(&home, &asked).unwrap();
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        fire.join().unwrap();
         let said = asked.said.borrow();
         assert_eq!(said[..2], ["hold", "end a.lock"]);
         assert!(said[2].starts_with("stop "), "{said:?}");
         assert!(home.new_home().join("state.sqlite").exists() && !home.old().exists());
+        assert!(!said.iter().any(|line| line == "end b.lock"), "{said:?}");
         // Not lost: asked for again, it goes from the new home.
         let asks = home.new_home().join("automations/a.asks");
         assert_eq!(std::fs::read_dir(&asks).unwrap().count(), 1);
