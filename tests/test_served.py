@@ -269,6 +269,23 @@ class ServedToolTests(ServedFixture):
             self.assertLess(time.monotonic(), deadline, 'the hold never reached the agent')
             time.sleep(.1)
 
+    def test_a_closed_agent_s_gate_on_a_tool_sonny_no_longer_has_keeps_no_config_from_the_rest(self):
+        made = {'workspace': str(self.path), 'model': 'openai/synthetic-model', 'instructions': 'Work.'}
+        self.daemon.request('create', bot='calc.old', declare=[declared('memory'), declared('gone_tool')],
+                            approve=['echo', 'gone_tool'], approver='auto', **made)
+        self.daemon.request('close', names=['calc.old'])
+        self.daemon.request('create', bot='calc.fix', declare=[declared('memory')], **made)
+        (self.path / '.sonny').mkdir()
+        (self.path / '.sonny/config.toml').write_text('hold = "2d"\n')
+        self.host()
+        deadline = time.monotonic() + 20
+        while self.daemon.request('inspect', bot='calc.fix')['result']['settings'].get('hold_ms') != 172_800_000:
+            self.assertLess(time.monotonic(), deadline, 'the hold never reached the agent')
+            time.sleep(.1)
+        [gate] = self.daemon.request('inspect', bot='calc.old')['result']['gates']
+        self.assertEqual(gate['tools'], ['echo'])
+        self.assertIn('sonny.exec', gate['sets'])
+
     def test_a_lead_starts_a_task_in_a_worktree_of_its_own(self):
         repo = self.path / 'calc'
         repo.mkdir()
