@@ -182,7 +182,7 @@ pub(crate) async fn backfill_bot(client: &Client, home: &Path, store: &Path, bot
         return false;
     };
     let mut whole = true;
-    let file = home.join(format!(".agent/sonny/reactions/{}.json", key(store, id)));
+    let file = crate::own::folder_in(home).join(format!("reactions/{}.json", key(store, id)));
     let kept = match tokio::fs::read(&file).await {
         Ok(kept) => kept,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
@@ -322,8 +322,7 @@ pub struct Picked {
 
 impl Picked {
     fn path(key: &str) -> Option<PathBuf> {
-        let home = std::env::var_os("HOME")?;
-        Some(PathBuf::from(home).join(format!(".agent/sonny/reactions/{key}.by.json")))
+        Some(crate::own::folder()?.join(format!("reactions/{key}.by.json")))
     }
 
     /// The reactions kept for the bot under `key`, its [`key`].

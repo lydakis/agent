@@ -63,14 +63,11 @@ struct Walk<A> {
 }
 
 impl<A: Clone + Default + PartialEq> Recall<A> {
-    /// The prompts kept under `HOME`, the newest keeping `keep` bytes of
-    /// attachments together.
+    /// The prompts kept in Sonny's own folder, the newest keeping `keep`
+    /// bytes of attachments together.
     pub fn load(keep: usize) -> Self {
-        match std::env::var_os("HOME").filter(|h| !h.is_empty()) {
-            Some(home) => Self::kept(
-                &PathBuf::from(home).join(".agent/sonny/history.jsonl"),
-                keep,
-            ),
+        match crate::own::folder() {
+            Some(folder) => Self::kept(&folder.join("history.jsonl"), keep),
             None => Self {
                 keep,
                 ..Self::default()

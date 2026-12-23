@@ -45,10 +45,9 @@ pub const VERB: &str = "away";
 /// What the notes say they are from (`origin`).
 pub const ORIGIN: &str = "sonny.away";
 
-/// Sonny's own folder under HOME.
+/// Sonny's own folder.
 fn folder() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME").filter(|home| !home.is_empty())?;
-    Some(PathBuf::from(home).join(".agent/sonny"))
+    crate::own::folder()
 }
 
 /// The file each use touches.

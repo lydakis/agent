@@ -74,12 +74,11 @@ pub fn path(name: &str) -> PathBuf {
     dir().join(name)
 }
 
-/// The names folder: `~/.agent/sonny/programs/names`.
+/// The names folder: `names` in the pinned programs' folder.
 fn dir() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join(".agent/sonny/programs/names")
+    agent_client::config::programs()
+        .unwrap_or_else(|| std::env::temp_dir().join(".agent/sonny/programs"))
+        .join("names")
 }
 
 fn named_in(dir: &Path, program: &Path, name: &str) -> std::io::Result<PathBuf> {

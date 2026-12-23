@@ -381,13 +381,13 @@ pub enum Pick {
 /// Where Sonny notes which lead of a folder the person last wrote to, in
 /// the store of that lineage: two stores under one home have their own.
 fn last_path(store: Option<&str>, dir: &Path) -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
+    let folder = crate::own::folder()?;
     let dir = dir.to_string_lossy();
     let key = match store {
         Some(store) => fingerprint(&format!("{store}\n{dir}")),
         None => fingerprint(&dir),
     };
-    Some(PathBuf::from(home).join(".agent/sonny/last-lead").join(key))
+    Some(folder.join("last-lead").join(key))
 }
 
 /// Note that the person wrote to `bot`, a lead working in `dir`, in the
@@ -1250,7 +1250,7 @@ fn folder_in(dir: &Path, home: Option<&Path>) -> Result<PathBuf, String> {
     let folder = claimed(&folder, home.as_deref())?.unwrap_or(folder);
     if let Some(home) = home
         && let Some(task) = folder
-            .strip_prefix(home.join(".agent/worktrees"))
+            .strip_prefix(agent_client::config::home_in(&home).join("worktrees"))
             .ok()
             .and_then(|rest| rest.components().next())
     {
@@ -1629,9 +1629,7 @@ fn picks(
     // Never Agent's own folder or one in it: its store, keys, rules and
     // settings, which every sandbox keeps read-only, would be the new
     // lead's folder to write.
-    let own = std::env::var_os("HOME")
-        .map(|home| PathBuf::from(home).join(".agent"))
-        .and_then(|own| own.canonicalize().ok());
+    let own = agent_client::config::home().and_then(|own| own.canonicalize().ok());
     if let Some(own) = own.filter(|own| dir.starts_with(own)) {
         return Err(format!(
             "project_invalid: {} is in {}, Agent's own folder",

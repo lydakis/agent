@@ -43,7 +43,7 @@ pub fn command(prompt: &str, on: bool) -> Option<Result<Command, &'static str>> 
 
 fn file(home: &Path, key: &str) -> Option<PathBuf> {
     (!key.is_empty() && !key.contains('/') && !key.starts_with('.'))
-        .then(|| home.join(".agent/sonny/zen").join(key))
+        .then(|| crate::own::folder_in(home).join("zen").join(key))
 }
 
 /// The folder of every agent's focus, made when missing: one a sandboxed
@@ -51,7 +51,7 @@ fn file(home: &Path, key: &str) -> Option<PathBuf> {
 /// there.
 pub fn folder() -> Option<PathBuf> {
     use std::os::unix::fs::DirBuilderExt;
-    let folder = home()?.join(".agent/sonny/zen");
+    let folder = crate::own::folder_in(&home()?).join("zen");
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)

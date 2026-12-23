@@ -1110,8 +1110,8 @@ impl Lock {
     }
 
     fn taken(wait: bool) -> Result<Self, String> {
-        let home = std::env::var_os("HOME").ok_or("no HOME")?;
-        Self::at(&PathBuf::from(home).join(".agent/sonny/update.lock"), wait)
+        let folder = crate::own::folder().ok_or("no HOME")?;
+        Self::at(&folder.join("update.lock"), wait)
     }
 
     /// The lock on the file at `path`.
