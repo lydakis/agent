@@ -1848,7 +1848,8 @@ its commits, never by a turn's commit.
 A search reads the nodes past the index's reach as before and asks the index
 for the rest, so an old ID is one call however far back it is. It answers
 exactly as the walk does: the index names the nodes holding every three
-characters of the query, and each node's view decides. A query under three
+characters of the query (of 30 characters or more, every third three), and each
+node's view decides. A query under three
 characters walks, and a page ends at a turn's start after 65,536 nodes the
 index names (they are every bot's), as a walk's ends after 64 MiB read. A
 freed node's ID is never another's, so an indexed row stays true. A store

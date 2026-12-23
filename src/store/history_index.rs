@@ -12,7 +12,8 @@
 //!
 //! Searches stay exact. The index uses FTS5's `trigram` tokenizer without
 //! positions (`detail=none`): it names the items that hold every three
-//! characters of a query, folding case at least as far as a search does,
+//! characters of a query (every third three of a long one, see
+//! [`LONG_QUERY`]), folding case at least as far as a search does,
 //! and each item's view then decides, as it does without the index. A
 //! query under three characters is searched as before. A node's view never
 //! changes once written and a node ID is never used twice, so an indexed
@@ -194,17 +195,28 @@ pub(super) fn race(at: Moment) {
     }
 }
 
-/// The FTS5 query that finds the items holding `query`: each of its
-/// three-character pieces, quoted. None under three characters.
-pub(super) fn query(query: &str) -> Option<String> {
+/// The characters from which a search of one bot's history asks for every
+/// third piece of its text: less of the index to read, for more items named
+/// that don't hold it. Most are other bots', passed over by ID, but they
+/// count toward a page, which a shorter text's can fill. A search of many
+/// bots reads whose each is, so it asks for every piece.
+pub(super) const LONG_QUERY: usize = 30;
+
+/// The FTS5 query that finds the items holding `query`: its three-character
+/// pieces, quoted, one starting every `apart` characters (at most 3, so
+/// they hold all of it) and one ending it. None under three characters.
+pub(super) fn query(query: &str, apart: usize) -> Option<String> {
     let chars: Vec<char> = query.chars().collect();
-    let mut pieces: Vec<String> = chars
-        .windows(3)
-        .map(|w| format!("\"{}\"", w.iter().collect::<String>().replace('"', "\"\"")))
+    let last = chars.len().checked_sub(3)?;
+    let mut pieces: Vec<String> = (0..last)
+        .step_by(apart)
+        .chain([last])
+        .map(|at| String::from_iter(&chars[at..at + 3]).replace('"', "\"\""))
+        .map(|piece| format!("\"{piece}\""))
         .collect();
     pieces.sort();
     pieces.dedup();
-    (!pieces.is_empty()).then(|| pieces.join(" AND "))
+    Some(pieces.join(" AND "))
 }
 
 /// The one writer of a store's index.
@@ -411,9 +423,19 @@ mod tests {
     use super::*;
     #[test]
     fn a_query_is_its_three_character_pieces() {
-        assert_eq!(query("ab"), None);
-        assert_eq!(query("abcab").unwrap(), "\"abc\" AND \"bca\" AND \"cab\"");
-        assert_eq!(query("a\"bc").unwrap(), "\"\"\"bc\" AND \"a\"\"b\"");
-        assert_eq!(query("été").unwrap(), "\"été\"");
+        assert_eq!(query("ab", 1), None);
+        assert_eq!(
+            query("abcab", 1).unwrap(),
+            "\"abc\" AND \"bca\" AND \"cab\""
+        );
+        assert_eq!(query("a\"bc", 1).unwrap(), "\"\"\"bc\" AND \"a\"\"b\"");
+        assert_eq!(query("été", 1).unwrap(), "\"été\"");
+        assert_eq!(query("ab", 3), None);
+        assert_eq!(query("abc", 3).unwrap(), "\"abc\"");
+        assert_eq!(query("abcdef", 3).unwrap(), "\"abc\" AND \"def\"");
+        assert_eq!(
+            query("abcdefg", 3).unwrap(),
+            "\"abc\" AND \"def\" AND \"efg\""
+        );
     }
 }
