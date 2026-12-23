@@ -2600,18 +2600,20 @@ impl Registry {
                         before: args.before,
                     });
                 }
-                // Only another agent's turns are listed: a bot's own are in
-                // its context, and the context note numbers those left out.
-                if args.turn.is_some_and(|turn| turn < 1)
-                    || (args.turn.is_none() && args.bot.is_none() && args.handle.is_none())
-                    || (args.handle.is_some() && (args.turn.is_some() || args.bot.is_some()))
-                    || args
-                        .handle
-                        .as_ref()
-                        .is_some_and(|handle| handle.len() > 256)
-                    || args.before.is_some()
-                {
-                    return fail("invalid_tool_arguments");
+                let refused = match (&args.handle, &args.bot, args.turn) {
+                    _ if args.before.is_some() => Some("before is for query or audit"),
+                    (Some(_), Some(_), Some(_)) => Some("handle takes no bot or turn"),
+                    (Some(_), Some(_), None) => Some("handle takes no bot"),
+                    (Some(_), None, Some(_)) => Some("handle takes no turn"),
+                    (Some(handle), ..) if handle.len() > 256 => Some("handle is at most 256 bytes"),
+                    (.., Some(..1)) => Some("turn is 1 or more"),
+                    // Only another agent's turns are listed: a bot's own are in
+                    // its context, and the context note numbers those left out.
+                    (None, None, None) => Some("history takes a turn, bot, handle, query or audit"),
+                    _ => None,
+                };
+                if let Some(detail) = refused {
+                    return fail_with("invalid_tool_arguments", detail);
                 }
                 Prepared::History {
                     bot: args.bot,
@@ -7443,7 +7445,7 @@ mod tests {
         ));
     }
     #[test]
-    fn a_history_search_or_audit_says_which_argument_it_refuses() {
+    fn history_says_which_argument_it_refuses() {
         let history = Registry::new("history").unwrap();
         let detail = |args: &str| match history.prepare("history", args) {
             Err(error) if error.code == "invalid_tool_arguments" => error.detail.unwrap(),
@@ -7458,11 +7460,36 @@ mod tests {
             detail(r#"{"audit":{},"query":"x","handle":"h"}"#),
             "audit takes no handle or query"
         );
-        assert!(
-            history
-                .prepare("history", r#"{"query":"x","before":3}"#)
-                .is_ok()
-        );
+        let long = format!(r#"{{"handle":"{}"}}"#, "h".repeat(257));
+        for (args, refusal) in [
+            (r#"{"handle":"Bob/3","bot":"Bob"}"#, "handle takes no bot"),
+            (r#"{"handle":"Bob/3","turn":3}"#, "handle takes no turn"),
+            (
+                r#"{"handle":"Bob/3","bot":"Bob","turn":3}"#,
+                "handle takes no bot or turn",
+            ),
+            (long.as_str(), "handle is at most 256 bytes"),
+            (r#"{"bot":"Bob","turn":0}"#, "turn is 1 or more"),
+            (
+                r#"{"bot":"Bob","before":3}"#,
+                "before is for query or audit",
+            ),
+            (
+                r#"{"offset":5}"#,
+                "history takes a turn, bot, handle, query or audit",
+            ),
+        ] {
+            assert_eq!(detail(args), refusal, "{args}");
+        }
+        for args in [
+            r#"{"query":"x","before":3}"#,
+            r#"{"turn":1}"#,
+            r#"{"bot":"Bob"}"#,
+            r#"{"bot":"Bob","turn":1}"#,
+            r#"{"handle":"Bob/3","offset":5}"#,
+        ] {
+            assert!(history.prepare("history", args).is_ok(), "{args}");
+        }
     }
     #[test]
     fn history_takes_no_limit_in_any_mode() {
