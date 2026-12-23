@@ -39,6 +39,9 @@ const NOTICE: &str = ".moved";
 /// The folder of Sonny's own files in the old home, folded into the new.
 const SONNY: &str = "sonny";
 
+/// How long a daemon shut down may hold its store's lock.
+const STOPPING: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// How long the move waits for automations' fires already running.
 const FIRES: std::time::Duration = std::time::Duration::from_secs(180);
 
@@ -543,6 +546,13 @@ fn move_now(homes: &Homes, outside: &Outside, mine: Option<(u64, u64)>) -> Resul
             })?;
             stopped.push((store, socket));
         }
+    }
+    // A daemon lets go of its lock as its process ends, a moment after it
+    // said it shut down; so does a process forked meanwhile, until it runs
+    // what it started.
+    let gone = std::time::Instant::now() + STOPPING;
+    while running(true).is_some() && std::time::Instant::now() < gone {
+        std::thread::sleep(std::time::Duration::from_millis(50));
     }
     if let Some((store, _)) = running(true) {
         (outside.put_back)();
