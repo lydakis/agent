@@ -488,9 +488,10 @@ impl Live {
     }
 }
 
-/// Where the person's servers' listings are kept: `~/.agent/sonny/mcp`.
+/// Where the person's servers' listings are kept: `mcp` in Sonny's own
+/// folder.
 pub fn cache_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".agent/sonny/mcp"))
+    agent_client::config::home().map(|folder| folder.join("mcp"))
 }
 
 /// What `server`'s last listing in `cache` says, if it was made with
@@ -739,7 +740,7 @@ pub(crate) async fn open<H: rmcp::ClientHandler>(
     match (&config.command, &config.url) {
         (Some(command), _) => {
             let mut process = tokio::process::Command::new(command);
-            // Under the server's own env, ~/.agent/keys/env as it is now, where
+            // Under the server's own env, ~/.sonny/keys/env as it is now, where
             // `sonny mcp import` puts the secrets other agents' files held.
             let kept = agent_client::env_file::path()
                 .and_then(|file| agent_client::env_file::read(&file).ok())
@@ -1125,7 +1126,7 @@ sonny mcp exec [--read-only] (SCRIPT | -)
 sonny mcp events NAME [CONFIG]";
 
 /// `sonny mcp`: the person's servers, as `codex mcp` keeps Codex's, in
-/// `[sonny.mcp_servers]` of ~/.agent/config.toml.
+/// `[sonny.mcp_servers]` of ~/.sonny/config.toml.
 pub fn cli(args: &[String]) -> Result<(), String> {
     if asks_help(args) {
         println!("{USAGE}");

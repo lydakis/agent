@@ -331,12 +331,11 @@ pub enum Place {
 }
 
 impl Place {
-    /// One file a project of a daemon, under `~/.agent/sonny/places`.
+    /// One file a project of a daemon, in `places` in Sonny's own folder.
     fn file(socket: &Path, project: &str) -> Option<PathBuf> {
         let socket = std::fs::canonicalize(socket).unwrap_or_else(|_| socket.to_owned());
         let key = crate::project::fingerprint(&format!("{}\n{project}", socket.display()));
-        let home = std::env::var_os("HOME").filter(|h| !h.is_empty())?;
-        Some(PathBuf::from(home).join(format!(".agent/sonny/places/{key}.json")))
+        Some(agent_client::config::home()?.join(format!("places/{key}.json")))
     }
 
     fn json(&self) -> serde_json::Value {

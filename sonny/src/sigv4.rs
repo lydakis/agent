@@ -125,7 +125,7 @@ fn named(message: &ClientJsonRpcMessage) -> Option<HeaderValue> {
 /// One signer for each service, region, profile and kept AWS variables in
 /// this process, so a server connected again, or several signed for the same,
 /// reuse the keys the AWS CLI gave rather than ask it again. The AWS
-/// variables in ~/.agent/keys/env (where setup keeps `AWS_PROFILE`) stand
+/// variables in ~/.sonny/keys/env (where setup keeps `AWS_PROFILE`) stand
 /// over Sonny's environment, as they do for the daemon it starts and for
 /// a bearer token's variable; kept anew there, they make a new signer.
 fn signer(sigv4: &Sigv4) -> Arc<Aws> {

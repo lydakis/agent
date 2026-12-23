@@ -3,10 +3,10 @@
 //! downloaded and checked in the background, and taken at the next launch.
 //!
 //! The check runs once per machine, whatever the windows: a window looks
-//! at the stamp `~/.agent/sonny/auto-update.checked` once a minute, and
+//! at the stamp `~/.sonny/auto-update.checked` once a minute, and
 //! when the last check is 30 minutes old it touches the stamp and runs
 //! `sonny upgrade --auto` apart from itself, in a process group of its
-//! own, its output in `~/.agent/sonny/auto-update.log`. That process
+//! own, its output in `~/.sonny/auto-update.log`. That process
 //! takes the update lock `sonny upgrade` takes, without waiting (another
 //! update running, it does nothing), and asks GitHub for the latest
 //! release, as `sonny upgrade` does. For the release tarball it downloads,
@@ -19,7 +19,7 @@
 //! Claude Code leaves package managers to the person. A nightly, or a
 //! Sonny built by hand, is never checked.
 //!
-//! What it found is kept in `~/.agent/sonny/auto-update.json`, which each
+//! What it found is kept in `~/.sonny/auto-update.json`, which each
 //! window reads again when it changes and says in its footer. The next
 //! window opened ([`switch_at_open`]) finds the newer release unpacked,
 //! links it and opens as it; that window replaces the daemon, as `sonny
@@ -65,9 +65,9 @@ pub(crate) struct Failed {
     pub detail: String,
 }
 
-/// `~/.agent/sonny`, where `sonny upgrade` keeps its lock.
+/// Sonny's own folder, where `sonny upgrade` keeps its lock.
 fn dir() -> Option<PathBuf> {
-    Some(PathBuf::from(std::env::var_os("HOME")?).join(".agent/sonny"))
+    agent_client::config::home()
 }
 
 fn state_file() -> Option<PathBuf> {

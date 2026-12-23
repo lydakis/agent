@@ -61,11 +61,11 @@ pub fn outputs_beside(store: &Path) -> Option<String> {
 }
 
 /// [`outputs_beside`] the store a client reaches by default:
-/// `AGENT_STORE`, else `~/.agent/state.sqlite`.
+/// `AGENT_STORE`, else `state.sqlite` in the agent's home.
 pub fn default_outputs() -> Option<String> {
     let store = match std::env::var_os("AGENT_STORE") {
         Some(store) => PathBuf::from(store),
-        None => PathBuf::from(std::env::var_os("HOME")?).join(".agent/state.sqlite"),
+        None => crate::config::home()?.join("state.sqlite"),
     };
     outputs_beside(&store)
 }

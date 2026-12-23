@@ -30,6 +30,9 @@ over a Unix socket beside its SQLite store (`~/.agent/state.sqlite.sock`
 by default) with a JSON Lines protocol; the `agent` CLI is one such
 program. The daemon holds the conversation history, calls the model
 providers, runs the tools, and keeps the approval gates a client sets.
+Agent's home folder is `~/.agent` (or `AGENT_HOME`); Sonny runs agent with
+its own home, `~/.sonny`, so under Sonny every `~/.agent` path below is in
+`~/.sonny`.
 
 Sonny is a client of that socket. It makes a lead bot for a folder and
 tasks under it, runs the daemon's companions (the reviewer, the
@@ -86,14 +89,20 @@ vulnerability, whether or not the code's own documentation agrees.
   put a listener in another's place. A command that runs outside the
   sandbox, allowed to escalate or by an `allow` command rule, gets the
   daemon's own socket.
-- No other daemon of the person's is a way around that. Each daemon lists
-  its store and socket in `~/.agent/run/daemons` (inside `~/.agent`, which
-  no sandbox writes), and every sandbox keeps every listed daemon as it
-  keeps its own: the store and SQLite's files beside it read-only, the
-  socket and its bots' sockets out of reach whatever the network setting.
-  A daemon that can't list itself, as one started inside a sandbox can't,
-  refuses to start (`daemon_not_listed`). A command already running when
-  a new daemon lists itself keeps the sandbox it started with.
+- No other daemon of the person's is a way around that, whatever home it
+  runs from. Each daemon lists itself in one folder per person,
+  `~/.local/state/agent/daemons` on Linux and
+  `~/Library/Application Support/agent/daemons` on macOS, which every
+  sandbox walls off. Every sandbox keeps every listed daemon as it keeps
+  its own: the store and SQLite's files beside it read-only, the socket
+  and its bots' sockets out of reach whatever the network setting, its
+  unreadable folders (its keys among them) unread, its walled folders
+  walled and its home read-only. A daemon that can't list itself, as one
+  started inside a sandbox can't, refuses to start (`daemon_not_listed`).
+  Every daemon makes the folder before it lists itself, so a missing one
+  starts no sandbox (`sandbox_unavailable`) rather than reading as no
+  other daemons. A command already running when a new daemon lists
+  itself keeps the sandbox it started with.
 - The daemon collects and sends no usage analytics. Its outbound
   connections are to the model providers a bot's model names, the ChatGPT
   sign-in, and the pages `web_fetch` is asked for.
@@ -105,8 +114,10 @@ vulnerability, whether or not the code's own documentation agrees.
   macOS, with the mode names, writable folders and profiles ported from
   Codex ([sandbox](docs/RUST_PROTOTYPE.md#sandbox)). Reads stay open in
   every mode but for the folders kept from agents (`--unreadable`:
-  `~/.agent/keys`, Sonny's programs and the person's `[sandbox]
-  unreadable`): a confined command can read any other file the person
+  `keys`, `programs` and `secrets` in the agent's home, the same in agent's
+  own `~/.agent` where `AGENT_HOME` names another (Sonny's `~/.sonny`) and
+  they are there, and the person's `[sandbox] unreadable`); both homes stay
+  read-only to every bot: a confined command can read any other file the person
   can, the store included, and its model provider sees what it reads.
 - A sandboxed bot never runs unconfined for want of a sandbox: creating one
   fails with `sandbox_unavailable` when bubblewrap or `sandbox-exec` is
@@ -235,7 +246,7 @@ vulnerability, whether or not the code's own documentation agrees.
   `env_vars` (`agent companion add --env-var NAME`) gets only those and
   Codex's defaults for an MCP server (`PATH`, `HOME` and the like).
 - A secret found while importing an MCP server goes to `~/.agent/keys/env`,
-  never to `config.toml`. Sonny's home backup leaves `~/.agent/keys/env`,
+  never to `config.toml`. Sonny's home backup leaves `~/.sonny/keys/env`,
   logins, the store and any `config.toml` that holds a secret off the
   remote repository.
 - The daemon never logs a credential's value, and this repository holds
@@ -348,10 +359,10 @@ approval gate as a call that leaves the sandbox would; `memory` and
   terminal's that started the daemon.
 - **agent-browser and agent-desktop** run only from Sonny's own copies,
   pinned and checked against the integrity of their npm releases, in
-  `~/.agent/sonny/programs/`, a folder the daemon keeps from every
-  sandboxed command as it keeps `~/.agent/keys`, even one given the
+  `~/.sonny/programs/`, a folder the daemon keeps from every
+  sandboxed command as it keeps `~/.sonny/keys`, even one given the
   folder by name, so no agent swaps what runs next as the person. They
-  run with `~/.agent/run/sonny/` as their temporary and socket folder,
+  run with `~/.sonny/run/sonny/` as their temporary and socket folder,
   walled off from every sandboxed command, so agent-desktop's host and
   agent-browser's sessions are ones Sonny started, reached only through
   the tools and their gates.

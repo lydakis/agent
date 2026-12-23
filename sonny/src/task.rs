@@ -166,7 +166,7 @@ pub fn start(here: &Path, project: &str, starter: &str, start: &Start) -> Result
     let lead = bot_record(&agent, &start.env, starter);
     // The task a helper builds on, by its folder's name: its own, or the
     // one it moved to once given other work.
-    let worktrees = home_dir()?.join(".agent/worktrees");
+    let worktrees = worktrees_in(&home_dir()?);
     let builds_on = (start.builds_on.as_deref()).map(|task| {
         (lead.as_ref())
             .and_then(|lead| moved_to(lead, &worktrees))
@@ -543,10 +543,10 @@ pub fn start(here: &Path, project: &str, starter: &str, start: &Start) -> Result
         }
     };
     let store = started_on(start);
-    // Which daemon's task its folder in `~/.agent/worktrees` is, so no
+    // Which daemon's task its folder in `~/.sonny/worktrees` is, so no
     // other daemon's lead takes it over or counts it gone.
     if let Some(store) = &store
-        && home_dir().is_ok_and(|home| place.dir.starts_with(home.join(".agent/worktrees")))
+        && home_dir().is_ok_and(|home| place.dir.starts_with(worktrees_in(&home)))
     {
         let _ = record_store(name, store);
     }
@@ -556,7 +556,7 @@ pub fn start(here: &Path, project: &str, starter: &str, start: &Start) -> Result
     let keep = config.sonny.task_worktrees;
     let made = matches!(place.undo, Undo::Worktree { .. } | Undo::Folder { .. });
     let removed = match (&store, home_dir()) {
-        (Some(store), Ok(home)) if made && place.dir.starts_with(home.join(".agent/worktrees")) => {
+        (Some(store), Ok(home)) if made && place.dir.starts_with(worktrees_in(&home)) => {
             let socket = env_of(start, "AGENT_SOCKET").map(PathBuf::from);
             match crate::daemon_paths(Some(store.clone()), socket) {
                 Ok((store, socket)) => make_room(name, (&store, &socket), keep),
@@ -670,7 +670,7 @@ pub fn give(
     let short = task.strip_prefix(&format!("{project}.")).unwrap_or(task);
     let home = home_dir()?;
     let taken = |key: &str| {
-        home.join(".agent/worktrees").join(key).exists()
+        worktrees_in(&home).join(key).exists()
             || git(
                 here,
                 &[
@@ -1480,7 +1480,7 @@ pub async fn left_behind(client: &Client, here: &Path, project: &str) -> Vec<(St
     let Some(bots) = listed(client, &format!("{project}.*")).await else {
         return Vec::new();
     };
-    let folders = home.join(".agent/worktrees");
+    let folders = worktrees_in(&home);
     // This daemon's store, the one `client` reaches.
     let store = crate::daemon_paths(None, None).ok().map(|(store, _)| store);
     let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
@@ -1735,6 +1735,12 @@ fn home_dir() -> Result<PathBuf, String> {
     ))
 }
 
+/// Where tasks' worktrees are made: `worktrees` in the agent's home, for a
+/// person whose `$HOME` is `home`.
+fn worktrees_in(home: &Path) -> PathBuf {
+    agent_client::config::home_in(home).join("worktrees")
+}
+
 /// The folder `folder` names inside `here`, by its real path: relative to
 /// `here`, or absolute.
 fn inside(here: &Path, folder: &str) -> Result<PathBuf, String> {
@@ -1774,11 +1780,11 @@ fn repository_of(here: &Path, path: &Path) -> Option<PathBuf> {
 /// from, by the task's name: under a name no task's folder can have, as a
 /// branch's part never starts with a dot.
 fn record_of(name: &str) -> Result<PathBuf, String> {
-    Ok(home_dir()?.join(".agent/worktrees/.folders").join(name))
+    Ok(worktrees_in(&home_dir()?).join(".folders").join(name))
 }
 
 /// Where Sonny records which daemon's task each folder it made in
-/// `~/.agent/worktrees` is, by the store that daemon serves: task names
+/// `~/.sonny/worktrees` is, by the store that daemon serves: task names
 /// are a project's and a task's, the same on every daemon of the person's,
 /// and their folders one place for all.
 fn store_record_of(name: &str) -> Result<PathBuf, String> {
@@ -1786,7 +1792,7 @@ fn store_record_of(name: &str) -> Result<PathBuf, String> {
 }
 
 fn store_record_in(home: &Path, name: &str) -> PathBuf {
-    home.join(".agent/worktrees/.stores").join(name)
+    worktrees_in(home).join(".stores").join(name)
 }
 
 fn record_store(name: &str, store: &Path) -> std::io::Result<()> {
@@ -1808,7 +1814,7 @@ fn other_store(name: &str, store: Option<&Path>) -> Option<PathBuf> {
 fn other_store_in(home: &Path, name: &str, store: Option<&Path>) -> Option<PathBuf> {
     let text = std::fs::read_to_string(store_record_in(home, name)).ok()?;
     let theirs = PathBuf::from(text.trim_end_matches('\n'));
-    let folder = home.join(".agent/worktrees").join(name);
+    let folder = worktrees_in(home).join(name);
     let same = |store: &Path| {
         let canonical = |path: &Path| agent_client::socket::canonical_store(path).ok();
         store == theirs || canonical(store).is_some_and(|ours| Some(ours) == canonical(&theirs))
@@ -1842,7 +1848,7 @@ fn recorded(name: &str) -> Option<(PathBuf, Made)> {
 }
 
 fn recorded_in(home: &Path, name: &str) -> Option<(PathBuf, Made)> {
-    let text = std::fs::read_to_string(home.join(".agent/worktrees/.folders").join(name)).ok()?;
+    let text = std::fs::read_to_string(worktrees_in(home).join(".folders").join(name)).ok()?;
     let mut lines = text.lines();
     let source = PathBuf::from(lines.next()?);
     let made = match lines.next()? {
@@ -1859,7 +1865,7 @@ fn source_of(name: &str) -> Option<PathBuf> {
 /// The lead's folder a task's folder at or above `dir` was made from, when
 /// Sonny recorded it, whose project the task works for.
 pub fn source_folder(dir: &Path) -> Option<PathBuf> {
-    let tasks = home_dir().ok()?.join(".agent/worktrees");
+    let tasks = worktrees_in(&home_dir().ok()?);
     let tasks = std::fs::canonicalize(&tasks).unwrap_or(tasks);
     let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_owned());
     let name = dir.strip_prefix(&tasks).ok()?.components().next()?;
@@ -1870,7 +1876,7 @@ pub fn source_folder(dir: &Path) -> Option<PathBuf> {
 /// in, such as a workspace the person's tooling makes, it makes there, and
 /// it reads `here` where it is.
 fn own_folder(here: &Path, name: &str) -> Result<Place, String> {
-    let path = home_dir()?.join(".agent/worktrees").join(name);
+    let path = worktrees_in(&home_dir()?).join(name);
     let record = record_of(name)?;
     let undo = if path.exists() {
         // Left by a task of this name before: its own only if it was
@@ -1927,7 +1933,7 @@ fn worktree(here: &Path, name: &str, base: &str, confine: bool) -> Result<Place,
     }
     let top = PathBuf::from(git(here, &["rev-parse", "--show-toplevel"])?);
     let prefix = git(here, &["rev-parse", "--show-prefix"])?;
-    let path = home_dir()?.join(".agent/worktrees").join(name);
+    let path = worktrees_in(&home_dir()?).join(name);
     let branch = format!("agent/{name}");
     let undo = if path.exists() {
         // Left by a task of this name before: its own only if it is a
@@ -2047,7 +2053,7 @@ pub(crate) enum Lost {
 
 /// The worktree of the task `name`, removed past `[sonny] task_worktrees`
 /// with its branch kept, made again at its path in `home`'s
-/// `~/.agent/worktrees` from the branch `agent/NAME`, as the Codex app
+/// `~/.sonny/worktrees` from the branch `agent/NAME`, as the Codex app
 /// restores a worktree it cleaned up: `workspace` is the folder in it its
 /// agent works at, made too when the branch's last commit has none. The
 /// branch is looked for in the repository Sonny recorded the task made of,
@@ -2066,7 +2072,7 @@ pub(crate) fn restore_in<P>(
     store: &Path,
     admit: impl FnOnce() -> P,
 ) -> Result<Again, Lost> {
-    let folders = home.join(".agent/worktrees");
+    let folders = worktrees_in(home);
     let path = folders.join(name);
     let branch = format!("agent/{name}");
     // Its own lock, so a checkout that hangs holds up no other task's.
@@ -2377,7 +2383,7 @@ fn within(copy: &Path, prefix: &Path) -> PathBuf {
 
 /// The provider credentials this process may hold, as the daemon keeps
 /// them from a bot's shell: the well-known keys, Bedrock's, the key a
-/// provider in `AGENT_PROVIDER` names, and what `~/.agent/keys/env` sets.
+/// provider in `AGENT_PROVIDER` names, and what `~/.sonny/keys/env` sets.
 pub(crate) fn kept_keys() -> Vec<String> {
     let mut keys: Vec<String> = [
         "ANTHROPIC_API_KEY",
@@ -2505,7 +2511,7 @@ pub fn remove(
     // in, its own or the NAME@TASK one it moved to once given other work;
     // otherwise the folder named, its agent's only while the agent works
     // there, and none of a NAME@TASK folder's closes it.
-    let worktrees = home_dir()?.join(".agent/worktrees");
+    let worktrees = worktrees_in(&home_dir()?);
     let (name, given) = match asked.split_once('@') {
         Some((owner, _)) => (owner, true),
         None => (asked, false),
@@ -2743,14 +2749,14 @@ impl Found {
     }
 }
 
-/// The folders of `store`'s tasks in `home`'s `~/.agent/worktrees`, but
+/// The folders of `store`'s tasks in `home`'s `~/.sonny/worktrees`, but
 /// `new`'s: each by name, and whether a record says it is `store`'s (one
 /// made before records were kept has none). Read from the folder and
 /// its records alone, so the count is cheap however many agents the
 /// store holds. A workflow's workers are its run's, and another daemon's
 /// folders that daemon's.
 fn task_folders(home: &Path, store: &Path, new: &str) -> Vec<(String, bool)> {
-    let folders = home.join(".agent/worktrees");
+    let folders = worktrees_in(home);
     let mut found = Vec::new();
     for entry in std::fs::read_dir(&folders).into_iter().flatten().flatten() {
         let Ok(name) = entry.file_name().into_string() else {
@@ -2842,7 +2848,7 @@ fn make_room(new: &str, (store, socket): (&Path, &Path), keep: u64) -> Vec<Strin
                     return Vec::new();
                 };
                 let mut found = Vec::new();
-                let worktrees = home.join(".agent/worktrees");
+                let worktrees = worktrees_in(&home);
                 for (name, recorded) in folders {
                     // Its agent's while the agent works in it: NAME's, or
                     // NAME@TASK's once NAME moved there for other work. A
@@ -2909,7 +2915,7 @@ fn make_room(new: &str, (store, socket): (&Path, &Path), keep: u64) -> Vec<Strin
                     }
                 };
                 let mut take = |task: &Found| {
-                    let path = home.join(".agent/worktrees").join(&task.name);
+                    let path = worktrees_in(&home).join(&task.name);
                     let here = (source_of(&task.name))
                         .or_else(|| repository_of_worktree(&path))
                         .ok_or_else(|| format!("{}: no repository", task.name))?;

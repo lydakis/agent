@@ -19973,6 +19973,51 @@ and disk written per turn moved with the runner: two more footprint rounds
 gave main 1.44 to 1.64 KiB and 44.7 to 57.7 KiB, the change 1.51 to 1.82 KiB
 and 39.8 to 46.4 KiB.
 
+## Rehoming the store
+
+2026-12-17, Linux container (4 cores, 15 GiB RAM), release build on main
+228ec97. Objective: how long a client's move of its agents' home keeps the
+daemon down, since `agent store rehome` runs with none. Guardrails: memory
+stays flat however large the store, nothing is written to temporary
+storage, and history is never read.
+
+A synthetic store at schema 134, grown with SQL straight into its tables:
+5,000 bots, half working in folders under the moved one; 2,000,000 messages
+and turns (prompts of 1 KB, one in ten of 8 KB); 4,000,000 tool outputs
+(2 KB, one in ten of 16 KB; those of the moved bots' first call kept in a
+file under the moved folder, with no stored copy, as the daemon keeps
+them); 1,000,000 history items of 20 KB. 46.6 GB in all: tool outputs
+21.3 GB, history 20.5 GB, messages 4.1 GB, turns 0.2 GB. The page cache
+was dropped before each cold run.
+
+| Run | Rows moved per table | Wall | Peak RSS |
+| --- | --- | --- | --- |
+| Cold, forward and back, four runs | 1,000,000 turns, messages and outputs; 5,000 bots | 83.2 to 87.7 s | 25 MB |
+| Second run, nothing to move | 0 | 35.4 s | 12 MB |
+| First build, one `UPDATE` per table, the moved outputs still holding a stored copy | as above | 84.6 s | 4,025 MB |
+
+Probing the tables apart (Python's SQLite 3.53.1, same store, cold):
+reading the outputs' 21 GB takes 13 to 14 s of the 45 s they cost, messages
+2.5 s and turns 0.3 s; the rest is writing the moved rows through the WAL
+and the checkpoint at the end. History is never read, so a store's time
+follows its turns, messages and outputs, about 3.4 s per GB of them here.
+
+The first build moved each table with one `UPDATE`. Inside a transaction,
+SQLite keeps the old copy of every page a statement changes until the
+statement ends (its statement journal), in memory as the store sets
+`temp_store`: 2.4 GB for the messages alone. With `temp_store=FILE` the
+same pass took as long and wrote that much to the temporary folder instead.
+Each row now goes in a statement of its own, read in one pass over the
+table: no journal, as fast, 25 MB.
+
+Several folders move in the same pass. On a 5.7 GB synthetic store (1,000,000
+messages and turns, 2,000,000 tool outputs, three quarters of each under
+`/h/.agent`, `/h/.agent/sonny` or `/h/.agent/sonny/links`), warm, the same
+release build: one pair moved 750,000 messages and turns and 500,000 outputs
+in 17.1 to 21.4 s over four runs, and the three nested pairs together moved
+the same rows in 20.8 s, both at 20 MB. Three runs of one pair each would
+read the tables three times.
+
 ## Release 0.12.17 against 0.12.16
 
 0.12.17 is a patch release, cut on 12-17. It holds every pull request merged since 0.12.16 up to #2018, the release commit e7dad631. The protocol moves from 142 to 143 (#2019), and the schema from 134 to 136 (#2008, #2014).
@@ -20878,3 +20923,96 @@ binary on `e249524` across both sides):
 
 Zero store-work-per-turn increases, zero daemon failures, and zero warnings
 (`bench.perf_gate` daemon checks: 0 failed, 0 warned).
+
+## One daemon list per user, outside any home, 2026-12-17
+
+Every daemon lists itself in one folder per person, and each entry now
+carries that daemon's unreadable, walled and protected folders, which every
+other daemon applies to its sandboxes and to the reads it does for
+sandboxed bots. A command's sandbox still reads the list with one `stat`
+while no daemon starts. A sandboxed bot's daemon-side read now builds its
+policy in a blocking task, since that reads the list too. A batch builds it
+only when it holds a read.
+
+Policy builds, release build, 20,000 each, one other daemon listed, Linux
+x86_64 container:
+
+| Measure | Main | Change |
+| --- | ---: | ---: |
+| `Policy::new`, a command's sandbox | 39.4 µs | 44.9 µs |
+| read policy, inline on the runtime thread | 0.05 µs | (not built there) |
+| read policy, in a blocking task, awaited on a current-thread runtime | (none) | 28 to 32 µs |
+
+The extra 5 µs per command is the other daemon's keys, wall and home
+checked in each root, against a bubblewrap or Seatbelt start measured in
+milliseconds. The read policy's 30 µs is mostly the hop to the blocking pool
+and back, the same kind of hop the read already takes to open its file and
+again to page it. The runtime thread itself does no file work for it.
+
+Matched screen from the Perf workflow on this change (head 52e9255 against
+base 6e66a7b). The screen runs no sandboxed bots, so it takes none of the
+changed paths. The batch fix came after this screen, and it only removes
+work.
+
+| Bench | Measure | Base | Head |
+| --- | --- | ---: | ---: |
+| admission | lone submit CPU, ms | 30.1 | 29.5 |
+| admission | burst submit p99, ms | 3.44 | 3.20 |
+| completion | release to terminal p99, ms | 6.83 | 7.03 |
+| footprint | idle RSS, MiB | 21.9 | 21.9 |
+| footprint | RSS after a turn each, MiB | 46.1 | 43.0 |
+| footprint | CPU per turn, ms | 0.665 | 0.660 |
+| lifecycle | CPU, s | 0.430 | 0.425 |
+| lifecycle | p95 turn, ms | 574 | 573 |
+| lifecycle | peak RSS, MiB | 32.7 | 33.0 |
+
+## The audit trail indexed by bot, 2026-12-22
+
+One bot's page of the audit trail looked through every row written since its
+last, 4,096 ids at a time. `audit_bot`, an index on the bot's name (schema
+139), finds only its own rows. Synthetic store: 14.1 million rows of 29,021
+bots, about 170 of them active at a time, 4.2 GB; release builds (lto off, 16
+codegen units), one read through the daemon's socket each, on a 4-core Linux
+container. "Cold" drops the page cache before each read, two runs; answers
+identical on both sides.
+
+| Read | main (`c850907`), cold | this, cold | main, warm | this, warm |
+| --- | ---: | ---: | ---: | ---: |
+| 99 rows, ended mid-trail | 49.9 to 51.7 s | 0.014 to 0.015 s | 1.96 s | 0.006 s |
+| 608,056 rows, still active, newest 100 | 0.016 to 0.018 s | 0.009 to 0.013 s | 0.006 s | 0.003 s |
+| the same, its 131 denied calls | 49.4 to 51.5 s | 23.9 to 24.2 s | 1.63 s | 0.79 s |
+| the same, its 318 a person decided (`audit_person`, as before) | 0.049 to 0.054 s | 0.046 to 0.061 s | 0.014 s | 0.020 s |
+| a name not in the trail | 50.5 to 51.2 s | 0.001 s | 1.59 s | 0.001 s |
+
+A rare filter over a long-lived bot still reads each of its rows. Name
+patterns read as before.
+
+- The upgrade: 11.3 s to `ready` with the page cache dropped first, and
+  0.4 GB more store. `store upgrade --dry-run` said 13.1 s cold, 8.4 s warm.
+- A write: one more page of the index a row. In SQLite alone on that store,
+  a commit of one row 18 to 19 -> 19 to 21 µs (synchronous normal) and 14.6 ->
+  18.6 KiB of log; of eight rows of random bots, 62 to 65 -> 98 to 110 µs and
+  28 -> 64 KiB.
+- A trim's piece of 10,000 rows: 12 to 24 -> 23 to 55 ms.
+
+`bench.ends --end high --stored 40000 --windows 16 --layout spread --busy 30
+--scripts 48`, its store given 2 million audit rows (this side's upgraded
+before the runs), 4 alternating pairs, medians and ranges:
+
+| Measure | main | this |
+| --- | ---: | ---: |
+| turns finished | 6,001 (5,657 to 6,874) | 6,141 (5,744 to 6,385) |
+| scripts finished | 3,808 (3,642 to 4,431) | 4,007 (3,515 to 4,246) |
+| key to character p50, ms | 10.4 (8.0 to 11.0) | 10.7 (10.5 to 11.1) |
+| key to character p99, ms | 65.3 (43.2 to 69.9) | 67.4 (59.2 to 73.8) |
+| window start p99, ms | 36.6 (28.7 to 44.8) | 36.3 (33.7 to 42.3) |
+| daemon CPU, % | 183.9 | 183.8 |
+| daemon RSS, MiB | 54.5 | 54.9 |
+
+With this side upgrading its store as each run began (6 pairs), it finished
+5% fewer scripts (3,713 against 3,926) and as many turns.
+
+`bench.perf_gate`'s four daemon screens, 3 alternating rounds: no store work
+added; its text turns write no audit row, and their CPU a turn moved with the
+machine (0.96 to 1.26 ms main, 1.08 to 1.48 this; in 5 more pairs, 1.05 to 1.50
+and 0.93 to 1.43).

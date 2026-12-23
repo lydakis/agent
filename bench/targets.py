@@ -1,6 +1,8 @@
 """Resolve installed engines without reading personal provider configuration."""
 
+import functools
 import hashlib
+import mmap
 import os
 import json
 import platform
@@ -24,6 +26,47 @@ PROTOCOLS = {'fx': 'gateway', 'claude-code': 'anthropic_messages'}
 
 def engine_protocol(engine):
     return PROTOCOLS.get(engine, 'responses')
+
+
+# Where a Sonny build keeps its settings and files: `~/.sonny`, or
+# `~/.agent` (its files in `~/.agent/sonny`) for one from before Sonny had a
+# home of its own. A bench that runs both writes settings to each.
+SONNY_HOMES = ('.sonny', '.agent')
+
+
+@functools.cache
+def moves_home(sonny):
+    """Whether the Sonny build `sonny` moves an install in `~/.agent` to
+    `~/.sonny` (0.13.0 on): one that does refuses to start where both are,
+    known by the notice it gives once moved."""
+    with open(sonny, 'rb') as file, mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as text:
+        return text.find(b"Sonny's home moved from ~/.agent to ~/.sonny") >= 0
+
+
+def sonny_homes(sonny=None):
+    """The homes the build `sonny` may read: `~/.sonny` alone for one that
+    moves `~/.agent` there, else each."""
+    return ('.sonny',) if sonny and moves_home(str(sonny)) else SONNY_HOMES
+
+
+def sonny_settings(home, text, sonny=None):
+    """Add `text` to Sonny's settings in each home the build `sonny` may
+    read."""
+    for name in sonny_homes(sonny):
+        (home / name).mkdir(parents=True, exist_ok=True)
+        with open(home / name / 'config.toml', 'a') as config:
+            config.write(text)
+
+
+def sonny_files(home, name):
+    """Sonny's file or folder `name` in each place a build may keep it."""
+    return [home / '.sonny' / name, home / '.agent/sonny' / name]
+
+
+def sonny_file(home, name):
+    """Sonny's file or folder `name` where the build that ran made it."""
+    new, old = sonny_files(home, name)
+    return old if old.exists() and not new.exists() else new
 
 
 def clean_env():

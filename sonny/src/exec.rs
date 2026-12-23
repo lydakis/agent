@@ -934,7 +934,7 @@ fn on_a_machine(schema: &Value) -> Value {
 
 /// Where a script's stored values and whole outputs are kept.
 fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".agent/sonny/exec"))
+    agent_client::config::home().map(|folder| folder.join("exec"))
 }
 
 /// A tool the script may call.

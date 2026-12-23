@@ -628,8 +628,9 @@ as one.
   call that reaches `~/.agent` outside the folders the agent was given
   there (a task's worktree, the zen folder) on the reviewer model's word: a write,
   edit or patch by the path it resolves to, a command that would run
-  outside the sandbox by any path word holding `.agent` (`~`, `$HOME` and
-  `${HOME}` read as the home). What the reviewer would allow waits for the
+  outside the sandbox by any path word holding `.agent` or the home
+  `AGENT_HOME` names (`~`, `$HOME` and `${HOME}` read as the person's home,
+  `$AGENT_HOME` and `${AGENT_HOME}` as the agent's). What the reviewer would allow waits for the
   person, as a call too long to show does; a denial stays one. What sits
   in `~/.agent/worktrees` beside the agent's own worktree (a note, another
   task's worktree) is agents' work, not the person's settings: the reviewer

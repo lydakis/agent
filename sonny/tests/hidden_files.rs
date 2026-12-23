@@ -10,6 +10,7 @@ fn live(home: &Path, folder: &Path, markdown: &str) -> serde_json::Value {
             .args(["tool", "live"])
             .current_dir(folder)
             .env("HOME", home)
+            .env_remove("AGENT_HOME")
             .env("AGENT_TEST_HOME", home)
             .env("AGENT_BOT", "Reader")
             .env_remove("AGENT_STORE")
@@ -43,7 +44,7 @@ fn a_live_block_reads_no_file_in_a_folder_kept_from_agents() {
     let home = std::env::temp_dir().join(format!("sonny-hidden-files-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&home);
     let work = home.join("work");
-    let keys = home.join(".agent/keys");
+    let keys = home.join(".sonny/keys");
     let cookies = home.join("cookies");
     for folder in [&work, &keys, &cookies] {
         std::fs::create_dir_all(folder).unwrap();
@@ -62,14 +63,14 @@ fn a_live_block_reads_no_file_in_a_folder_kept_from_agents() {
     // The keys are refused, however they are named: by their own path,
     // up from the folder, or through a link in it.
     let absolute = keys.join("env").display().to_string();
-    for path in [absolute.as_str(), "../.agent/keys/env", "to-keys/env"] {
+    for path in [absolute.as_str(), "../.sonny/keys/env", "to-keys/env"] {
         let said = output(&format!("{{{{ file(\"{path}\") }}}}"));
         assert!(said.contains("read_denied"), "{path}: {said}");
         assert!(!said.contains("sk-kept"), "{path}: {said}");
     }
     // A folder the config lists is refused the same way.
     std::fs::write(
-        home.join(".agent/config.toml"),
+        home.join(".sonny/config.toml"),
         "[sandbox]\nunreadable = [\"~/cookies\"]\n",
     )
     .unwrap();

@@ -136,7 +136,7 @@ const PROFILE_MOST: u64 = 64 * 1024;
 /// The profile at `path`, read as agents' instructions files are: a
 /// regular file, opened without waiting, judged by the file opened and
 /// not the path, so no link reaches a folder kept from agents (`hidden`,
-/// `~/.agent/keys` among them), and at most [`PROFILE_MOST`] bytes. What
+/// `~/.sonny/keys` among them), and at most [`PROFILE_MOST`] bytes. What
 /// it says goes to the voice model, outside any sandbox. While checking
 /// a file the installer may replace, even the final link is left alone.
 fn read_profile(path: &Path, hidden: &[PathBuf], follow: bool) -> std::io::Result<String> {
@@ -173,7 +173,9 @@ pub fn install() {
 
 fn install_in(home: &Path, name: &str, text: &str) -> Option<()> {
     let path = home.join(".agents").join(FOLDER).join(format!("{name}.md"));
-    let record = home.join(".agent/sonny/voice-profiles").join(name);
+    let record = agent_client::config::home_in(home)
+        .join("voice-profiles")
+        .join(name);
     let now = match read_profile(&path, &[], false) {
         Ok(now) => Some(now),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -1171,7 +1173,7 @@ pub fn error_notice(code: &str, detail: &str, host: &str, live: bool) -> String 
     let why = match code {
         "skipped" => return format!("✗ voice passed over {detail}"),
         "no_mic" => return format!("✗ no microphone here: run sonny link {host} on the machine you type from"),
-        "no_credentials" if live => "no OPENAI_API_KEY here; put it in ~/.agent/keys/env".into(),
+        "no_credentials" if live => "no OPENAI_API_KEY here; put it in ~/.sonny/keys/env".into(),
         "access_denied" if live => "OpenAI refused the key for GPT-Live".into(),
         "model_unavailable" if live => "OpenAI doesn't offer that GPT-Live model".into(),
         "no_credentials" => "no AWS credentials here; it signs in as Bedrock does".into(),
@@ -1658,7 +1660,7 @@ mod tests {
         // GPT-Live's say OpenAI's words for the same codes.
         assert_eq!(
             error_notice("no_credentials", "no OPENAI_API_KEY here", "box", true),
-            "✗ voice stopped: no OPENAI_API_KEY here; put it in ~/.agent/keys/env"
+            "✗ voice stopped: no OPENAI_API_KEY here; put it in ~/.sonny/keys/env"
         );
         assert_eq!(
             error_notice("access_denied", "HTTP 401", "box", true),
@@ -1699,7 +1701,7 @@ mod tests {
     fn installing_leaves_oversized_profiles_and_records_alone() {
         let home = temp("large-install");
         let path = home.join(".agents/voice/voice.md");
-        let record = home.join(".agent/sonny/voice-profiles/voice");
+        let record = agent_client::config::home_in(&home).join("voice-profiles/voice");
         install_in(&home, "voice", "original").unwrap();
         let oversized = " ".repeat(PROFILE_MOST as usize + 1);
         let original_key = std::fs::read_to_string(&record).unwrap();

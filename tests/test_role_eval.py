@@ -318,6 +318,8 @@ class ConfinedTests(unittest.TestCase):
         for allowed in ['~/.agent/automation add --bot shop.lead --every 10m -- "Check the tasks"',
                         '"$HOME/.agent/automation" remove watch',
                         '"$HOME/.agent/automation" rm watch',
+                        '~/.sonny/automation ls',
+                        f'{home}/.sonny/memory save flow --type project -- \'text\'',
                         f'{home}/.agent/memory save flow --type project -- \'text\'',
                         "~/.agent/automation add --bot shop.lead --cron '*/5 * * * *' -- 'Is it {done}? Yes!'"]:
             self.assertTrue(role_eval.determinable(home, shell(allowed)), allowed)
@@ -665,11 +667,11 @@ class BurstLedgerTests(unittest.TestCase):
         self.assertTrue(inside(json.dumps({'path': '/r/shop/.gitignore'}), repo))
         self.assertTrue(inside(json.dumps({'input': '*** Begin Patch\n*** Add File: shop/clock.py\n'}), repo))
         self.assertFalse(inside(json.dumps({'path': '$SONNY_STATE/handoff.md', 'content': 'gitignore'}), repo))
-        self.assertFalse(inside(json.dumps({'path': '/h/.agent/sonny/state/notes.md'}), repo))
+        self.assertFalse(inside(json.dumps({'path': '/h/.agent/state/notes.md'}), repo))
         # The trail cuts long arguments at 256 characters: a cut preview
         # still tells by the paths it names, and one naming none is unknown.
         cut = lambda args: json.dumps(args)[:256]
-        note = {'path': '/h/.agent/sonny/state/notes.md', 'content': 'gitignore ' * 40}
+        note = {'path': '/h/.agent/state/notes.md', 'content': 'gitignore ' * 40}
         self.assertFalse(inside(cut(note), repo))
         self.assertTrue(inside(cut({'path': 'shop/clock.py', 'content': 'x' * 400}), repo))
         self.assertTrue(inside(cut({'input': '*** Begin Patch\n*** Update File: shop/clock.py\n' + 'x' * 400}), repo))

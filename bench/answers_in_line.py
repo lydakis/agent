@@ -43,6 +43,7 @@ from bench.lookout_scale import cpu_seconds  # noqa: E402
 from bench.project_workspace import project_workspace  # noqa: E402
 from bench.sonny_screen import Screen, Tap  # noqa: E402
 from bench.synthetic_model import start  # noqa: E402
+from bench.targets import sonny_settings  # noqa: E402
 
 ASK_TOOL = {'name': 'ask', 'description': 'Ask the person.',
             'parameters': {'type': 'object', 'properties': {}, 'additionalProperties': True},
@@ -165,8 +166,7 @@ def run(side, agent, sonny, seeded, work, env, askers, answered):
     shutil.rmtree(run_dir, ignore_errors=True)
     run_dir.mkdir()
     home = run_dir / 'home'
-    (home / '.agent').mkdir(parents=True)
-    (home / '.agent/config.toml').write_text('[sonny]\nchime = false\nsuggest = false\n')
+    sonny_settings(home, '[sonny]\nchime = false\nsuggest = false\n', sonny)
     env = {**env, 'HOME': str(home)}
     store, sock, tapped = run_dir / 'state.sqlite', run_dir / 'd.sock', run_dir / 't.sock'
     for suffix in ('', '-wal', '-shm'):

@@ -194,7 +194,7 @@ const HALF_LIFE_DAYS: f64 = 7.0;
 const FLOOR: f64 = 0.1;
 
 /// What the person picked from a list, and when last, kept in
-/// `~/.agent/sonny/picks.json` so every window ranks the same.
+/// `~/.sonny/picks.json` so every window ranks the same.
 #[derive(Default)]
 pub struct Picks {
     file: Option<PathBuf>,
@@ -204,10 +204,10 @@ pub struct Picks {
 }
 
 impl Picks {
-    /// The person's picks from `list`, kept under `HOME`.
+    /// The person's picks from `list`, kept in Sonny's own folder.
     pub fn load(list: &str) -> Self {
-        match std::env::var_os("HOME").filter(|h| !h.is_empty()) {
-            Some(home) => Self::kept(&PathBuf::from(home).join(".agent/sonny/picks.json"), list),
+        match agent_client::config::home() {
+            Some(folder) => Self::kept(&folder.join("picks.json"), list),
             None => Self::default(),
         }
     }

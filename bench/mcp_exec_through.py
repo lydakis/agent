@@ -26,7 +26,7 @@ import unittest
 from pathlib import Path
 
 from bench.events import nearest_rank
-from bench.targets import clean_env
+from bench.targets import clean_env, sonny_settings
 from tests import test_served
 from tests.test_served import ServedFixture
 
@@ -61,9 +61,8 @@ class McpExecThrough(ServedFixture):
 
     def test_round_trip(self):
         server = Path(__file__).resolve().parent.parent / 'tests/mcp_server.py'
-        (self.path / '.agent').mkdir(exist_ok=True)
-        (self.path / '.agent/config.toml').write_text(
-            f'[sonny.mcp_servers.test]\ncommand = {json.dumps(sys.executable)}\nargs = [{json.dumps(str(server))}]\n')
+        sonny_settings(self.path, f'[sonny.mcp_servers.test]\ncommand = {json.dumps(sys.executable)}\n'
+                                  f'args = [{json.dumps(str(server))}]\n', self.sonny)
         tool = json.loads(subprocess.run([str(self.sonny), 'mcp', 'tool'], env={**clean_env(), 'HOME': str(self.path)},
                                          check=True, capture_output=True, text=True).stdout)
         began = time.monotonic()

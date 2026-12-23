@@ -37,7 +37,7 @@ pub enum Gone {
     Failed(String),
 }
 
-/// The person's home, where `~/.agent/worktrees` is.
+/// The person's home, where `~/.sonny/worktrees` is.
 #[cfg(not(test))]
 fn home() -> Option<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from)
@@ -49,12 +49,12 @@ pub(crate) fn home() -> Option<PathBuf> {
     Some(std::env::temp_dir().join(format!("sonny-restore-home-{}", std::process::id())))
 }
 
-/// The task whose worktree in `home`'s `~/.agent/worktrees` holds
+/// The task whose worktree in `home`'s `~/.sonny/worktrees` holds
 /// `workspace`, by the path as written or the worktrees' real path, as
 /// the daemon records a workspace. Not a workflow's worker, whose run
 /// makes its own again.
 fn task_of(home: &Path, workspace: &Path) -> Option<String> {
-    let folders = home.join(".agent/worktrees");
+    let folders = agent_client::config::home_in(home).join("worktrees");
     let below = match workspace.strip_prefix(&folders) {
         Ok(below) => below.to_owned(),
         Err(_) => workspace

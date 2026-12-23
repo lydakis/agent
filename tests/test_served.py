@@ -31,7 +31,7 @@ def platform():
 def sonny_program(home, name, origin=None):
     """Where Sonny runs its own `name` from in `home`, with `origin`'s
     native program linked there when given."""
-    path = home / '.agent/sonny/programs' / name / 'bin' / f'{name}-{platform()}'
+    path = home / '.sonny/programs' / name / 'bin' / f'{name}-{platform()}'
     if origin:
         path.parent.mkdir(parents=True, exist_ok=True)
         launcher = Path(origin).resolve()
@@ -114,9 +114,9 @@ class ServedFixture(ModelFixture):
         to start. `prepare` is given the laptop's daemon and home before
         its tool host starts. Returned once linked, unless not to `wait`."""
         laptop = self.path / 'laptop'
-        (laptop / '.agent').mkdir(parents=True, exist_ok=True)
+        (laptop / '.sonny').mkdir(parents=True, exist_ok=True)
         server = Path(__file__).with_name('mcp_server.py')
-        (laptop / '.agent/config.toml').write_text(
+        (laptop / '.sonny/config.toml').write_text(
             f'[sonny.links.box]\nhost = "box"\nmachine = "laptop"\ncommand = {json.dumps(str(self.sonny))}\n{link}\n'
             f'[sonny.mcp_servers.test]\ncommand = {json.dumps(sys.executable)}\nargs = [{json.dumps(str(server))}]\n'
             f'default_tools_approval_mode = "{approval_mode}"\n'
@@ -155,7 +155,7 @@ there.wait()
                                  '--socket', str(lender.socket_path)], env=env, stdout=subprocess.PIPE, text=True)
         self.addCleanup(lambda: (host.kill(), host.wait(timeout=5), host.stdout.close()))
         self.assertEqual(json.loads(host.stdout.readline())['event'], 'serving')
-        lent = self.path / '.agent/links/laptop.json'
+        lent = self.path / '.sonny/links/laptop.json'
         if not wait:
             return laptop, host
         deadline = time.monotonic() + 20
@@ -170,8 +170,8 @@ class ServedToolTests(ServedFixture):
     def direct(self):
         """Code mode off, before the tool host starts: the test's model
         calls Sonny's tools itself, where code mode keeps them for scripts."""
-        (self.path / '.agent').mkdir(exist_ok=True)
-        (self.path / '.agent/config.toml').write_text('[sonny]\ncode_mode = false\n')
+        (self.path / '.sonny').mkdir(exist_ok=True)
+        (self.path / '.sonny/config.toml').write_text('[sonny]\ncode_mode = false\n')
 
     def lookout(self, **extra):
         """The lookout, which tells leads."""
@@ -227,11 +227,11 @@ class ServedToolTests(ServedFixture):
         self.daemon.close()
         self.daemon = SocketClient(self.binary, self.store, self.url, 'shell')
         self.addCleanup(self.daemon.close)
-        rules = self.path / '.agent/rules/default.rules'
+        rules = self.path / '.sonny/rules/default.rules'
         rules.parent.mkdir(parents=True)
         rules.write_text('prefix_rule(pattern=["cp"], decision="prompt")\n')
         # The model calls shell itself: code mode off.
-        (self.path / '.agent/config.toml').write_text('[sonny]\ncode_mode = false\n')
+        (self.path / '.sonny/config.toml').write_text('[sonny]\ncode_mode = false\n')
         self.daemon.request('create', bot='calc.lead', workspace=str(self.path), model='openai/synthetic-model',
                             instructions='Lead.', settings={'sandbox': 'workspace-write'},
                             declare=[declared('show_agent')], approve=['shell'], approver='manual')
@@ -254,7 +254,7 @@ class ServedToolTests(ServedFixture):
         # long its parked calls hold, which waits for it to be idle.
         rules.write_text('prefix_rule(pattern=["cp"], decision="prompt")\n'
                          'prefix_rule(pattern=["mkdir"], decision="forbidden")\n')
-        (self.path / '.agent/config.toml').write_text('hold = "2d"\n[sonny]\ncode_mode = false\n')
+        (self.path / '.sonny/config.toml').write_text('hold = "2d"\n[sonny]\ncode_mode = false\n')
         ruled('mkdir')
         self.assertNotEqual(self.daemon.request('inspect', bot='calc.lead')['result']['settings']['hold_ms'], 172_800_000)
         [call] = asked
@@ -302,7 +302,7 @@ class ServedToolTests(ServedFixture):
         self.keeps_its_tools(self.host(), 'calc.lead', **made)
         output = self.allowed('calc.lead', 'start_task', {'title': 'Fix the sums', 'name': 'fix', 'brief': f'Fix {repo}/calc.py.'})
         self.assertTrue(output.startswith('Started calc.fix: '), output)
-        worktree = self.path / '.agent/worktrees/calc.fix'
+        worktree = self.path / '.sonny/worktrees/calc.fix'
         [task] = self.daemon.request('bots', name='calc.fix')['result']['bots']
         self.assertEqual((task['created_by'], task['workspace']), ('calc.lead', str(worktree)))
         self.assertEqual(task['model'], 'synthetic-model')
@@ -317,7 +317,7 @@ class ServedToolTests(ServedFixture):
         state = self.path / '.local/state/sonny/agents/calc.lead'
         self.assertEqual(state.stat().st_mode & 0o777, 0o700)
         self.assertEqual(sorted(record['settings']['writable']),
-                         sorted([str((repo / '.git').resolve()), str((self.path / '.agent/sonny/zen').resolve()),
+                         sorted([str((repo / '.git').resolve()), str((self.path / '.sonny/zen').resolve()),
                                  str(state.resolve())]))
         self.assertTrue(record['settings']['network'])
         # The brief names the task's copy, not the lead's folder.
@@ -448,7 +448,7 @@ class ServedToolTests(ServedFixture):
         self.assertIn('not a side', failed['detail'])
 
     def test_disk_reports_initial_pressure_and_recovery_through_follows_and_live(self):
-        home = self.path / '.agent'
+        home = self.path / '.sonny'
         home.mkdir(exist_ok=True)
         config = home / 'config.toml'
         # Force critical and then healthy without filling the test machine.
@@ -514,8 +514,8 @@ class ServedToolTests(ServedFixture):
 
     def test_an_agent_s_script_calls_an_mcp_server_the_host_keeps_up(self):
         server = Path(__file__).with_name('mcp_server.py')
-        (self.path / '.agent').mkdir(exist_ok=True)
-        (self.path / '.agent/config.toml').write_text(
+        (self.path / '.sonny').mkdir(exist_ok=True)
+        (self.path / '.sonny/config.toml').write_text(
             f'[sonny.mcp_servers.test]\ncommand = {json.dumps(sys.executable)}\nargs = [{json.dumps(str(server))}]\n'
             f'env = {{ MCP_STARTS = {json.dumps(str(self.path / "starts"))} }}\n')
         # The tool as Sonny gives it to the agents it opens.
@@ -539,8 +539,8 @@ class ServedToolTests(ServedFixture):
 
     def test_an_agent_s_script_calls_the_tools_sonny_answers_for_it_as_steps(self):
         server = Path(__file__).with_name('mcp_server.py')
-        (self.path / '.agent').mkdir(exist_ok=True)
-        (self.path / '.agent/config.toml').write_text(
+        (self.path / '.sonny').mkdir(exist_ok=True)
+        (self.path / '.sonny/config.toml').write_text(
             f'[sonny.mcp_servers.test]\ncommand = {json.dumps(sys.executable)}\nargs = [{json.dumps(str(server))}]\n')
         script = json.loads(subprocess.run([str(self.sonny), 'mcp', 'tool'], env={**clean_env(), 'HOME': str(self.path)},
                                            check=True, capture_output=True, text=True).stdout)
@@ -581,8 +581,8 @@ class ServedToolTests(ServedFixture):
     @unittest.skipUnless(shutil.which('bwrap') or sys.platform == 'darwin', 'sandboxes need bubblewrap')
     def test_sonny_mcp_exec_in_an_agent_s_sandbox_runs_as_its_own_exec(self):
         server = Path(__file__).with_name('mcp_server.py')
-        (self.path / '.agent').mkdir(exist_ok=True)
-        (self.path / '.agent/config.toml').write_text(
+        (self.path / '.sonny').mkdir(exist_ok=True)
+        (self.path / '.sonny/config.toml').write_text(
             f'[sonny.mcp_servers.test]\ncommand = {json.dumps(sys.executable)}\nargs = [{json.dumps(str(server))}]\n'
             f'env = {{ MCP_STARTS = {json.dumps(str(self.path / "starts"))} }}\n')
         script = json.loads(subprocess.run([str(self.sonny), 'mcp', 'tool'], env={**clean_env(), 'HOME': str(self.path)},
@@ -633,11 +633,11 @@ class ServedToolTests(ServedFixture):
         """The test server, offering events, and its tools unless not
         `tools`, as the person's server `test`, with `env` beside."""
         server = Path(__file__).with_name('mcp_server.py')
-        (self.path / '.agent').mkdir(exist_ok=True)
+        (self.path / '.sonny').mkdir(exist_ok=True)
         if not tools:
             env['MCP_NO_TOOLS'] = '1'
         more = ''.join(f', {name} = {json.dumps(value)}' for name, value in env.items())
-        (self.path / '.agent/config.toml').write_text(
+        (self.path / '.sonny/config.toml').write_text(
             f'[sonny.mcp_servers.test]\ncommand = {json.dumps(sys.executable)}\nargs = [{json.dumps(str(server))}]\n'
             f'env = {{ MCP_EVENTS = {json.dumps(str(self.path / "events"))}, '
             f'MCP_POLLS = {json.dumps(str(self.path / "polls"))}{more} }}\n')
@@ -724,7 +724,7 @@ class ServedToolTests(ServedFixture):
 
     def test_an_mcp_server_s_events_are_a_source_agents_follow_and_are_told_of_beside_its_tools(self):
         self.events_server()
-        with open(self.path / '.agent/config.toml', 'a') as config:
+        with open(self.path / '.sonny/config.toml', 'a') as config:
             config.write('[sonny]\ncode_mode = false\n')
         env = {**clean_env(), 'HOME': str(self.path)}
         # Listed, as `sonny mcp add` lists a server: its events are kept with its tools.
@@ -1462,8 +1462,8 @@ class ServedToolTests(ServedFixture):
 
     def test_a_script_s_pictures_reach_the_model_in_order_with_its_text(self):
         server = Path(__file__).with_name('mcp_server.py')
-        (self.path / '.agent').mkdir(exist_ok=True)
-        (self.path / '.agent/config.toml').write_text(
+        (self.path / '.sonny').mkdir(exist_ok=True)
+        (self.path / '.sonny/config.toml').write_text(
             f'[sonny.mcp_servers.test]\ncommand = {json.dumps(sys.executable)}\nargs = [{json.dumps(str(server))}]\n')
         script = json.loads(subprocess.run([str(self.sonny), 'mcp', 'tool'], env={**clean_env(), 'HOME': str(self.path)},
                                            check=True, capture_output=True, text=True).stdout)
@@ -1496,7 +1496,7 @@ class ServedToolTests(ServedFixture):
         program = sonny_program(self.path, 'agent-browser', shutil.which('agent-browser'))
         # Its sockets in Sonny's own folder, the one the daemon walls off,
         # whatever the tool host's environment says.
-        sockets = self.path / '.agent/run/sonny'
+        sockets = self.path / '.sonny/run/sonny'
         self.addCleanup(lambda: subprocess.run([program, 'close', '--all'], capture_output=True,
                                                env={**clean_env(), 'HOME': str(self.path),
                                                     'AGENT_BROWSER_SOCKET_DIR': str(sockets)}))
@@ -1561,7 +1561,7 @@ print(json.dumps({{'version': '2.5', 'ok': True, 'command': command, 'data': dat
         # With Sonny's own temporary folder, private, where agent-desktop
         # keeps the host its commands go through: never one another program
         # left running.
-        temporary = self.path / '.agent/run/sonny'
+        temporary = self.path / '.sonny/run/sonny'
         self.assertEqual(self.desktop_temporary.read_text(), str(temporary))
         self.assertEqual(temporary.stat().st_mode & 0o777, 0o700)
         # A call that acts is put to the agent's gate once, before anything
@@ -1631,8 +1631,8 @@ print(json.dumps({{'version': '2.5', 'ok': True, 'command': command, 'data': dat
         self.assertTrue(answered['output'][1]['image_url'].startswith('data:image/png;base64,'))
         # Its session's socket in Sonny's own folder, the one the daemon
         # walls off, whatever the tool host's environment named.
-        sockets = [p.name for p in (self.path / '.agent/run/sonny').iterdir() if p.is_socket()]
-        self.assertTrue(sockets, list((self.path / '.agent/run/sonny').iterdir()))
+        sockets = [p.name for p in (self.path / '.sonny/run/sonny').iterdir() if p.is_socket()]
+        self.assertTrue(sockets, list((self.path / '.sonny/run/sonny').iterdir()))
         self.assertFalse((self.path / 'elsewhere').exists())
         # As many pictures as one result holds, and words for the rest.
         requests = self.model.requests = queue.Queue()
@@ -1816,8 +1816,8 @@ for (let i = 0; ; i++) await agent(`say ${i}`)
             self.daemon.request('create', bot=bot, workspace=str(self.path), model='openai/synthetic-model',
                                 instructions='Agent.', declare=[declared('commons')])
         # Each reply as it comes, not a digest.
-        (self.path / '.agent').mkdir(exist_ok=True)
-        (self.path / '.agent/config.toml').write_text('[sonny]\ncode_mode = false\n[sonny.sources.commons]\ndigest = "0"\n')
+        (self.path / '.sonny').mkdir(exist_ok=True)
+        (self.path / '.sonny/config.toml').write_text('[sonny]\ncode_mode = false\n[sonny.sources.commons]\ndigest = "0"\n')
         self.host()
         self.lookout()
         # The commons source's first look, which tells none of the past.
@@ -2041,7 +2041,7 @@ for (let i = 0; ; i++) await agent(`say ${i}`)
                             request=asked[0]['request'], decision='deny', by='test')
         self.assertEqual(self.daemon.finished(turn, 30)['data']['status'], 'completed')
         self.assertIn('the agent it wakes (send_message) was not approved', self.output('calc.lead', turn))
-        self.assertFalse((self.path / '.agent/automations/jobs').exists())
+        self.assertFalse((self.path / '.sonny/automations/jobs').exists())
 
     def test_an_automation_s_time_stands_still_while_its_gate_weighs_it(self):
         self.direct()
@@ -2081,7 +2081,7 @@ for (let i = 0; ; i++) await agent(`say ${i}`)
         self.assertEqual(refused['error'], 'automation_refused')
         self.assertIn('automations_unsupported', refused['detail'])
         self.assertEqual(list((self.path / '.config/systemd/user').glob('*.service')), [])
-        self.assertEqual(list((self.path / '.agent/automations/jobs').glob('*.json')), [])
+        self.assertEqual(list((self.path / '.sonny/automations/jobs').glob('*.json')), [])
 
     def test_a_lookout_another_build_started_gives_way(self):
         old = self.lookout()
@@ -2219,7 +2219,7 @@ for (let i = 0; ; i++) await agent(`say ${i}`)
                                 check=True, capture_output=True, text=True).stdout
         self.assertIn('laptop  linked here · connected · 1 MCP servers, opens · runs ', listed)
         # Each end says its build; one from a checkout is left to how it was built.
-        lends = json.loads((self.path / '.agent/links/laptop.json').read_text())
+        lends = json.loads((self.path / '.sonny/links/laptop.json').read_text())
         self.assertEqual(lends['build']['installed'], 'other')
         self.assertTrue(lends['upgrade'])
         mine = subprocess.run([str(self.sonny), 'link'], env={**clean_env(), 'HOME': str(laptop)},
@@ -2244,14 +2244,14 @@ for (let i = 0; ; i++) await agent(`say ${i}`)
         saved = re.search(r'the whole output is in (\S+?)…', cut)
         self.assertTrue(saved, cut)
         whole = Path(saved.group(1))
-        self.assertTrue(whole.is_relative_to(self.path / '.agent/sonny/exec/output'), whole)
+        self.assertTrue(whole.is_relative_to(self.path / '.sonny/exec/output'), whole)
         self.assertIn('line 25', whole.read_text())
-        self.assertFalse((laptop / '.agent/sonny/exec/output').exists())
+        self.assertFalse((laptop / '.sonny/exec/output').exists())
         # What it stores there is its own, apart from the laptop's agents.
         self.call('calc.lead', 'exec', '// @exec: {"machine": "laptop"}\nstore("k", 1);', wait=30)
-        kept = list((laptop / '.agent/sonny/exec/linked/box').glob('*/store/box.calc.lead.json'))
-        self.assertEqual(len(kept), 1, list((laptop / '.agent/sonny/exec').rglob('*')))
-        self.assertFalse((laptop / '.agent/sonny/exec/store').exists())
+        kept = list((laptop / '.sonny/exec/linked/box').glob('*/store/box.calc.lead.json'))
+        self.assertEqual(len(kept), 1, list((laptop / '.sonny/exec').rglob('*')))
+        self.assertFalse((laptop / '.sonny/exec/store').exists())
         unknown = json.loads(self.call('calc.lead', 'exec', '// @exec: {"machine": "pc"}\ntext(1);'))
         self.assertEqual(unknown['error'], 'no_machine')
         self.assertIn('only laptop', unknown['detail'])
@@ -2259,7 +2259,7 @@ for (let i = 0; ; i++) await agent(`say ${i}`)
         lender.kill()
         lender.wait(timeout=5)
         deadline = time.monotonic() + 10
-        while (self.path / '.agent/links/laptop.sock').exists():
+        while (self.path / '.sonny/links/laptop.sock').exists():
             self.assertLess(time.monotonic(), deadline, 'the link outlived the laptop')
             time.sleep(.05)
         gone = json.loads(self.call('calc.lead', 'exec', '// @exec: {"machine": "laptop"}\ntext(1);'))
@@ -2377,7 +2377,7 @@ for (let i = 0; ; i++) await agent(`say ${i}`)
 
     def test_one_tool_host_of_a_home_holds_its_link_and_tells_the_host_what_changes(self):
         laptop, _ = self.linked()
-        sock = self.path / '.agent/links/laptop.sock'
+        sock = self.path / '.sonny/links/laptop.sock'
         first = sock.stat().st_ino
         # A second tool host there, for another store, leaves the link be.
         other = SocketClient(self.binary, laptop / 'other.sqlite', self.url, 'echo')
@@ -2391,9 +2391,9 @@ for (let i = 0; ; i++) await agent(`say ${i}`)
         time.sleep(8)
         self.assertEqual(sock.stat().st_ino, first)
         # Its server turned off, the host hears of it over the same link.
-        config = laptop / '.agent/config.toml'
+        config = laptop / '.sonny/config.toml'
         config.write_text(config.read_text() + 'enabled = false\n')
-        lent = self.path / '.agent/links/laptop.json'
+        lent = self.path / '.sonny/links/laptop.json'
         deadline = time.monotonic() + 30
         while json.loads(lent.read_text())['servers']:
             self.assertLess(time.monotonic(), deadline, 'the host never heard the server went')
@@ -2402,8 +2402,8 @@ for (let i = 0; ; i++) await agent(`say ${i}`)
 
     def test_a_machine_renamed_in_its_config_is_listed_once_by_its_new_name(self):
         laptop, _ = self.linked()
-        links = self.path / '.agent/links'
-        config = laptop / '.agent/config.toml'
+        links = self.path / '.sonny/links'
+        config = laptop / '.sonny/config.toml'
         config.write_text(config.read_text().replace('machine = "laptop"', 'machine = "mac"'))
         deadline = time.monotonic() + 30
         while (links / 'laptop.json').exists() or not (links / 'mac.json').exists():
@@ -2474,14 +2474,14 @@ for (let i = 0; ; i++) await agent(`say ${i}`)
         time.sleep(1)
         self.links_say(self.path, 'laptop  linked here · connected')
         time.sleep(50)
-        ended = self.path / '.agent/links/laptop.ended'
+        ended = self.path / '.sonny/links/laptop.ended'
         self.assertNotIn('nothing came', ended.read_text() if ended.exists() else '')
         self.links_say(self.path, 'laptop  linked here · connected')
 
     def test_a_machine_linked_again_keeps_the_name_its_agents_know(self):
         laptop = self.path / 'laptop'
-        (laptop / '.agent').mkdir(parents=True)
-        config = laptop / '.agent/config.toml'
+        (laptop / '.sonny').mkdir(parents=True)
+        config = laptop / '.sonny/config.toml'
         config.write_text('[sonny]\nstart_at_boot = true\n\n'
                           '[sonny.links.box]\nhost = "box"\nmachine = "laptop"\n')
         (self.path / '.local/bin').mkdir(parents=True, exist_ok=True)
@@ -2511,7 +2511,7 @@ os.execvpe('sh', ['sh', '-c', args[-1]], env)
         kept = self.path / 'kept-profile'
         laptop, _ = self.linked(link=f'browser_profile = {json.dumps(str(kept))}\n',
                                 AGENT_BROWSER_EXECUTABLE_PATH=os.environ['AGENT_BROWSER_EXECUTABLE_PATH'])
-        sockets = laptop / '.agent/run/sonny'
+        sockets = laptop / '.sonny/run/sonny'
         self.addCleanup(lambda: subprocess.run([program, 'close', '--all'], capture_output=True,
                                                env={**clean_env(), 'HOME': str(laptop),
                                                     'AGENT_BROWSER_SOCKET_DIR': str(sockets)}))
@@ -2549,13 +2549,13 @@ os.execvpe('sh', ['sh', '-c', args[-1]], env)
 
     def test_a_config_that_stops_loading_keeps_the_link_and_says_why(self):
         laptop, _ = self.linked()
-        sock = self.path / '.agent/links/laptop.sock'
+        sock = self.path / '.sonny/links/laptop.sock'
         first = sock.stat().st_ino
-        config = laptop / '.agent/config.toml'
+        config = laptop / '.sonny/config.toml'
         config.write_text(config.read_text() + 'no_such_key = 1\n')
         time.sleep(8)
         self.assertEqual(sock.stat().st_ino, first)
-        self.assertTrue(json.loads((laptop / '.agent/sonny/links/box.json').read_text())['connected'])
+        self.assertTrue(json.loads((laptop / '.sonny/linked/box.json').read_text())['connected'])
         env = {**clean_env(), 'HOME': str(laptop)}
         said = subprocess.run([str(self.sonny), 'link'], env=env, capture_output=True, text=True, timeout=30)
         self.assertIn('config does not load', said.stdout)
@@ -2569,10 +2569,10 @@ os.execvpe('sh', ['sh', '-c', args[-1]], env)
         from bench import link_wire
         conn = sockets.socket(sockets.AF_UNIX)
         self.addCleanup(conn.close)
-        conn.connect(str(self.path / '.agent/links/laptop.sock'))
+        conn.connect(str(self.path / '.sonny/links/laptop.sock'))
         reader = conn.makefile('rb')
         challenge = link_wire.read_frame(reader)[0]['challenge']
-        (self.path / '.agent/links/.proof' / challenge).touch()
+        (self.path / '.sonny/links/.proof' / challenge).touch()
         conn.sendall(link_wire.encode_json({'proof': challenge}))
         conn.sendall(link_wire.encode_json({'call': {'tool': tool, 'payload': payload}}))
         return conn, reader
@@ -2583,7 +2583,7 @@ os.execvpe('sh', ['sh', '-c', args[-1]], env)
     def test_a_machine_takes_as_many_calls_at_once_as_its_link_says_and_a_call_let_go_frees_its_place(self):
         from bench import link_wire
         self.linked(link='calls = 1\n')
-        self.assertEqual(json.loads((self.path / '.agent/links/laptop.json').read_text())['calls'], 1)
+        self.assertEqual(json.loads((self.path / '.sonny/links/laptop.json').read_text())['calls'], 1)
         slow = 'await tools.mcp__test__slow({ms: 20000}); text("slept");'
         first, said = self.borrow('exec', self.lent_script(slow))
         self.assertEqual(link_wire.read_frame(said)[0], {'queued': True})
@@ -2647,7 +2647,7 @@ os.execvpe('sh', ['sh', '-c', args[-1]], env)
         self.linked()
         import socket as sockets
         with sockets.socket(sockets.AF_UNIX) as conn:
-            conn.connect(str(self.path / '.agent/links/laptop.sock'))
+            conn.connect(str(self.path / '.sonny/links/laptop.sock'))
             reader = conn.makefile('rb')
             challenge = link_wire.read_frame(reader)[0]['challenge']
             # As a sandboxed command would: it names the file but cannot write it.

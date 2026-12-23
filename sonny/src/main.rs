@@ -58,6 +58,7 @@ mod herdr;
 mod highlight;
 mod hint;
 mod home;
+mod home_move;
 mod html;
 mod image;
 mod js;
@@ -573,7 +574,7 @@ fn usage() -> String {
      for the project's agents, /switch to open any agent, /new to start one.\n\
      Agents start tasks, put windows where the person looks, make projects\n\
      and follow agents in the lookout with tools Sonny gives them, which its tool host answers.\n\
-     sonny memory ... and sonny automation ... are what ~/.agent/memory and ~/.agent/automation\n\
+     sonny memory ... and sonny automation ... are what ~/.sonny/memory and ~/.sonny/automation\n\
      run, which Sonny writes at each start.\n\
      sonny status [AGENT] [--json] prints AGENT's project as /status shows it: each agent's\n\
      state, what it is doing or waits on you for, and its pull request; AGENT is a lead or\n\
@@ -3483,7 +3484,7 @@ fn installed_agent(me: &std::path::Path) -> Vec<PathBuf> {
 /// `sonny agent ARGS...`: the `agent` Sonny itself starts, run with
 /// ARGS in place of this process, so the person reaches it whatever else
 /// is called `agent` on their PATH. It gives a daemon it starts the keys
-/// in ~/.agent/keys/env, as for every other starter.
+/// in ~/.sonny/keys/env, as for every other starter.
 fn pass_to_agent(args: &[String]) -> Result<(), String> {
     let bin = agent_bin_or_missing()?;
     let mut command = std::process::Command::new(&bin);
@@ -3491,9 +3492,9 @@ fn pass_to_agent(args: &[String]) -> Result<(), String> {
     Err(format!("{}: {error}", bin.display()))
 }
 
-/// What to tell the person when `~/.agent/keys/env` sets one of Agent's own
+/// What to tell the person when `~/.sonny/keys/env` sets one of Agent's own
 /// names, which it never gives a daemon (`agent_client::env_file::refused`):
-/// providers are set by `provider` in `~/.agent/config.toml` (a shell's own
+/// providers are set by `provider` in `~/.sonny/config.toml` (a shell's own
 /// `AGENT_PROVIDER` still wins, for scripts).
 fn env_file_refused() -> Option<String> {
     env_file_refused_at(&agent_client::env_file::path()?)
@@ -3511,7 +3512,7 @@ fn env_file_refused_at(file: &std::path::Path) -> Option<String> {
         .iter()
         .any(|name| name.eq_ignore_ascii_case("AGENT_PROVIDER"))
     {
-        true => "; move the provider to provider in ~/.agent/config.toml (/config provider)",
+        true => "; move the provider to provider in ~/.sonny/config.toml (/config provider)",
         false => "",
     };
     Some(match names.len() {
@@ -3597,6 +3598,19 @@ fn replaces(kept: &Value, start: Companions, version: &str) -> bool {
     start == Companions::Replace
         || started_by
             .is_some_and(|theirs| update::parse_version(version).is_some_and(|ours| theirs < ours))
+}
+
+/// [`start_companions`] adding to the daemon at `socket`, from where no
+/// runtime runs yet.
+fn add_companions(socket: &Path) -> Result<(), String> {
+    let runtime = (tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build())
+    .map_err(|e| e.to_string())?;
+    runtime.block_on(async {
+        let client = Client::connect(socket).await.map_err(|e| e.to_string())?.0;
+        start_companions(&client, Companions::Add).await
+    })
 }
 
 /// This Sonny's release.
@@ -3825,9 +3839,25 @@ fn start_daemon_replacing(
 
 /// What every agent process Sonny starts is told, Sonny's own process
 /// included: that the config file's `[sonny]` table is Sonny's, which
-/// agent leaves alone.
-fn agent_environment() -> [(&'static str, &'static str); 1] {
-    [(agent_client::config::CLIENT_TABLE, config_file::TABLE)]
+/// agent leaves alone, and that agent's home is Sonny's, `~/.sonny`,
+/// whatever the shell set. A process a daemon started (a companion, a
+/// tool, an agent's shell) keeps the home it was given, its daemon's.
+fn agent_environment() -> Vec<(&'static str, std::ffi::OsString)> {
+    let started_by_daemon = ["AGENT_COMPANION", "AGENT_BOT_ID"]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some());
+    let home = match started_by_daemon {
+        true => std::env::var_os("AGENT_HOME"),
+        false => std::env::var_os("HOME")
+            .filter(|home| !home.is_empty())
+            .map(|home| PathBuf::from(home).join(".sonny").into()),
+    };
+    let mut environment = vec![(
+        agent_client::config::CLIENT_TABLE,
+        config_file::TABLE.into(),
+    )];
+    environment.extend(home.map(|home| ("AGENT_HOME", home)));
+    environment
 }
 
 fn start_daemon_with(
@@ -3869,7 +3899,7 @@ fn start_daemon_with(
     if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR").filter(|_| scoped) {
         command.env("XDG_RUNTIME_DIR", runtime);
     }
-    // The CLI gives the daemon the keys in ~/.agent/keys/env itself.
+    // The CLI gives the daemon the keys in ~/.sonny/keys/env itself.
     command.env("AGENT_BIN", &bin).env_remove(named::PROGRAM);
     command.arg("start");
     if replace {
@@ -3933,8 +3963,9 @@ fn daemon_paths(
 ) -> Result<(PathBuf, PathBuf), String> {
     let store = match store.or_else(|| std::env::var_os("AGENT_STORE").map(PathBuf::from)) {
         Some(store) => store,
-        None => PathBuf::from(std::env::var_os("HOME").ok_or("set --store or HOME")?)
-            .join(".agent/state.sqlite"),
+        None => (agent_client::config::home())
+            .ok_or("set --store or HOME")?
+            .join("state.sqlite"),
     };
     // One store under two names is one lookout's.
     let store = agent_client::socket::canonical_store(&store).map_err(|e| e.to_string())?;
@@ -4162,6 +4193,40 @@ fn main() -> std::process::ExitCode {
     // a new agent's instructions.
     agent_client::memory::fill_with(&template::Live);
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Before anything reads a setting or starts a daemon.
+    let scheduler = matches!(args.as_slice(), [verb] if verb == scheduler::VERB);
+    // Asking the version or for help moves nothing: it reads no home.
+    let asking = (args.iter().take_while(|arg| *arg != "--"))
+        .any(|arg| matches!(arg.as_str(), "--version" | "-h" | "--help"));
+    let moved = match asking {
+        true => Ok(()),
+        false => home_move::at_start(scheduler),
+    };
+    if let Err(error) = moved {
+        // A scheduler that failed has said so and let go of its own job,
+        // which its system would start again were it to fail.
+        if scheduler {
+            return std::process::ExitCode::SUCCESS;
+        }
+        eprintln!("sonny: {error}");
+        return std::process::ExitCode::FAILURE;
+    }
+    // What this process was given in the old home, where the move put it.
+    let args = match home_move::carried(&std::env::args().collect::<Vec<_>>()) {
+        Some(moved) => {
+            let given = moved[1..].to_vec();
+            *ARGS.lock().unwrap_or_else(|e| e.into_inner()) = moved;
+            given
+        }
+        None => args,
+    };
+    // SAFETY: one thread again: the move's runtime, if it ran one, has
+    // ended with its threads.
+    unsafe {
+        for (name, value) in home_move::carried_environment() {
+            std::env::set_var(name, value);
+        }
+    }
     let result = match args.split_first() {
         // The tool host runs this for each call of a tool Sonny answers.
         Some((tool, rest)) if tool == "tool" => {
@@ -4169,7 +4234,7 @@ fn main() -> std::process::ExitCode {
             agent_client::serve_bots();
             served::answer_here(rest)
         }
-        // `~/.agent/memory` runs this, from agents' shells.
+        // `~/.sonny/memory` runs this, from agents' shells.
         Some((verb, rest)) if verb == "memory" => {
             // The person's words are read from the daemon, which only
             // Sonny reaches; the rest is memory's own.
@@ -5191,7 +5256,7 @@ async fn create(client: &Client, options: &Options, bot: &str) -> Result<(), Str
             |m| Ok(Some(m)),
         )?
         .ok_or(
-            "--new needs --model PROVIDER/MODEL, AGENT_MODEL, or model in ~/.agent/config.toml",
+            "--new needs --model PROVIDER/MODEL, AGENT_MODEL, or model in ~/.sonny/config.toml",
         )?;
     let workspace = match &options.workspace {
         Some(dir) => std::path::absolute(dir).map_err(|e| e.to_string())?,
@@ -5297,7 +5362,7 @@ pub(crate) fn starts_with(
     if let Some(ms) = config.hold_ms {
         settings.insert("hold_ms".into(), json!(ms));
     }
-    // The command rules in ~/.agent/rules, which the daemon applies.
+    // The command rules in ~/.sonny/rules, which the daemon applies.
     if let Some(rules) = rules {
         settings.insert("rules".into(), json!(rules));
     }
@@ -11010,6 +11075,12 @@ impl App {
         }
         if let Some(said) = updated_notice(&self.options) {
             self.notice = Some(said);
+        }
+        if let Some(moved) = home_move::notice() {
+            self.notice = Some(match self.notice.take() {
+                Some(said) => format!("{said} · {moved}"),
+                None => moved,
+            });
         }
         // The first message `/new` was given, sent as the person wrote it:
         // a message as it is, never a command or a shell line typed anew.
@@ -20374,7 +20445,7 @@ impl App {
 
     /// Allows the waiting command, and every command it starts with from
     /// now, outside every agent's sandbox, as Codex's "don't ask again"
-    /// keeps a prefix rule: an allow rule in `~/.agent/rules`, which every
+    /// keeps a prefix rule: an allow rule in `~/.sonny/rules`, which every
     /// agent's next turn reads.
     async fn always(&mut self, prefix: &[String]) {
         let shown = approvals::shown(prefix);
@@ -33745,7 +33816,7 @@ mod tests {
         write("OPENAI_API_KEY=k\nAGENT_PROVIDER=\"openai bedrock\"\n");
         let said = env_file_refused_at(&file).unwrap();
         assert!(said.contains("AGENT_PROVIDER, which is not read"), "{said}");
-        assert!(said.contains("provider in ~/.agent/config.toml"), "{said}");
+        assert!(said.contains("provider in ~/.sonny/config.toml"), "{said}");
         write("OPENAI_API_KEY=k\nAGENT_SOCKET=/x\nagent_bin=/y\n");
         let said = env_file_refused_at(&file).unwrap();
         assert!(
@@ -58747,7 +58818,7 @@ mod tests {
     /// The tool host's margin files for `store`'s bot 10 gone.
     fn forget_margin(store: &Path) {
         let key = reactions::key(&std::fs::canonicalize(store).unwrap(), 10);
-        let home = PathBuf::from(std::env::var_os("HOME").unwrap()).join(".agent/sonny/margin");
+        let home = agent_client::config::home().unwrap().join("margin");
         for file in [format!("{key}.json"), format!("{key}.answered.json")] {
             let _ = std::fs::remove_file(home.join(file));
         }
@@ -59463,7 +59534,7 @@ mod tests {
             "calc.neg/5",
             false,
         );
-        let save = json!({"command": r#""$HOME/.agent/memory" save flow --type user -- -"#});
+        let save = json!({"command": r#""$HOME/.sonny/memory" save flow --type user -- -"#});
         app.commit_call("c3", Some(1), "shell", &save, r#"{"saved": "flow"}"#, false);
         app.commit(vec![Line::from("• calc.neg is on it.")]);
         app.flush();

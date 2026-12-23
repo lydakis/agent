@@ -124,13 +124,9 @@ pub fn said(command: &str, output: &str, failed: bool) -> Option<Said> {
     let mut said = match name {
         "$AGENT_BIN" | "${AGENT_BIN}" | "agent" => agent(args, stdin, printed, failed),
         "$REX" | "${REX}" | "rex" => rex(args, printed, failed),
-        "memory" if program.contains(".agent/memory") => Some(memory(args, printed, failed)),
+        "memory" if in_home(program) => Some(memory(args, printed, failed)),
         // `trigger`, as the script was named before 0.8.0, in history.
-        "automation" | "trigger"
-            if program.contains(".agent/automation") || program.contains(".agent/trigger") =>
-        {
-            automation(args, printed, failed)
-        }
+        "automation" | "trigger" if in_home(program) => automation(args, printed, failed),
         "sonny" if args.first().is_some_and(|a| a == "agent") => {
             agent(&args[1..], stdin, printed, failed)
         }
@@ -228,6 +224,20 @@ const SWITCHES: &[&str] = &[
     "--wait",
     "--keep-open",
 ];
+
+/// Whether `program` is a script Sonny writes in the agent's home: in a
+/// folder named `.agent`, as history names them, or as the home is named.
+fn in_home(program: &str) -> bool {
+    let Some((folder, _)) = program.rsplit_once('/') else {
+        return false;
+    };
+    let named = std::path::Path::new(folder).file_name();
+    matches!(folder, "$AGENT_HOME" | "${AGENT_HOME}")
+        || named.is_some_and(|name| name == ".agent" || name == ".sonny")
+        || named.is_some_and(|name| {
+            agent_client::config::home().is_some_and(|home| home.file_name() == Some(name))
+        })
+}
 
 fn first_line(text: &str) -> String {
     text.lines()
@@ -1903,7 +1913,7 @@ Keep the rest.'"#,
     #[test]
     fn memory_and_trigger_scripts_say_what_they_did() {
         let saved = said_or_none(
-            r#""$HOME/.agent/memory" save flow --type user -- -"#,
+            r#""$HOME/.sonny/memory" save flow --type user -- -"#,
             r#"{"duplicate":true,"saved":"flow"}"#,
         );
         assert_eq!(
@@ -1912,7 +1922,7 @@ Keep the rest.'"#,
         );
         assert!(saved.under.is_empty() && saved.output.is_none());
         let read = said_or_none(
-            r#""$HOME/.agent/memory" read flow --user"#,
+            r#""$HOME/.sonny/memory" read flow --user"#,
             r#"{"read":"flow","reads":3}"#,
         );
         assert_eq!(
@@ -1920,7 +1930,7 @@ Keep the rest.'"#,
             ("Read from memory", "flow")
         );
         let refused = said_or_none(
-            r#"~/.agent/automation add --bot shop.lead --cron '0 9 * * 1' -- Brief me"#,
+            r#"~/.sonny/automation add --bot shop.lead --cron '0 9 * * 1' -- Brief me"#,
             r#"{"error":"automations_unsupported","detail":"needs macOS"}"#,
         );
         assert_eq!(refused.verb, "Added the automation");
@@ -1929,13 +1939,21 @@ Keep the rest.'"#,
         let under: Vec<String> = refused.under.iter().map(text).collect();
         assert_eq!(under, ["Brief me", "needs macOS (automations_unsupported)"]);
         let removed = said_or_none(
-            r#""$HOME/.agent/automation" remove watch"#,
+            r#""$HOME/.sonny/automation" remove watch"#,
             r#"{"removed":"watch"}"#,
         );
         assert_eq!(
             (removed.verb.as_str(), removed.what.as_str()),
             ("Removed the automation", "watch")
         );
+        // In the home AGENT_HOME names, by the variable.
+        let homed = said_or_none(
+            r#""$AGENT_HOME/automation" remove watch"#,
+            r#"{"removed":"watch"}"#,
+        );
+        assert_eq!(homed.verb, "Removed the automation");
+        // A script of that name elsewhere is no one's.
+        assert!(said(r#"./tools/memory read flow"#, "{}", false).is_none());
     }
 
     #[test]

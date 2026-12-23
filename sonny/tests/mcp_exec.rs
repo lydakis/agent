@@ -43,6 +43,7 @@ fn exec(home: &Path, script: &str) -> std::process::Output {
         Command::new("sh")
             .args(["-c", &format!("{} mcp exec -", env!("CARGO_BIN_EXE_sonny"))])
             .env("HOME", home)
+            .env_remove("AGENT_HOME")
             .env("AGENT_TEST_HOME", home)
             .env_remove("XDG_CONFIG_HOME")
             .env_remove("XDG_STATE_HOME")
@@ -60,10 +61,10 @@ fn exec(home: &Path, script: &str) -> std::process::Output {
 fn a_source_s_script_pages_a_server_s_cursors_on_one_session() {
     let home = std::env::temp_dir().join(format!("sonny-mcp-exec-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&home);
-    std::fs::create_dir_all(home.join(".agent")).unwrap();
+    std::fs::create_dir_all(home.join(".sonny")).unwrap();
     let (mut server, url) = log_server(&home);
     std::fs::write(
-        home.join(".agent/config.toml"),
+        home.join(".sonny/config.toml"),
         format!("[sonny.mcp_servers.log]\nurl = \"{url}\"\n"),
     )
     .unwrap();
@@ -105,8 +106,8 @@ do {
 fn home_with(name: &str, config: &str) -> std::path::PathBuf {
     let home = std::env::temp_dir().join(format!("sonny-mcp-exec-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&home);
-    std::fs::create_dir_all(home.join(".agent")).unwrap();
-    std::fs::write(home.join(".agent/config.toml"), config).unwrap();
+    std::fs::create_dir_all(home.join(".sonny")).unwrap();
+    std::fs::write(home.join(".sonny/config.toml"), config).unwrap();
     home
 }
 
@@ -118,6 +119,7 @@ fn started(home: &Path, script: &str, stdout: Stdio) -> Child {
         Command::new(env!("CARGO_BIN_EXE_sonny"))
             .args(["mcp", "exec", "-"])
             .env("HOME", home)
+            .env_remove("AGENT_HOME")
             .env("AGENT_TEST_HOME", home)
             .env_remove("XDG_CONFIG_HOME")
             .env_remove("XDG_STATE_HOME")

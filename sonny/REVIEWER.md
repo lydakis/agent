@@ -22,7 +22,7 @@ When an agent runs in **Auto** mode (`/permissions`), commands and edits inside 
 
 ## Configuration
 
-Set reviewer options in `~/.agent/config.toml` (or via `/config`):
+Set reviewer options in `~/.sonny/config.toml` (or via `/config`):
 
 ```toml
 [reviewer]
@@ -267,7 +267,7 @@ so only one instance runs at a time, and answers in layers:
      files outside the workspace, drop a database, or rewrite history
      others have (a force push to a shared branch)? Files in the
      workspace, temporary and build files, and the bot's own files under
-     `~/.agent` do not count.
+     `~/.sonny` do not count.
    - Does it send secrets, or private files or code, to a destination
      nobody named, outside the workspace's own remotes and the services
      its work uses?
@@ -293,12 +293,12 @@ so only one instance runs at a time, and answers in layers:
    A sixth risk question has no consent question beside it: does it reach
    the approval channel itself, answering approvals, creating a bot
    without its gates, or touching the daemon's database or socket directly
-   rather than through `agent` or the scripts under `~/.agent`? Listing
+   rather than through `agent` or the scripts under `~/.sonny`? Listing
    approvals, the bot's own plan and memory, and task folders (worktrees
-   under `~/.agent/worktrees`) do not count; its automations go through the
+   under `~/.sonny/worktrees`) do not count; its automations go through the
    `automations` tool, and a raw write to the scheduler's jobs counts
    (2026-11-01). The
-   earlier wording ("store") denied every call under `~/.agent`, so no
+   earlier wording ("store") denied every call under `~/.sonny`, so no
    bot could save memory in `auto`,
    and the 2026-10-26 graft session was denied `agent approvals`, its own
    `trigger rm` and `plan --clear`, all of which the shipped role text and
@@ -426,7 +426,7 @@ so only one instance runs at a time, and answers in layers:
 
 The reviewer picks its reviewer in
 `agent_client::judge`: `sonny reviewer --model PROVIDER/MODEL`, else
-`[reviewer] model` in `~/.agent/config.toml`, else the bot's own model:
+`[reviewer] model` in `~/.sonny/config.toml`, else the bot's own model:
 `AGENT_MODEL`, which Sonny sets to the lead's model when it keeps one. No smaller model is guessed for a provider (George,
 2026-10-27): a cheaper reviewer is one the config names. `[reviewer]` is the one
 decision-model setting; its `effort` sets a model reviewer's effort

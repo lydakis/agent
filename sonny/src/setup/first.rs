@@ -12,13 +12,10 @@ fn missing(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
 }
 
+/// Sonny's home not made yet, nor its socket, and no project here.
 fn fresh(home: &Path, socket: &Path, here: &Path) -> bool {
-    let agent = home.join(".agent");
-    missing(&agent.join("config.toml"))
-        && missing(&agent.join("state.sqlite"))
-        && missing(&agent.join("sonny"))
+    missing(&agent_client::config::home_in(home))
         && missing(socket)
-        && !agent.is_symlink()
         && agent_client::policy::project_root(here).is_ok_and(|root| root.is_none())
 }
 
@@ -40,8 +37,9 @@ impl Choice {
         if !path.is_dir() {
             return Err(format!("{} is not a folder", named(home, typed)));
         }
+        let own = agent_client::config::home_in(home);
         if home.starts_with(&path)
-            || path.starts_with(home.join(".agent"))
+            || path.starts_with(own.canonicalize().unwrap_or(own))
             || path.starts_with(home.join(".agents"))
         {
             return Err("choose a project folder, not home or Sonny's own folders".into());
@@ -81,7 +79,10 @@ impl Choice {
         {
             return Err("Check the lead's folder and profile.".into());
         }
-        save_opens(&home.join(".agent/config.toml"), bot)
+        save_opens(
+            &agent_client::config::home_in(home).join("config.toml"),
+            bot,
+        )
     }
 
     /// Provider setup may have taken a while or restored a backup.
@@ -89,7 +90,7 @@ impl Choice {
         if Self::new(home, &self.dir, self.workspace)? != *self {
             return Err("That project changed while setting up. Run sonny again.".into());
         }
-        check_opens(&home.join(".agent/config.toml"))
+        check_opens(&agent_client::config::home_in(home).join("config.toml"))
     }
 }
 
@@ -148,13 +149,12 @@ pub fn choose(socket: &Path) -> Result<Option<Choice>, String> {
     Ok(Some(choice))
 }
 
+/// Sonny's home made, private, by this window alone: a second one fails.
 fn claim(home: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::DirBuilderExt;
-    let mut dir = std::fs::DirBuilder::new();
-    dir.mode(0o700)
-        .recursive(true)
-        .create(home.join(".agent"))?;
-    dir.recursive(false).create(home.join(".agent/sonny"))
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(agent_client::config::home_in(home))
 }
 
 /// `path` as the person reads it: under their home, from `~`.
@@ -371,31 +371,23 @@ mod tests {
                 "Where should Sonny start?"
             ]
         );
-        assert!(!home.join(".agent").exists());
+        assert!(!agent_client::config::home_in(&home).exists());
         assert!(!code.join(".agents").exists());
         std::fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
-    fn claiming_setup_makes_private_folders_and_leaves_existing_modes_alone() {
+    fn claiming_setup_makes_a_private_home_once() {
         use std::os::unix::fs::PermissionsExt;
-        let mode = |dir: &Path| std::fs::metadata(dir).unwrap().permissions().mode() & 0o777;
-        for existing in [false, true] {
-            let home = home();
-            let parent = home.join(".agent");
-            let child = parent.join("sonny");
-            if existing {
-                std::fs::create_dir(&parent).unwrap();
-                std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o750)).unwrap();
-            }
-            claim(&home).unwrap();
-            assert_eq!(mode(&parent), if existing { 0o750 } else { 0o700 });
-            assert_eq!(mode(&child), 0o700);
-            std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o750)).unwrap();
-            assert!(claim(&home).is_err());
-            assert_eq!(mode(&child), 0o750);
-            std::fs::remove_dir_all(home).unwrap();
-        }
+        let home = home();
+        let own = agent_client::config::home_in(&home);
+        claim(&home).unwrap();
+        assert_eq!(
+            std::fs::metadata(&own).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert!(claim(&home).is_err());
+        std::fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
@@ -404,20 +396,20 @@ mod tests {
         let socket = home.join("store.sock");
         let new = || fresh(&home, &socket, &home.join("Code"));
         assert!(new() && fresh(&home, &socket, &home));
-        for file in [
-            "store.sock",
-            ".agent/config.toml",
-            ".agent/state.sqlite",
-            ".agent/sonny",
-            "Code/.agents/project.toml",
+        let own = agent_client::config::home_in(&home);
+        for path in [
+            home.join("store.sock"),
+            own.join("config.toml"),
+            home.join("Code/.agents/project.toml"),
         ] {
-            let path = home.join(file);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(&path, "").unwrap();
-            assert!(!new(), "{file}");
+            assert!(!new(), "{}", path.display());
             std::fs::remove_file(&path).unwrap();
+            let _ = std::fs::remove_dir(&own);
         }
-        symlink("missing", home.join(".agent/config.toml")).unwrap();
+        assert!(new());
+        symlink("missing", &own).unwrap();
         assert!(!new());
         std::fs::remove_dir_all(home).unwrap();
     }
