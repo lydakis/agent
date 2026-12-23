@@ -9609,12 +9609,13 @@ fn withhold_thinking(context: &Context, error: &Error) -> Option<Strip> {
         .then(|| Strip::from(window.ids[window.ids.len() - 1] + 1))
 }
 
-/// Whether the bot may search the web: its provider declares the search
-/// when it offers one, and a fork's allowed list narrows it as any tool.
-/// A search its `steps_only` keeps is not declared: a model's own search
-/// is no step a script can take.
+/// Whether the bot's model is offered the web search, which its provider
+/// declares when it has one. A fork is shown its source's whatever its
+/// allowed list says, as any tool, so its request reads the source's cache.
+/// The daemon refuses the call where it runs the search; one the provider
+/// runs is never the daemon's to refuse.
 fn searches(record: &agent_runtime::store::Bot) -> bool {
-    record.calls("web_search") && !record.steps_only("web_search")
+    (record.offered().iter()).any(|tool| tool == "web_search")
 }
 
 /// Whether a turn whose budget is spent makes one more call, without tool

@@ -1384,8 +1384,8 @@ before it starts, its prompt goes after an item that sets the effort from
 there on. Claude's is a `system` message with an empty `content` and its own
 `output_config.effort`, sent with the
 `mid-conversation-output-config-2026-07-01` beta, on Fable 5.2 and 5.1,
-Mythos 5.2 and 5.1, Opus 5.5 and 5, Sonnet 5.5 and Haiku 5.5 (Anthropic's
-per-message effort guide, read 2026-11-22). Anthropic lists the beta on
+Mythos 5.2 and 5.1, Opus 5.6, 5.5 and 5, Sonnet 5.6 and 5.5, and Haiku 5.5
+(Anthropic's effort guide, read 2026-12-23). Anthropic lists the beta on
 Bedrock too, but Mantle refuses a beta it does not take with a 400 and this
 one has not been tried there, so Bedrock requests run the turn at its effort
 as before ([BEDROCK.md](BEDROCK.md)). OpenAI's is a
@@ -2529,8 +2529,10 @@ none, and `null` fails with `invalid_allow`. A tool outside the source's list
 fails with `allow_not_in_source`, so a fork never widens. The fork is still
 shown every tool, since changing the definitions would rebuild the provider
 cache; a call outside the list is refused at dispatch with
-`tool_not_available` and never waits for an approver. `inspect` and `forked`
-report `allowed` when a bot has one (schema 37). The point must leave no tool call unanswered, or the fork
+`tool_not_available` and never waits for an approver. A web search the
+provider runs itself (Claude's on Anthropic's API, GPT's on Bedrock Mantle)
+never reaches dispatch, so a fork of a bot that has it can still search.
+`inspect` and `forked` report `allowed` when a bot has one (schema 37). The point must leave no tool call unanswered, or the fork
 fails with `fork_point_has_open_tool_calls`; a node outside the source's
 lineage fails with `node_not_in_source_history`. A Responses reasoning node
 cannot be separated from its following output item; selecting it fails with

@@ -1815,8 +1815,8 @@ impl Provider {
     /// Whether a call to `model` here takes a change of effort as an item
     /// in its history ([`Self::effort_mark`]), so a turn at another effort
     /// than the bot's keeps the request's own and its cache. Claude takes
-    /// it on the models Anthropic lists (its per-message effort guide, read
-    /// 2026-11-22); OpenAI's API from GPT-6 on (its reasoning guide, read
+    /// it on the models Anthropic lists (its effort guide, read
+    /// 2026-12-23); OpenAI's API from GPT-6 on (its reasoning guide, read
     /// 2026-11-22). Bedrock is left out: Anthropic lists the beta there,
     /// but Mantle refuses a beta it does not take with a 400, and this one
     /// has not been tried there (docs/BEDROCK.md). Neither Bedrock's OpenAI
@@ -1831,8 +1831,10 @@ impl Provider {
                 "claude-mythos-5-2",
                 "claude-fable-5-1",
                 "claude-mythos-5-1",
+                "claude-opus-5-6",
                 "claude-opus-5-5",
                 "claude-opus-5",
+                "claude-sonnet-5-6",
                 "claude-sonnet-5-5",
                 "claude-haiku-5-5",
             ]
@@ -4422,6 +4424,7 @@ mod tests {
             "https://bedrock-runtime.us-east-1.amazonaws.com/anthropic/v1",
         );
         for (model, takes) in [
+            ("claude-opus-5-6", true),
             ("claude-opus-5-5", true),
             ("claude-opus-5-5[1m]", true),
             ("us.anthropic.claude-opus-5-5-v1:0", true),
@@ -4431,6 +4434,7 @@ mod tests {
             ("claude-fable-5-1", true),
             ("claude-mythos-5-2", true),
             ("claude-mythos-5-1", true),
+            ("claude-sonnet-5-6", true),
             ("claude-sonnet-5-5", true),
             ("claude-haiku-5-5", true),
             ("claude-fable-5", false),
