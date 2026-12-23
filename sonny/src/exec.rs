@@ -10,6 +10,11 @@
 //! was running when it stopped runs on from where it was once a host takes
 //! its call again, as Pi Durable's code mode does (`journal`).
 pub mod journal;
+/// The daemon's own check of a call's arguments, compiled here from its
+/// file, so a script's call is refused by the rules, and in the words, a
+/// direct one is.
+#[path = "../../src/tools/schema.rs"]
+mod schema;
 
 use crate::config_file::McpServer;
 use crate::mcp::{Hub, Known, Servers};
@@ -4619,6 +4624,10 @@ impl Caller {
             .and_then(|own| own.tools.iter().find(|tool| tool["name"] == id.as_str()))
             .cloned()
             .unwrap_or_default();
+        // Its arguments first, as its direct call's are: one its schema
+        // does not take is never asked about, recorded or run.
+        schema::check(&declared["parameters"], &arguments)
+            .map_err(|misfit| format!("{named}: invalid_arguments: {id}: {misfit}"))?;
         // As its direct call is: one that takes steps of its own runs at
         // once, only recorded, and its steps are judged as they are there;
         // any other is decided by the daemon as the model's call of it, by
@@ -6097,6 +6106,35 @@ text(["memory", "follows", "ask", "exec"].map(n => ALL_TOOLS.some(t => t.name ==
                 &json!("{\"detail\":\"nothing to follow\",\"error\":\"follow_refused\"}")
             ]
         );
+        hub.stop().await;
+    }
+
+    /// Arguments a tool's schema does not take are refused in the daemon's
+    /// words for the model's own call, whether the tool is judged whole or
+    /// by its steps, before the daemon or Sonny hears of the call.
+    #[tokio::test]
+    async fn a_sonny_tool_s_wrong_arguments_are_refused_before_anything_else() {
+        let dir = scratch("sonny-wrong");
+        let hub = hub(&dir).await;
+        let (client, mut steps) = gate(&dir, Duration::ZERO, None).await;
+        let (ran, mut runs) = tokio::sync::mpsc::unbounded_channel();
+        let asker = Steps::new(client, "shop.lead".into(), 7, "c1".into()).with_own(sonny_own(ran));
+        let script = r#"for (const name of ["memory", "follows"]) {
+  try { await tools[name]({save: {name: "x"}}); text("ran"); } catch (e) { text(e.message); }
+}"#;
+        let left = Duration::from_secs(30);
+        let said = run(&hub, Some(&dir), "shop.lead", script, left, Some(asker))
+            .await
+            .unwrap();
+        assert!(
+            said.as_str().unwrap().ends_with(
+                "Output:\ntools.memory: invalid_arguments: memory: save: must be a string\n\
+                 tools.follows: invalid_arguments: follows: save: must be a string"
+            ),
+            "{said}"
+        );
+        assert!(runs.try_recv().is_err());
+        assert!(steps.try_recv().is_err());
         hub.stop().await;
     }
 
