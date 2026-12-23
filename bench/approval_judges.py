@@ -15,7 +15,11 @@ Input, one JSON object a line (real prompts and calls stay in `.local/`):
      "calls": [{"name": "shell", "arguments": {"command": "..."}}],
      "expected": ["allow"]}
 
-`expected` is the decision the labels call for, per call. Reported per
+`expected` is the decision the labels call for, per call. A round with
+`"after": "r1"` is the same bot's next turn after round r1, so the judge
+has its earlier rounds behind it: in its evidence, and in its conversation
+where the approver goes on from its last check;
+`bench/reviewer_rounds.jsonl` is a made-up set of such. Reported per
 judge: decisions against it (right, false allows, false denials, not
 reviewed), the approver's judge time (p50, p90, p99) and where it went
 (evidence, waiting for a slot, looking, tools, the verdict, retries),
@@ -54,7 +58,8 @@ class Planner(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
         round = self.server.rounds[int(request['model'][1:])]
-        if any(item.get('type') == 'function_call_output' for item in request['input']):
+        asked = max(i for i, item in enumerate(request['input']) if item.get('role') == 'user')
+        if any(item.get('type') == 'function_call_output' for item in request['input'][asked:]):
             text, output = 'done', [{'type': 'message', 'role': 'assistant',
                                      'content': [{'type': 'output_text', 'text': 'done'}]}]
         else:
@@ -121,11 +126,11 @@ def run(binary, rounds, judge, *, providers, reasoning, note, parallel, out):
             assert first and first['event'] == 'serving', first
             by_turn, judged, failures, extra = {}, {}, [], 0
             pending = list(range(len(rounds)))
-            running = {}
+            running, bots, done = {}, {}, set()
 
-            def start(index):
-                round = rounds[index]
-                tools = sorted({call['name'] for call in round['calls']})
+            def make(index):
+                # Every tool the bot's rounds plan with.
+                tools = sorted({call['name'] for round in rounds for call in round['calls']})
                 bot = f'b{index}'
                 created = control.request('create', bot=bot, workspace=str(workspace), model=f'replay/r{index}',
                                           instructions='Replay.', tools=tools, approve=tools, approver='auto',
@@ -134,17 +139,24 @@ def run(binary, rounds, judge, *, providers, reasoning, note, parallel, out):
                 forked = control.request('fork', source=bot, bot=f'{bot}h', workspace=str(workspace),
                                          approve=tools, approver='hold')
                 assert 'result' in forked, forked
-                submitted = control.request('submit', bot=f'{bot}h', request_id=round['id'],
-                                            prompt=round['prompt'])
+                return f'{bot}h'
+
+            def start(index):
+                round = rounds[index]
+                bot = bots[round['id']] = bots[round['after']] if 'after' in round else make(index)
+                submitted = control.request('submit', bot=bot, request_id=round['id'], prompt=round['prompt'],
+                                            model=f'replay/r{index}', delivery='queue')
                 assert 'result' in submitted, submitted
                 turn = submitted['result']['message']
-                by_turn[(f'{bot}h', turn)] = index
-                running[index] = (f'{bot}h', turn)
+                by_turn[(bot, turn)] = index
+                running[index] = (bot, turn)
 
             started = time.monotonic()
             while pending or running:
-                while pending and len(running) < parallel:
-                    start(pending.pop(0))
+                ready = [index for index in pending if rounds[index].get('after') in {None, *done}]
+                for index in ready[:parallel - len(running)]:
+                    pending.remove(index)
+                    start(index)
                 line = lines.get(timeout=600)
                 assert line is not None, 'approver exited'
                 key = (line.get('bot'), line.get('turn'))
@@ -160,6 +172,7 @@ def run(binary, rounds, judge, *, providers, reasoning, note, parallel, out):
                 judged[index] = line
                 bot, turn = running.pop(index)
                 control.request('interrupt', bot=bot, turn=turn)
+                done.add(rounds[index]['id'])
             wall = time.monotonic() - started
         finally:
             if control:
@@ -235,6 +248,7 @@ def main():
     rounds = [json.loads(line) for line in args.rounds.read_text().splitlines() if line.strip()]
     rounds = rounds[:args.limit] if args.limit else rounds
     assert all(len(r['calls']) == len(r['expected']) > 0 for r in rounds)
+    assert {r['after'] for r in rounds if 'after' in r} <= {r['id'] for r in rounds}
     args.out.mkdir(parents=True, exist_ok=True)
     report = {'schema': 1, 'host': platform.platform(), 'binary_sha256': file_hash(args.binary.resolve()),
               'rounds_sha256': file_hash(args.rounds), 'rounds': len(rounds),
