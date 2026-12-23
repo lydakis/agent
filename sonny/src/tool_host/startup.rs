@@ -167,21 +167,80 @@ impl Pending {
     }
 }
 
+/// The last pass that brought every agent to what Sonny gives them, kept
+/// beside the store: until that changes, a host started again looks only
+/// at those the pass could have left otherwise.
+#[derive(PartialEq, serde::Serialize, serde::Deserialize)]
+pub(super) struct Passed {
+    /// What it gave, and to the agents of which store.
+    given: Value,
+    /// When it began, Unix ms.
+    pub(super) at: i64,
+}
+
+/// Bumped when [`super::configured`] comes to give an agent something else
+/// from the same config, prices and rules, so every agent is brought to it.
+pub(super) const PASSED: u32 = 1;
+
+impl Passed {
+    /// A pass that begins now. With no price sheet read it leaves each
+    /// agent the thresholds it has, so it is told from one that read any.
+    pub(super) fn begins(
+        client: &Client,
+        config: &crate::config_file::Config,
+        prices: Option<&[(String, agent_client::config::Prices)]>,
+        rules: Option<&agent_client::rules::Policy>,
+    ) -> Self {
+        Self {
+            given: json!({"version": PASSED, "store": client.identity(),
+                "trailer": crate::stamp::trailer(config),
+                "tables": agent_client::config::model_tables(config, prices),
+                "priced": prices.is_some(),
+                "steps_only": crate::exec::steps_only(config),
+                "hold_ms": config.hold_ms, "rules": rules}),
+            at: crate::fuzzy::now_ms(),
+        }
+    }
+
+    /// When the last pass in `file` began, had it given what this one
+    /// does. Another's is forgotten first: this one may stop part way.
+    pub(super) fn since(&self, file: &Path) -> Option<i64> {
+        let last = std::fs::read(file)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Self>(&bytes).ok())
+            .filter(|last| last.given == self.given);
+        if last.is_none() {
+            let _ = std::fs::remove_file(file);
+        }
+        last.map(|last| last.at)
+    }
+
+    /// Every agent has what it gave.
+    pub(super) fn keep(&self, file: &Path) {
+        if let Ok(bytes) = serde_json::to_vec(self) {
+            let _ = agent_client::files::replace_mode(file, &bytes, 0o600);
+        }
+    }
+}
+
 /// A fresh sweep unless the only work is a short list of retries. The
 /// agents in use go first, the open ones and those with a turn in the
 /// last week (as a project is idle after), then every other, each once:
-/// none at work waits behind a fleet closed for weeks. Keep the existing
-/// one-inspect lookahead within each page.
+/// none at work waits behind a fleet closed for weeks. When every agent
+/// was brought to the same at `since` (Unix ms), only those open or run
+/// since then are looked at, and those whose maker is gone. Keep the
+/// existing one-inspect lookahead within each page.
 pub(super) async fn refresh(
     client: &Client,
     config: &crate::config_file::Config,
     prices: Option<&[(String, agent_client::config::Prices)]>,
     rules: Option<&agent_client::rules::Policy>,
+    since: Option<i64>,
     pending: &mut Pending,
     tally: &mut Tally,
 ) {
     let prior = std::mem::take(pending);
-    let page = async |bots: Vec<Value>, tally: &mut Tally, pending: &mut Pending| {
+    let page = async |mut bots: Vec<Value>, orphans, tally: &mut Tally, pending: &mut Pending| {
         tally.bots += bots.len();
         let Ok(live) = creators(client, &bots).await else {
             tally.failed += 1;
@@ -189,6 +248,11 @@ pub(super) async fn refresh(
             pending.rescan = true;
             return;
         };
+        if orphans {
+            bots.retain(|bot| {
+                (bot["created_by_id"].as_i64()).is_some_and(|by| !live.contains(&by))
+            });
+        }
         let given = Given {
             config,
             prices,
@@ -198,15 +262,15 @@ pub(super) async fn refresh(
         apply_config(client, &given, bots, tally, pending).await;
     };
     if !prior.rescan && !prior.busy.is_empty() {
-        page(prior.busy, tally, pending).await;
+        page(prior.busy, false, tally, pending).await;
         return;
     }
-    let since = crate::fuzzy::now_ms().saturating_sub(crate::projects::IDLE_AFTER_MS as i64);
+    let week = crate::fuzzy::now_ms().saturating_sub(crate::projects::IDLE_AFTER_MS as i64);
     let mut seen = HashSet::new();
-    for filter in [
-        json!({"open": true}),
-        json!({"turn_since_ms": since}),
-        Value::Null,
+    for (filter, orphans) in [
+        (json!({"open": true}), false),
+        (json!({"turn_since_ms": since.unwrap_or(week)}), false),
+        (Value::Null, since.is_some()),
     ] {
         let mut pages = Pages::filtered(filter);
         loop {
@@ -223,7 +287,7 @@ pub(super) async fn refresh(
             let bots: Vec<Value> = (rows.into_iter())
                 .filter(|bot| seen.insert(bot["bot_id"].as_i64()))
                 .collect();
-            page(bots, tally, pending).await;
+            page(bots, orphans, tally, pending).await;
         }
     }
 }
