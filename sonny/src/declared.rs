@@ -198,7 +198,7 @@ pub fn tool_named(name: &str) -> bool {
 }
 
 /// The name of the one-time step that moves the agents Sonny declared on
-/// before onto its sets ([`crate::upgrade::once`]).
+/// before onto its sets ([`crate::upgrade::MIGRATIONS`]).
 pub const ONTO_SETS: &str = "tool-sets";
 
 /// The names of every tool of Sonny's, by `sets`, the commons' too, while
