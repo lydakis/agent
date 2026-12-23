@@ -607,39 +607,64 @@ pub struct ReviewerModel {
 /// The speeds a task may be given: the daemon's tiers by name.
 pub const SPEEDS: [&str; 3] = ["standard", "fast", "ultrafast"];
 
+/// The person's settings file, `config.toml` in the agent's [`home`].
 pub fn path() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".agent/config.toml"))
+    home().map(|home| home.join("config.toml"))
 }
 
-/// The agent's own home, `~/.agent`: its settings, keys, schedules, rules
-/// and Sonny's files, read as the person's and some run outside the
-/// sandbox. A bot whose folder holds it (Sonny opened in HOME) may write
-/// there only what it is given by name, as Codex keeps `~/.codex`.
+/// The agent's own home: its settings, keys, models, rules, store and
+/// schedules, and its clients' files, read as the person's and some run
+/// outside the sandbox. `$AGENT_HOME` when set (`~/` read as `$HOME`, a
+/// relative path from the current folder), else `~/.agent`; none when
+/// neither can be named. A bot whose folder holds it (Sonny opened in
+/// HOME) may write there only what it is given by name, as Codex keeps
+/// `~/.codex`.
 pub fn home() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".agent"))
+    let home = (std::env::var_os("HOME").filter(|home| !home.is_empty())).map(PathBuf::from);
+    match std::env::var_os("AGENT_HOME").filter(|given| !given.is_empty()) {
+        Some(given) => named_home(&given, home.as_deref()),
+        None => home.map(|home| home.join(".agent")),
+    }
+}
+
+/// [`home`] for a person whose `$HOME` is `home`.
+pub fn home_in(home: &Path) -> PathBuf {
+    std::env::var_os("AGENT_HOME")
+        .filter(|given| !given.is_empty())
+        .and_then(|given| named_home(&given, Some(home)))
+        .unwrap_or_else(|| home.join(".agent"))
+}
+
+/// The folder `$AGENT_HOME` names, `~` read as `home`.
+fn named_home(given: &std::ffi::OsStr, home: Option<&Path>) -> Option<PathBuf> {
+    match Path::new(given).strip_prefix("~") {
+        Ok(rest) => home.map(|home| home.join(rest)),
+        Err(_) => std::path::absolute(given).ok(),
+    }
 }
 
 /// Where Sonny installs the pinned programs its tool host runs as the
-/// person, outside every sandbox, `~/.agent/sonny/programs`: kept from
-/// agents ([`crate::hidden`]), so no bot, even one given the folder by
-/// name, replaces what runs next as the person.
+/// person, outside every sandbox, `sonny/programs` in the agent's home:
+/// kept from agents ([`crate::hidden`]), so no bot, even one given the
+/// folder by name, replaces what runs next as the person.
 pub fn programs() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".agent/sonny/programs"))
+    home().map(|home| home.join("sonny/programs"))
 }
 
 /// Where Sonny keeps the secrets the person gives agents,
-/// `~/.agent/sonny/secrets`: kept from agents ([`crate::hidden`]), each of
+/// `sonny/secrets` in the agent's [`home`]: kept from agents ([`crate::hidden`]), each of
 /// which reads its own part of it again by its `readable` setting.
 pub fn secrets() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".agent/sonny/secrets"))
+    home().map(|home| home.join("sonny/secrets"))
 }
 
 /// Where the agent's clients keep the sockets of programs they run outside
-/// the sandbox for bots, `~/.agent/run`, such as Sonny's agent-desktop
-/// host and agent-browser sessions: the daemon walls it off from every
-/// sandboxed command, as each does what it is asked as the person.
+/// the sandbox for bots, `run` in the agent's home, such as Sonny's
+/// agent-desktop host and agent-browser sessions: the daemon walls it off
+/// from every sandboxed command, as each does what it is asked as the
+/// person.
 pub fn run() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".agent/run"))
+    home().map(|home| home.join("run"))
 }
 
 /// Where every daemon of the person's lists itself, so each keeps the
@@ -657,10 +682,11 @@ pub fn daemons() -> Option<PathBuf> {
     })
 }
 
-/// The person's command rules, `~/.agent/rules`: each `*.rules` file in it
-/// holds Codex's `prefix_rule` calls, which every agent's commands follow.
+/// The person's command rules, `rules` in the agent's home: each `*.rules`
+/// file in it holds Codex's `prefix_rule` calls, which every agent's
+/// commands follow.
 pub fn rules() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".agent/rules"))
+    home().map(|home| home.join("rules"))
 }
 
 /// Allows every command that starts with `words`, in `folder`'s
@@ -1281,6 +1307,24 @@ pub fn string(key: &str, value: &toml::Value) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_agent_s_home_is_dot_agent_unless_agent_home_names_one() {
+        // Unset, as this binary's tests run: `.agent` in the home.
+        let person = PathBuf::from(std::env::var_os("HOME").unwrap());
+        assert_eq!(home(), Some(person.join(".agent")));
+        assert_eq!(home_in(Path::new("/h")), Path::new("/h/.agent"));
+        assert_eq!(path(), Some(person.join(".agent/config.toml")));
+        assert_eq!(secrets(), Some(person.join(".agent/sonny/secrets")));
+        // Named: `~` read as the home, a relative path from here.
+        let named = |given: &str| named_home(std::ffi::OsStr::new(given), Some(Path::new("/h")));
+        assert_eq!(named("~/apps/.sonny"), Some("/h/apps/.sonny".into()));
+        assert_eq!(named("~"), Some("/h".into()));
+        assert_eq!(named("/opt/agent"), Some("/opt/agent".into()));
+        let here = std::env::current_dir().unwrap();
+        assert_eq!(named(".sonny"), Some(here.join(".sonny")));
+        assert_eq!(named_home(std::ffi::OsStr::new("~/x"), None), None);
+    }
 
     /// The file as the agent CLI reads it with no client's table named.
     fn parse(text: &str) -> Result<Config, String> {

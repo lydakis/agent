@@ -322,7 +322,7 @@ fn write(path: &Path, json: &[u8]) -> std::io::Result<()> {
 }
 
 fn dir(home: &Path, key: &str) -> PathBuf {
-    home.join(format!(".agent/sonny/answered/{key}"))
+    crate::own::folder_in(home).join("answered").join(key)
 }
 
 fn file(dir: &Path, at: i64) -> PathBuf {

@@ -8,6 +8,7 @@ fn a_scheduler_started_for_a_home_already_gone_makes_it_no_more() {
         std::process::Command::new(env!("CARGO_BIN_EXE_sonny"))
             .arg("scheduler")
             .env("HOME", &home)
+            .env_remove("AGENT_HOME")
             .env_remove("XDG_CONFIG_HOME")
             .env_remove("XDG_DATA_HOME"),
     )

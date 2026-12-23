@@ -17,6 +17,7 @@ fn live(
         .args(["tool", "live"])
         .current_dir(folder)
         .env("HOME", home)
+        .env_remove("AGENT_HOME")
         .env("AGENT_TEST_HOME", home)
         .env_remove("AGENT_STORE")
         .env_remove("AGENT_SOCKET")

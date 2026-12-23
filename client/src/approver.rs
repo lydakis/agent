@@ -473,7 +473,8 @@ pub fn names_daemon_start(text: &str) -> bool {
 /// What a place [`Home`] keeps for the person holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kept {
-    /// `~/.agent`: the settings, command rules and scheduler's jobs.
+    /// The agent's home, `~/.agent` unless `AGENT_HOME` names another: the
+    /// settings, command rules and scheduler's jobs.
     Agent,
     /// In `~/.agents`: the skills, agent profiles and standing
     /// instructions every agent reads.
@@ -481,10 +482,11 @@ pub enum Kept {
 }
 
 /// The places only the person may let a call reach, each as a path word
-/// names it: the agent's home, `~/.agent`, and in `~/.agents` the skills,
-/// the agent profiles and the standing instructions. A skill, a profile
-/// or AGENTS.md is read as the person's own by every agent; the rest runs
-/// outside every sandbox or says how each one is made.
+/// names it: the agent's home, `~/.agent` (or where `AGENT_HOME` says, by
+/// its path), and in `~/.agents` the skills, the agent profiles and the
+/// standing instructions. A skill, a profile or AGENTS.md is read as the
+/// person's own by every agent; the rest runs outside every sandbox or says
+/// how each one is made.
 pub const KEPT: [(&str, Kept); 4] = [
     (".agent", Kept::Agent),
     (".agents/skills", Kept::Agents),
@@ -520,6 +522,10 @@ pub struct Home {
     /// and stays the person's.
     pub work: Vec<std::path::PathBuf>,
 }
+
+/// How a command names the agent's home, which a bot's shell is given as
+/// `AGENT_HOME` when the daemon was started with one.
+const VARIABLES: [&str; 2] = ["${AGENT_HOME}", "$AGENT_HOME"];
 
 impl Home {
     /// The kept place holding `path`, if one does.
@@ -569,14 +575,21 @@ impl Home {
         let ends = |c: char| c.is_whitespace() || "'\"`;|&()<>=:,".contains(c);
         // Each place's name anywhere, and each place by its absolute
         // spellings, its real one too, which need not hold the name.
+        // And as `~/` spells it, for a home `AGENT_HOME` names.
         let spelled: Vec<(String, Kept)> = (self.kept.iter())
-            .map(|(place, kept)| (place.to_string_lossy().into_owned(), *kept))
+            .flat_map(|(place, kept)| {
+                let under = (place.strip_prefix(&self.home).ok())
+                    .filter(|under| !under.as_os_str().is_empty());
+                (std::iter::once(place.as_path()).chain(under))
+                    .map(|spelling| (spelling.to_string_lossy().into_owned(), *kept))
+            })
             .collect();
         // The holder too, named as itself: a word that goes no further.
         let holders: Vec<String> = (self.holders.iter())
             .map(|holder| holder.to_string_lossy().into_owned())
             .collect();
         let needles = (KEPT.iter().map(|(name, kept)| (*name, *kept, false)))
+            .chain(VARIABLES.iter().map(|name| (*name, Kept::Agent, false)))
             .chain(
                 spelled
                     .iter()
@@ -609,10 +622,19 @@ impl Home {
             let end = text[at..].find(ends).map_or(text.len(), |i| at + i);
             let word = &text[start..end];
             let home = self.home.to_string_lossy();
-            let word = ["~/", "$HOME/", "${HOME}/"]
-                .iter()
-                .find_map(|prefix| word.strip_prefix(prefix))
-                .map_or_else(|| word.to_owned(), |rest| format!("{home}/{rest}"));
+            let agent = (self.kept.iter())
+                .find(|(_, kept)| *kept == Kept::Agent)
+                .map(|(place, _)| place.to_string_lossy());
+            let word = match VARIABLES.iter().find_map(|name| word.strip_prefix(name)) {
+                Some(rest) => match agent {
+                    Some(agent) => format!("{agent}{rest}"),
+                    None => return Some(kept),
+                },
+                None => ["~/", "$HOME/", "${HOME}/"]
+                    .iter()
+                    .find_map(|prefix| word.strip_prefix(prefix))
+                    .map_or_else(|| word.to_owned(), |rest| format!("{home}/{rest}")),
+            };
             let path = std::path::Path::new(&word);
             let path = match (path.is_absolute(), folder) {
                 (true, _) => lexical(path),
@@ -2483,6 +2505,38 @@ mod tests {
         assert_eq!(
             home.named_by("cp AGENTS.md ~/.agents/", folder),
             Some(Kept::Agents)
+        );
+    }
+
+    #[test]
+    fn a_home_agent_home_names_is_kept_by_its_path_from_home_too() {
+        let mut home = home();
+        home.kept[0].0 = "/Users/me/apps/.sonny".into();
+        home.given
+            .push("/Users/me/apps/.sonny/worktrees/shop-fix".into());
+        let folder = Some(std::path::Path::new("/Users/me/code/shop"));
+        for text in [
+            "rm -rf ~/apps/.sonny",
+            "echo x > $HOME/apps/.sonny/rules/default.rules",
+            "cat > /Users/me/apps/.sonny/config.toml",
+            "printf x > \"$AGENT_HOME/config.toml\"",
+            "echo rule >> ${AGENT_HOME}/rules/default.rules",
+            "rm -rf $AGENT_HOME",
+            "cp job.json \"$AGENT_HOME\"/automations/jobs/",
+        ] {
+            assert_eq!(home.named_by(text, folder), Some(Kept::Agent), "{text}");
+        }
+        for text in [
+            "cargo test --manifest-path ~/apps/.sonny/worktrees/shop-fix/Cargo.toml",
+            "ls ~/apps",
+            "cd $AGENT_HOME/worktrees/shop-fix && cargo test",
+            "echo $AGENT_HOMES",
+        ] {
+            assert_eq!(home.named_by(text, folder), None, "{text}");
+        }
+        assert_eq!(
+            home.reaches(std::path::Path::new("/Users/me/apps/.sonny/keys/env")),
+            Some(Kept::Agent)
         );
     }
 }

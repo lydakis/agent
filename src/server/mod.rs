@@ -3664,6 +3664,19 @@ pub async fn run(config: Configuration) -> Result<()> {
         ),
         ("AGENT_SHELL_CONTEXT".into(), "1".into()),
     ];
+    // The home and client table the daemon was started with, so an
+    // `agent` or a client run in a bot's shell reaches the same settings,
+    // keys and store, whatever the shell environment policy withholds.
+    if std::env::var_os("AGENT_HOME").is_some_and(|home| !home.is_empty())
+        && let Some(home) = agent_client::config::home()
+    {
+        environment.push(("AGENT_HOME".into(), home.to_string_lossy().into_owned()));
+    }
+    if let Ok(table) = std::env::var("AGENT_CLIENT_TABLE")
+        && !table.is_empty()
+    {
+        environment.push(("AGENT_CLIENT_TABLE".into(), table));
+    }
     if let Some(path) = &config.socket {
         environment.push((
             "AGENT_SOCKET".into(),

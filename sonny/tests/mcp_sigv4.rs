@@ -84,6 +84,7 @@ fn sonny(home: &Path, keys: &str) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_sonny"));
     command
         .env("HOME", home)
+        .env_remove("AGENT_HOME")
         .env("AGENT_TEST_HOME", home)
         .env("PATH", path)
         .env("FAKE_AWS_KEYS", keys)

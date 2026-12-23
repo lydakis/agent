@@ -204,10 +204,10 @@ pub struct Picks {
 }
 
 impl Picks {
-    /// The person's picks from `list`, kept under `HOME`.
+    /// The person's picks from `list`, kept in Sonny's own folder.
     pub fn load(list: &str) -> Self {
-        match std::env::var_os("HOME").filter(|h| !h.is_empty()) {
-            Some(home) => Self::kept(&PathBuf::from(home).join(".agent/sonny/picks.json"), list),
+        match crate::own::folder() {
+            Some(folder) => Self::kept(&folder.join("picks.json"), list),
             None => Self::default(),
         }
     }

@@ -390,9 +390,8 @@ pub struct Store {
 impl Store {
     #[cfg(not(test))]
     pub fn new() -> Store {
-        let home = std::env::var_os("HOME").map(PathBuf::from);
         Store {
-            file: home.map(|home| home.join(".agent/sonny/haiku.json")),
+            file: crate::own::folder().map(|folder| folder.join("haiku.json")),
         }
     }
 

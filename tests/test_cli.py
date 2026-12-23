@@ -2402,6 +2402,39 @@ class CliTests(ModelFixture):
         self.assertEqual((ready['event'], ready['protocol'], ready['pid']), ('ready', PROTOCOL, waiting.pid))
         self.assertTrue(path.is_socket())
 
+    def test_agent_home_holds_what_the_agent_keeps_and_its_bots_shells_reach_it(self):
+        # AGENT_HOME, as CODEX_HOME: the store, keys, settings, rules and
+        # run folder are there, ~/.agent is never made, and a bot's shell
+        # is handed the home and client table whatever the policy leaves out.
+        home = self.path/'home'
+        own = home/'apps'/'.sonny'
+        (own/'keys').mkdir(parents=True)
+        (own/'keys'/'env').write_text('EXTRA_SETTING=from-file\nKEPT_SETTING=from-file\n')
+        (own/'keys'/'env').chmod(0o600)
+        (own/'config.toml').write_text('[shell_environment_policy]\nexclude = ["KEPT_*", "AGENT_*"]\n')
+        env = {**clean_env(), 'HOME': str(home), 'AGENT_HOME': '~/apps/.sonny',
+               'AGENT_CLIENT_TABLE': 'sonny'}
+        run = lambda *args: subprocess.run([str(self.binary), *args], env=env, capture_output=True,
+                                           text=True, timeout=30, cwd=self.path)
+        self.addCleanup(run, 'shutdown')
+        said = 'shell:printf "%s|%s|%s|%s" "$AGENT_HOME" "$AGENT_CLIENT_TABLE" "$EXTRA_SETTING" "$KEPT_SETTING" > seen'
+        ran = run('run', '--provider', f'openai=responses,{self.url}', '--model', 'openai/synthetic-model',
+                  '--tools', 'shell', '--new', '--bot', 'homed', said)
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+        self.assertEqual((self.path/'seen').read_text(), f'{own}|sonny|from-file|')
+        self.assertTrue((own/'state.sqlite').is_file())
+        self.assertFalse((home/'.agent').exists())
+        # And the daemon walls and keeps that home, not ~/.agent.
+        pid = json.loads(run('start').stdout)['pid']
+        cmdline = Path(f'/proc/{pid}/cmdline')
+        if cmdline.exists():
+            args = cmdline.read_text().split('\0')
+            given = lambda flag: [args[i + 1] for i, arg in enumerate(args) if arg == flag]
+            self.assertEqual(given('--store'), [str(own/'state.sqlite')])
+            self.assertEqual(given('--protect-path'), [str(own/'rules'), str(own)])
+            self.assertEqual(given('--wall'), [str(own/'run')])
+            self.assertIn(str(own/'keys'), given('--unreadable'))
+
     def test_a_daemon_the_cli_starts_gets_the_env_file_s_keys_but_not_agent_s_own_names(self):
         # Every starter of a daemon goes through the CLI, so the keys there
         # reach it however it is started: their providers count, an empty
