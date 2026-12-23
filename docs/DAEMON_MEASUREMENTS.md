@@ -20874,6 +20874,34 @@ allocating 0 bytes on connections that never read packed rows.
 
 ### End-to-end daemon Unix-socket packed reads (3 alternating ABBA rounds)
 
+## Single-pass `step_calls_reply` / `calls_steps_reply` (covering-ID CTE, reusable zstd unpacking, `call_node` turn-jump, `relations_node` plan)
+
+Observed 2026-12-22 on Linux x86_64 (4 cores), matched release builds
+(`CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16`)
+comparing `main` (`33f8d65` / `a49e260`, same `agent` tree) against
+`perf/daemon-step-calls`.
+
+On the 60 GB production profile (`bench/load_profile.json`), `step_calls`
+is the #6 overall store operation (`70,946` calls, `129.6 s` total `ran_ms`,
+`1.83 ms` mean, `251 ms` max; `step_calls` holds `1.32M` rows / `16.06 GB`
+with `12.1 KB` mean payload and up to `414` steps per turn). Previously, each
+`step_calls` / `calls_steps` request did five layers of redundant work:
+1. Sorted full `step_calls` rows (including zstd-unpacked `arguments` and
+   `output`) in SQLite's `TEMP B-TREE FOR ORDER BY` before `LIMIT` and
+   `STEP_PAGE_BYTES` (`768 KiB`).
+2. Called SQLite's `unpack()` UDF per cell, allocating a fresh `ZSTD_DCtx`
+   per packed `arguments`/`output` cell even for rows past `STEP_PAGE_BYTES`.
+3. Called `call_node` on every request, walking backwards across all nodes
+   of later turns (for `StepsOf::Turn`) and back to the turn start even after
+   finding the call, decompressing and JSON-parsing every node blob.
+4. Planned `relations_on_steps` via `SCAN room -> SEARCH relations USING
+   INDEX relations_kind (bot_id=?)`, scanning all relations of the bot (up to
+   `1,879` `sonny.margin` rows per bot) on every `step_calls` request.
+5. Built per-step `serde_json::Value` maps, serialized each step once for
+   `encoded_len`, and serialized the whole tree again for socket framing.
+
+### End-to-end daemon Unix-socket `step_calls` / `calls_steps` (3 alternating ABBA rounds)
+
 Measured over the real daemon Unix socket (`base, head, head, base, base, head`),
 bit-for-bit identical decoded output checksums on every workload:
 
@@ -20887,6 +20915,19 @@ bit-for-bit identical decoded output checksums on every workload:
 | `step_calls_100_packed` | store `ran_ms/call` | 23.60 | 3.73 | -84.2% (6.32x) | 22.60–23.87 vs 3.67–3.80 (no overlap) |
 | Counter: `history_items_100_plain` (100 × 8 KB uncompressed) | e2e, ms | 14.46 | 12.75 | -11.8% (1.13x) | 13.06–14.59 vs 12.13–13.81 (overlap) |
 | Counter: `history_items_100_plain` | store `ran_ms/call` | 6.83 | 6.60 | -3.4% (1.04x) | 6.80–6.90 vs 6.40–7.03 (overlap) |
+
+| `turn_50_steps_12k_zstd` (50 × 12 KB packed, 40-node turn, 500 `sonny.margin` rels) | e2e, ms | 10.13 | 4.22 | -58.3% (2.40x) | 10.01–10.50 vs 4.20–4.32 (no overlap) |
+| `turn_50_steps_12k_zstd` | store `ran_ms/call` | 5.30 | 1.18 | -77.8% (4.51x) | 5.28–5.58 vs 1.18–1.18 (no overlap) |
+| `turn_200_steps_20k_paged` (200 × 20 KB packed, hits `STEP_PAGE_BYTES`) | e2e, ms | 23.13 | 4.54 | -80.4% (5.09x) | 22.52–24.39 vs 4.53–5.21 (no overlap) |
+| `turn_200_steps_20k_paged` | store `ran_ms/call` | 17.00 | 1.20 | -92.9% (14.17x) | 17.00–18.20 vs 1.16–1.24 (no overlap) |
+| `older_turn_steps` (`StepsOf::Turn`, 15 turns back) | e2e, ms | 2.31 | 0.85 | -63.1% (2.71x) | 2.17–2.35 vs 0.78–1.11 (no overlap) |
+| `older_turn_steps` | store `ran_ms/call` | 1.52 | 0.28 | -82.0% (5.55x) | 1.45–1.55 vs 0.23–0.30 (no overlap) |
+| `calls_steps_batch_20` (20 calls × 5 × 6 KB packed) | e2e, ms | 10.31 | 4.93 | -52.2% (2.09x) | 10.12–11.28 vs 4.79–5.35 (no overlap) |
+| `calls_steps_batch_20` | store `ran_ms/call` | 6.67 | 2.23 | -66.5% (2.99x) | 6.47–6.87 vs 2.20–2.30 (no overlap) |
+| Counter: `tiny_2_steps_no_rel` (2 × 12 B plain, 0 rels) | e2e, ms | 0.40 | 0.35 | -12.5% (1.14x) | 0.39–0.62 vs 0.32–0.42 (overlap) |
+| Counter: `tiny_2_steps_no_rel` | store `ran_ms/call` | 0.12 | 0.10 | -20.8% (1.26x) | 0.12–0.14 vs 0.09–0.11 (no overlap) |
+| Counter: `with_step_relations_and_filter` (`names=["read"]`, forked bot + 15 step rels) | e2e, ms | 1.03 | 0.63 | -38.2% (1.62x) | 1.02–1.07 vs 0.63–0.88 (no overlap) |
+| Counter: `with_step_relations_and_filter` | store `ran_ms/call` | 0.45 | 0.23 | -48.9% (1.96x) | 0.38–0.46 vs 0.23–0.29 (no overlap) |
 
 ### Matched daemon `bench.perf_gate` screen
 
@@ -20965,5 +21006,19 @@ work.
 | lifecycle | CPU, s | 1.220 | 1.190 | -2.5% |
 | lifecycle | p95 turn, ms | 648.462 | 637.807 | -1.6% |
 | lifecycle | peak RSS, MiB | 33.742 | 34.268 | +1.6% |
+
+| Bench | Measure | Base (`33f8d65`) | Head | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 71.377 | 75.227 | +5.4% |
+| admission | burst submit p99, ms | 27.122 | 24.783 | -8.6% |
+| completion | release to terminal p99, ms | 36.632 | 33.899 | -7.5% |
+| footprint | idle RSS, MiB | 21.836 | 22.408 | +2.6% |
+| footprint | per idle bot, KiB | 2.924 | 2.486 | -15.0% |
+| footprint | RSS after a turn each, MiB | 35.768 | 36.359 | +1.7% |
+| footprint | CPU per turn, ms | 1.424 | 1.386 | -2.6% |
+| footprint | written to disk per turn, KiB | 31.282 | 31.220 | -0.2% |
+| lifecycle | CPU, s | 1.240 | 1.220 | -1.6% |
+| lifecycle | p95 turn, ms | 643.673 | 640.163 | -0.5% |
+| lifecycle | peak RSS, MiB | 33.842 | 33.834 | -0.0% |
 
 Zero store-work-per-turn increases, zero daemon failures, and zero warnings.

@@ -33217,3 +33217,288 @@ fn items_sent_batches_stubs_packed_and_edge_cases_match_item_by_item() {
     }
     drop(conn);
 }
+
+#[test]
+fn step_calls_reply_covering_cte_zstd_turn_jump_and_relations() {
+    use agent_runtime::output::Reply;
+    use agent_runtime::store::StepsOf;
+
+    let (_dir, path) = store_path();
+    let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+    db.create("parent", Some("/synthetic"), binding()).unwrap();
+    db.create("child", Some("/synthetic"), binding()).unwrap();
+
+    let conn = Connection::open(&path).unwrap();
+    let parent_id: i64 = conn
+        .query_row("SELECT id FROM bots WHERE name='parent'", [], |r| r.get(0))
+        .unwrap();
+    let child_id: i64 = conn
+        .query_row("SELECT id FROM bots WHERE name='child'", [], |r| r.get(0))
+        .unwrap();
+
+    let mut next_node = 1i64;
+    let mut insert_node = |parent: Option<i64>,
+                           item: &[u8],
+                           depth: i64,
+                           turn: Option<i64>,
+                           turn_seq: Option<i64>,
+                           start: Option<i64>| {
+        let id = next_node;
+        next_node += 1;
+        let start = start.unwrap_or(id);
+        conn.execute(
+            "INSERT INTO nodes(id,parent,item,total_bytes,depth,turn,turn_seq) VALUES(?,?,?,?,?,?,?)",
+            rusqlite::params![id, parent, item, item.len() as i64, depth, turn, turn_seq],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO lineage(node,parent,depth,skip,start) VALUES(?,?,?,NULL,?)",
+            rusqlite::params![id, parent, depth, start],
+        )
+        .unwrap();
+        conn.execute("UPDATE node_sequence SET last_id=MAX(last_id,?1)", [id])
+            .unwrap();
+        id
+    };
+
+    // Turn 1: call `shared_cid` encoded with a \u escape in "type" to exercise
+    // the may_plan_calls escape fallback, followed by 12 steps (mix of plain
+    // and zstd-packed, with embedded newlines/quotes, and one unfinished step).
+    conn.execute(
+        "INSERT INTO messages(id,bot,request_id,delivery,status,text) VALUES(1,'parent','req1','queue','taken','t1')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO turns(id,bot,status,started_ms,finished_ms) VALUES(1,'parent','completed',1000,2000)",
+        [],
+    )
+    .unwrap();
+    let t1_start = insert_node(
+        None,
+        br#"{"type":"message","role":"user","content":[{"type":"input_text","text":"t1"}]}"#,
+        1,
+        Some(1),
+        Some(1),
+        None,
+    );
+    let t1_call = insert_node(
+        Some(t1_start),
+        br#"{"type":"function_\u0063all","call_id":"shared_cid","name":"workflow","arguments":"{}"}"#,
+        2,
+        None,
+        None,
+        Some(t1_start),
+    );
+    let t1_out = insert_node(
+        Some(t1_call),
+        br#"{"type":"function_call_output","call_id":"shared_cid","output":"ok"}"#,
+        3,
+        None,
+        None,
+        Some(t1_start),
+    );
+    conn.execute(
+        "INSERT INTO stepped_calls(node,call_id,turn) VALUES(?1,'shared_cid',1)",
+        [t1_out],
+    )
+    .unwrap();
+
+    for s in 1..=12i64 {
+        let cid = format!("shared_cid/s{s:02}");
+        let tool = if s % 2 == 0 { "read" } else { "shell" };
+        let arg = format!("{{\"line\":\"a\\nb\",\"step\":{s}}}");
+        let out = format!("line1\nline2 \"quoted\" step {s} {}", "x".repeat(400));
+        if s == 12 {
+            // Unfinished step (output IS NULL, failed IS NULL).
+            conn.execute(
+                "INSERT INTO step_calls(turn,call_id,name,arguments,output,failed) VALUES(1,?1,?2,?3,NULL,NULL)",
+                rusqlite::params![cid, tool, arg],
+            )
+            .unwrap();
+        } else if s % 3 == 0 {
+            let arg_p = zstd::bulk::compress(arg.as_bytes(), 3).unwrap();
+            let out_p = zstd::bulk::compress(out.as_bytes(), 3).unwrap();
+            conn.execute(
+                "INSERT INTO step_calls(turn,call_id,name,arguments,output,failed,arguments_packed,output_packed) VALUES(1,?1,?2,?3,?4,?5,?6,?7)",
+                rusqlite::params![cid, tool, arg_p, out_p, i64::from(s == 9), arg.len() as i64, out.len() as i64],
+            )
+            .unwrap();
+        } else {
+            conn.execute(
+                "INSERT INTO step_calls(turn,call_id,name,arguments,output,failed) VALUES(1,?1,?2,?3,?4,?5)",
+                rusqlite::params![cid, tool, arg, out, i64::from(s == 5)],
+            )
+            .unwrap();
+        }
+    }
+
+    // Turn 2: reuses the exact same `shared_cid` so `call_node` via
+    // StepsOf::Turn(1) from head MUST jump past Turn 2 and find `t1_call`.
+    conn.execute(
+        "INSERT INTO messages(id,bot,request_id,delivery,status,text) VALUES(2,'parent','req2','queue','taken','t2')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO turns(id,bot,status,started_ms,finished_ms) VALUES(2,'parent','completed',3000,4000)",
+        [],
+    )
+    .unwrap();
+    let t2_start = insert_node(
+        Some(t1_out),
+        br#"{"type":"message","role":"user","content":[{"type":"input_text","text":"t2"}]}"#,
+        4,
+        Some(2),
+        Some(2),
+        None,
+    );
+    let t2_call = insert_node(
+        Some(t2_start),
+        br#"{"type":"function_call","call_id":"shared_cid","name":"workflow","arguments":"{}"}"#,
+        5,
+        None,
+        None,
+        Some(t2_start),
+    );
+    let t2_out = insert_node(
+        Some(t2_call),
+        br#"{"type":"function_call_output","call_id":"shared_cid","output":"t2 ok"}"#,
+        6,
+        None,
+        None,
+        Some(t2_start),
+    );
+    conn.execute(
+        "UPDATE bots SET head=?1 WHERE name IN ('parent','child')",
+        [t2_out],
+    )
+    .unwrap();
+
+    // Parent relation visible to child (id <= upto), plus a later parent
+    // relation after fork (id > upto) that child must NOT see, plus a child's
+    // own relation, plus a relation on t2_call that Turn 1 must NOT see.
+    conn.execute(
+        r#"INSERT INTO relations(bot_id,kind,node,call_id,at,body,author,written_ms) VALUES(?1,'opened',?2,'shared_cid/s02',?2,'{"from":"parent"}','{"from":"alice"}',2000)"#,
+        rusqlite::params![parent_id, t1_call],
+    )
+    .unwrap();
+    let upto: i64 = conn
+        .query_row("SELECT MAX(id) FROM relations", [], |r| r.get(0))
+        .unwrap();
+    conn.execute(
+        "INSERT INTO forks(bot_id,source,node,upto) VALUES(?1,?2,?3,?4)",
+        rusqlite::params![child_id, parent_id, t2_out, upto],
+    )
+    .unwrap();
+    conn.execute(
+        r#"INSERT INTO relations(bot_id,kind,node,call_id,at,body,author,written_ms) VALUES(?1,'opened',?2,'shared_cid/s04',?2,'{"after_fork":true}','{"from":"alice"}',2500)"#,
+        rusqlite::params![parent_id, t1_call],
+    )
+    .unwrap();
+    conn.execute(
+        r#"INSERT INTO relations(bot_id,kind,node,call_id,at,body,author,written_ms) VALUES(?1,'answer',?2,'shared_cid/s10',?2,'{"from":"child"}','{"from":"bob"}',3500)"#,
+        rusqlite::params![child_id, t1_call],
+    )
+    .unwrap();
+    conn.execute(
+        r#"INSERT INTO relations(bot_id,kind,node,call_id,at,body,author,written_ms) VALUES(?1,'opened',?2,'shared_cid/s02',?2,'{"wrong_turn":true}','{"from":"alice"}',4500)"#,
+        rusqlite::params![parent_id, t2_call],
+    )
+    .unwrap();
+
+    // 1. Reply::Json single-line JSONL invariant and turn-jump from head
+    //    for StepsOf::Turn(1) (>8 steps exercises HashSet relation lookup).
+    let Reply::Json(raw) = db
+        .step_calls_reply("parent", StepsOf::Turn(1), "shared_cid", None, None, 200)
+        .unwrap()
+    else {
+        panic!("expected Reply::Json");
+    };
+    assert!(!raw.contains(&b'\n') && !raw.contains(&b'\r'));
+    let parsed: Value = serde_json::from_slice(&raw).unwrap();
+    let steps = parsed["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 12);
+    assert!(parsed["next_after"].is_null());
+    // s02 and s04 carry parent's Turn 1 relations (NOT t2_call's relation).
+    let s02_rels = steps[1]["relations"].as_array().unwrap();
+    assert_eq!(s02_rels.len(), 1);
+    assert_eq!(s02_rels[0]["node"], t1_call);
+    assert_eq!(s02_rels[0]["body"]["from"], "parent");
+    assert_eq!(steps[3]["relations"].as_array().unwrap().len(), 1);
+    assert!(steps[9].get("relations").is_none());
+    // Unfinished step 12 omits `output` and `failed`; packed step 9 has failed=true.
+    assert!(steps[11].get("output").is_none());
+    assert!(steps[11].get("failed").is_none());
+    assert_eq!(steps[8]["failed"], true);
+    assert_eq!(steps[4]["failed"], true);
+    assert_eq!(steps[0]["failed"], false);
+
+    // 2. Forked child sees parent's pre-fork relation on s02 and its own on s10,
+    //    NOT parent's post-fork relation on s04.
+    let child_page = db
+        .step_calls(
+            "child",
+            StepsOf::Node(t1_out),
+            "shared_cid",
+            Some(&["read".to_string()]),
+            None,
+            200,
+        )
+        .unwrap();
+    let child_steps = child_page["steps"].as_array().unwrap();
+    assert_eq!(child_steps.len(), 6);
+    assert_eq!(child_steps[0]["call_id"], "shared_cid/s02");
+    assert_eq!(child_steps[0]["relations"].as_array().unwrap().len(), 1);
+    assert!(child_steps[1].get("relations").is_none()); // s04 was post-fork
+    assert_eq!(child_steps[4]["call_id"], "shared_cid/s10");
+    assert_eq!(child_steps[4]["relations"][0]["body"]["from"], "child");
+
+    // 3. Pagination with `limit` + `after` and `calls_steps_reply` single-line JSONL.
+    let p1 = db
+        .step_calls("parent", StepsOf::Node(t1_out), "shared_cid", None, None, 5)
+        .unwrap();
+    assert_eq!(p1["steps"].as_array().unwrap().len(), 5);
+    let after = p1["next_after"].as_i64().unwrap();
+    let p2 = db
+        .step_calls(
+            "parent",
+            StepsOf::Node(t1_out),
+            "shared_cid",
+            None,
+            Some(after),
+            5,
+        )
+        .unwrap();
+    assert_eq!(p2["steps"].as_array().unwrap().len(), 5);
+    assert_eq!(p2["steps"][0]["call_id"], "shared_cid/s06");
+
+    let Reply::Json(batch_raw) = db
+        .calls_steps_reply("child", &[(t1_out, "shared_cid".into())], None, 200)
+        .unwrap()
+    else {
+        panic!("expected Reply::Json");
+    };
+    assert!(!batch_raw.contains(&b'\n') && !batch_raw.contains(&b'\r'));
+    let batch: Value = serde_json::from_slice(&batch_raw).unwrap();
+    assert_eq!(batch["calls"][0]["steps"].as_array().unwrap().len(), 12);
+
+    // 4. Corrupt packed length fails cleanly with `store_item_unreadable`.
+    conn.execute(
+        "UPDATE step_calls SET output_packed=-1 WHERE call_id='shared_cid/s03'",
+        [],
+    )
+    .unwrap();
+    let err = db
+        .step_calls_reply(
+            "parent",
+            StepsOf::Node(t1_out),
+            "shared_cid",
+            None,
+            None,
+            200,
+        )
+        .unwrap_err();
+    assert_eq!(err.code, "store_item_unreadable");
+    drop(conn);
+}
