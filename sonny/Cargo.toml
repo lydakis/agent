@@ -105,7 +105,7 @@ tikv-jemallocator = "=0.8.0"
 
 [dev-dependencies]
 # A stand-in daemon on a Unix socket, for the event handling's tests.
-tokio = { version = "1", features = ["net", "io-util"] }
+tokio = { version = "1", features = ["net", "io-util", "test-util"] }
 
 [lints]
 workspace = true

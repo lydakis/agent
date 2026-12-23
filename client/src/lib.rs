@@ -284,19 +284,35 @@ pub fn own_session(command: &mut std::process::Command) {
     }
 }
 
-// No await occurs while this lock is held. Synchronous removal makes dropping
-// a request release its registration immediately, without a cleanup task.
+/// A request the daemon has not answered yet.
+pub struct Unanswered {
+    pub op: String,
+    pub since: std::time::Instant,
+    /// Where its reply goes; none once its caller stopped waiting.
+    reply: Option<oneshot::Sender<String>>,
+}
+
+// No await occurs while this lock is held, so dropping a request lets go of
+// its caller immediately, without a cleanup task.
 /// Each reply goes to its request as its line, read there: the reader
 /// only routes it, and a request that wants a few of a reply's fields
 /// ([`Client::request_as`]) never builds the rest.
-type Pending = Arc<std::sync::Mutex<HashMap<u64, oneshot::Sender<String>>>>;
+type Pending = Arc<std::sync::Mutex<HashMap<u64, Unanswered>>>;
 struct PendingRequest<'a> {
     pending: &'a Pending,
     id: u64,
+    /// Whether the daemon was sent it, so it owes an answer still once
+    /// no one waits for one.
+    sent: bool,
 }
 impl Drop for PendingRequest<'_> {
     fn drop(&mut self) {
-        self.pending.lock().unwrap().remove(&self.id);
+        let mut pending = self.pending.lock().unwrap();
+        if !self.sent {
+            pending.remove(&self.id);
+        } else if let Some(asked) = pending.get_mut(&self.id) {
+            asked.reply = None;
+        }
     }
 }
 
@@ -706,7 +722,7 @@ impl Client {
                 match id {
                     Some(id) => {
                         let waiting = routed.lock().unwrap().remove(&id);
-                        if let Some(sender) = waiting {
+                        if let Some(sender) = waiting.and_then(|asked| asked.reply) {
                             let _ = sender.send(line);
                         }
                     }
@@ -891,6 +907,12 @@ impl Client {
         let _ = self.in_flight.set(Semaphore::new(requests));
     }
 
+    /// What the daemon has not answered yet, also a request whose caller
+    /// stopped waiting: what this connection asks next may wait behind it.
+    pub fn unanswered<T>(&self, each: impl FnMut(&Unanswered) -> T) -> Vec<T> {
+        self.pending.lock().unwrap().values().map(each).collect()
+    }
+
     pub async fn request(&self, op: &str, params: Value) -> Result<Value> {
         let line = self.exchange(op, params).await?;
         let message =
@@ -951,11 +973,17 @@ impl Client {
             if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err(Error::new("daemon_disconnected"));
             }
-            pending.insert(id, sender);
+            let asked = Unanswered {
+                op: op.to_owned(),
+                since: std::time::Instant::now(),
+                reply: Some(sender),
+            };
+            pending.insert(id, asked);
         }
-        let _registration = PendingRequest {
+        let mut registration = PendingRequest {
             pending: &self.pending,
             id,
+            sent: false,
         };
         let mut line = serde_json::to_vec(&params)?;
         line.push(b'\n');
@@ -974,6 +1002,7 @@ impl Client {
             };
             writer.write_all(&line).await?;
             frame.complete = true;
+            registration.sent = true;
         }
         receiver
             .await
@@ -1344,7 +1373,9 @@ mod tests {
             lines.next_line().await.unwrap().unwrap();
             request.abort();
             let _ = request.await;
-            assert!(client.pending.lock().unwrap().is_empty());
+            // No one waits for it, and the daemon still owes its answer.
+            let mut pending = client.pending.lock().unwrap();
+            assert!(pending.drain().all(|(_, asked)| asked.reply.is_none()));
             assert!(!client.closed.load(std::sync::atomic::Ordering::SeqCst));
         }
     }
@@ -1421,7 +1452,7 @@ mod tests {
         let sent: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
         let id = sent["id"].as_u64().unwrap();
         let reply = client.pending.lock().unwrap().remove(&id).unwrap();
-        reply
+        (reply.reply.unwrap())
             .send(
                 json!({"id":id,"error":"bot_busy","detail":"turn 3 is running",
                 "running_turn":3,"fork_point":42})
@@ -1463,7 +1494,7 @@ mod tests {
             let reply = client.pending.lock().unwrap().remove(&id).unwrap();
             let mut answer = answers.next().unwrap();
             answer["id"] = json!(id);
-            reply.send(answer.to_string()).unwrap();
+            reply.reply.unwrap().send(answer.to_string()).unwrap();
             match request.await.unwrap() {
                 Ok(row) => assert_eq!(row, Row { name: "Bob".into() }),
                 Err(error) => assert_eq!(

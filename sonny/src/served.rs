@@ -1912,15 +1912,9 @@ impl Server {
         if started {
             let mut calls = self.serving.lock().unwrap();
             if calls.live && !calls.paused {
-                if !calls.full_sweep {
-                    if let Some(call) = started_call(event)
-                        && calls.ready.len() < READY_CAP
-                    {
-                        calls.ready.push_back(call);
-                    } else {
-                        calls.ready.clear();
-                        calls.full_sweep = true;
-                    }
+                match started_call(event) {
+                    Some(call) if calls.ready.len() < READY_CAP => calls.ready.push_back(call),
+                    _ => calls.full_sweep = true,
                 }
                 drop(calls);
                 self.nudge.notify_one();
@@ -2134,6 +2128,9 @@ struct Calls {
     /// The last look left a call waiting in the daemon for a place: one
     /// let go wakes the next.
     left: bool,
+    /// The agents with a call left waiting for a place since the last
+    /// listing began.
+    waited: HashSet<String>,
     /// For each agent a look found waiting for a place, the one place it
     /// waits for in the budget's fair queue, beside browser commands and
     /// other agents, or holds once it came: its next call takes it.
@@ -2157,6 +2154,7 @@ impl Calls {
     fn retire(&mut self, key: &(i64, String)) {
         self.jobs.remove(key);
         self.lifted.remove(key);
+        self.ready.retain(|call| key_of(call) != *key);
         self.retired.insert(key.clone(), self.looks);
         crate::exec::unask(key);
     }
@@ -2211,6 +2209,7 @@ impl Calls {
         for key in ended {
             self.stop(&key);
         }
+        self.ready.retain(|call| call["turn"] != turn);
         self.ended.insert(turn, self.looks);
     }
 
@@ -2259,6 +2258,8 @@ fn hold(serving: &Serving, paused: bool, why: (&str, &str)) {
     let pausing = paused && !calls.paused;
     calls.paused = paused;
     if paused {
+        // The listing read once work resumes names them.
+        calls.ready.clear();
         for job in calls.jobs.values_mut() {
             let Job::Running {
                 job: running,
@@ -2292,12 +2293,17 @@ const RESEND: Duration = Duration::from_secs(2);
 /// hangs it up, returning idle FDs and RSS to the single-connection baseline.
 const SHARD_IDLE: Duration = SWEEP;
 
-/// Per-bot pool of daemon connections. Slot 0 is always the primary
-/// connection, so an idle host or a single active bot opens zero extra
-/// sockets; concurrent calls of one bot share one slot to preserve ordering.
-/// A bot with calls running while every slot is busy gets a slot of its own:
-/// the pool holds as many connections as bots run at once, and no more once
-/// idle ones are hung up.
+/// The requests whose answer comes once the work they ask for ends, or
+/// someone decides: waiting long for one says nothing is wrong.
+const WORK: [&str; 4] = ["run_step", "approve_step", "call", "wait"];
+
+/// Per-bot pool of daemon connections. The primary connection lists the
+/// waiting calls and carries no bot's, so an idle host opens no other
+/// socket and a request of a bot's that waits holds up only that bot;
+/// concurrent calls of one bot share one slot to preserve ordering. A bot
+/// with calls running while every slot is busy gets a slot of its own: the
+/// pool holds as many shards as bots run at once, and no more once idle ones
+/// are hung up.
 struct Pool {
     primary: Arc<Client>,
     socket: Option<PathBuf>,
@@ -2321,6 +2327,12 @@ struct Slot {
 }
 
 impl Slot {
+    /// Whether a bot may take it: no other runs calls on it, and the
+    /// daemon owes no answer there that its requests would wait behind.
+    fn free(&self) -> bool {
+        self.load == 0 && self.live().is_none_or(|(_, client)| !owes(&client))
+    }
+
     fn live(&self) -> Option<(u64, Arc<Client>)> {
         self.conn.as_ref().filter(|(_, c)| !c.is_closed()).cloned()
     }
@@ -2334,71 +2346,71 @@ impl Slot {
     }
 }
 
+/// Whether the daemon has yet to answer something asked on `client`.
+fn owes(client: &Client) -> bool {
+    !client.unanswered(|_| ()).is_empty()
+}
+
 impl Pool {
     fn new(primary: Arc<Client>, socket: Option<PathBuf>) -> Self {
-        let slots = vec![Slot {
-            conn: Some((0, primary.clone())),
-            ..Slot::default()
-        }];
         Self {
             primary,
             socket,
             state: Mutex::new(PoolState {
                 closed: false,
                 next_id: 1,
-                slots,
+                slots: Vec::new(),
                 bots: HashMap::new(),
             }),
         }
     }
 
-    fn lease(self: &Arc<Self>, bot: &str) -> Lease {
+    /// A slot for a call of `bot`, or for a listing, which is no bot's.
+    fn lease(self: &Arc<Self>, bot: Option<&str>) -> Lease {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if self.socket.is_none() || state.closed {
             return Lease {
                 pool: Arc::clone(self),
                 bot: None,
-                slot: 0,
+                slot: None,
                 initial: Some((0, self.primary.clone())),
             };
         }
-        let slot = if let Some((slot, count)) = state.bots.get_mut(bot) {
+        let slot = if let Some((slot, count)) = bot.and_then(|bot| state.bots.get_mut(bot)) {
             *count += 1;
             *slot
         } else {
             let free = (0..state.slots.len())
-                .filter(|&s| state.slots[s].load == 0)
+                .filter(|&s| state.slots[s].free())
                 .min_by_key(|&s| (state.slots[s].live().is_none(), s));
             let slot = free.unwrap_or_else(|| {
                 state.slots.push(Slot::default());
                 state.slots.len() - 1
             });
-            state.bots.insert(bot.to_owned(), (slot, 1));
+            if let Some(bot) = bot {
+                state.bots.insert(bot.to_owned(), (slot, 1));
+            }
             slot
         };
         let entry = &mut state.slots[slot];
         entry.load += 1;
         entry.idle_since = None;
-        let initial = if slot == 0 {
-            Some((0, self.primary.clone()))
-        } else {
-            entry.live()
-        };
+        let initial = entry.live();
         Lease {
             pool: Arc::clone(self),
-            bot: Some(bot.to_owned()),
-            slot,
+            bot: bot.map(str::to_owned),
+            slot: Some(slot),
             initial,
         }
     }
 
     async fn connect_slot(
         self: &Arc<Self>,
-        slot: usize,
+        slot: Option<usize>,
         serving: &Serving,
         nudge: &Arc<Notify>,
     ) -> (u64, Arc<Client>) {
-        let Some(socket) = self.socket.as_deref().filter(|_| slot > 0) else {
+        let (Some(socket), Some(slot)) = (self.socket.as_deref(), slot) else {
             return (0, self.primary.clone());
         };
         if self.primary.is_closed() {
@@ -2480,8 +2492,7 @@ impl Pool {
             if all {
                 state.closed = true;
             }
-            state.slots[1..]
-                .iter_mut()
+            (state.slots.iter_mut())
                 .filter(|s| {
                     all || (s.load == 0 && s.idle_since.is_some_and(|at| at.elapsed() >= idle))
                 })
@@ -2494,10 +2505,33 @@ impl Pool {
         }
     }
 
+    /// Each request sent in `sent` that the daemon has not answered yet,
+    /// with the bot it is for, as the host's log says it: what a hang
+    /// waits on.
+    fn waiting(&self, sent: std::ops::Range<std::time::Instant>) -> Vec<Value> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let shards = (state.slots.iter().enumerate()).filter_map(|(at, slot)| {
+            let bot = state.bots.iter().find(|(_, (slot, _))| *slot == at);
+            Some((bot.map(|(bot, _)| bot.as_str()), &slot.conn.as_ref()?.1))
+        });
+        let asked = std::iter::once((None, &self.primary)).chain(shards);
+        asked
+            .flat_map(|(bot, client)| {
+                client.unanswered(|asked| {
+                    (sent.contains(&asked.since) && !WORK.contains(&asked.op.as_str())).then(|| {
+                        json!({"event": "request_waiting", "op": asked.op, "bot": bot,
+                            "waited_ms": asked.since.elapsed().as_millis() as u64})
+                    })
+                })
+            })
+            .flatten()
+            .collect()
+    }
+
     #[cfg(test)]
     fn open_shards(&self) -> usize {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.slots[1..].iter().filter(|s| s.conn.is_some()).count()
+        state.slots.iter().filter(|s| s.conn.is_some()).count()
     }
 }
 
@@ -2507,26 +2541,29 @@ impl Drop for Pool {
     }
 }
 
-/// A call's active lease on one pool slot, released when its task ends.
+/// An active lease on one pool slot, released when the call's task or the
+/// listing it is for ends; no slot when there is only the primary.
 struct Lease {
     pool: Arc<Pool>,
     bot: Option<String>,
-    slot: usize,
+    slot: Option<usize>,
     initial: Option<(u64, Arc<Client>)>,
 }
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        let Some(bot) = &self.bot else {
+        let Some(slot) = self.slot else {
             return;
         };
         let mut state = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = &mut state.slots[self.slot];
+        let entry = &mut state.slots[slot];
         entry.load = entry.load.saturating_sub(1);
-        if entry.load == 0 && self.slot > 0 && entry.conn.is_some() {
+        if entry.load == 0 && entry.conn.is_some() {
             entry.idle_since = Some(Instant::now());
         }
-        if let Some((_, count)) = state.bots.get_mut(bot) {
+        if let Some(bot) = &self.bot
+            && let Some((_, count)) = state.bots.get_mut(bot)
+        {
             *count -= 1;
             if *count == 0 {
                 state.bots.remove(bot);
@@ -2536,7 +2573,7 @@ impl Drop for Lease {
 }
 
 /// Accepts either a sharded [`Pool`] (production) or a single [`Client`]
-/// (unit tests) without duplicating [`answer_over`], [`look`], or [`sweep`].
+/// (unit tests) without duplicating [`answer_over`] or [`sweep`].
 trait Over {
     fn pool(&self) -> Arc<Pool>;
 }
@@ -2612,14 +2649,55 @@ async fn answer_over<Run, Ran>(
     let pool = over.pool();
     serving.lock().unwrap().full_sweep = true;
     let mut recovery = Instant::now() + SWEEP;
-    while let Ok(unsent) = look(&pool, serving, nudge, admit, &run).await {
-        match next_look(serving, nudge, events, &mut recovery, unsent).await {
-            Some(true) => reap(),
-            Some(false) => {}
-            None => break,
+    let mut checked = [std::time::Instant::now(); 2];
+    let mut sweeps = Vec::new();
+    let (mut unsent, mut due) = (false, false);
+    loop {
+        dispatch_started(&pool, serving, nudge, admit, &run);
+        // One listing at a time, until the periodic one finds the last
+        // still waiting for the daemon: it goes beside it.
+        if (due || sweeps.is_empty()) && std::mem::take(&mut serving.lock().unwrap().full_sweep) {
+            sweeps.push(Box::pin(sweep(&pool, serving, nudge, admit, &run)));
+        }
+        let resend = unsent && sweeps.is_empty();
+        due = false;
+        tokio::select! {
+            swept = first(&mut sweeps), if !sweeps.is_empty() => match swept {
+                Ok(left) => {
+                    unsent = left;
+                    sweeps.clear();
+                }
+                Err(_) => break,
+            },
+            next = next_look(serving, nudge, events, &mut recovery, resend) => match next {
+                Some(true) => {
+                    due = true;
+                    // Each once, at the second check it waits through.
+                    let waiting = pool.waiting(checked[0]..checked[1]);
+                    waiting.into_iter().for_each(crate::lookout::say);
+                    checked = [checked[1], std::time::Instant::now()];
+                    reap();
+                }
+                Some(false) => {}
+                None => break,
+            },
         }
     }
+    drop(sweeps);
     serving.lock().unwrap().let_go_scripts(None);
+}
+
+/// What the first of `futures` to end gives.
+async fn first<F: Future>(futures: &mut [std::pin::Pin<Box<F>>]) -> F::Output {
+    std::future::poll_fn(|cx| {
+        (futures.iter_mut())
+            .find_map(|future| match future.as_mut().poll(cx) {
+                std::task::Poll::Ready(output) => Some(std::task::Poll::Ready(output)),
+                std::task::Poll::Pending => None,
+            })
+            .unwrap_or(std::task::Poll::Pending)
+    })
+    .await
 }
 
 /// Wait for work and say whether periodic cleanup is due; none once the
@@ -2902,49 +2980,38 @@ async fn hand_in_unsent(client: &Client, serving: &Serving) {
     }
 }
 
-/// Outcome of trying to admit and dispatch one waiting call.
-enum Dispatch {
-    Done,
-    Waited(String),
-    Halted,
-}
-
-/// Check admission and start `call` with `run`, or leave it waiting on the
-/// process budget. Shared by the full `tool_calls` [`sweep_over`] and the
-/// direct `tool_started` path in [`look_over`].
-async fn dispatch_call<Admit, Run, Ran>(
+/// Check admission and start `call` of `owner` with `run`, or leave it
+/// waiting on the process budget; false when a pause halted it. Shared by
+/// the full `tool_calls` [`sweep`] and the direct `tool_started` path in
+/// [`dispatch_started`].
+#[allow(clippy::too_many_arguments)]
+fn dispatch<Admit, Run, Ran>(
     pool: &Arc<Pool>,
     serving: &Serving,
     nudge: &Arc<Notify>,
     call: &Value,
+    owner: String,
     stops: u64,
     admit: &Admit,
     run: &Run,
-) -> Dispatch
+) -> bool
 where
     Admit: Fn(&Value, &str) -> Admitted,
     Run: Fn(Value, Place) -> Ran,
     Ran: std::future::Future<Output = Result<Value, (&'static str, String)>> + Send + 'static,
 {
-    let key = (call["turn"].as_i64().unwrap_or(0), str_of(&call["call_id"]));
-    {
-        let calls = serving.lock().unwrap();
-        if calls.paused || calls.jobs.contains_key(&key) {
-            return Dispatch::Done;
-        }
-    }
-    let owner = owner_of(&pool.primary, call).await;
+    let key = key_of(call);
     let mut calls = serving.lock().unwrap();
     // A call a pause halted while the listing was read may be on
     // it: the next sweep reads one the pause came before.
     if calls.stops != stops {
         calls.full_sweep = true;
         nudge.notify_one();
-        return Dispatch::Halted;
+        return false;
     }
     let lifted = call["handle"].is_string();
     if calls.paused || calls.jobs.contains_key(&key) || calls.over(&key, lifted) {
-        return Dispatch::Done;
+        return true;
     }
     // The place the agent waited for in the budget's queue, once
     // it came; while it waits, its calls that run a process wait
@@ -2957,7 +3024,8 @@ where
             Some(waiting) => {
                 calls.reserved.insert(owner.clone(), waiting);
                 calls.left = true;
-                return Dispatch::Waited(owner);
+                calls.waited.insert(owner);
+                return true;
             }
             None => match admit(call, &owner) {
                 Admitted::Now(place) => place,
@@ -2965,6 +3033,7 @@ where
                 // the budget's queue, kept here for its next call.
                 Admitted::Wait(place) => {
                     calls.left = true;
+                    calls.waited.insert(owner.clone());
                     let (serving, nudge, held) = (serving.clone(), nudge.clone(), owner.clone());
                     let wait = tokio::spawn(async move {
                         let place = place.await;
@@ -2978,8 +3047,8 @@ where
                     });
                     calls
                         .reserved
-                        .insert(owner.clone(), Reserved::Waiting(wait.abort_handle()));
-                    return Dispatch::Waited(owner);
+                        .insert(owner, Reserved::Waiting(wait.abort_handle()));
+                    return true;
                 }
             },
         }
@@ -2988,51 +3057,40 @@ where
         calls.lifted.insert(key.clone());
     }
     take(pool, serving, nudge, call, place, run, &mut calls, key);
-    Dispatch::Done
+    true
 }
 
-/// Dispatch live `tool_started` calls directly when no full sweep was asked
-/// for, or run a full [`sweep`] from `after: 0` on startup, reconnect,
-/// resume, freed place, truncated arguments, or periodic recovery.
-async fn look<Admit, Run, Ran>(
-    over: &impl Over,
+/// Start the live `tool_started` calls directly. It asks the daemon
+/// nothing, so a listing it has not answered holds none of them up: a call
+/// whose place only the daemon can say ([`owner_of`]) waits for a [`sweep`].
+fn dispatch_started<Admit, Run, Ran>(
+    pool: &Arc<Pool>,
     serving: &Serving,
     nudge: &Arc<Notify>,
     admit: Admit,
     run: Run,
-) -> Result<bool, agent_client::Error>
-where
+) where
     Admit: Fn(&Value, &str) -> Admitted,
     Run: Fn(Value, Place) -> Ran,
     Ran: std::future::Future<Output = Result<Value, (&'static str, String)>> + Send + 'static,
 {
-    let pool = over.pool();
-    let full = {
-        let mut calls = serving.lock().unwrap();
-        let full = std::mem::replace(&mut calls.full_sweep, false);
-        if full {
-            calls.ready.clear();
-        }
-        full
-    };
-    if full {
-        return sweep(&pool, serving, nudge, admit, run).await;
-    }
-    hand_in_unsent(&pool.primary, serving).await;
     let (stops, ready) = {
         let mut calls = serving.lock().unwrap();
         (calls.stops, std::mem::take(&mut calls.ready))
     };
     for call in &ready {
-        if matches!(
-            dispatch_call(&pool, serving, nudge, call, stops, &admit, &run).await,
-            Dispatch::Halted
-        ) {
+        let bot = str_of(&call["bot"]);
+        if needs_place(call) && crate::side_source(&bot).is_some() {
+            serving.lock().unwrap().full_sweep = true;
+        } else if !dispatch(pool, serving, nudge, call, bot, stops, &admit, &run) {
             break;
         }
     }
-    let calls = serving.lock().unwrap();
-    Ok((calls.jobs.values()).any(|job| matches!(job, Job::Answered(_))))
+}
+
+/// The turn and ID that name `call`.
+fn key_of(call: &Value) -> (i64, String) {
+    (call["turn"].as_i64().unwrap_or(0), str_of(&call["call_id"]))
 }
 
 /// One look at what waits on Sonny: the results the daemon has not taken
@@ -3056,20 +3114,27 @@ where
     Ran: std::future::Future<Output = Result<Value, (&'static str, String)>> + Send + 'static,
 {
     let pool = over.pool();
-    hand_in_unsent(&pool.primary, serving).await;
+    // Behind a listing the daemon has not answered, this one would wait too.
+    let mut lease = owes(&pool.primary).then(|| pool.lease(None));
+    let client = match &mut lease {
+        None => pool.primary.clone(),
+        Some(lease) => match lease.initial.take() {
+            Some((_, client)) => client,
+            None => pool.connect_slot(lease.slot, serving, nudge).await.1,
+        },
+    };
+    hand_in_unsent(&client, serving).await;
     let (stops, look) = {
         let mut calls = serving.lock().unwrap();
         calls.looks += 1;
+        calls.waited.clear();
         (calls.stops, calls.looks)
     };
-    let (mut after, mut left, mut whole) = (0, false, false);
-    // The agents this look found waiting for a place.
-    let mut waited = HashSet::new();
+    let (mut after, mut whole) = (0, false);
     // The scripts waiting, whose journals are kept.
     let mut scripts = HashSet::new();
     'pages: loop {
-        let page = pool
-            .primary
+        let page = client
             .request(
                 "tool_calls",
                 json!({"tag": TAG, "after": after, "limit": 256}),
@@ -3077,17 +3142,20 @@ where
             .await?;
         let next = page["next_after"].as_i64();
         for call in page["calls"].as_array().into_iter().flatten() {
-            let key = (call["turn"].as_i64().unwrap_or(0), str_of(&call["call_id"]));
+            let key = key_of(call);
+            let served = serving.lock().unwrap().jobs.contains_key(&key);
             if call["name"] == EXEC {
                 scripts.insert(key);
             }
-            match dispatch_call(&pool, serving, nudge, call, stops, &admit, &run).await {
-                Dispatch::Done => {}
-                Dispatch::Waited(owner) => {
-                    left = true;
-                    waited.insert(owner);
-                }
-                Dispatch::Halted => break 'pages,
+            if served {
+                continue;
+            }
+            let owner = match needs_place(call) {
+                true => owner_of(&client, call).await,
+                false => str_of(&call["bot"]),
+            };
+            if !dispatch(&pool, serving, nudge, call, owner, stops, &admit, &run) {
+                break 'pages;
             }
         }
         match next {
@@ -3111,6 +3179,8 @@ where
     // longer wait, once a whole listing says which still do.
     if whole && !calls.swept {
         calls.swept = true;
+        // Those started while it was read too.
+        scripts.extend(calls.jobs.keys().cloned());
         if let Some(journals) = calls.journals.clone() {
             crate::exec::sweep(journals, scripts);
         }
@@ -3118,19 +3188,25 @@ where
     calls.retired.retain(|_, at| *at >= look);
     calls.ended.retain(|_, at| *at >= look);
     calls.asked.retain(|_, at| *at >= look);
-    calls.left = left;
+    let unsent = (calls.jobs.values()).any(|job| matches!(job, Job::Answered(_)));
+    // A listing begun since reads for itself who waits for a place.
+    if calls.looks != look {
+        return Ok(unsent);
+    }
+    calls.left = !calls.waited.is_empty();
     // An agent with no call waiting any more gives up the place it waits
     // for or holds, once a whole listing says so.
     if whole {
+        let calls = &mut *calls;
         calls.reserved.retain(|owner, reserved| {
-            let keep = waited.contains(owner);
+            let keep = calls.waited.contains(owner);
             if let (false, Reserved::Waiting(waiting)) = (keep, &reserved) {
                 waiting.abort();
             }
             keep
         });
     }
-    Ok((calls.jobs.values()).any(|job| matches!(job, Job::Answered(_))))
+    Ok(unsent)
 }
 
 /// Take `call` and run it in `place`, as the job `key` of `calls`.
@@ -3158,7 +3234,7 @@ fn take<Run, Ran>(
             serving: serving.clone(),
             nudge: nudge.clone(),
         };
-        let lease = pool.lease(&str_of(&call["bot"]));
+        let lease = pool.lease(Some(&str_of(&call["bot"])));
         let initial_conn = lease.initial.as_ref().map(|(id, _)| *id);
         let begun = First::default();
         let ran = FIRST.scope(begun.clone(), run(call.clone(), place));
@@ -3289,6 +3365,7 @@ fn take<Run, Ran>(
                 calls.jobs.insert(key.clone(), Job::Answered(asked));
             }
             if !hand_in(&client, &serving, &key).await {
+                serving.lock().unwrap().full_sweep = true;
                 nudge.notify_one();
             }
         });
@@ -6615,6 +6692,28 @@ mod tests {
         assert!(answered.lock().unwrap().contains(&"missed".to_owned()));
     }
 
+    /// One turn of [`answer_over`]'s loop, its listing read to the end.
+    async fn look<Admit, Run, Ran>(
+        over: &impl Over,
+        serving: &Serving,
+        nudge: &Arc<Notify>,
+        admit: Admit,
+        run: Run,
+    ) -> Result<bool, agent_client::Error>
+    where
+        Admit: Fn(&Value, &str) -> Admitted + Copy,
+        Run: Fn(Value, Place) -> Ran,
+        Ran: std::future::Future<Output = Result<Value, (&'static str, String)>> + Send + 'static,
+    {
+        let pool = over.pool();
+        dispatch_started(&pool, serving, nudge, admit, &run);
+        let full = std::mem::take(&mut serving.lock().unwrap().full_sweep);
+        match full {
+            true => sweep(&pool, serving, nudge, admit, run).await,
+            false => Ok(false),
+        }
+    }
+
     struct MockPoolDaemon {
         dir: PathBuf,
         socket: PathBuf,
@@ -6675,7 +6774,13 @@ mod tests {
                             if asked["op"] == "hello" {
                                 continue;
                             }
-                            let reply = json!({"id": asked["id"], "result": answer(id, &asked)});
+                            // Null is never answered, and nor is what this
+                            // connection asks after it.
+                            let result = answer(id, &asked);
+                            if result.is_null() {
+                                return cut.notified().await;
+                            }
+                            let reply = json!({"id": asked["id"], "result": result});
                             if write
                                 .write_all(format!("{reply}\n").as_bytes())
                                 .await
@@ -6718,7 +6823,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pool_stays_on_primary_for_one_bot_shards_lazily_per_bot_and_reaps_idle() {
+    async fn pool_keeps_the_primary_to_listings_shards_lazily_per_bot_and_reaps_idle() {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         let ops: Arc<Mutex<Vec<(usize, String, String)>>> = Default::default();
         let listed: Arc<Mutex<Vec<Value>>> = Default::default();
@@ -6778,7 +6883,7 @@ mod tests {
             }
         };
 
-        // 1 active bot, 5 rapid sequential calls: zero extra shards opened.
+        // 1 active bot, 5 rapid sequential calls: one shard, kept warm.
         for n in 1..=5 {
             let id = format!("seq-{n}");
             *listed.lock().unwrap() =
@@ -6788,11 +6893,11 @@ mod tests {
                 .unwrap();
             wait_for(|| answered.lock().unwrap().contains(&id)).await;
         }
-        assert_eq!(pool.open_shards(), 0);
-        assert_eq!(daemon.accepted.load(Ordering::SeqCst), 1);
-        assert!(ops.lock().unwrap().iter().all(|(conn, ..)| *conn == 0));
+        assert_eq!(pool.open_shards(), 1);
+        assert_eq!(daemon.accepted.load(Ordering::SeqCst), 2);
+        assert!(ops.lock().unwrap().iter().all(|(conn, ..)| *conn == 1));
 
-        // 1 active bot with 2 concurrent calls: still zero extra shards, same conn.
+        // 1 active bot with 2 concurrent calls: the same shard.
         hold.store(true, Ordering::SeqCst);
         entered.store(0, Ordering::SeqCst);
         *listed.lock().unwrap() = vec![
@@ -6803,14 +6908,14 @@ mod tests {
             .await
             .unwrap();
         wait_for(|| entered.load(Ordering::SeqCst) == 2).await;
-        assert_eq!(pool.open_shards(), 0);
+        assert_eq!(pool.open_shards(), 1);
         gate.notify_waiters();
         wait_for(|| {
             let done = answered.lock().unwrap();
             done.contains("par-1") && done.contains("par-2")
         })
         .await;
-        assert_eq!(daemon.accepted.load(Ordering::SeqCst), 1);
+        assert_eq!(daemon.accepted.load(Ordering::SeqCst), 2);
 
         // 20 concurrent distinct bots: one connection each, opened lazily,
         // and each bot's take_call + run_step + tool_result stays on one connection.
@@ -6823,11 +6928,11 @@ mod tests {
             .await
             .unwrap();
         wait_for(|| entered.load(Ordering::SeqCst) == 20).await;
-        assert_eq!(pool.open_shards(), 19);
-        assert_eq!(daemon.accepted.load(Ordering::SeqCst), 20);
+        assert_eq!(pool.open_shards(), 20);
+        assert_eq!(daemon.accepted.load(Ordering::SeqCst), 21);
         // Active shards are never reaped while calls hold leases on them.
         pool.close_shards(false, Duration::ZERO);
-        assert_eq!(pool.open_shards(), 19);
+        assert_eq!(pool.open_shards(), 20);
 
         hold.store(false, Ordering::SeqCst);
         gate.notify_waiters();
@@ -6859,11 +6964,129 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_listing_never_answered_holds_up_no_call_and_the_next_goes_beside_it() {
+        let listings = Arc::new(Mutex::new(Vec::<usize>::new()));
+        let daemon = {
+            let listings = listings.clone();
+            MockPoolDaemon::start(move |conn, asked| {
+                if asked["op"] != "tool_calls" {
+                    return json!({});
+                }
+                let mut listings = listings.lock().unwrap();
+                listings.push(conn);
+                match listings.len() {
+                    1 => Value::Null,
+                    _ => json!({"calls": [
+                        {"bot": "long", "turn": 9, "call_id": "cut", "name": EXEC},
+                    ], "next_after": null}),
+                }
+            })
+        };
+        let (primary, mut events) = Client::connect(&daemon.socket).await.unwrap();
+        let pool = Arc::new(Pool::new(primary.clone(), Some(daemon.socket.clone())));
+        let server = Server {
+            nudge: Arc::new(Notify::new()),
+            serving: Serving::default(),
+            store: PathBuf::new(),
+            socket: PathBuf::new(),
+        };
+        server.connected(&primary);
+        server.event(&json!({"event": "follow_live"}));
+        let ran = Arc::new(Mutex::new(Vec::<String>::new()));
+        let run = {
+            let ran = ran.clone();
+            move |call: Value, _: Place| {
+                ran.lock().unwrap().push(str_of(&call["call_id"]));
+                async { Ok(json!("ok")) }
+            }
+        };
+        let answering = tokio::spawn({
+            let (pool, serving, nudge) =
+                (pool.clone(), server.serving.clone(), server.nudge.clone());
+            async move { answer_over(&pool, &mut events, &serving, &nudge, run, || {}).await }
+        });
+        wait_for(|| listings.lock().unwrap().len() == 1).await;
+
+        // Calls of other agents start while the listing waits, more than once.
+        let started = |bot: &str, id: &str, cut: bool| {
+            server.event(
+                &json!({"event": "tool_started", "bot": bot, "turn": 1, "data": {
+                "call_id": id, "name": EXEC, "answered_by": TAG, "arguments": "{}",
+                "arguments_truncated": cut, "expires_ms": 60_000}}),
+            );
+        };
+        started("a", "one", false);
+        wait_for(|| ran.lock().unwrap().contains(&"one".to_owned())).await;
+        // One whose arguments the event cut is read by the next listing.
+        started("long", "cut", true);
+        started("b", "two", false);
+        wait_for(|| ran.lock().unwrap().contains(&"two".to_owned())).await;
+        assert_eq!(*listings.lock().unwrap(), [0]);
+
+        // The periodic listing goes on a connection the first does not hold.
+        tokio::time::pause();
+        tokio::time::advance(SWEEP).await;
+        tokio::time::resume();
+        wait_for(|| ran.lock().unwrap().contains(&"cut".to_owned())).await;
+        assert_ne!(listings.lock().unwrap()[1], 0);
+        // The log names what still waits.
+        let asked = std::time::Instant::now() - Duration::from_secs(60)..std::time::Instant::now();
+        let waiting = pool.waiting(asked);
+        assert_eq!(waiting.len(), 1, "{waiting:?}");
+        assert_eq!(waiting[0]["op"], "tool_calls");
+        answering.abort();
+        primary.hang_up();
+    }
+
+    #[tokio::test]
+    async fn a_connection_the_daemon_owes_an_answer_on_goes_to_no_other_bot() {
+        let daemon = MockPoolDaemon::start(|_, asked| match asked["bot"] == "stuck" {
+            true => Value::Null,
+            false => json!({}),
+        });
+        let (primary, _events) = Client::connect(&daemon.socket).await.unwrap();
+        let pool = Arc::new(Pool::new(primary.clone(), Some(daemon.socket.clone())));
+        let (serving, nudge) = (Serving::default(), Arc::new(Notify::new()));
+        let connect = async |lease: &Lease| pool.connect_slot(lease.slot, &serving, &nudge).await.1;
+
+        let lease = pool.lease(Some("stuck"));
+        let client = connect(&lease).await;
+        let asked = client.request("inspect", json!({"bot": "stuck"}));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), asked)
+                .await
+                .is_err()
+        );
+        let now = std::time::Instant::now();
+        let waiting = pool.waiting(now - Duration::from_secs(60)..now);
+        assert_eq!(
+            (&waiting[0]["op"], &waiting[0]["bot"]),
+            (&json!("inspect"), &json!("stuck"))
+        );
+        // Its call stops, and its connection stays behind that request.
+        drop(lease);
+        let lease = pool.lease(Some("other"));
+        let client = connect(&lease).await;
+        let asked = client.request("inspect", json!({"bot": "other"}));
+        tokio::time::timeout(Duration::from_secs(5), asked)
+            .await
+            .expect("not behind the other bot's request")
+            .unwrap();
+        // One the daemon answered is kept warm for the next bot.
+        drop(lease);
+        drop(pool.lease(Some("third")));
+        assert_eq!(pool.open_shards(), 2);
+        pool.close_shards(false, Duration::ZERO);
+        assert_eq!(pool.open_shards(), 0);
+        primary.hang_up();
+    }
+
+    #[tokio::test]
     async fn dropped_shard_recovers_only_its_scripts_and_primary_drop_closes_shards() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        let taken_1 = Arc::new(AtomicUsize::new(0));
+        let (taken_1, conn_1) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
         let daemon = {
-            let taken_1 = taken_1.clone();
+            let (taken_1, conn_1) = (taken_1.clone(), conn_1.clone());
             MockPoolDaemon::start(move |conn, asked| match asked["op"].as_str() {
                 Some("tool_calls") => json!({
                     "calls": [
@@ -6872,7 +7095,8 @@ mod tests {
                     ],
                     "next_after": null
                 }),
-                Some("take_call") if asked["bot"] == "b1" && conn == 1 => {
+                Some("take_call") if asked["bot"] == "b1" => {
+                    conn_1.store(conn, Ordering::SeqCst);
                     taken_1.fetch_add(1, Ordering::SeqCst);
                     json!({})
                 }
@@ -6915,19 +7139,20 @@ mod tests {
             }
         });
 
-        // Wait until b0 runs on primary (conn 0) and b1 has taken its call on shard 1.
+        // Wait until b0 and b1 run, each on a shard of its own.
         wait_for(|| runs_0.load(Ordering::SeqCst) == 1 && taken_1.load(Ordering::SeqCst) == 1)
             .await;
-        assert_eq!(daemon.live.load(Ordering::SeqCst), 2);
+        wait_for(|| runs_1.load(Ordering::SeqCst) == 1).await;
+        assert_eq!(daemon.live.load(Ordering::SeqCst), 3);
 
-        // Drop ONLY shard 1 while primary stays alive: b1 recovers on shard 2, b0 untouched.
-        daemon.cut(1);
+        // Drop ONLY b1's shard while primary stays alive: b1 recovers on another, b0 untouched.
+        daemon.cut(conn_1.load(Ordering::SeqCst));
         wait_for(|| runs_1.load(Ordering::SeqCst) == 2).await;
         assert_eq!(stopped_1.load(Ordering::SeqCst), 1);
         assert_eq!(stopped_0.load(Ordering::SeqCst), 0);
         assert_eq!(runs_0.load(Ordering::SeqCst), 1);
-        assert_eq!(pool.open_shards(), 1);
-        assert_eq!(daemon.accepted.load(Ordering::SeqCst), 3);
+        assert_eq!(pool.open_shards(), 2);
+        assert_eq!(daemon.accepted.load(Ordering::SeqCst), 4);
 
         // Drop primary conn 0: exits answer_over, stops all scripts, closes replacement shard.
         daemon.cut(0);
@@ -6950,21 +7175,21 @@ mod tests {
         let pool = Arc::new(Pool::new(primary.clone(), Some(daemon.socket.clone())));
         let serving = Serving::default();
         let nudge = Arc::new(Notify::new());
-        // Slot 1, as a second bot's lease adds it.
+        // As a bot's lease adds it.
         pool.state.lock().unwrap().slots.push(Slot::default());
 
-        let (old_id, old_client) = pool.connect_slot(1, &serving, &nudge).await;
+        let (old_id, old_client) = pool.connect_slot(Some(0), &serving, &nudge).await;
         assert!(old_id > 0);
 
         // Hold the slot's watcher idle so closing `old_client` cannot clear the
         // slot before `connect_slot` displaces it (the exact race window).
         {
             let mut state = pool.state.lock().unwrap();
-            if let Some(watcher) = state.slots[1].watcher.take() {
+            if let Some(watcher) = state.slots[0].watcher.take() {
                 watcher.abort();
             }
             let stalled = tokio::spawn(std::future::pending::<()>());
-            state.slots[1].watcher = Some(stalled.abort_handle());
+            state.slots[0].watcher = Some(stalled.abort_handle());
         }
 
         let (stopped_old, stopped_primary) =
@@ -7012,7 +7237,7 @@ mod tests {
         // reconnect the same slot directly.
         old_client.hang_up();
         assert!(old_client.is_closed());
-        let (new_id, _new_client) = pool.connect_slot(1, &serving, &nudge).await;
+        let (new_id, _new_client) = pool.connect_slot(Some(0), &serving, &nudge).await;
         assert_ne!(new_id, old_id);
         assert!(new_id > old_id);
 
