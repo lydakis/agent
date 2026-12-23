@@ -1385,6 +1385,26 @@ impl Session {
         }
     }
 
+    /// Report how a turn, or a prompt in line, ended: `idle`, the one state
+    /// that says it, then where the session stands when that is another, as
+    /// `running` on to a prompt in line.
+    fn say_end(
+        &self,
+        agent: &Arc<Agent>,
+        state: &mut State,
+        reason: Option<&str>,
+        error: Option<Value>,
+    ) {
+        let mut now = self.snapshot(state);
+        now["state"] = json!("idle");
+        now["stopReason"] = json!(reason);
+        if let Some(error) = error {
+            now["error"] = error;
+        }
+        self.say_state(agent, state, now);
+        self.report(agent, state);
+    }
+
     /// Report `now`, which may say how the work ended: on the session, and
     /// for a task, as its subagent's state on its lead's session. An end
     /// waits while tasks' threads open in T3 Code, as children of the work.
@@ -2294,14 +2314,14 @@ impl Session {
                 json!({"sessionUpdate": "user_message", "messageId": inserted, "content": shown}),
             );
         }
-        let mut now = self.snapshot(&state);
-        match ended {
-            Some(data) if now["state"] == "idle" => {
-                ended_in_line(&mut now, &data);
-                self.say_state(agent, &mut state, now);
-            }
+        if let Some(data) = ended
+            && state.running.is_none()
+        {
+            let (reason, error) = ended_in_line(&data);
+            self.say_end(agent, &mut state, Some(reason), error);
+        } else {
             // In line, it is the session's work from now.
-            _ => self.report(agent, &mut state),
+            self.report(agent, &mut state);
         }
         drop(state);
         if let Some((client, bot, turn)) = interrupt {
@@ -2338,9 +2358,7 @@ impl Session {
             );
         }
         if idle {
-            let mut now = self.snapshot(&state);
-            now["stopReason"] = json!("end_turn");
-            self.say_state(agent, &mut state, now);
+            self.say_end(agent, &mut state, Some("end_turn"), None);
         }
         json!({"messageId": message})
     }
@@ -2382,9 +2400,7 @@ impl Session {
             drop(state);
             self.say_last(agent).await;
             let mut state = self.state.lock().await;
-            let mut now = self.snapshot(&state);
-            now["stopReason"] = json!("end_turn");
-            self.say_state(agent, &mut state, now);
+            self.say_end(agent, &mut state, Some("end_turn"), None);
         }
         Ok(json!({"messageId": message}))
     }
@@ -2559,18 +2575,15 @@ impl Session {
             // The replay ended what it saw end; a turn it could not show
             // (its events gone) ended if the daemon runs another, how is
             // not known.
-            let was = state.running;
-            if was.is_some() && running != was {
-                state.end_calls(&agent.out, &self.id, Some("failed"));
-                state.running = None;
-                let mut now = self.snapshot(&state);
-                now["stopReason"] = Value::Null;
-                self.say_state(agent, &mut state, now);
-            }
-            state.running = running;
+            let was = std::mem::replace(&mut state.running, running);
             // Where it stands now, which was not known while it was away.
             state.reported = None;
-            self.report(agent, &mut state);
+            if was.is_some() && running != was {
+                state.end_calls(&agent.out, &self.id, Some("failed"));
+                self.say_end(agent, &mut state, None, None);
+            } else {
+                self.report(agent, &mut state);
+            }
         }
         self.approvals(agent, &client, &bot, running).await;
         Ok(events)
@@ -3051,16 +3064,7 @@ impl Session {
                     out.withdraw(request);
                 }
                 state.running = None;
-                let mut now = self.snapshot(&state);
-                // With a prompt in line it runs on: that prompt's turn's
-                // end is the one it reports.
-                if now["state"] == "idle" {
-                    now["stopReason"] = json!(reason);
-                    if let Some(error) = error {
-                        now["error"] = error;
-                    }
-                }
-                self.say_state(agent, &mut state, now);
+                self.say_end(agent, &mut state, Some(reason), error);
             }
             "message_ended" => {
                 // A message this session sent that ended in line, withdrawn
@@ -3084,22 +3088,17 @@ impl Session {
                     was_work |= state.sent.remove(&ended);
                 }
                 if was_work && state.running.is_none() {
-                    let mut now = self.snapshot(&state);
-                    // Unless another of its prompts is still in line.
-                    if now["state"] == "idle" {
-                        ended_in_line(&mut now, data);
-                    }
-                    self.say_state(agent, &mut state, now);
+                    let (reason, error) = ended_in_line(data);
+                    self.say_end(agent, &mut state, Some(reason), error);
                 }
             }
             "deleted" => {
                 let gone = format!("{bot} was deleted");
                 if state.running.take().is_some() {
+                    state.queued.clear();
                     state.end_calls(out, id, Some("failed"));
-                    let mut now = self.snapshot(&state);
-                    now["stopReason"] = json!("error");
-                    now["error"] = json!({"code": FAILED, "message": gone});
-                    self.say_state(agent, &mut state, now);
+                    let error = json!({"code": FAILED, "message": gone});
+                    self.say_end(agent, &mut state, Some("error"), Some(error));
                 } else {
                     out.update(
                         id,
@@ -3905,15 +3904,12 @@ async fn submit_again(
 
 /// How work a message was to start ended when the message ended in line
 /// (`message_ended`'s `data`): withdrawn, or failed.
-fn ended_in_line(now: &mut Value, data: &Value) {
-    match data["status"].as_str() {
-        Some("withdrawn") => now["stopReason"] = json!("cancelled"),
-        _ => {
-            now["stopReason"] = json!("error");
-            now["error"] = json!({"code": FAILED,
-                "message": data["error"].as_str().unwrap_or("the message failed")});
-        }
+fn ended_in_line(data: &Value) -> (&'static str, Option<Value>) {
+    if data["status"] == "withdrawn" {
+        return ("cancelled", None);
     }
+    let message = data["error"].as_str().unwrap_or("the message failed");
+    ("error", Some(json!({"code": FAILED, "message": message})))
 }
 
 /// The message `event` takes out of line: one a turn took in, as its
@@ -5953,40 +5949,113 @@ mod tests {
         assert_eq!(cwds, [json!("/new/")]);
     }
 
+    /// The states written on `on`'s session since the last look, each as
+    /// its state and, where it says an end, how.
+    fn states(agent: &Agent, on: &str) -> Vec<Value> {
+        (updates(&written(agent)).into_iter())
+            .filter(|(session, u)| session == on && u["sessionUpdate"] == "state_update")
+            .map(|(_, u)| match u.get("stopReason") {
+                Some(reason) => json!([u["state"], reason, u["error"]["message"]]),
+                None => u["state"].clone(),
+            })
+            .collect()
+    }
+
     #[tokio::test]
-    async fn a_prompt_waiting_behind_a_turn_ends_with_its_own_turn() {
+    async fn every_turn_says_how_it_ended_with_a_prompt_in_line() {
+        let bot = "calc.lead";
+        for (ended, how) in [
+            (
+                json!({"status": "completed"}),
+                json!(["idle", "end_turn", null]),
+            ),
+            (
+                json!({"status": "interrupted"}),
+                json!(["idle", "cancelled", null]),
+            ),
+            (
+                json!({"status": "failed", "error": "provider_error", "detail": "boom"}),
+                json!(["idle", "error", "boom"]),
+            ),
+        ] {
+            let agent = test_agent();
+            let client = crate::tests::daemon_answering(|_| json!({})).await;
+            let session = bound_session(&agent, "s1", client, bot, None);
+            session
+                .on(&agent, &event("accepted", bot, 7, json!({})))
+                .await;
+            // Two sent while turn 7 ran: one it takes in, which ends
+            // nothing, and one in line for the next.
+            for message in [8, 9] {
+                let queued = json!({"event": "queued", "bot": bot, "turn": null,
+                    "message": message, "data": {"status": "queued"}});
+                session.on(&agent, &queued).await;
+            }
+            session
+                .on(&agent, &event("steered", bot, 7, json!({"message": 8})))
+                .await;
+            assert_eq!(states(&agent, "s1"), [json!("running")]);
+            session
+                .on(&agent, &event("turn_finished", bot, 7, ended))
+                .await;
+            // How turn 7 ended, then on to the prompt in line.
+            assert_eq!(states(&agent, "s1"), [how, json!("running")]);
+            session
+                .on(&agent, &event("accepted", bot, 9, json!({})))
+                .await;
+            let ended = json!({"status": "completed"});
+            session
+                .on(&agent, &event("turn_finished", bot, 9, ended))
+                .await;
+            assert_eq!(states(&agent, "s1"), [json!(["idle", "end_turn", null])]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_prompt_withdrawn_in_line_says_so_with_another_behind_it() {
         let agent = test_agent();
         let client = crate::tests::daemon_answering(|_| json!({})).await;
         let session = bound_session(&agent, "s1", client, "calc.lead", None);
-        let bot = "calc.lead";
-        session
-            .on(&agent, &event("accepted", bot, 7, json!({})))
-            .await;
-        // Sent while turn 7 ran, and in line for the next.
-        session.state.lock().await.queued.insert(8);
-        let ended = json!({"status": "completed"});
-        let ends = |agent: &Agent| -> Vec<Value> {
-            (updates(&written(agent)).into_iter())
-                .map(|(_, u)| u)
-                .filter(|u| u["sessionUpdate"] == "state_update" && u.get("stopReason").is_some())
-                .map(|u| json!([u["state"], u["stopReason"]]))
-                .collect()
+        let withdrawn = |message: i64| {
+            json!({"event": "message_ended", "bot": "calc.lead", "turn": null,
+            "message": message, "data": {"status": "withdrawn"}})
         };
-        written(&agent);
+        session.state.lock().await.queued.extend([7, 8, 9]);
+        session.on(&agent, &withdrawn(8)).await;
+        assert_eq!(
+            states(&agent, "s1"),
+            [json!(["idle", "cancelled", null]), json!("running")]
+        );
+        // Behind a running turn it ends no work: the turn goes on.
         session
-            .on(&agent, &event("turn_finished", bot, 7, ended.clone()))
+            .on(&agent, &event("accepted", "calc.lead", 7, json!({})))
             .await;
-        // Not done: it runs on to the prompt in line, however it is asked.
-        assert_eq!(ends(&agent), Vec::<Value>::new());
-        let now = session.state.lock().await.snapshot(&BTreeMap::new());
-        assert_eq!(now["state"], "running");
+        session.on(&agent, &withdrawn(9)).await;
+        assert_eq!(states(&agent, "s1"), Vec::<Value>::new());
+    }
+
+    #[tokio::test]
+    async fn a_tasks_turn_says_how_it_ended_on_its_leads_session_too() {
+        let agent = test_agent();
+        let client = crate::tests::daemon_answering(|_| json!({})).await;
+        let session = bound_session(&agent, "t1", client, "calc.fix", Some(("s1", "calc.lead")));
+        {
+            let mut state = session.state.lock().await;
+            state.running = Some(7);
+            state.queued.insert(8);
+        }
+        let failed = json!({"status": "failed", "error": "provider_error", "detail": "boom"});
         session
-            .on(&agent, &event("accepted", bot, 8, json!({})))
+            .on(&agent, &event("turn_finished", "calc.fix", 7, failed))
             .await;
-        session
-            .on(&agent, &event("turn_finished", bot, 8, ended))
-            .await;
-        assert_eq!(ends(&agent), [json!(["idle", "end_turn"])]);
+        let mirrored: Vec<Value> = (updates(&written(&agent)).into_iter())
+            .filter(|(on, u)| on == "s1" && u["sessionUpdate"] == "subagent_update")
+            .map(|(_, u)| json!([u["state"]["state"], u["state"].get("stopReason")]))
+            .collect();
+        assert_eq!(
+            mirrored,
+            [json!(["idle", "error"]), json!(["running", null])]
+        );
     }
 
     #[tokio::test]

@@ -1072,7 +1072,7 @@ its lead gave the task.
 `sonny acp` works with any ACP client or chat bridge:
 
 - **Session discovery & switching:** Offers an `Agent` picker (`Default` or any folder lead). `session/list` returns leads keyed by lineage ID (`calc.lead.billing#7@…`); `session/resume` reopens one, replaying its history first when asked to with `replayFrom: {"type": "start"}`.
-- **Work as v2 shows it:** A prompt is answered with its `messageId` once it is in; the work's state comes as `state_update` (`running`, `requires_action`, `idle` with its `stopReason`), with calls a message lifted and working tasks as its `background`. Tasks the lead starts are its session's subagents. A command's output comes as a terminal once it ended; an edit comes as a diff.
+- **Work as v2 shows it:** A prompt is answered with its `messageId` once it is in; the work's state comes as `state_update` (`running`, `requires_action`, `idle` with its `stopReason`, said as each turn ends), with calls a message lifted and working tasks as its `background`. Tasks the lead starts are its session's subagents. A command's output comes as a terminal once it ended; an edit comes as a diff.
 - **Multi-user attribution:** Pass `_meta.person` (`[A-Za-z0-9._-]`, 1–128 chars) on prompts and approval answers. The lead sees `[Written by ana.lopez.]`, and the Auto reviewer never treats another person's words as your consent.
 - **Questions & reactions:** Clients advertising `elicitation.form` receive structured forms for the lead, and for each task in that task's subagent session. Bidirectional emoji reactions use Sonny's `_sonny/react` extension (`{"sessionId", "emoji", "remove"?}` notifications and `{"sessionId", "messageId", "emoji", "remove"?}` requests).
 
@@ -1100,9 +1100,10 @@ joined the one running as a steer, or waits in line, the lead takes it as
 Sonny's window sends it. The work shows as the session's `state_update`:
 `running`, `requires_action` while a call of it waits for the person, then
 `idle` with its `stopReason` (`end_turn`, `cancelled`, `refusal`,
-`max_turn_requests`, or `error` with what failed). A turn that ends
-while a prompt of the session's waits in line for the next is not the
-end: the session stays `running` until that prompt's turn ends. A prompt's
+`max_turn_requests`, or `error` with what failed). Every turn's end is said
+so, as is that of a prompt withdrawn or failed in line while no turn runs.
+With another prompt still in line, `running` follows at once: the session is
+done when an `idle` is not followed so. A prompt's
 `idempotencyKey` makes a second send of it the same message. A call a
 message lifted out of its turn goes on as the session's `background` work,
 as does each task while it works. Messages the lead takes from others, as
