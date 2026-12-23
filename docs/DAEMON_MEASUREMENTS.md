@@ -21345,3 +21345,35 @@ cases keep asking for every one:
   of it finding whose it is. A text of common words in no turn took 77.5 s by
   every third piece and 35.7 s by every one.
 
+
+## A parked turn's own task reads for a waiting steer, 2026-12-23
+
+When a turn parked, the run loop awaited a store read (`steered_park`) for a
+steer that had come as it parked, so every other bot waited on that read. The
+turn's task now reads it before it reports the park. The order that makes it
+safe is unchanged: a steer committed before the park is seen by the read made
+after it, and one committed later finds the turn parked in its own store job.
+Finding from #2118, which kept the read on the loop and skipped it by a flag.
+
+The task lets go of the turn before the read. Reading first left an interrupt
+that came during it answered `waiting`, not `interrupted`, though the turn did
+end: 58 of 240 runs of `test_answered`'s restart-and-interrupt test, 12 at a
+time on 4 CPUs, against none of 240 on main and none of 240 as it is now.
+
+`bench.ends --end high --windows 16 --layout spread --scripts 48`, 10,000
+stored agents, 4 CPUs, release builds (LTO off, 16 codegen units) of main
+54e2ea65 and this change with the same Sonny, 9 runs a side in alternating
+order. Medians and ranges, 20 s a run:
+
+| Measure | main | this change |
+| --- | ---: | ---: |
+| run loop held by `reap`, ms | 1,110 (434 to 1,361) | 49 (38 to 54) |
+| run loop held by all chores, ms | 2,697 (2,022 to 3,006) | 1,538 (1,474 to 1,780) |
+| scripts finished | 4,205 (3,940 to 4,582) | 4,324 (3,834 to 4,580) |
+| key to character p50, ms | 11.1 (9.6 to 13.2) | 11.3 (9.4 to 14.1) |
+| key to character p99, ms | 60.4 (54.0 to 76.1) | 66.8 (50.7 to 81.3) |
+| daemon CPU, % | 183.1 (179.8 to 186.4) | 183.8 (182.2 to 186.9) |
+| daemon RSS, MiB | 53.3 (53.0 to 55.3) | 51.8 (51.0 to 53.8) |
+
+Throughput, CPU and memory are even. Key p99 is within the spread: it was
+higher here in the first three pairs and lower in five of the last six.
