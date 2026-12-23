@@ -5394,7 +5394,7 @@ impl Database {
     /// before versioning, stores at versions 1 to 5 and stores from newer
     /// binaries are rejected; an older store from version 6 on is migrated
     /// forward, one version at a time, at open.
-    pub const SCHEMA: i32 = 138;
+    pub const SCHEMA: i32 = 139;
     /// The person's messages a compaction keeps verbatim, newest first:
     /// per-message text, and the total text plus `(ordinal, String)` entry
     /// metadata. Empty entries cost space too, so the retained list cannot
@@ -6145,6 +6145,7 @@ impl Database {
                 bot_id INTEGER NOT NULL, bot TEXT NOT NULL, turn INTEGER NOT NULL, call_id TEXT NOT NULL,
                 step TEXT, tool TEXT NOT NULL, kind TEXT, place TEXT, approved TEXT NOT NULL,
                 access TEXT NOT NULL, ms INTEGER, outcome TEXT NOT NULL, preview TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS audit_bot ON audit(bot);
             CREATE INDEX IF NOT EXISTS audit_person ON audit(id,bot) WHERE approved='person';
             CREATE INDEX IF NOT EXISTS audit_steps ON audit(turn,call_id,step) WHERE step IS NOT NULL;
             CREATE TABLE IF NOT EXISTS audit_hosts(audit INTEGER NOT NULL, host TEXT NOT NULL,
@@ -26847,7 +26848,7 @@ fn store_size(bytes: u64) -> String {
 /// copied before, as every step was.
 const ADDS_ONLY: &[i32] = &[
     110, 112, 115, 116, 117, 118, 119, 120, 121, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132,
-    133, 134, 135, 136, 137, 138,
+    133, 134, 135, 136, 137, 138, 139,
 ];
 
 /// Whether every step from `from` to [`Database::SCHEMA`] only adds.
@@ -28732,6 +28733,8 @@ fn migrate_since_73(conn: &Connection, from: i32) -> Result<()> {
             conn.execute_batch("ALTER TABLE nodes ADD COLUMN permissions INTEGER;")?;
         }
     }
+    // 138 -> 139: the audit trail's rows get an index by their bot's name;
+    // it is in the common DDL.
     Ok(())
 }
 

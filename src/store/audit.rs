@@ -38,7 +38,8 @@ pub const PREVIEW_CHARS: usize = 256;
 pub const PAGE: usize = 500;
 /// Rows a trim deletes per job, so other bots' work interleaves.
 pub const TRIM_PIECE: usize = 10_000;
-/// Ids one statement of a read looks through ([`read`]).
+/// Ids one statement of a read looks through, or rows of the one bot it
+/// names ([`read`]).
 pub const STRETCH: i64 = 4_096;
 
 /// What a call's row says it is, besides who allowed it.
@@ -363,6 +364,8 @@ pub fn first_at(conn: &Connection, ms: i64) -> Result<i64> {
 /// and so its own snapshot of the store: a read whose filter matches few
 /// rows of a long trail never holds one snapshot while it looks, which
 /// would keep every commit since from being copied back into the store.
+/// Of a bot by its name only its own rows are looked through, by
+/// `audit_bot`: a stretch is as many of those, however far apart.
 pub fn read(conn: &Connection, query: &Query) -> Result<Value> {
     query.check()?;
     let limit = query.limit.unwrap_or(100);
@@ -392,9 +395,16 @@ pub fn read(conn: &Connection, query: &Query) -> Result<Value> {
     );
     let mut args: Vec<Sql> = Vec::new();
     // A bot by name or by a pattern of * ? and [...], as history's
-    // search takes one: no name holds those.
+    // search takes one: no name holds those. A name reads by `audit_bot`,
+    // except for the calls a person decided: they are few, so their own
+    // index finds them sooner than looking through all of a bot's rows.
+    let person = query.approved.as_deref() == Some("person");
+    let named = (query.bot.as_deref()).filter(|bot| !person && !bot.contains(['*', '?', '[']));
     if let Some(bot) = &query.bot {
-        sql.push_str(" AND bot GLOB ?");
+        sql.push_str(match named {
+            Some(_) => " AND bot=?",
+            None => " AND bot GLOB ?",
+        });
         args.push(Sql::Text(bot.clone()));
     }
     // Who approved, written out as its word from the vocabulary (checked
@@ -425,10 +435,21 @@ pub fn read(conn: &Connection, query: &Query) -> Result<Value> {
     }
     sql.push_str(" ORDER BY id DESC LIMIT ?");
     let mut statement = conn.prepare(&sql)?;
+    // The oldest row of a stretch of a named bot's.
+    let mut oldest = conn.prepare_cached(
+        "SELECT id FROM audit WHERE bot=? AND id<? AND id>=?
+         ORDER BY id DESC LIMIT 1 OFFSET ?",
+    )?;
     let mut rows: Vec<Value> = Vec::new();
     // One more than the page, to know whether there are more.
     while below > floor && rows.len() <= limit {
-        let low = below.saturating_sub(STRETCH).max(floor);
+        let low = match named {
+            Some(bot) => oldest
+                .query_row(params![bot, below, floor, STRETCH - 1], |r| r.get(0))
+                .optional()?
+                .unwrap_or(floor),
+            None => below.saturating_sub(STRETCH).max(floor),
+        };
         let stretch = [Sql::Integer(below), Sql::Integer(low)].into_iter();
         let wanted = Sql::Integer((limit + 1 - rows.len()) as i64);
         let given = stretch.chain(args.iter().cloned()).chain([wanted]);
