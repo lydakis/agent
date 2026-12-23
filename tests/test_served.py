@@ -584,11 +584,11 @@ class ServedToolTests(ServedFixture):
         # there, `exec` stands beside them, and a linked machine lends its
         # browser and desktop.
         server = Path(__file__).with_name('mcp_server.py')
-        (self.path / '.agent/links').mkdir(parents=True)
-        (self.path / '.agent/config.toml').write_text(
+        (self.path / '.sonny/links').mkdir(parents=True)
+        (self.path / '.sonny/config.toml').write_text(
             f'[sonny]\ncode_mode = false\n'
             f'[sonny.mcp_servers.test]\ncommand = {json.dumps(sys.executable)}\nargs = [{json.dumps(str(server))}]\n')
-        (self.path / '.agent/links/laptop.json').write_text(json.dumps({'browser': True, 'desktop': True}))
+        (self.path / '.sonny/links/laptop.json').write_text(json.dumps({'browser': True, 'desktop': True}))
         host = self.host()
         while json.loads(host.stdout.readline())['event'] != 'moved_onto_sets':
             pass
@@ -608,7 +608,7 @@ class ServedToolTests(ServedFixture):
         # One it has, its definition written as an add writes it: an add
         # needs the machine's scheduler, which a test may not have.
         lead = self.daemon.request('inspect', bot='calc.lead')['result']['bot_id']
-        job = self.path / '.agent/automations/jobs/nightly.json'
+        job = self.path / '.sonny/automations/jobs/nightly.json'
         job.parent.mkdir(parents=True)
         job.write_text(json.dumps({'program': [
             str(self.sonny), '--trigger-fire', '--name', 'nightly', '--bot', 'calc.lead', '--bot-id', str(lead),

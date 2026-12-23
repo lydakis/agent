@@ -2314,6 +2314,7 @@ enum Then {
         bot: String,
         turn: i64,
         serving: Option<(String, u64)>,
+        answering: Option<Box<str>>,
     },
     /// A step put to its call's gates, and the pauses lifted when it left:
     /// one left waiting is answered once it is decided.
@@ -7903,8 +7904,14 @@ impl Service {
         then: Then,
         write: impl Future<Output = Written> + Send + 'static,
     ) -> Result<Value> {
-        if matches!(then, Then::Stepped(..)) {
-            self.writing.announcing += 1;
+        match &then {
+            Then::Stepped(..) => self.writing.announcing += 1,
+            Then::Answered {
+                turn,
+                answering: Some(call_id),
+                ..
+            } => self.answering_call(*turn, call_id),
+            _ => {}
         }
         let output = output.clone();
         let write = carry(write);
@@ -7922,7 +7929,18 @@ impl Service {
             (Then::Taken, Some(Written::Value(Err(error)))) => Some(Err(error)),
             // Held by the worker or durable by now; only then does the turn
             // look for it.
-            (Then::Answered { bot, turn, .. }, Some(Written::Answered(result))) => {
+            (
+                Then::Answered {
+                    bot,
+                    turn,
+                    answering,
+                    ..
+                },
+                Some(Written::Answered(result)),
+            ) => {
+                if let Some(call_id) = answering {
+                    self.answered_call(turn, call_id);
+                }
                 Some(result.map(|answered| {
                     if let Some(notify) = answered.notify {
                         notify.notify_one();
@@ -7989,8 +8007,14 @@ impl Service {
             }
             (Then::Called(..), Some(Written::Value(result))) => Some(result),
             (then, _) => {
-                if matches!(then, Then::Stepped(..)) {
-                    self.writing.announcing -= 1;
+                match then {
+                    Then::Stepped(..) => self.writing.announcing -= 1,
+                    Then::Answered {
+                        turn,
+                        answering: Some(call_id),
+                        ..
+                    } => self.answered_call(turn, call_id),
+                    _ => {}
                 }
                 Some(Err(Error::new("write_failed")))
             }
@@ -9145,6 +9169,7 @@ impl Service {
                     bot,
                     turn,
                     serving: tag.clone().zip(lease),
+                    answering: None,
                 };
                 self.write(session, output, id, then, async move {
                     Written::Answered(
@@ -9214,6 +9239,7 @@ impl Service {
                     bot,
                     turn,
                     serving: None,
+                    answering: Some(call_id.as_str().into()),
                 };
                 self.write(session, output, id, then, async move {
                     Written::Answered(
@@ -9245,6 +9271,7 @@ impl Service {
                     bot,
                     turn,
                     serving: None,
+                    answering: None,
                 };
                 self.write(session, output, id, then, async move {
                     Written::Answered(
@@ -9980,7 +10007,10 @@ impl Service {
             Command::HistoryItems { bot, nodes } => {
                 let reader = store.reader();
                 self.observe(session, output, id, async move {
-                    (reader.read("history_items", move |db| db.history_items(&bot, &nodes))).await
+                    (reader.read("history_items", move |db| {
+                        db.history_items_reply(&bot, &nodes)
+                    }))
+                    .await
                 })
             }
             Command::StepCalls {
@@ -10008,7 +10038,7 @@ impl Service {
                         .collect();
                     return self.observe(session, output, id, async move {
                         (reader.read("step_calls", move |db| {
-                            db.calls_steps(&bot, &calls, names.as_deref(), limit)
+                            db.calls_steps_reply(&bot, &calls, names.as_deref(), limit)
                         }))
                         .await
                     });
@@ -10026,7 +10056,7 @@ impl Service {
                 self.observe(session, output, id, async move {
                     (reader.read("step_calls", move |db| {
                         let names = names.as_deref();
-                        db.step_calls(&bot, at, &call_id, names, after, limit)
+                        db.step_calls_reply(&bot, at, &call_id, names, after, limit)
                     }))
                     .await
                 })

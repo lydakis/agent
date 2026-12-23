@@ -27,16 +27,16 @@ pub use context::{
 pub use db::{
     Absorbed, AfterTurn, Answered, ApprovalPolicy, ArtifactLines, Binding, Blocked, Bot, CacheTtl,
     CallAnswer, Capture, CatchUp, Charge, Closing, CompactionPlan, CompactionView, CopiedCall,
-    Counts, DENIAL_WINDOW, Database, Decision, Delivery, DetachedRow, DigestSource, Durability,
-    ENV_JSON, EVENT_PAGE_KINDS, ElisionPlan, FOLDERS_JSON, Flag, Fork, Gate, Gated, HOLD_MAX_MS,
-    Halt, Halted, Identity, Joined, Kept, Lapsed, Lifted, LiftedRun, Limit, LostRow, MAX_GATES,
-    Messages, NEVER_ASKS, NextReady, PROCESSES_PAGE, Pack, Packing, ParkedFallback, Placed, Plan,
-    Planning, ProcessKind, ProcessesPage, Publication, QuoteRef, RESTART_LIMIT, RULES_JSON,
-    Reclaim, RelatesTo, Replaced, Resumed, Room, SANDBOX, SETTINGS, Served, Settings, Shared,
-    Shrinkable, Spend, Started, Step, StepAsk, StepOpened, Stepped, StepsOf, Strip, Switch,
-    TRAILER, TURN_VIEW_ACCOUNTING, Trailer, Translation, TurnBudget, TurnOptions, Unproven,
-    UsageQuery, WaitEnd, Waiting, Wake, Window, WindowStart, Work, cache_hit, glob, listed_command,
-    metadata, share, unserved,
+    Counts, DENIAL_WINDOW, Database, Decision, DeferredStep, Delivery, DetachedRow, DigestSource,
+    Durability, ENV_JSON, EVENT_PAGE_KINDS, ElisionPlan, FOLDERS_JSON, Flag, Fork, Gate, Gated,
+    HOLD_MAX_MS, Halt, Halted, Identity, Joined, Kept, Lapsed, Lifted, LiftedRun, Limit, LostRow,
+    MAX_GATES, Messages, NEVER_ASKS, NextReady, PROCESSES_PAGE, Pack, Packing, ParkedFallback,
+    Placed, Plan, Planning, ProcessKind, ProcessesPage, Publication, QuoteRef, RESTART_LIMIT,
+    RULES_JSON, Reclaim, RelatesTo, Replaced, Resumed, Room, SANDBOX, SETTINGS, Served, Settings,
+    Shared, Shrinkable, Spend, Started, Step, StepAsk, StepOpened, StepPlanned, Stepped, StepsOf,
+    Strip, Switch, TRAILER, TURN_VIEW_ACCOUNTING, Trailer, Translation, TurnBudget, TurnOptions,
+    Unproven, UsageQuery, WaitEnd, Waiting, Wake, Window, WindowStart, Work, cache_hit, glob,
+    listed_command, metadata, share, unserved,
 };
 pub use rehome::{Rehomed, rehome};
 pub use upgrade::{Upgrade, estimate as estimate_upgrade};

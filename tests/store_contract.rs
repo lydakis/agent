@@ -33472,3 +33472,738 @@ fn items_sent_batches_stubs_packed_and_edge_cases_match_item_by_item() {
     }
     drop(conn);
 }
+
+#[test]
+fn step_calls_reply_covering_cte_zstd_turn_jump_and_relations() {
+    use agent_runtime::output::Reply;
+    use agent_runtime::store::StepsOf;
+
+    let (_dir, path) = store_path();
+    let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+    db.create("parent", Some("/synthetic"), binding()).unwrap();
+    db.create("child", Some("/synthetic"), binding()).unwrap();
+
+    let conn = Connection::open(&path).unwrap();
+    let parent_id: i64 = conn
+        .query_row("SELECT id FROM bots WHERE name='parent'", [], |r| r.get(0))
+        .unwrap();
+    let child_id: i64 = conn
+        .query_row("SELECT id FROM bots WHERE name='child'", [], |r| r.get(0))
+        .unwrap();
+
+    let mut next_node = 1i64;
+    let mut insert_node = |parent: Option<i64>,
+                           item: &[u8],
+                           depth: i64,
+                           turn: Option<i64>,
+                           turn_seq: Option<i64>,
+                           start: Option<i64>| {
+        let id = next_node;
+        next_node += 1;
+        let start = start.unwrap_or(id);
+        conn.execute(
+            "INSERT INTO nodes(id,parent,item,total_bytes,depth,turn,turn_seq) VALUES(?,?,?,?,?,?,?)",
+            rusqlite::params![id, parent, item, item.len() as i64, depth, turn, turn_seq],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO lineage(node,parent,depth,skip,start) VALUES(?,?,?,NULL,?)",
+            rusqlite::params![id, parent, depth, start],
+        )
+        .unwrap();
+        conn.execute("UPDATE node_sequence SET last_id=MAX(last_id,?1)", [id])
+            .unwrap();
+        id
+    };
+
+    // Turn 1: call `shared_cid` encoded with a \u escape in "type" to exercise
+    // the may_plan_calls escape fallback, followed by 12 steps (mix of plain
+    // and zstd-packed, with embedded newlines/quotes, and one unfinished step).
+    conn.execute(
+        "INSERT INTO messages(id,bot,request_id,delivery,status,text) VALUES(1,'parent','req1','queue','taken','t1')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO turns(id,bot,status,started_ms,finished_ms) VALUES(1,'parent','completed',1000,2000)",
+        [],
+    )
+    .unwrap();
+    let t1_start = insert_node(
+        None,
+        br#"{"type":"message","role":"user","content":[{"type":"input_text","text":"t1"}]}"#,
+        1,
+        Some(1),
+        Some(1),
+        None,
+    );
+    let t1_call = insert_node(
+        Some(t1_start),
+        br#"{"type":"function_\u0063all","call_id":"shared_cid","name":"workflow","arguments":"{}"}"#,
+        2,
+        None,
+        None,
+        Some(t1_start),
+    );
+    let t1_out = insert_node(
+        Some(t1_call),
+        br#"{"type":"function_call_output","call_id":"shared_cid","output":"ok"}"#,
+        3,
+        None,
+        None,
+        Some(t1_start),
+    );
+    conn.execute(
+        "INSERT INTO stepped_calls(node,call_id,turn) VALUES(?1,'shared_cid',1)",
+        [t1_out],
+    )
+    .unwrap();
+
+    for s in 1..=12i64 {
+        let cid = format!("shared_cid/s{s:02}");
+        let tool = if s % 2 == 0 { "read" } else { "shell" };
+        let arg = format!("{{\"line\":\"a\\nb\",\"step\":{s}}}");
+        let out = format!("line1\nline2 \"quoted\" step {s} {}", "x".repeat(400));
+        if s == 12 {
+            // Unfinished step (output IS NULL, failed IS NULL).
+            conn.execute(
+                "INSERT INTO step_calls(turn,call_id,name,arguments,output,failed) VALUES(1,?1,?2,?3,NULL,NULL)",
+                rusqlite::params![cid, tool, arg],
+            )
+            .unwrap();
+        } else if s % 3 == 0 {
+            let arg_p = zstd::bulk::compress(arg.as_bytes(), 3).unwrap();
+            let out_p = zstd::bulk::compress(out.as_bytes(), 3).unwrap();
+            conn.execute(
+                "INSERT INTO step_calls(turn,call_id,name,arguments,output,failed,arguments_packed,output_packed) VALUES(1,?1,?2,?3,?4,?5,?6,?7)",
+                rusqlite::params![cid, tool, arg_p, out_p, i64::from(s == 9), arg.len() as i64, out.len() as i64],
+            )
+            .unwrap();
+        } else {
+            conn.execute(
+                "INSERT INTO step_calls(turn,call_id,name,arguments,output,failed) VALUES(1,?1,?2,?3,?4,?5)",
+                rusqlite::params![cid, tool, arg, out, i64::from(s == 5)],
+            )
+            .unwrap();
+        }
+    }
+
+    // Turn 2: reuses the exact same `shared_cid` so `call_node` via
+    // StepsOf::Turn(1) from head MUST jump past Turn 2 and find `t1_call`.
+    conn.execute(
+        "INSERT INTO messages(id,bot,request_id,delivery,status,text) VALUES(2,'parent','req2','queue','taken','t2')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO turns(id,bot,status,started_ms,finished_ms) VALUES(2,'parent','completed',3000,4000)",
+        [],
+    )
+    .unwrap();
+    let t2_start = insert_node(
+        Some(t1_out),
+        br#"{"type":"message","role":"user","content":[{"type":"input_text","text":"t2"}]}"#,
+        4,
+        Some(2),
+        Some(2),
+        None,
+    );
+    let t2_call = insert_node(
+        Some(t2_start),
+        br#"{"type":"function_call","call_id":"shared_cid","name":"workflow","arguments":"{}"}"#,
+        5,
+        None,
+        None,
+        Some(t2_start),
+    );
+    let t2_out = insert_node(
+        Some(t2_call),
+        br#"{"type":"function_call_output","call_id":"shared_cid","output":"t2 ok"}"#,
+        6,
+        None,
+        None,
+        Some(t2_start),
+    );
+    conn.execute(
+        "UPDATE bots SET head=?1 WHERE name IN ('parent','child')",
+        [t2_out],
+    )
+    .unwrap();
+
+    // Parent relation visible to child (id <= upto), plus a later parent
+    // relation after fork (id > upto) that child must NOT see, plus a child's
+    // own relation, plus a relation on t2_call that Turn 1 must NOT see.
+    conn.execute(
+        r#"INSERT INTO relations(bot_id,kind,node,call_id,at,body,author,written_ms) VALUES(?1,'opened',?2,'shared_cid/s02',?2,'{"from":"parent"}','{"from":"alice"}',2000)"#,
+        rusqlite::params![parent_id, t1_call],
+    )
+    .unwrap();
+    let upto: i64 = conn
+        .query_row("SELECT MAX(id) FROM relations", [], |r| r.get(0))
+        .unwrap();
+    conn.execute(
+        "INSERT INTO forks(bot_id,source,node,upto) VALUES(?1,?2,?3,?4)",
+        rusqlite::params![child_id, parent_id, t2_out, upto],
+    )
+    .unwrap();
+    conn.execute(
+        r#"INSERT INTO relations(bot_id,kind,node,call_id,at,body,author,written_ms) VALUES(?1,'opened',?2,'shared_cid/s04',?2,'{"after_fork":true}','{"from":"alice"}',2500)"#,
+        rusqlite::params![parent_id, t1_call],
+    )
+    .unwrap();
+    conn.execute(
+        r#"INSERT INTO relations(bot_id,kind,node,call_id,at,body,author,written_ms) VALUES(?1,'answer',?2,'shared_cid/s10',?2,'{"from":"child"}','{"from":"bob"}',3500)"#,
+        rusqlite::params![child_id, t1_call],
+    )
+    .unwrap();
+    conn.execute(
+        r#"INSERT INTO relations(bot_id,kind,node,call_id,at,body,author,written_ms) VALUES(?1,'opened',?2,'shared_cid/s02',?2,'{"wrong_turn":true}','{"from":"alice"}',4500)"#,
+        rusqlite::params![parent_id, t2_call],
+    )
+    .unwrap();
+
+    // 1. Reply::Json single-line JSONL invariant and turn-jump from head
+    //    for StepsOf::Turn(1) (>8 steps exercises HashSet relation lookup).
+    let Reply::Json(raw) = db
+        .step_calls_reply("parent", StepsOf::Turn(1), "shared_cid", None, None, 200)
+        .unwrap()
+    else {
+        panic!("expected Reply::Json");
+    };
+    assert!(!raw.contains(&b'\n') && !raw.contains(&b'\r'));
+    let parsed: Value = serde_json::from_slice(&raw).unwrap();
+    let steps = parsed["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 12);
+    assert!(parsed["next_after"].is_null());
+    // s02 and s04 carry parent's Turn 1 relations (NOT t2_call's relation).
+    let s02_rels = steps[1]["relations"].as_array().unwrap();
+    assert_eq!(s02_rels.len(), 1);
+    assert_eq!(s02_rels[0]["node"], t1_call);
+    assert_eq!(s02_rels[0]["body"]["from"], "parent");
+    assert_eq!(steps[3]["relations"].as_array().unwrap().len(), 1);
+    assert!(steps[9].get("relations").is_none());
+    // Unfinished step 12 omits `output` and `failed`; packed step 9 has failed=true.
+    assert!(steps[11].get("output").is_none());
+    assert!(steps[11].get("failed").is_none());
+    assert_eq!(steps[8]["failed"], true);
+    assert_eq!(steps[4]["failed"], true);
+    assert_eq!(steps[0]["failed"], false);
+
+    // 2. Forked child sees parent's pre-fork relation on s02 and its own on s10,
+    //    NOT parent's post-fork relation on s04.
+    let child_page = db
+        .step_calls(
+            "child",
+            StepsOf::Node(t1_out),
+            "shared_cid",
+            Some(&["read".to_string()]),
+            None,
+            200,
+        )
+        .unwrap();
+    let child_steps = child_page["steps"].as_array().unwrap();
+    assert_eq!(child_steps.len(), 6);
+    assert_eq!(child_steps[0]["call_id"], "shared_cid/s02");
+    assert_eq!(child_steps[0]["relations"].as_array().unwrap().len(), 1);
+    assert!(child_steps[1].get("relations").is_none()); // s04 was post-fork
+    assert_eq!(child_steps[4]["call_id"], "shared_cid/s10");
+    assert_eq!(child_steps[4]["relations"][0]["body"]["from"], "child");
+
+    // 3. Pagination with `limit` + `after` and `calls_steps_reply` single-line JSONL.
+    let p1 = db
+        .step_calls("parent", StepsOf::Node(t1_out), "shared_cid", None, None, 5)
+        .unwrap();
+    assert_eq!(p1["steps"].as_array().unwrap().len(), 5);
+    let after = p1["next_after"].as_i64().unwrap();
+    let p2 = db
+        .step_calls(
+            "parent",
+            StepsOf::Node(t1_out),
+            "shared_cid",
+            None,
+            Some(after),
+            5,
+        )
+        .unwrap();
+    assert_eq!(p2["steps"].as_array().unwrap().len(), 5);
+    assert_eq!(p2["steps"][0]["call_id"], "shared_cid/s06");
+
+    let Reply::Json(batch_raw) = db
+        .calls_steps_reply("child", &[(t1_out, "shared_cid".into())], None, 200)
+        .unwrap()
+    else {
+        panic!("expected Reply::Json");
+    };
+    assert!(!batch_raw.contains(&b'\n') && !batch_raw.contains(&b'\r'));
+    let batch: Value = serde_json::from_slice(&batch_raw).unwrap();
+    assert_eq!(batch["calls"][0]["steps"].as_array().unwrap().len(), 12);
+
+    // 4. Corrupt packed length fails cleanly with `store_item_unreadable`.
+    conn.execute(
+        "UPDATE step_calls SET output_packed=-1 WHERE call_id='shared_cid/s03'",
+        [],
+    )
+    .unwrap();
+    let err = db
+        .step_calls_reply(
+            "parent",
+            StepsOf::Node(t1_out),
+            "shared_cid",
+            None,
+            None,
+            200,
+        )
+        .unwrap_err();
+    assert_eq!(err.code, "store_item_unreadable");
+    drop(conn);
+}
+
+#[test]
+fn history_items_reply_strips_pictures_normalizes_multiline_and_batches_stepped_calls() {
+    let (_root, path) = store_path();
+    let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+    let ws = path.parent().unwrap().to_string_lossy().into_owned();
+    db.create("Bob", Some(&ws), binding()).unwrap();
+
+    let turn = db
+        .begin(
+            "Bob",
+            "r1",
+            "prompt with docker image mention",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+
+    // 1. User item with direct input_image (data URL), data URL without comma,
+    //    Anthropic base64 image, and nested tool_result containing both kinds.
+    let user_pictures = json!({
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "look at these"},
+            {"type": "input_image", "image_url": "data:image/png;base64,ABCDEFGH"},
+            {"type": "input_image", "image_url": "DATA:nocomma"},
+            {"type": "input_image", "image_url": "https://example.com/keep.png"},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "123456"}},
+            {
+                "type": "tool_result",
+                "tool_use_id": "t1",
+                "content": [
+                    {"type": "input_image", "image_url": "data:image/jpeg;base64,XYZ"},
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "9999"}}
+                ]
+            }
+        ]
+    });
+    // 2. function_call_output with >1 MiB inline base64 image (fits after stripping!).
+    let huge_b64 = "A".repeat(1_200_000);
+    let output_picture = json!({
+        "type": "function_call_output",
+        "call_id": "c1",
+        "output": [
+            {"type": "input_text", "text": "screenshot"},
+            {"type": "input_image", "image_url": format!("data:image/png;base64,{huge_b64}")}
+        ]
+    });
+    // 3. custom_tool_call_output with Anthropic base64 image.
+    let custom_picture = json!({
+        "type": "custom_tool_call_output",
+        "call_id": "c2",
+        "output": [
+            {"type": "image", "source": {"type": "base64", "media_type": "image/webp", "data": "QRSTU"}}
+        ]
+    });
+    // 4. Oversized non-image item (>1 MiB prose mentioning "image") -> item_too_large.
+    let huge_text = json!({
+        "role": "assistant",
+        "content": [{"type": "text", "text": format!("docker image {}", "x".repeat(1_100_000))}]
+    });
+    // 5. Pretty-printed multiline item -> must emit single-line JSONL in Reply::Json.
+    let multiline = serde_json::to_vec_pretty(&json!({
+        "role": "assistant",
+        "content": [{"type": "text", "text": "multiline ok"}]
+    }))
+    .unwrap();
+    // 6. Normal prose mentioning "image" (fast path, untouched).
+    let prose = json!({
+        "role": "assistant",
+        "content": [{"type": "text", "text": "docker image build succeeded"}]
+    });
+
+    db.append(
+        turn,
+        vec![
+            serde_json::to_vec(&user_pictures).unwrap().into(),
+            serde_json::to_vec(&output_picture).unwrap().into(),
+            serde_json::to_vec(&custom_picture).unwrap().into(),
+            serde_json::to_vec(&huge_text).unwrap().into(),
+            multiline.into(),
+            serde_json::to_vec(&prose).unwrap().into(),
+        ],
+        &[],
+        None,
+    )
+    .unwrap();
+    db.finish(turn, None).unwrap();
+
+    let refs = db.history_nodes("Bob", None, 50, None, false).unwrap();
+    let ids: Vec<i64> = refs["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .map(|n| n["node"].as_i64().unwrap())
+        .collect();
+    assert_eq!(ids.len(), 7);
+
+    // Attach stepped_calls on two nodes + cut_replies on one node.
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute(
+            "INSERT INTO stepped_calls(node,call_id,turn) VALUES (?1,'s-b',?2),(?1,'s-a',?2),(?3,'s-c',?2)",
+            rusqlite::params![ids[1], turn, ids[6]],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO cut_replies(node,facts) VALUES (?1,?2)",
+            rusqlite::params![ids[6], r#"{"reason":"max_tokens"}"#],
+        )
+        .unwrap();
+    }
+
+    // Verify Reply::Json is valid single-line JSON (no raw \n or \r).
+    let reply = db.history_items_reply("Bob", &ids).unwrap();
+    let agent_runtime::output::Reply::Json(raw_json) = reply else {
+        panic!("expected Reply::Json");
+    };
+    assert!(
+        !raw_json.contains(&b'\n') && !raw_json.contains(&b'\r'),
+        "Reply::Json must stay single-line JSONL"
+    );
+
+    let parsed: Value = serde_json::from_slice(&raw_json).unwrap();
+    let items = parsed["items"].as_array().unwrap();
+    assert_eq!(items.len(), 7);
+
+    // Check user_pictures stripping matches SQLite PICTURELESS exactly.
+    let c = items[1]["item"]["content"].as_array().unwrap();
+    assert_eq!(c[1]["image_url"], "data:image/png;base64,");
+    assert_eq!(c[1]["omitted_bytes"], 8);
+    assert_eq!(c[2]["image_url"], "");
+    assert_eq!(c[2]["omitted_bytes"], 12);
+    assert_eq!(c[3]["image_url"], "https://example.com/keep.png");
+    assert!(c[3]["omitted_bytes"].is_null());
+    assert_eq!(c[4]["source"]["data"], "");
+    assert_eq!(c[4]["omitted_bytes"], 6);
+    let nested = c[5]["content"].as_array().unwrap();
+    assert_eq!(nested[0]["image_url"], "data:image/jpeg;base64,");
+    assert_eq!(nested[0]["omitted_bytes"], 3);
+    assert_eq!(nested[1]["source"]["data"], "");
+    assert_eq!(nested[1]["omitted_bytes"], 4);
+    // Batched stepped_calls preserved ascending call_id order.
+    assert_eq!(items[1]["stepped"], json!(["s-a", "s-b"]));
+
+    // Oversized >1 MiB inline image fits once stripped.
+    let out_pic = items[2]["item"]["output"].as_array().unwrap();
+    assert_eq!(out_pic[1]["image_url"], "data:image/png;base64,");
+    assert_eq!(out_pic[1]["omitted_bytes"], 1_200_000);
+
+    // custom_tool_call_output image stripped.
+    let cust = items[3]["item"]["output"].as_array().unwrap();
+    assert_eq!(cust[0]["source"]["data"], "");
+    assert_eq!(cust[0]["omitted_bytes"], 5);
+
+    // Oversized non-image returns item_too_large.
+    assert_eq!(items[4]["error"], "item_too_large");
+
+    // Multiline normalized and prose untouched, plus cut_replies + stepped_calls.
+    assert_eq!(items[5]["item"]["content"][0]["text"], "multiline ok");
+    assert_eq!(
+        items[6]["item"]["content"][0]["text"],
+        "docker image build succeeded"
+    );
+    assert_eq!(items[6]["stepped"], json!(["s-c"]));
+    assert_eq!(items[6]["cut"], json!({"reason": "max_tokens"}));
+
+    // Single-node read matches multi-node read for stepped_calls and cut_replies.
+    let single = db.history_items("Bob", &[ids[6]]).unwrap();
+    assert_eq!(single["items"][0], items[6]);
+}
+
+#[test]
+fn read_only_step_plan_and_single_commit_step_run() {
+    use agent_runtime::store::{Retained, StepAsk, StepPlanned};
+    use agent_runtime::tools::Outcome;
+
+    let (_root, path) = store_path();
+    let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+    let ws = path.parent().unwrap().to_string_lossy().into_owned();
+    let exec = Declared {
+        name: "exec".into(),
+        description: "run script".into(),
+        parameters: json!({"type": "object"}),
+        result: "ok".into(),
+        answered_by: Some("sonny".into()),
+        expire_ms: Some(60_000),
+        grammar: None,
+        steps: true,
+        gate_daemon_steps: false,
+        yields: true,
+        inherit: Inherit::All,
+        kind: None,
+        description_sandboxed: None,
+        ends_turn: false,
+    };
+    let tools = ["read".to_string(), "echo".to_string()];
+    db.create(
+        "Lead",
+        Some(&ws),
+        Binding {
+            tools: &tools,
+            declared: Some(&ToolList::new(vec![exec.clone()]).unwrap()),
+            sets: None,
+            select: None,
+            ..binding()
+        },
+    )
+    .unwrap();
+    let turn = db
+        .begin(
+            "Lead",
+            "req-1",
+            "hi",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    let call = ToolCall {
+        name: "exec".into(),
+        call_id: "c1".into(),
+        arguments: "{}".into(),
+        custom: false,
+        links: Default::default(),
+    };
+    db.append(turn, vec![], std::slice::from_ref(&call), None)
+        .unwrap();
+    db.tool_start(turn, &call, false, false).unwrap();
+
+    // 1. step_plan on a separate read-only connection returns Deferred and writes nothing.
+    let reader = Database::reader(Connection::open(&path).unwrap(), db.shared()).unwrap();
+    let ask1 = StepAsk {
+        bot: "Lead".into(),
+        turn,
+        call_id: "c1".into(),
+        step: "1".into(),
+        tool: "read".into(),
+        arguments: json!({"path": "a.txt"}).to_string(),
+        links: Default::default(),
+    };
+    let StepPlanned::Deferred(deferred1) = reader.step_plan(&ask1, None, 1_000).unwrap() else {
+        panic!("expected StepPlanned::Deferred for ungated read");
+    };
+    let conn = Connection::open(&path).unwrap();
+    let count = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+    assert_eq!(count("SELECT COUNT(*) FROM steps"), 0);
+    assert_eq!(
+        count("SELECT COUNT(*) FROM events WHERE kind IN ('step_decided','step_completed')"),
+        0
+    );
+
+    // 2. step_run commits audit, steps, held_steps, artifacts, and both events in order.
+    let mut out1 = Outcome::text("hello world".into());
+    out1.artifacts
+        .push(("content", Retained::Whole(b"artifact-bytes".to_vec())));
+    db.step_run(&ask1, &deferred1, &out1, None, 1_025).unwrap();
+    assert_eq!(count("SELECT COUNT(*) FROM steps"), 1);
+    let (started_ms, ended_ms): (i64, Option<i64>) = conn
+        .query_row(
+            "SELECT started_ms, ended_ms FROM steps WHERE turn=?1 AND call_id='c1/1'",
+            [turn],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((started_ms, ended_ms), (1_000, Some(1_025)));
+    let (outcome_str, audit_ms, kind, access): (String, i64, String, String) = conn
+        .query_row(
+            "SELECT outcome, ms, kind, access FROM audit WHERE turn=?1 AND call_id='c1' AND step='1'",
+            [turn],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        (
+            outcome_str.as_str(),
+            audit_ms,
+            kind.as_str(),
+            access.as_str()
+        ),
+        ("completed", 25, "file", "read")
+    );
+    let events: Vec<(String, Value)> = conn
+        .prepare(
+            "SELECT kind, data FROM events WHERE turn=?1 AND kind IN ('step_decided','step_completed') ORDER BY id",
+        )
+        .unwrap()
+        .query_map([turn], |r| {
+            let data: String = r.get(1)?;
+            Ok((r.get(0)?, serde_json::from_str(&data).unwrap()))
+        })
+        .unwrap()
+        .map(std::result::Result::unwrap)
+        .collect();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].0, "step_decided");
+    assert_eq!(events[0].1["call_id"], "c1/1");
+    assert_eq!(events[0].1["decision"], "allow");
+    assert_eq!(events[0].1["daemon"], true);
+    assert_eq!(events[1].0, "step_completed");
+    assert_eq!(events[1].1["call_id"], "c1/1");
+    assert_eq!(events[1].1["ms"], 25);
+    assert_eq!(events[1].1["daemon"], true);
+    let artifacts: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM artifacts WHERE turn=?1 AND call_id='c1/1'",
+            [turn],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(artifacts, 1);
+    let ended = db.step_end("Lead", turn, "c1/1").unwrap();
+    assert_eq!(ended["output"], "hello world");
+    assert_eq!(ended["failed"], false);
+
+    // 3. Duplicate step id rejected by both step_plan and step_run with step_exists.
+    assert_eq!(
+        reader
+            .step_plan(&ask1, Some(deferred1.capture.clone()), 1_030)
+            .err()
+            .unwrap()
+            .code,
+        "step_exists"
+    );
+    assert_eq!(
+        db.step_run(&ask1, &deferred1, &out1, None, 1_035)
+            .unwrap_err()
+            .code,
+        "step_exists"
+    );
+
+    // 4. Failed read step commits audit outcome="failed" and step_completed.failed=true.
+    let ask2 = StepAsk {
+        step: "2".into(),
+        ..ask1.clone()
+    };
+    let StepPlanned::Deferred(deferred2) = reader
+        .step_plan(&ask2, Some(deferred1.capture.clone()), 1_040)
+        .unwrap()
+    else {
+        panic!("expected Deferred");
+    };
+    let failed_out = Outcome {
+        failed: true,
+        ..Outcome::text(r#"{"error":"file_not_found"}"#.into())
+    };
+    db.step_run(&ask2, &deferred2, &failed_out, None, 1_045)
+        .unwrap();
+    let audit2: String = conn
+        .query_row(
+            "SELECT outcome FROM audit WHERE turn=?1 AND call_id='c1' AND step='2'",
+            [turn],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(audit2, "failed");
+    assert_eq!(db.step_end("Lead", turn, "c1/2").unwrap()["failed"], true);
+
+    // 5. Call answered before step_run commits returns call_already_answered and writes nothing.
+    let ask3 = StepAsk {
+        step: "3".into(),
+        ..ask1.clone()
+    };
+    let StepPlanned::Deferred(deferred3) = reader
+        .step_plan(&ask3, Some(deferred1.capture.clone()), 1_050)
+        .unwrap()
+    else {
+        panic!("expected Deferred");
+    };
+    db.begin_group().unwrap();
+    db.answer_call("Lead", turn, "c1", Outcome::text("done".into()), 1_055)
+        .unwrap();
+    db.commit_group().unwrap();
+    // Reader sees writer-held answers via Shared::held without waiting for flush.
+    assert_eq!(
+        reader
+            .step_plan(&ask3, Some(deferred1.capture.clone()), 1_056)
+            .err()
+            .unwrap()
+            .code,
+        "call_already_answered"
+    );
+    assert_eq!(
+        db.step_run(&ask3, &deferred3, &out1, None, 1_060)
+            .unwrap_err()
+            .code,
+        "call_already_answered"
+    );
+    assert_eq!(count("SELECT COUNT(*) FROM steps WHERE call_id='c1/3'"), 0);
+
+    // 6. Gated read step (via gate_daemon_steps) returns StepPlanned::Open, never Deferred.
+    let gated_exec = Declared {
+        gate_daemon_steps: true,
+        ..exec
+    };
+    let gates = [Gate {
+        tag: "manual".into(),
+        tools: vec!["exec".into()],
+        sets: vec![],
+        expire_ms: None,
+    }];
+    let gtools = ["read".to_string()];
+    db.create(
+        "Gated",
+        Some(&ws),
+        Binding {
+            tools: &gtools,
+            gate: Some(&gates[0]),
+            declared: Some(&ToolList::new(vec![gated_exec]).unwrap()),
+            sets: None,
+            select: None,
+            ..binding()
+        },
+    )
+    .unwrap();
+    let gturn = db
+        .begin(
+            "Gated",
+            "req-g",
+            "hi",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+    db.append(gturn, vec![], std::slice::from_ref(&call), None)
+        .unwrap();
+    db.tool_start(gturn, &call, false, false).unwrap();
+    let gask = StepAsk {
+        bot: "Gated".into(),
+        turn: gturn,
+        call_id: "c1".into(),
+        step: "1".into(),
+        tool: "read".into(),
+        arguments: json!({"path": "a.txt"}).to_string(),
+        links: Default::default(),
+    };
+    assert!(matches!(
+        reader.step_plan(&gask, None, 2_000).unwrap(),
+        StepPlanned::Open
+    ));
+    drop(conn);
+    drop(reader);
+    drop(db);
+}
