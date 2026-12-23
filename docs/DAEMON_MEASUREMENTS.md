@@ -19973,6 +19973,51 @@ and disk written per turn moved with the runner: two more footprint rounds
 gave main 1.44 to 1.64 KiB and 44.7 to 57.7 KiB, the change 1.51 to 1.82 KiB
 and 39.8 to 46.4 KiB.
 
+## Rehoming the store
+
+2026-12-17, Linux container (4 cores, 15 GiB RAM), release build on main
+228ec97. Objective: how long a client's move of its agents' home keeps the
+daemon down, since `agent store rehome` runs with none. Guardrails: memory
+stays flat however large the store, nothing is written to temporary
+storage, and history is never read.
+
+A synthetic store at schema 134, grown with SQL straight into its tables:
+5,000 bots, half working in folders under the moved one; 2,000,000 messages
+and turns (prompts of 1 KB, one in ten of 8 KB); 4,000,000 tool outputs
+(2 KB, one in ten of 16 KB; those of the moved bots' first call kept in a
+file under the moved folder, with no stored copy, as the daemon keeps
+them); 1,000,000 history items of 20 KB. 46.6 GB in all: tool outputs
+21.3 GB, history 20.5 GB, messages 4.1 GB, turns 0.2 GB. The page cache
+was dropped before each cold run.
+
+| Run | Rows moved per table | Wall | Peak RSS |
+| --- | --- | --- | --- |
+| Cold, forward and back, four runs | 1,000,000 turns, messages and outputs; 5,000 bots | 83.2 to 87.7 s | 25 MB |
+| Second run, nothing to move | 0 | 35.4 s | 12 MB |
+| First build, one `UPDATE` per table, the moved outputs still holding a stored copy | as above | 84.6 s | 4,025 MB |
+
+Probing the tables apart (Python's SQLite 3.53.1, same store, cold):
+reading the outputs' 21 GB takes 13 to 14 s of the 45 s they cost, messages
+2.5 s and turns 0.3 s; the rest is writing the moved rows through the WAL
+and the checkpoint at the end. History is never read, so a store's time
+follows its turns, messages and outputs, about 3.4 s per GB of them here.
+
+The first build moved each table with one `UPDATE`. Inside a transaction,
+SQLite keeps the old copy of every page a statement changes until the
+statement ends (its statement journal), in memory as the store sets
+`temp_store`: 2.4 GB for the messages alone. With `temp_store=FILE` the
+same pass took as long and wrote that much to the temporary folder instead.
+Each row now goes in a statement of its own, read in one pass over the
+table: no journal, as fast, 25 MB.
+
+Several folders move in the same pass. On a 5.7 GB synthetic store (1,000,000
+messages and turns, 2,000,000 tool outputs, three quarters of each under
+`/h/.agent`, `/h/.agent/sonny` or `/h/.agent/sonny/links`), warm, the same
+release build: one pair moved 750,000 messages and turns and 500,000 outputs
+in 17.1 to 21.4 s over four runs, and the three nested pairs together moved
+the same rows in 20.8 s, both at 20 MB. Three runs of one pair each would
+read the tables three times.
+
 ## Release 0.12.17 against 0.12.16
 
 0.12.17 is a patch release, cut on 12-17. It holds every pull request merged since 0.12.16 up to #2018, the release commit e7dad631. The protocol moves from 142 to 143 (#2019), and the schema from 134 to 136 (#2008, #2014).
