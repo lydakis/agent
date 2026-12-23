@@ -275,8 +275,8 @@ class ServedToolTests(ServedFixture):
                             approve=['echo', 'gone_tool'], approver='auto', **made)
         self.daemon.request('close', names=['calc.old'])
         self.daemon.request('create', bot='calc.fix', declare=[declared('memory')], **made)
-        (self.path / '.agent').mkdir()
-        (self.path / '.agent/config.toml').write_text('hold = "2d"\n')
+        (self.path / '.sonny').mkdir()
+        (self.path / '.sonny/config.toml').write_text('hold = "2d"\n')
         self.host()
         deadline = time.monotonic() + 20
         while self.daemon.request('inspect', bot='calc.fix')['result']['settings'].get('hold_ms') != 172_800_000:
