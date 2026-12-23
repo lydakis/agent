@@ -27110,8 +27110,10 @@ fn strip_picture_part(part: &mut Value) {
     match obj.get("type").and_then(Value::as_str) {
         Some("input_image") => {
             if let Some(url) = obj.get("image_url").and_then(Value::as_str)
-                && url.len() >= 5
-                && url[..5].eq_ignore_ascii_case("data:")
+                && url
+                    .as_bytes()
+                    .get(..5)
+                    .is_some_and(|p| p.eq_ignore_ascii_case(b"data:"))
             {
                 let comma = url.find(',').map_or(0, |i| i + 1);
                 let omitted = url[comma..].chars().count();
@@ -31558,6 +31560,20 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_picture_url_with_a_wide_character_near_its_start_is_kept() {
+        // "€" spans bytes 4..7, so byte 5 is not a character boundary.
+        let mut part = json!({"type": "input_image", "image_url": "abcd€ef"});
+        strip_picture_part(&mut part);
+        assert_eq!(part, json!({"type": "input_image", "image_url": "abcd€ef"}));
+        let mut part = json!({"type": "input_image", "image_url": "DATA:image/png;base64,QUJD"});
+        strip_picture_part(&mut part);
+        assert_eq!(
+            part,
+            json!({"type": "input_image", "image_url": "DATA:image/png;base64,", "omitted_bytes": 4})
+        );
+    }
 
     #[test]
     fn a_checkpoint_counts_as_pinned_only_against_its_own_side_s_last() {

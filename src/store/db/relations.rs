@@ -734,28 +734,17 @@ impl Database {
                 r.flag,r.raised
              FROM keys
              CROSS JOIN relations r ON r.node=keys.k
-             WHERE r.at IS NOT NULL AND r.call_id IS NOT NULL
+             WHERE r.at IS NOT NULL AND r.call_id IN (SELECT value FROM json_each(?3))
                AND (r.bot_id=?2 OR EXISTS(
                    SELECT 1 FROM forks f WHERE f.bot_id=?2 AND f.source=r.bot_id AND r.id<=f.upto
                ))
              ORDER BY r.call_id,r.id",
         )?;
-        let mut rows = statement.query(params![node, bot_id])?;
-        let mut wanted: Option<std::collections::HashSet<&str>> = None;
+        let mut rows = statement.query(params![node, bot_id, json!(steps).to_string()])?;
         let mut held = HashMap::new();
         let mut by_step: HashMap<String, Vec<Value>> = HashMap::new();
         while let Some(row) = rows.next()? {
             let step: String = row.get(0)?;
-            let matched = if steps.len() <= 8 {
-                steps.contains(&step.as_str())
-            } else {
-                wanted
-                    .get_or_insert_with(|| steps.iter().copied().collect())
-                    .contains(step.as_str())
-            };
-            if !matched {
-                continue;
-            }
             // A step with all it carries is read no further.
             if by_step
                 .get(&step)
