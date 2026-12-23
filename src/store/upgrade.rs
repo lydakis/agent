@@ -344,20 +344,26 @@ mod tests {
         let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
         let conn = db.connection();
         assert_eq!(estimate(&path).unwrap(), (Database::SCHEMA, Duration::ZERO));
+        // Rows long enough that a copy, which reads them whole, takes many
+        // times what the indexes do.
         conn.execute_batch(
             "PRAGMA foreign_keys=OFF;
-             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<30000)
-             INSERT INTO events(id,bot,turn,kind,data) SELECT i,'a',i/9,'text','{}' FROM n;
+             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<3000)
+             INSERT INTO events(id,bot,turn,kind,data)
+                 SELECT i,'a',i/9,'text',hex(zeroblob(8192)) FROM n;
              DROP INDEX events_kind_bot_cursor; DROP INDEX events_message;
              DROP INDEX events_in_line; ALTER TABLE events DROP COLUMN message;
              PRAGMA user_version=136;",
         )
         .unwrap();
-        let (from, adds) = estimate(&path).unwrap();
+        // The fastest of a few: a pause on a busy machine only adds.
+        let estimated = || (0..5).map(|_| estimate(&path).unwrap()).min().unwrap();
+        let (from, adds) = estimated();
         assert_eq!(from, 136);
         assert!(adds > Duration::ZERO);
         conn.execute_batch("PRAGMA user_version=113;").unwrap();
-        assert!(estimate(&path).unwrap().1 > adds);
+        let (_, copies) = estimated();
+        assert!(copies > adds, "{copies:?} after {adds:?}");
         drop(db);
         let _ = std::fs::remove_file(&path);
     }
