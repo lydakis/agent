@@ -139,12 +139,16 @@ pub fn at_start(scheduler: bool) -> Result<(), String> {
                 crate::scheduler::put_back_here(&home)
             }
         },
-        // The scheduler is running already; writing its job again would
-        // stop it here. The next window's start writes it.
-        schedule: &|| {
-            if !scheduler {
-                crate::scheduler::at_start()
+        // The scheduler is running already; loading its job again would
+        // stop it here. Its file is written for the next login or load,
+        // which would find the old home's program gone.
+        schedule: &|| match scheduler {
+            true => {
+                if let Err(error) = crate::scheduler::rewrite_job() {
+                    eprintln!("sonny: {error}");
+                }
             }
+            false => crate::scheduler::at_start(),
         },
     };
     let new = home.join(".sonny");

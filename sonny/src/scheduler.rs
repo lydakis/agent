@@ -142,6 +142,18 @@ pub fn ensure() -> Result<(), String> {
     // the backup, start-at-login): one writes the job, the others find it.
     static ENSURING: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _one = ENSURING.lock().unwrap_or_else(|e| e.into_inner());
+    write_job(true)
+}
+
+/// In the scheduler, once Sonny's move took its home elsewhere: the job's
+/// file names this Sonny where it is now, read at the next login or load,
+/// and the system's running job is left as it is, this process.
+pub(crate) fn rewrite_job() -> Result<(), String> {
+    write_job(false)
+}
+
+/// [`ensure`], the job loaded or started only when `load`.
+fn write_job(load: bool) -> Result<(), String> {
     let home = PathBuf::from(std::env::var_os("HOME").ok_or("no HOME for automations")?);
     let scheduler = Scheduler::here();
     if scheduler == Scheduler::Systemd {
@@ -160,7 +172,10 @@ pub fn ensure() -> Result<(), String> {
             .as_deref()
             .is_some_and(|text| text.contains(&program(scheduler, &job)))
     {
-        return start(scheduler, &file, &label);
+        return match load {
+            true => start(scheduler, &file, &label),
+            false => Ok(()),
+        };
     }
     let mut environment = trigger::environment();
     if job != sonny {
@@ -170,11 +185,14 @@ pub fn ensure() -> Result<(), String> {
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
-    if there.is_some() {
+    if there.is_some() && load {
         let_go(scheduler, file.parent().unwrap_or(Path::new("")), &label);
     }
     trigger::replace_mode(&file, text.as_bytes(), 0o644)?;
-    start(scheduler, &file, &label)
+    match load {
+        true => start(scheduler, &file, &label),
+        false => Ok(()),
+    }
 }
 
 /// Whether the job is there and runs another Sonny than this one: by
