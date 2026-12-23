@@ -11814,7 +11814,8 @@ impl Database {
                 "done":true,"next_before":Value::Null}));
         };
         // Nodes the index reaches are searched in it.
-        let mut indexed = match super::history_index::query(query) {
+        let long = query.chars().count() >= super::history_index::LONG_QUERY;
+        let mut indexed = match super::history_index::query(query, if long { 3 } else { 1 }) {
             Some(fts) => super::history_index::indexed_to(&self.conn)?.map(|to| (fts, to)),
             None => None,
         };
@@ -12020,8 +12021,8 @@ impl Database {
     }
 
     /// `history_search` from node `at` down, through the history index.
-    /// The index names the nodes holding every three characters of the
-    /// query, of every bot, newest first; one counts when it is in this
+    /// The index names the nodes holding the pieces of the query that `fts`
+    /// asks for, of every bot, newest first; one counts when it is in this
     /// bot's chain and its view holds the query, as the walk decides.
     /// `matches` and `found` are what the walk found above `at`;
     /// `contains` and `reading`, its statements.
@@ -12304,7 +12305,7 @@ impl Database {
             return Ok(json!({"bots":pattern,"query":query,"matches":matches,
                 "done":next_before.is_none(),"next_before":next_before}));
         }
-        let indexed = match super::history_index::query(query) {
+        let indexed = match super::history_index::query(query, 1) {
             Some(fts) => super::history_index::indexed_to(&self.conn)?.map(|to| (fts, to)),
             None => None,
         };
@@ -31910,6 +31911,45 @@ mod tests {
                 .unwrap();
         }
         drop((indexer, writer));
+    }
+
+    /// A long text's search asks the index for every third piece of it, and
+    /// an item that holds those pieces but not the text is no match.
+    #[test]
+    fn a_long_text_is_found_only_where_it_is() {
+        let (_root, path, mut writer) = needles();
+        let text = "Zürich's quick brown fox jumps over the 13 laziest dogs";
+        let chars: Vec<char> = text.chars().collect();
+        let pieces: Vec<String> = chars.windows(3).map(String::from_iter).collect();
+        for (n, text) in [text.to_owned(), pieces.join("|")].iter().enumerate() {
+            let item = json!({"type":"message","role":"assistant",
+                "content":[{"type":"output_text","text":text}]});
+            let turn = (writer.begin(
+                "lead",
+                &format!("long{n}"),
+                "prompt",
+                true,
+                &TurnOptions::default(),
+                |_, _| Ok(()),
+            ))
+            .unwrap()
+            .turn;
+            let item = serde_json::to_vec(&item).unwrap();
+            writer.append(turn, vec![item.into()], &[], None).unwrap();
+            writer.finish(turn, None).unwrap();
+        }
+        let indexer = super::super::history_index::Indexer::open(&path).unwrap();
+        while indexer.step().unwrap() {}
+        let reader = Database::reader(Connection::open(&path).unwrap(), writer.shared()).unwrap();
+        for from in 0..4 {
+            for to in from + 28..=chars.len() {
+                let part = String::from_iter(&chars[from..to]);
+                let search = |db: &Database| db.search("lead", &part, None, false, 1000).unwrap();
+                let found = search(&reader);
+                assert_eq!(found["matches"].as_array().unwrap().len(), 1, "{part}");
+                assert_eq!(found, search(&writer), "{part}");
+            }
+        }
     }
 
     /// A search finds what the walk finds while the history index is built

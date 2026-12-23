@@ -20965,3 +20965,35 @@ work.
 | lifecycle | CPU, s | 0.430 | 0.425 |
 | lifecycle | p95 turn, ms | 574 | 573 |
 | lifecycle | peak RSS, MiB | 32.7 | 33.0 |
+
+## A long text's search of one bot's history asks for a third of the index, 2026-12-23
+
+`history_search` asked the history index for every three characters of its
+text, so a long text read the index's list for each of them. A search of one
+bot's history for 30 characters or more now asks for every third three, and
+the last. Each item's view still decides, so answers are the same.
+
+Synthetic store of 4.6 million nodes, 16 GB, with a 2.5 GB index: 12,000
+agents grown through the daemon on public source and docs, copied eight times
+(`bench.store_gen`'s `Copier`). Release builds of main 8b41335 and this
+change, 4 CPUs, the daemon's memory held to 1 GiB, page cache included. 60
+searches a build in alternating order, six at once, each of 30 to 200
+characters in one of the eight longest histories. Milliseconds:
+
+| Build | p50 | p95 | Max |
+| --- | ---: | ---: | ---: |
+| main | 2,363 | 4,439 | 5,323 |
+| this change | 391 | 1,544 | 1,923 |
+
+Every answer was the same, `next_before` included.
+
+Asking for fewer pieces names more items that don't hold the text, so two
+cases keep asking for every one:
+
+- Shorter texts. The items named count toward a page's 65,536, and "new
+  input" named 32,392 of the store's nodes by every piece and 745,640 by
+  every third: one page or twelve, in a history that long. Of 34 texts of 29
+  to 80 characters, none took another page.
+- Searches of many bots. Each item named costs about 0.33 ms cold there, most
+  of it finding whose it is. A text of common words in no turn took 77.5 s by
+  every third piece and 35.7 s by every one.
