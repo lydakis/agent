@@ -534,6 +534,42 @@ pub(crate) fn let_go_here(home: &Path) {
     let_go(scheduler, file.parent().unwrap_or(home), &label(home));
 }
 
+/// Sonny's move holds this HOME's scheduler while it waits for fires: the
+/// system stops it, its job kept as it is, to start again as it was
+/// ([`put_back_here`]) should the move be refused.
+pub(crate) fn hold_here(home: &Path) {
+    let label = label(home);
+    match Scheduler::here() {
+        Scheduler::Launchd => {
+            let _ = launchctl(&["bootout", &format!("{}/{label}", launchd_domain())]);
+        }
+        Scheduler::Systemd => {
+            if let Ok(manager) = UserManager::find() {
+                let _ = manager.run_allowing(&["stop", &format!("{label}.service")], &[5]);
+            }
+        }
+    }
+}
+
+/// The scheduler [`hold_here`] held, started again from its job as it was.
+pub(crate) fn put_back_here(home: &Path) {
+    let scheduler = Scheduler::here();
+    let file = job_file(scheduler, home);
+    if !file.exists() {
+        return;
+    }
+    match scheduler {
+        Scheduler::Launchd => {
+            let _ = launchctl(&["bootstrap", &launchd_domain(), &file.to_string_lossy()]);
+        }
+        Scheduler::Systemd => {
+            if let Ok(manager) = UserManager::find() {
+                let _ = manager.run(&["start", &format!("{}.service", label(home))]);
+            }
+        }
+    }
+}
+
 /// At Sonny's start: the job under its own label, runs this Sonny, when
 /// it ran one from elsewhere (an install that keeps each version in its
 /// own folder), even while the old one still answers its doorbell; and
