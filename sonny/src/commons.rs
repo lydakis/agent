@@ -901,6 +901,11 @@ fn draw() -> usize {
         .map_or(0, |d| d.subsec_nanos() as usize)
 }
 
+/// Held for each search of every agent's history: invites search one at a
+/// time, so however many threads open at once, the daemon has readers left
+/// for the calls agents wait on.
+static SEARCHING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// The live agents whose turns mention a thread's words, besides its
 /// author, `words` rarest first: down the list until `reach` are found,
 /// so a word that matches no one costs no seat.
@@ -923,7 +928,10 @@ async fn touched(
         let mut before = Value::Null;
         for _ in 0..SEARCH_PAGES {
             let ask = json!({"bot": "*", "query": word, "before": before});
-            let Ok(said) = client.request("history_search", ask).await else {
+            let searching = SEARCHING.lock().await;
+            let said = client.request("history_search", ask).await;
+            drop(searching);
+            let Ok(said) = said else {
                 break;
             };
             let mut new = false;
@@ -6960,6 +6968,32 @@ mod tests {
             ["shop.w1"]
         );
         assert_eq!(searched.load(Ordering::SeqCst), 1);
+    }
+
+    /// Threads opened at once search in turn: every search holds one of the
+    /// daemon's readers, which the tool host's other requests need too.
+    #[tokio::test]
+    async fn threads_opened_at_once_search_one_at_a_time() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let searched = std::sync::Arc::new(AtomicUsize::new(0));
+        let counted = searched.clone();
+        let client = crate::tests::daemon_answering(move |request| {
+            if request["op"] == "history_search" {
+                counted.fetch_add(1, Ordering::SeqCst);
+            }
+            json!({"matches": [], "next_before": null})
+        })
+        .await;
+        let words = ["granite".to_owned(), "lantern".to_owned()];
+        let live = ["shop.w1".to_owned()];
+        let another = super::SEARCHING.lock().await;
+        let mut search = std::pin::pin!(touched(&client, &words, "shop.lead", &live, 8));
+        let soon = std::time::Duration::from_millis(50);
+        assert!(tokio::time::timeout(soon, &mut search).await.is_err());
+        assert_eq!(searched.load(Ordering::SeqCst), 0);
+        drop(another);
+        search.await;
+        assert_eq!(searched.load(Ordering::SeqCst), 2);
     }
 
     /// Every agent is someone to invite, closed ones too, so the daemon is
