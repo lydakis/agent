@@ -156,11 +156,16 @@ pub fn at_start(scheduler: bool) -> Result<(), String> {
             crate::scheduler::let_go_here(&home);
         }
     })?;
-    // The skills installed in the old home name its paths, `~/.agent/memory`
-    // above all: written again before an automation's agent reads one, not
-    // only when a window opens.
+    // The memory skills name the old home's `~/.agent/memory`: written
+    // again before an automation's agent reads one, not only when a window
+    // opens. Files alone, nothing started: this process is still one
+    // thread, as what it does next with its environment needs.
     if moving && new.join(NOTICE).exists() {
-        crate::skills::install_own();
+        crate::skills::install("memory", include_str!("../skills/memory/SKILL.md"));
+        crate::skills::install(
+            "memory-cleanup",
+            include_str!("../skills/memory-cleanup/SKILL.md"),
+        );
     }
     Ok(())
 }
@@ -524,15 +529,17 @@ fn move_now(homes: &Homes, outside: &Outside, mine: Option<(u64, u64)>) -> Resul
         (paused.iter()).any(|(s, k)| store.as_ref() == Some(s) || socket.as_ref() == Some(k))
     };
     let end = (!paused.is_empty()).then_some((&waits as &Waits, outside.end));
-    let ended = fires(&homes.old, mine, end).map_err(&refused)?;
+    let mut ended = Vec::new();
+    let drained = fires(&homes.old, mine, end, &mut ended);
+    // Asked for again whatever came of the rest: a fire ended stays ended,
+    // and the scheduler put back would not run its time again.
     let automations = homes.old.join("automations");
     let places = crate::trigger::Places {
         jobs: automations.join("jobs"),
         state: automations,
     };
-    for name in &ended {
-        crate::trigger::ask_after_move(&places, name).map_err(&refused)?;
-    }
+    let asked = (ended.iter()).try_for_each(|name| crate::trigger::ask_after_move(&places, name));
+    drained.and(asked).map_err(&refused)?;
     let mut stopped = Vec::new();
     for (store, socket) in &listed {
         if within(store) && held(store) {
@@ -835,11 +842,11 @@ fn fires(
     old: &Path,
     mine: Option<(u64, u64)>,
     end: Option<(&Waits, &End)>,
-) -> Result<Vec<String>, String> {
+    ended: &mut Vec<String>,
+) -> Result<(), String> {
     use std::os::unix::fs::MetadataExt;
     let deadline = std::time::Instant::now() + FIRES;
     let locks = old.join("automations/.scheduler");
-    let mut ended = Vec::new();
     for entry in std::fs::read_dir(&locks).into_iter().flatten().flatten() {
         let path = entry.path();
         let Ok(file) = std::fs::File::open(&path) else {
@@ -866,7 +873,7 @@ fn fires(
             std::thread::sleep(std::time::Duration::from_millis(200));
         }
     }
-    Ok(ended)
+    Ok(())
 }
 
 /// A path as the file system names it, for comparing two spellings.
