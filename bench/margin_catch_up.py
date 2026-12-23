@@ -66,7 +66,7 @@ def turn(fleet, request_id, prompt, origin=None):
 def beside(fleet):
     """A conversation narrow enough for the margin to show beside it in
     the harness's 150 columns."""
-    sonny_settings(fleet.home, 'text_width = 80\n')
+    sonny_settings(fleet.home, 'text_width = 80\n', fleet.sonny)
 
 
 def changes(gap):

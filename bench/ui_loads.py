@@ -286,7 +286,7 @@ class Fleet:
         self.work = work
         work.mkdir(mode=0o700, parents=True)
         self.home, self.store, self.sock = work / 'home', work / 'state.sqlite', work / 'd.sock'
-        sonny_settings(self.home, '[sonny]\nchime = false\nsuggest = false\n')
+        self._sonny = None
         self.env = {'PATH': os.environ['PATH'], 'HOME': str(self.home), 'TERM': 'xterm-256color',
                     'LANG': 'en_US.UTF-8'}
         self.folders = [work / 'w' / f'p{n}' for n in range(self.projects)]
@@ -311,6 +311,19 @@ class Fleet:
             seed.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(self.store, seed)
             self.serve()
+
+
+    @property
+    def sonny(self):
+        return self._sonny
+
+    @sonny.setter
+    def sonny(self, sonny):
+        """The Sonny build the windows run, its settings written the first
+        time where it reads them."""
+        if self._sonny is None:
+            sonny_settings(self.home, '[sonny]\nchime = false\nsuggest = false\n', sonny)
+        self._sonny = sonny
 
     def serve(self):
         self.daemon = subprocess.Popen(

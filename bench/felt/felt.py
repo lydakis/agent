@@ -279,7 +279,7 @@ def run(args, out, logs, home, ws, store, sock, env):
                 # exit. The lookout reads its settings every 15 s.
                 sonny_settings(home, '[sonny.sources.ticker]\n'
                                'command = "date +\'{\\"id\\":\\"%s\\",\\"text\\":\\"tick %s\\"}\'"\n'
-                               'every = "10s"\n')
+                               'every = "10s"\n', args.sonny)
                 folder = Path(str(store) + '.lookout')
                 folder.mkdir(exist_ok=True)
                 (folder / 'ws.lead.json').write_text(json.dumps(

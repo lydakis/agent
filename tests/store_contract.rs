@@ -26442,6 +26442,109 @@ fn the_trail_reads_past_many_stretches_without_a_cap() {
 }
 
 #[test]
+fn one_bots_trail_reads_only_its_own_rows() {
+    use agent_runtime::store::audit::Query;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    };
+    let (_root, path) = store_path();
+    let writer = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+    // A short agent's five rows, two of them an earlier agent's of its
+    // name, then 100,000 of others: every third a long-lived agent's, one
+    // in 1,000 of those denied.
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<100005)
+             INSERT INTO audit(id,at_ms,bot_id,bot,turn,call_id,tool,approved,access,outcome,preview)
+             SELECT i,i,iif(i<3,1,2),iif(i<6,'short',iif(i%3,'other-'||i%50,'long')),1,'c'||i,'shell',
+                iif(i%3000=6,'person','nobody'),'unknown',iif(i%3000=9,'denied','completed'),'' FROM n",
+        )
+        .unwrap();
+    let steps = Arc::new(AtomicU64::new(0));
+    let mut conn = Connection::open(&path).unwrap();
+    let counter = Arc::clone(&steps);
+    conn.progress_handler(
+        1,
+        Some(move || {
+            counter.fetch_add(1, Ordering::Relaxed);
+            false
+        }),
+    )
+    .unwrap();
+    let db = Database::reader(conn, writer.shared()).unwrap();
+    // Every page of a read, and SQLite's operations for them all.
+    let read = |query: Query| -> (Vec<Vec<i64>>, u64) {
+        let began = steps.load(Ordering::Relaxed);
+        let (mut pages, mut before) = (Vec::new(), query.before);
+        loop {
+            let page = db
+                .audit(&Query {
+                    before,
+                    ..query.clone()
+                })
+                .unwrap();
+            pages.push(
+                (page["rows"].as_array().unwrap().iter())
+                    .map(|row| row["id"].as_i64().unwrap())
+                    .collect(),
+            );
+            before = page["next_before"].as_i64();
+            if before.is_none() {
+                return (pages, steps.load(Ordering::Relaxed) - began);
+            }
+        }
+    };
+    let of = |bot: &str| Query {
+        bot: Some(bot.into()),
+        ..Default::default()
+    };
+    let (pages, took) = read(of("short"));
+    assert_eq!(pages, [[5, 4, 3, 2, 1]]);
+    assert!(took < 1_000, "{took}");
+    let (pages, took) = read(of("nobody"));
+    assert_eq!(pages, [[0i64; 0]]);
+    assert!(took < 1_000, "{took}");
+    // A name finds what a pattern of only it does, page for page: past
+    // eight stretches of its rows, between bounds, and by who decided.
+    for query in [
+        Query {
+            limit: Some(500),
+            ..of("long")
+        },
+        Query {
+            outcome: Some("denied".into()),
+            limit: Some(4),
+            ..of("long")
+        },
+        Query {
+            outcome: Some("denied".into()),
+            before: Some(90_000),
+            since_ms: Some(20_000),
+            until_ms: Some(80_000),
+            ..of("long")
+        },
+        Query {
+            approved: Some("person".into()),
+            limit: Some(4),
+            ..of("long")
+        },
+    ] {
+        let (named, took) = read(query.clone());
+        let (matched, _) = read(Query {
+            bot: Some("lon[g]".into()),
+            ..query.clone()
+        });
+        assert!(named.concat().len() > 10, "{query:?}");
+        assert_eq!(named, matched, "{query:?}");
+        // The few calls a person decided are read by their own index, not
+        // looked for in all the agent's rows.
+        assert!(query.approved.is_none() || took < 10_000, "{took}");
+    }
+}
+
+#[test]
 fn the_trail_reads_by_filter_and_pages_back_by_id() {
     use agent_runtime::store::audit::Query;
     let mut db = db();

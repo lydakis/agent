@@ -5665,12 +5665,15 @@ one, and the rest equal to a row's. `limit` is 1 to 500 (100 by default).
 The reply is `{rows, next_before}`; pass `next_before` as `before` for the
 next older page, `null` when there is none. A word outside a field's
 vocabulary is `invalid_audit`, never an empty page. It reads on a reader
-connection, so it waits for no turn. The calls a person decided have an
+connection, so it waits for no turn. A bot given by its name is read by
+`audit_bot`, an index of the rows by name (schema 139), so only its own rows
+are looked through, however many others were written since; a pattern still
+looks through every bot's, newest first. The calls a person decided have an
 index of their own, `audit_person` on `(id, bot)` for `approved` `person`
-(protocol 97): they are few beside the rest, so a read of them, every
-agent's or a pattern's, walks only theirs (a project's month over a
+(protocol 97): they are few beside the rest, so a read of them, one agent's,
+every agent's or a pattern's, walks only theirs (a project's month over a
 synthetic trail of 1M rows: 9 ms, from 71 ms), and a call nobody or a rule
-approved writes nothing more.
+approved writes nothing to it.
 
 `{"op":"audit_trim","before"}` or `{"op":"audit_trim","before_ms"}`
 deletes every row older than that id or time, in pieces of 10,000 on the
