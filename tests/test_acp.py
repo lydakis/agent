@@ -73,6 +73,10 @@ class T3Tools(http.server.BaseHTTPRequestHandler):
 class Thread:
     """One `sonny acp` process, as T3 Code drives it over stdio."""
 
+    # Seconds within which a `running` after a turn's end is the session
+    # running on to a prompt in line, which Sonny writes right behind it.
+    RUNS_ON = .5
+
     def __init__(self, test, env, cwd):
         self.process = subprocess.Popen(
             [str(test.sonny), 'acp', '--store', str(test.store), '--socket', str(test.daemon.socket_path)],
@@ -80,8 +84,9 @@ class Thread:
         test.addCleanup(self.close)
         self.daemon = test.daemon
         self.messages = queue.Queue()
-        # Every message read so far, in order.
-        self.log = []
+        # Every message read so far, in order, and when each came, those
+        # still to be read among them.
+        self.log, self.came = [], []
         # Where the log stood when each request went.
         self.sent_at = {}
         self.next = 0
@@ -89,6 +94,7 @@ class Thread:
 
     def read(self):
         for line in self.process.stdout:
+            self.came.append(time.monotonic())
             self.messages.put(json.loads(line))
 
     def close(self):
@@ -152,14 +158,30 @@ class Thread:
         return [m['params']['update'] for m in self.log
                 if m.get('method') == 'session/update' and m['params']['sessionId'] == session]
 
+    def runs_on(self, end, session):
+        """Whether `session` ran straight on from the end at `end` in the
+        log, as it does from a turn's end to a prompt in line."""
+        while True:
+            late = time.monotonic() - self.came[end] >= self.RUNS_ON
+            with self.messages.mutex:
+                after = self.log[end + 1:] + list(self.messages.queue)
+            for n, m in enumerate(after, end + 1):
+                if m.get('method') == 'session/update' and m['params']['sessionId'] == session \
+                        and m['params']['update']['sessionUpdate'] == 'state_update':
+                    return m['params']['update']['state'] == 'running' and self.came[n] - self.came[end] < self.RUNS_ON
+            if late:
+                return False
+            time.sleep(.02)
+
     def ended(self, request, session):
         """A prompt answered once its message is in, then the work it
         joined, on `session`, to its end: the answer, the session's updates
         from when it was sent through that end, and the state that says how
         the work ended, the first end after the session showed the prompt's
         message (which a command Sonny answers itself ends before its
-        answer)."""
-        seen = self.log[self.sent_at.get(request, len(self.log)):]
+        answer) that the session did not run straight on from."""
+        start = self.sent_at.get(request, len(self.log))
+        seen = self.log[start:]
 
         def finished():
             answers = [m for m in seen if m.get('id') == request and 'method' not in m]
@@ -167,15 +189,19 @@ class Thread:
                 return None
             if 'error' in answers[0]:
                 return answers[0], None
-            mine = [m['params']['update'] for m in seen
-                    if m.get('method') == 'session/update' and m['params']['sessionId'] == session]
+            at, mine = [], []
+            for n, m in enumerate(seen, start):
+                if m.get('method') == 'session/update' and m['params']['sessionId'] == session:
+                    at.append(n)
+                    mine.append(m['params']['update'])
             shown = [i for i, u in enumerate(mine) if u['sessionUpdate'] in ('user_message', 'session_message')
                      and u.get('messageId') == answers[0]['result']['messageId']]
             ends = [n for n, u in enumerate(mine) if n >= shown[0] and u['sessionUpdate'] == 'state_update'
                     and 'stopReason' in u] if shown else []
             # Through the end only: the daemon can answer the prompt after
             # its work ended and what came next began.
-            return (answers[0], mine[ends[0]], mine[:ends[0] + 1]) if ends else None
+            end = next((n for n in ends if not self.runs_on(at[n], session)), None)
+            return None if end is None else (answers[0], mine[end], mine[:end + 1])
 
         got = finished()
         while got is None:
