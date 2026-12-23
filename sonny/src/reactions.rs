@@ -182,7 +182,8 @@ pub(crate) async fn backfill_bot(client: &Client, home: &Path, store: &Path, bot
         return false;
     };
     let mut whole = true;
-    let file = crate::own::folder_in(home).join(format!("reactions/{}.json", key(store, id)));
+    let file =
+        agent_client::config::home_in(home).join(format!("reactions/{}.json", key(store, id)));
     let kept = match tokio::fs::read(&file).await {
         Ok(kept) => kept,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
@@ -322,7 +323,7 @@ pub struct Picked {
 
 impl Picked {
     fn path(key: &str) -> Option<PathBuf> {
-        Some(crate::own::folder()?.join(format!("reactions/{key}.by.json")))
+        Some(agent_client::config::home()?.join(format!("reactions/{key}.by.json")))
     }
 
     /// The reactions kept for the bot under `key`, its [`key`].
@@ -827,7 +828,7 @@ mod tests {
         let home =
             std::env::temp_dir().join(format!("sonny-reactions-backfill-{}", std::process::id()));
         let store = Path::new("/stores/state.sqlite");
-        let dir = home.join(".agent/sonny/reactions");
+        let dir = agent_client::config::home_in(&home).join("reactions");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
             dir.join(format!("{}.json", key(store, 3))),

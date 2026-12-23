@@ -5,11 +5,11 @@
 //! forwarding and no setting of its sshd, and nothing of the link is left
 //! there when the machine sleeps.
 //!
-//! There, `sonny link serve` listens on `~/.agent/links/MACHINE.sock` for
+//! There, `sonny link serve` listens on `~/.sonny/links/MACHINE.sock` for
 //! that machine's tool host and window. An agent's sandbox reaches Unix
 //! sockets once it reaches the network, so the socket alone proves
 //! nothing: each connection first writes a file the server names into
-//! `~/.agent/links/.proof`, which no sandboxed command writes, so only
+//! `~/.sonny/links/.proof`, which no sandboxed command writes, so only
 //! the person's own programs send calls, and every call goes through its
 //! agent's gate there. What a call asks to confirm comes back up the link
 //! to that gate.
@@ -123,7 +123,7 @@ pub(crate) fn here() -> Option<PathBuf> {
 
 /// Where this machine's own links say how they stand.
 fn mine() -> Option<PathBuf> {
-    Some(crate::own::folder()?.join("links"))
+    Some(agent_client::config::home()?.join("linked"))
 }
 
 /// `dir`, made if need be, that only the person reads.
@@ -3092,7 +3092,7 @@ pub fn copy(path: &str, to: &Path) -> Result<(), String> {
 }
 
 /// Where a file dropped from another machine is kept here, by its name
-/// there: `~/.agent/sonny/dropped`, each under a name of its own.
+/// there: `~/.sonny/dropped`, each under a name of its own.
 pub fn kept_as(path: &str) -> Option<PathBuf> {
     let name = Path::new(path).file_name()?.to_str()?;
     let name: String = (name.chars())
@@ -4083,7 +4083,7 @@ mod tests {
         let kept = kept_as("/Users/someone/Downloads/report (1).pdf").unwrap();
         let name = kept.file_name().unwrap().to_str().unwrap();
         assert!(name.ends_with("-report (1).pdf"), "{name}");
-        assert!(kept.parent().unwrap().ends_with(".agent/sonny/dropped"));
+        assert!(kept.parent().unwrap().ends_with("dropped"));
         let hidden = kept_as("/tmp/.env").unwrap();
         assert!(
             hidden

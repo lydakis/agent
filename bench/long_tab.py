@@ -48,6 +48,7 @@ from bench.ends import need  # noqa: E402
 from bench.events import nearest_rank  # noqa: E402
 from bench.lookout_scale import cpu_seconds  # noqa: E402
 from bench.project_workspace import project_workspace  # noqa: E402
+from bench.targets import sonny_homes, sonny_settings  # noqa: E402
 from bench.ui_loads import (COLUMNS, ROWS, WORK, Fleet, Term, builds, composer_reads, evict,  # noqa: E402
                             has, input_latencies, quiet)
 
@@ -86,9 +87,11 @@ def seeded(agent, args, size):
 
 def automations(fleet, sonny, count):
     """COUNT automations of p0's agents, as their files are: a definition
-    each and the row its last fire left. The scheduler never sees them."""
-    places = fleet.home / '.agent/automations'
-    (places / 'jobs').mkdir(parents=True)
+    each and the row its last fire left, in each home a build may read
+    them from. The scheduler never sees them."""
+    places = [fleet.home / home / 'automations' for home in sonny_homes(sonny)]
+    for place in places:
+        (place / 'jobs').mkdir(parents=True)
     store_id = fleet.control.ready['store']['lineage']
     names = []
     for k in range(count):
@@ -98,20 +101,22 @@ def automations(fleet, sonny, count):
                    str(fleet.sock), '--store-id', store_id, '--',
                    f'look at what changed, round {k}']
         job = {'program': program, 'environment': {}, 'calendar': [{'minute': m} for m in range(k % 5, 60, 5)]}
-        (places / 'jobs' / f'{name}.json').write_text(json.dumps(job) + '\n')
+        for place in places:
+            (place / 'jobs' / f'{name}.json').write_text(json.dumps(job) + '\n')
         names.append(name)
         fire(places, name, k, store_id)
     return places, names, store_id
 
 
 def fire(places, name, k, store_id, ticks=1):
-    """The row a fire of automation `name` leaves, written as a fire
-    writes it: beside, then renamed into place."""
+    """The row a fire of automation `name` leaves, in each of `places`,
+    written as a fire writes it: beside, then renamed into place."""
     row = {'name': name, 'generation': f'g{k}', 'store_id': store_id, 'ticks': ticks, 'sent': ticks,
            'last': {'outcome': 'busy', 'fired_ms': int(time.time() * 1000)}}
-    beside = places / f'.{name}.json.tmp'
-    beside.write_text(json.dumps(row) + '\n')
-    os.replace(beside, places / f'{name}.json')
+    for place in places:
+        beside = place / f'.{name}.json.tmp'
+        beside.write_text(json.dumps(row) + '\n')
+        os.replace(beside, place / f'{name}.json')
 
 
 class Firing:
@@ -211,9 +216,8 @@ def run(build, args, size, long):
     work = WORK / f'{size}'
     fleet = Fleet(build['agent'], size, long, work)
     fleet.sonny = build['sonny']
-    config = fleet.home / '.agent/config.toml'
     # Nothing in this HOME reaches for a scheduler.
-    config.write_text(config.read_text() + 'away_minutes = 0\nstart_at_boot = false\nauto_update = false\n')
+    sonny_settings(fleet.home, 'away_minutes = 0\nstart_at_boot = false\nauto_update = false\n', build['sonny'])
     (fleet.work / 'run').mkdir(mode=0o700)
     fleet.env['XDG_RUNTIME_DIR'] = str(fleet.work / 'run')
     places, names, store_id = automations(fleet, build['sonny'], args.automations)

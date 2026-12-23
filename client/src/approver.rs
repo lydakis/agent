@@ -2059,7 +2059,7 @@ mod tests {
                 "/Users/me".into(),
                 "/Users/me/code/shop".into(),
                 "/Users/me/.agent/worktrees/shop-fix".into(),
-                "/Users/me/.agent/sonny/zen".into(),
+                "/Users/me/.agent/zen".into(),
             ],
             work: vec!["/Users/me/.agent/worktrees".into()],
         }
@@ -2197,7 +2197,7 @@ mod tests {
         // A lead in `$HOME` is given the folder holding the home, which
         // keeps it read-only; a folder given in it by name is its own.
         assert!(!reaches("/Users/me/.agent/worktrees/shop-fix/src/main.rs"));
-        assert!(!reaches("/Users/me/.agent/sonny/zen/focus"));
+        assert!(!reaches("/Users/me/.agent/zen/focus"));
         assert!(!reaches("/Users/me/notes.md"));
         // The person's skills, agent profiles and standing instructions.
         assert_eq!(
@@ -2275,7 +2275,7 @@ mod tests {
             "echo my.agents",
             "grep -r agent .",
             "echo my.agent.name",
-            "rm -rf ~/.agent/sonny/zen/old",
+            "rm -rf ~/.agent/zen/old",
             // Beside its worktree, among the agents' work.
             "echo note > ~/.agent/worktrees/shop-fix-notes.md",
             "rm -rf ~/.agent/worktrees/shop-fix-notes",

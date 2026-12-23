@@ -26,7 +26,7 @@ async fn a_failed_consumer_retries_alone_and_a_finished_store_does_not_list_agai
     let scratch = agent_client::test_home::Scratch::new().unwrap();
     let dir = scratch.path().join("state");
     let record = dir.join("state.sonny-migrated");
-    let files = dir.join(".agent/sonny/reactions");
+    let files = agent_client::config::home_in(&dir).join("reactions");
     std::fs::create_dir_all(&files).unwrap();
     let file = files.join(format!("{}.json", crate::reactions::key(&dir, 1)));
     std::fs::write(file, r#"{"5":["👍"]}"#).unwrap();

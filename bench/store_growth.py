@@ -59,6 +59,7 @@ from bench.sonny_screen import Tap  # noqa: E402
 from bench.startup_trace import Trace  # noqa: E402
 from bench.synthetic_model import start  # noqa: E402
 from bench.ui_loads import ENTER, ESC, LEFT, DOWN, Term, bar, composer_reads, has, lacks, quiet  # noqa: E402
+from bench.targets import sonny_settings  # noqa: E402
 
 PAGE_UP = b'\x1b[5~'
 IDLE = 20
@@ -387,8 +388,7 @@ def run(args, store, root, name):
     work = Path(args.scratch) / name
     work.mkdir()
     home = work / 'home'
-    (home / '.agent').mkdir(parents=True)
-    (home / '.agent/config.toml').write_text('[sonny]\nchime = false\nsuggest = false\n')
+    sonny_settings(home, '[sonny]\nchime = false\nsuggest = false\n', args.sonny)
     env = {'PATH': os.environ['PATH'], 'HOME': str(home), 'TERM': 'xterm-256color', 'LANG': 'en_US.UTF-8'}
     sock, counts, tapped = work / 'd.sock', work / 'counts.sock', work / 't.sock'
     server, url = start()

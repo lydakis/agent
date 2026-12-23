@@ -335,7 +335,7 @@ impl Place {
     fn file(socket: &Path, project: &str) -> Option<PathBuf> {
         let socket = std::fs::canonicalize(socket).unwrap_or_else(|_| socket.to_owned());
         let key = crate::project::fingerprint(&format!("{}\n{project}", socket.display()));
-        Some(crate::own::folder()?.join(format!("places/{key}.json")))
+        Some(agent_client::config::home()?.join(format!("places/{key}.json")))
     }
 
     fn json(&self) -> serde_json::Value {

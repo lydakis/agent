@@ -877,7 +877,7 @@ fn a_task_outside_git_works_in_an_empty_folder_of_its_own() {
         .collect();
     assert!(writable.contains(&&state), "{ran:?}");
     assert!(
-        (writable.iter()).all(|folder| folder.ends_with(".agent/sonny/zen") || **folder == state),
+        (writable.iter()).all(|folder| folder.ends_with(".agent/zen") || **folder == state),
         "{ran:?}"
     );
     // The lead's folder is as it was.

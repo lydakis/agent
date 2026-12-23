@@ -1,4 +1,4 @@
-//! One mic per machine: the audio half holds `sonny/voice.lock` in the agent's home
+//! One mic per machine: the audio half holds `voice.lock` in the agent's home
 //! (an advisory lock that ends with its process, the holder's pid inside).
 //! The newest `/voice` wins: a helper that finds the lock held leaves its
 //! window's name beside the lock (`voice.next`) and tells the holder
