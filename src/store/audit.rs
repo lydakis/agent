@@ -186,6 +186,52 @@ pub fn insert(
     Ok(conn.last_insert_rowid())
 }
 
+/// A finished row written in one commit, as for a pure read-only daemon step
+/// that records its start and end together once it completes. Its `at_ms`
+/// stays monotonic with earlier rows, and `ms` records the step's duration
+/// `MAX(now_ms - started_ms, 0)`, matching `step_completed`.
+#[allow(clippy::too_many_arguments)]
+pub fn insert_finished(
+    conn: &Connection,
+    started_ms: i64,
+    now_ms: i64,
+    bot_id: i64,
+    bot: &str,
+    turn: i64,
+    call_id: &str,
+    step: Option<&str>,
+    tool: &str,
+    facts: Facts,
+    approved: &str,
+    outcome: &str,
+    preview_of: &str,
+) -> Result<i64> {
+    conn.prepare_cached(
+        "INSERT INTO audit(at_ms,bot_id,bot,turn,call_id,step,tool,kind,place,approved,access,outcome,ms,preview)
+         VALUES (
+             MAX(?1,COALESCE((SELECT at_ms FROM audit WHERE id=(SELECT MAX(id) FROM audit)),?1)),
+             ?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,MAX(?13-?1,0),?14
+         )",
+    )?
+    .execute(params![
+        started_ms,
+        bot_id,
+        bot,
+        turn,
+        call_id,
+        step,
+        tool,
+        facts.kind,
+        facts.place,
+        approved,
+        facts.access,
+        outcome,
+        now_ms,
+        preview(preview_of),
+    ])?;
+    Ok(conn.last_insert_rowid())
+}
+
 /// Record how the call of row `id` ended, once: a row already told keeps
 /// what it was told first.
 pub fn finish(conn: &Connection, id: i64, now_ms: i64, failed: bool) -> Result<()> {

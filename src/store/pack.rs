@@ -120,18 +120,28 @@ pub fn same_file(plain: &std::path::Path, packed: &std::path::Path) -> std::io::
 }
 
 /// `unpack(item,packed)` on `conn`: the item a packed node holds.
+/// Reuses one zstd decompression context per connection, allocated lazily
+/// on the first packed cell read so connections that never read packed rows
+/// hold none.
 pub fn unpacking(conn: &Connection) -> Result<()> {
+    let unpacker = std::panic::AssertUnwindSafe(std::sync::Mutex::new(
+        None::<zstd::bulk::Decompressor<'static>>,
+    ));
     conn.create_scalar_function(
         "unpack",
         2,
         FunctionFlags::SQLITE_UTF8
             | FunctionFlags::SQLITE_DETERMINISTIC
             | FunctionFlags::SQLITE_INNOCUOUS,
-        |context| {
+        move |context| {
             let packed = context.get_raw(0).as_blob()?;
-            let len: i64 = context.get(1)?;
-            unpack(packed, len.max(0) as usize)
-                .map_err(|error| rusqlite::Error::UserFunctionError(Box::new(error)))
+            let len = stored_len(context.get::<i64>(1)?)
+                .map_err(|error| rusqlite::Error::UserFunctionError(Box::new(error)))?;
+            let mut guard = unpacker.0.lock().unwrap_or_else(|e| e.into_inner());
+            let mut out = Vec::new();
+            unpack_into(&mut guard, packed, len, &mut out)
+                .map_err(|error| rusqlite::Error::UserFunctionError(Box::new(error)))?;
+            Ok(out)
         },
     )?;
     Ok(())
@@ -197,5 +207,39 @@ mod tests {
         let item = vec![b'a'; 4096];
         let packed = pack(&mut packer().unwrap(), &item).unwrap().unwrap();
         assert!(unpack(&packed, 4095).is_err());
+    }
+
+    #[test]
+    fn unpack_udf_reuses_context_and_recovers_after_corrupt_inputs() {
+        let conn = Connection::open_in_memory().unwrap();
+        unpacking(&conn).unwrap();
+        let mut comp = packer().unwrap();
+        let payload_a = "alpha payload ".repeat(500);
+        let payload_b = "beta payload ".repeat(900);
+        let packed_a = pack(&mut comp, payload_a.as_bytes()).unwrap().unwrap();
+        let packed_b = pack(&mut comp, payload_b.as_bytes()).unwrap().unwrap();
+
+        let read = |blob: &[u8], len: i64| -> rusqlite::Result<Vec<u8>> {
+            conn.query_row("SELECT unpack(?1, ?2)", rusqlite::params![blob, len], |r| {
+                r.get(0)
+            })
+        };
+
+        assert_eq!(
+            read(&packed_a, payload_a.len() as i64).unwrap(),
+            payload_a.as_bytes()
+        );
+        assert!(read(b"not-a-zstd-frame", 16).is_err());
+        assert!(read(&packed_a, payload_a.len() as i64 - 1).is_err());
+        assert!(read(&packed_a, -1).is_err());
+        assert!(read(&packed_a, i64::MAX).is_err());
+        assert_eq!(
+            read(&packed_b, payload_b.len() as i64).unwrap(),
+            payload_b.as_bytes()
+        );
+        assert_eq!(
+            read(&packed_a, payload_a.len() as i64).unwrap(),
+            payload_a.as_bytes()
+        );
     }
 }

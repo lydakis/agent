@@ -2663,6 +2663,40 @@ impl StepAsk {
         }
     }
 }
+/// What a pure read-only daemon step decided on the reader pool, held until
+/// it finishes and commits in one [`Database::step_run`].
+pub struct DeferredStep {
+    pub capture: Arc<Capture>,
+    pub(crate) facts: audit::Facts,
+    pub(crate) ruled: bool,
+    pub(crate) started_ms: u64,
+}
+/// How a read-only daemon step was planned on a reader connection.
+pub enum StepPlanned {
+    /// Allowed ungated and unconfined: run now and commit in one
+    /// [`Database::step_run`].
+    Deferred(DeferredStep),
+    /// Needs link reading off the runtime thread before planning again.
+    Learn { capture: Arc<Capture> },
+    /// Refused, gated, or confined: fall back to [`Database::step_open`] on
+    /// the writer.
+    Open,
+}
+enum StepDecision {
+    Learn {
+        capture: Arc<Capture>,
+    },
+    Ready {
+        capture: Arc<Capture>,
+        id: String,
+        lifted: bool,
+        confined: bool,
+        ruled: bool,
+        facts: audit::Facts,
+        refusal: Option<(Error, bool)>,
+        gates: Vec<CallGate>,
+    },
+}
 /// How a daemon step was decided, in the store job that decided it.
 pub enum StepOpened {
     /// Allowed, recorded and marked started: the daemon runs it, confined
@@ -2671,6 +2705,10 @@ pub enum StepOpened {
         capture: Arc<Capture>,
         confined: bool,
     },
+    /// Pure read-only step allowed ungated and unconfined on the reader pool;
+    /// nothing written to the store until [`Database::step_run`] commits its
+    /// start and end together.
+    Deferred(DeferredStep),
     /// Refused before it ran, recorded so: what its asker reads.
     Refused { capture: Arc<Capture>, reply: Value },
     /// Put to a gate, as a step its client puts there is: the daemon runs
@@ -16428,22 +16466,15 @@ impl Database {
         tx.commit()?;
         self.stepped(&bot, turn, &request, resumed, data)
     }
-    /// Decide a daemon step of an answered call, as the same call from the
-    /// model would be decided, against what the call captured at its first
-    /// step (`captured`, or read now): validated, ruled, gated and confined
-    /// by one plan. Allowed, it is recorded and marked started in this one
-    /// job: its row in the audit trail, and a `step_decided` event in the
-    /// shape a judge of a later call reads. Refused, it is recorded so.
-    /// Gated, it waits on its gates as a step its client asks about does,
-    /// and on the gates that name its call's tool too when that tool says
-    /// they judge its daemon steps.
-    pub fn step_open(
-        &mut self,
-        ask: &StepAsk,
-        captured: Option<Arc<Capture>>,
+    /// Check that `name`'s call `call_id` of `turn` is waiting to take steps
+    /// at `now_ms`. Returns `(parent_tool, lifted)`.
+    fn verify_step_call(
+        &self,
+        name: &str,
+        turn: i64,
+        call_id: &str,
         now_ms: u64,
-    ) -> Result<StepOpened> {
-        let (name, turn, call_id) = (ask.bot.as_str(), ask.turn, ask.call_id.as_str());
+    ) -> Result<(String, bool)> {
         self.step_turn(name, turn, Some(call_id))?;
         let call: Option<(String, bool, Option<String>, i64, bool, bool)> = self
             .conn
@@ -16476,11 +16507,8 @@ impl Database {
             return fail_with("invalid_step", COMMAND_STEPS);
         }
         // A running turn's answer is held, or taken by the turn, and not
-        // yet stored.
-        let held = self
-            .live
-            .get(&turn)
-            .is_some_and(|live| live.answers.contains_key(call_id) || live.taken.contains(call_id));
+        // yet stored. `held_view` sees both writer `live` and reader `Shared`.
+        let held = self.held_view().answer_held(turn, call_id);
         if answered || held {
             return fail("call_already_answered");
         }
@@ -16492,6 +16520,35 @@ impl Database {
         if !untimed && now_ms >= expires_ms.max(0) as u64 {
             return fail_with("no_pending_call", "the call ran out of time");
         }
+        Ok((parent, lifted))
+    }
+
+    fn step_reused(&self, turn: i64, id: &str, call_id: &str, step: &str) -> Result<()> {
+        let reused: bool = self
+            .conn
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM artifacts WHERE turn=?1 AND call_id=?2)
+                    OR EXISTS(SELECT 1 FROM steps WHERE turn=?1 AND call_id=?2)
+                    OR EXISTS(SELECT 1 FROM approvals WHERE turn=?1 AND call_id=?2)",
+            )?
+            .query_row(params![turn, id], |r| r.get(0))?;
+        if reused {
+            return fail_with(
+                "step_exists",
+                format!("step {step} of {call_id} was asked already"),
+            );
+        }
+        Ok(())
+    }
+
+    fn plan_step(
+        &self,
+        ask: &StepAsk,
+        captured: Option<Arc<Capture>>,
+        now_ms: u64,
+    ) -> Result<StepDecision> {
+        let (name, turn, call_id) = (ask.bot.as_str(), ask.turn, ask.call_id.as_str());
+        let (parent, lifted) = self.verify_step_call(name, turn, call_id, now_ms)?;
         let capture = match captured {
             Some(capture) => capture,
             None => Arc::new(self.capture(turn, call_id)?),
@@ -16509,27 +16566,14 @@ impl Database {
             return fail("workspace_required");
         };
         let id = ask.id();
-        let reused: bool = self
-            .conn
-            .prepare_cached(
-                "SELECT EXISTS(SELECT 1 FROM artifacts WHERE turn=?1 AND call_id=?2)
-                    OR EXISTS(SELECT 1 FROM steps WHERE turn=?1 AND call_id=?2)
-                    OR EXISTS(SELECT 1 FROM approvals WHERE turn=?1 AND call_id=?2)",
-            )?
-            .query_row(params![turn, id], |r| r.get(0))?;
-        if reused {
-            return fail_with(
-                "step_exists",
-                format!("step {} of {call_id} was asked already", ask.step),
-            );
-        }
+        self.step_reused(turn, &id, call_id, &ask.step)?;
         let call = ask.call();
         let folder = std::path::Path::new(workspace);
         if bot
             .links_to_learn(std::slice::from_ref(&call), folder, false)
             .is_some()
         {
-            return Ok(StepOpened::Learn { capture });
+            return Ok(StepDecision::Learn { capture });
         }
         let plan = bot.plan(&call, folder, &capture.rules);
         let refusal = if plan.refused_unasked() {
@@ -16567,6 +16611,79 @@ impl Database {
                 .then(|| (Error::with("approval_refused", NEVER_ASKS), true))
         });
         let facts = audit::of_call(&ask.tool, None, plan.in_sandbox());
+        Ok(StepDecision::Ready {
+            capture,
+            id,
+            lifted,
+            confined: plan.confined(),
+            ruled: plan.ruled(),
+            facts,
+            refusal,
+            gates,
+        })
+    }
+
+    /// Plan a pure read-only daemon step on a reader connection. Allowed,
+    /// ungated, unconfined steps defer all writes to one [`Self::step_run`]
+    /// commit once the read completes; refused, gated, or confined steps
+    /// return [`StepPlanned::Open`] so the writer records them authoritatively.
+    pub fn step_plan(
+        &self,
+        ask: &StepAsk,
+        captured: Option<Arc<Capture>>,
+        now_ms: u64,
+    ) -> Result<StepPlanned> {
+        match self.plan_step(ask, captured, now_ms)? {
+            StepDecision::Learn { capture } => Ok(StepPlanned::Learn { capture }),
+            StepDecision::Ready {
+                capture,
+                confined: false,
+                ruled,
+                facts,
+                refusal: None,
+                gates,
+                ..
+            } if gates.is_empty() => Ok(StepPlanned::Deferred(DeferredStep {
+                capture,
+                facts,
+                ruled,
+                started_ms: now_ms,
+            })),
+            StepDecision::Ready { .. } => Ok(StepPlanned::Open),
+        }
+    }
+
+    /// Decide a daemon step of an answered call, as the same call from the
+    /// model would be decided, against what the call captured at its first
+    /// step (`captured`, or read now): validated, ruled, gated and confined
+    /// by one plan. Allowed, it is recorded and marked started in this one
+    /// job: its row in the audit trail, and a `step_decided` event in the
+    /// shape a judge of a later call reads. Refused, it is recorded so.
+    /// Gated, it waits on its gates as a step its client asks about does,
+    /// and on the gates that name its call's tool too when that tool says
+    /// they judge its daemon steps.
+    pub fn step_open(
+        &mut self,
+        ask: &StepAsk,
+        captured: Option<Arc<Capture>>,
+        now_ms: u64,
+    ) -> Result<StepOpened> {
+        let (turn, call_id) = (ask.turn, ask.call_id.as_str());
+        let (capture, id, lifted, confined, ruled, facts, refusal, gates) =
+            match self.plan_step(ask, captured, now_ms)? {
+                StepDecision::Learn { capture } => return Ok(StepOpened::Learn { capture }),
+                StepDecision::Ready {
+                    capture,
+                    id,
+                    lifted,
+                    confined,
+                    ruled,
+                    facts,
+                    refusal,
+                    gates,
+                } => (capture, id, lifted, confined, ruled, facts, refusal, gates),
+            };
+        let bot = &capture.bot;
         let mut decided = json!({"call_id":id,"step_of":call_id,"name":ask.tool,"daemon":true});
         previewed(&mut decided, &ask.tool, &ask.arguments);
         if let Some((error, denied)) = refusal {
@@ -16604,7 +16721,6 @@ impl Database {
                 capture,
             });
         }
-        let confined = plan.confined();
         if !gates.is_empty() {
             let arguments: Value = serde_json::from_str(&ask.arguments)?;
             let arguments = json!({"arguments":arguments,"audit":facts.to_json(),"daemon":true});
@@ -16629,7 +16745,7 @@ impl Database {
             Some(&ask.step),
             &ask.tool,
             facts,
-            if plan.ruled() { "rule" } else { "nobody" },
+            if ruled { "rule" } else { "nobody" },
             "unknown",
             &ask.arguments,
         )?;
@@ -16652,6 +16768,91 @@ impl Database {
         event(&tx, &bot.name, Some(turn), "step_decided", decided)?;
         tx.commit()?;
         Ok(StepOpened::Run { capture, confined })
+    }
+
+    /// Record a pure read-only daemon step planned by [`Self::step_plan`] in
+    /// one writer commit: verifies the call is still waiting and the step id
+    /// is unused, writes its finished audit row, `steps` row, held output,
+    /// any artifacts, and `step_decided` + `step_completed` events together.
+    pub fn step_run(
+        &mut self,
+        ask: &StepAsk,
+        deferred: &DeferredStep,
+        outcome: &Outcome,
+        error: Option<&str>,
+        now_ms: u64,
+    ) -> Result<()> {
+        let (name, turn, call_id) = (ask.bot.as_str(), ask.turn, ask.call_id.as_str());
+        self.verify_step_call(name, turn, call_id, deferred.started_ms)?;
+        let id = ask.id();
+        self.step_reused(turn, &id, call_id, &ask.step)?;
+        let bot = &deferred.capture.bot;
+        let audit_outcome = match error {
+            Some("step_stopped" | "tool_outcome_unknown") => "interrupted",
+            _ if outcome.failed => "failed",
+            _ => "completed",
+        };
+        let tx = Quick::savepoint(&self.conn)?;
+        let row = audit::insert_finished(
+            &tx,
+            deferred.started_ms as i64,
+            now_ms as i64,
+            bot.bot_id,
+            &bot.name,
+            turn,
+            call_id,
+            Some(&ask.step),
+            &ask.tool,
+            deferred.facts,
+            if deferred.ruled { "rule" } else { "nobody" },
+            audit_outcome,
+            &ask.arguments,
+        )?;
+        tx.prepare_cached(
+            "INSERT INTO steps(turn,call_id,step_of,bot,audit,started_ms,ended_ms)
+             VALUES (?1,?2,?3,?4,?5,?6,?7)",
+        )?
+        .execute(params![
+            turn,
+            id,
+            call_id,
+            bot.name,
+            row,
+            deferred.started_ms as i64,
+            now_ms as i64,
+        ])?;
+        self.held_steps
+            .start(turn, &id, row, &ask.tool, &ask.arguments);
+        self.held_steps
+            .end(turn, &id, &outcome.words(), outcome.failed);
+        for (stream, data) in &outcome.artifacts {
+            artifact::put(&tx, turn, &id, stream, data)?;
+        }
+        for (stream, file) in outcome.files.iter() {
+            artifact::put_file(&tx, turn, &id, stream, file)?;
+        }
+        if self.held_steps.bytes > HELD_STEP_BYTES {
+            write_steps(&tx, &self.held_steps.take(None, HeldOf::Turn))?;
+        }
+        let mut decided = json!({"call_id":id,"step_of":call_id,"name":ask.tool,"daemon":true,
+            "decision":"allow","approvals":[]});
+        previewed(&mut decided, &ask.tool, &ask.arguments);
+        event(&tx, &bot.name, Some(turn), "step_decided", decided)?;
+        let mut completed = json!({"call_id":id,"step_of":call_id,"daemon":true,
+            "ms":(now_ms as i64 - deferred.started_ms as i64).max(0)});
+        if outcome.failed {
+            completed["failed"] = json!(true);
+        }
+        if let Some(metrics) = outcome.metrics {
+            completed["metrics"] = metrics.to_json();
+        }
+        if let Some(error) = error {
+            completed["error"] = json!(error);
+        }
+        event(&tx, &bot.name, Some(turn), "step_completed", completed)?;
+        tx.commit()?;
+        outcome.files.recorded();
+        Ok(())
     }
     /// What a call captures at its first daemon step: see [`Capture`]. The
     /// turn's own folder, model and effort, else the bot's as it was while
@@ -23233,11 +23434,41 @@ impl Database {
         after: Option<i64>,
         limit: usize,
     ) -> Result<Value> {
+        match self.step_calls_reply(name, at, call_id, names, after, limit)? {
+            Reply::Value(value) => Ok(value),
+            Reply::Json(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        }
+    }
+    /// [`Database::step_calls`] encoded once directly to wire JSON bytes.
+    pub fn step_calls_reply(
+        &self,
+        name: &str,
+        at: StepsOf,
+        call_id: &str,
+        names: Option<&[String]>,
+        after: Option<i64>,
+        limit: usize,
+    ) -> Result<Reply> {
+        use std::io::Write as _;
         let snapshot = self.conn.unchecked_transaction()?;
         let bot = self.inspect(name)?;
         let page = self.steps_page(&bot, at, call_id, names, after, limit, None, false)?;
         snapshot.commit()?;
-        Ok(json!({"steps":page.steps,"next_after":page.next}))
+        let mut out = Vec::with_capacity(page.bytes + 64);
+        out.extend_from_slice(br#"{"next_after":"#);
+        match page.next {
+            Some(next) => write!(out, "{next}")?,
+            None => out.extend_from_slice(b"null"),
+        }
+        out.extend_from_slice(br#","steps":["#);
+        for (i, step) in page.steps.iter().enumerate() {
+            if i > 0 {
+                out.push(b',');
+            }
+            out.extend_from_slice(step);
+        }
+        out.extend_from_slice(b"]}");
+        Ok(Reply::Json(out))
     }
     /// The first page of the steps of each of `calls`, a node of the
     /// bot's history and a call its item answers, as [`Database::step_calls`]
@@ -23252,6 +23483,20 @@ impl Database {
         names: Option<&[String]>,
         limit: usize,
     ) -> Result<Value> {
+        match self.calls_steps_reply(name, calls, names, limit)? {
+            Reply::Value(value) => Ok(value),
+            Reply::Json(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        }
+    }
+    /// [`Database::calls_steps`] encoded once directly to wire JSON bytes.
+    pub fn calls_steps_reply(
+        &self,
+        name: &str,
+        calls: &[(i64, String)],
+        names: Option<&[String]>,
+        limit: usize,
+    ) -> Result<Reply> {
+        use std::io::Write as _;
         if calls.is_empty() || calls.len() > 400 {
             return fail_with("invalid_step_calls", "calls names 1 to 400 calls");
         }
@@ -23261,20 +23506,43 @@ impl Database {
             return fail("item_not_in_bot_history");
         }
         let mut room = STEP_PAGE_BYTES;
-        let mut pages = Vec::with_capacity(calls.len());
-        for (node, call_id) in calls {
-            // What names the call's page, as long as it can be.
-            let mut named = json!({"node":node,"call_id":call_id,"steps":[],"next_after":i64::MIN});
-            room = room.saturating_sub(crate::output::encoded_len(&named)? + 1);
+        let mut out = Vec::with_capacity(calls.len() * 128 + 32);
+        out.extend_from_slice(br#"{"calls":["#);
+        let mut encoded_call_id = Vec::with_capacity(64);
+        for (idx, (node, call_id)) in calls.iter().enumerate() {
+            if idx > 0 {
+                out.push(b',');
+            }
+            encoded_call_id.clear();
+            serde_json::to_writer(&mut encoded_call_id, call_id)?;
+            // Exact byte length of {"call_id":...,"next_after":-9223372036854775808,"node":N,"steps":[]} + 1.
+            let wrapper_len =
+                br#"{"call_id":,"next_after":-9223372036854775808,"node":,"steps":[]}"#.len()
+                    + encoded_call_id.len()
+                    + decimal_len(*node);
+            room = room.saturating_sub(wrapper_len + 1);
             let at = StepsOf::Node(*node);
             let page = self.steps_page(&bot, at, call_id, names, None, limit, Some(room), true)?;
             room -= page.bytes;
-            named["steps"] = json!(page.steps);
-            named["next_after"] = json!(page.next);
-            pages.push(named);
+            out.extend_from_slice(br#"{"call_id":"#);
+            out.extend_from_slice(&encoded_call_id);
+            out.extend_from_slice(br#","next_after":"#);
+            match page.next {
+                Some(next) => write!(out, "{next}")?,
+                None => out.extend_from_slice(b"null"),
+            }
+            write!(out, r#","node":{node},"steps":["#)?;
+            for (i, step) in page.steps.iter().enumerate() {
+                if i > 0 {
+                    out.push(b',');
+                }
+                out.extend_from_slice(step);
+            }
+            out.extend_from_slice(b"]}");
         }
+        out.extend_from_slice(b"]}");
         snapshot.commit()?;
-        Ok(json!({"calls":pages}))
+        Ok(Reply::Json(out))
     }
     /// A page of the steps call `call_id` ran, as [`Database::step_calls`]
     /// says, of up to [`STEP_PAGE_BYTES`] as they are sent, at least one
@@ -23331,124 +23599,220 @@ impl Database {
         let (from, to) = steps_range(call_id);
         let names = names.map(|names| json!(names).to_string());
         if room == Some(0) {
-            let some = self
-                .conn
-                .prepare_cached(
-                    "SELECT 1 FROM step_calls WHERE turn=?1 AND call_id>=?2 AND call_id<?3
-                        AND (?4 IS NULL OR name IN (SELECT value FROM json_each(?4)))",
-                )?
-                .exists(params![turn, from, to, names])?;
-            page.next = some.then(|| json!(0));
+            let some = match names {
+                None => self
+                    .conn
+                    .prepare_cached(
+                        "SELECT 1 FROM step_calls WHERE turn=?1 AND call_id>=?2 AND call_id<?3",
+                    )?
+                    .exists(params![turn, from, to])?,
+                Some(names) => self
+                    .conn
+                    .prepare_cached(
+                        "SELECT 1 FROM step_calls WHERE turn=?1 AND call_id>=?2 AND call_id<?3
+                            AND name IN (SELECT value FROM json_each(?4))",
+                    )?
+                    .exists(params![turn, from, to, names])?,
+            };
+            page.next = some.then_some(0);
             return Ok(page);
         }
-        let mut read = self.conn.prepare_cached(concat!(
-            "SELECT id,call_id,name,",
-            unpacked!(text arguments),
-            ",",
-            unpacked!(text output),
-            ",failed FROM step_calls
-             WHERE turn=?1 AND call_id>=?2 AND call_id<?3 AND id>?4
-                AND (?6 IS NULL OR name IN (SELECT value FROM json_each(?6)))
-             ORDER BY id LIMIT ?5"
-        ))?;
-        let rows = read.query_map(
-            params![
-                turn,
-                from,
-                to,
-                after.unwrap_or(0),
-                limit.clamp(1, 1000) as i64 + 1,
-                names
-            ],
-            |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, Option<String>>(4)?,
-                    r.get::<_, Option<bool>>(5)?,
-                ))
-            },
-        )?;
+        // Sort and limit only the 8-byte primary keys via `step_calls_call`
+        // before probing the table by rowid, and unpack packed arguments/outputs
+        // in Rust through one reusable zstd context after checking byte bounds.
+        let mut read_stmt = match &names {
+            None => self.conn.prepare_cached(
+                "WITH keys(id) AS MATERIALIZED (
+                    SELECT id FROM step_calls
+                    WHERE turn=?1 AND call_id>=?2 AND call_id<?3 AND id>?4
+                    ORDER BY id LIMIT ?5
+                 )
+                 SELECT s.id,s.call_id,s.name,s.arguments,s.arguments_packed,
+                    s.output,s.output_packed,s.failed
+                 FROM keys CROSS JOIN step_calls s ON s.id=keys.id",
+            )?,
+            Some(_) => self.conn.prepare_cached(
+                "WITH keys(id) AS MATERIALIZED (
+                    SELECT id FROM step_calls
+                    WHERE turn=?1 AND call_id>=?2 AND call_id<?3 AND id>?4
+                      AND name IN (SELECT value FROM json_each(?6))
+                    ORDER BY id LIMIT ?5
+                 )
+                 SELECT s.id,s.call_id,s.name,s.arguments,s.arguments_packed,
+                    s.output,s.output_packed,s.failed
+                 FROM keys CROSS JOIN step_calls s ON s.id=keys.id",
+            )?,
+        };
+        let limit = limit.clamp(1, 1000);
+        let after_id = after.unwrap_or(0);
+        let mut rows = match &names {
+            None => read_stmt.query(params![turn, from, to, after_id, limit as i64 + 1])?,
+            Some(names) => {
+                read_stmt.query(params![turn, from, to, after_id, limit as i64 + 1, names])?
+            }
+        };
         // Where the next page starts: past the last step this one holds.
-        let resume = |steps: &[(Value, usize)]| {
-            Some(
-                steps
-                    .last()
-                    .map_or(json!(after.unwrap_or(0)), |(step, _)| step["id"].clone()),
-            )
+        let resume = |steps: &[(i64, String, Vec<u8>, usize)]| {
+            Some(steps.last().map_or(after_id, |(id, ..)| *id))
         };
         // The page as its own bytes bound it, then what the history
         // holds said of each of its steps, which counts too.
         let mut bytes = 0;
-        let mut read: Vec<(Value, usize)> = Vec::new();
-        for row in rows {
-            let (id, step, tool, arguments, output, failed) = row?;
-            if read.len() >= limit.clamp(1, 1000) {
+        let mut read: Vec<(i64, String, Vec<u8>, usize)> = Vec::new();
+        let mut unpacker: Option<zstd::bulk::Decompressor<'static>> = None;
+        let mut arg_buf: Vec<u8> = Vec::new();
+        let mut out_buf: Vec<u8> = Vec::new();
+        while let Some(row) = rows.next()? {
+            if read.len() >= limit {
                 page.next = resume(&read);
                 break;
             }
+            let id: i64 = row.get(0)?;
+            let step: String = row.get(1)?;
+            let tool: String = row.get(2)?;
+            let arg_packed: Option<i64> = row.get(4)?;
+            let out_packed: Option<i64> = row.get(6)?;
+            let arg_raw = row.get_ref(3)?;
+            let out_raw = row.get_ref(5)?;
+            let arg_len = match arg_packed {
+                Some(len) => super::pack::stored_len(len)?,
+                None => arg_raw.as_bytes().map_err(rusqlite::Error::from)?.len(),
+            };
+            let out_len = match (out_raw, out_packed) {
+                (rusqlite::types::ValueRef::Null, _) => 0,
+                (_, Some(len)) => super::pack::stored_len(len)?,
+                (raw, None) => raw.as_bytes().map_err(rusqlite::Error::from)?.len(),
+            };
             // What it holds, as few bytes as it can take as sent: past
-            // the room, it is not built.
-            let least =
-                step.len() + tool.len() + arguments.len() + output.as_ref().map_or(0, String::len);
+            // the room, it is not unpacked or built.
+            let least = step.len() + tool.len() + arg_len + out_len;
             if full(bytes + least, read.len()) {
                 page.next = resume(&read);
                 break;
             }
-            let mut kept = json!({"id":id,"call_id":step,"name":tool,"arguments":arguments});
-            if let Some(output) = output {
-                kept["output"] = json!(output);
-                kept["failed"] = json!(failed.unwrap_or(false));
-            }
-            let size = crate::output::encoded_len(&kept)? + 1;
+            let arguments = match arg_packed {
+                Some(_) => std::str::from_utf8(super::pack::unpack_into(
+                    &mut unpacker,
+                    arg_raw.as_blob().map_err(rusqlite::Error::from)?,
+                    arg_len,
+                    &mut arg_buf,
+                )?)
+                .map_err(|_| Error::new("store_item_unreadable"))?,
+                None => std::str::from_utf8(arg_raw.as_bytes().map_err(rusqlite::Error::from)?)
+                    .map_err(|_| Error::new("store_item_unreadable"))?,
+            };
+            let output = match (out_raw, out_packed) {
+                (rusqlite::types::ValueRef::Null, _) => None,
+                (raw, Some(_)) => Some(
+                    std::str::from_utf8(super::pack::unpack_into(
+                        &mut unpacker,
+                        raw.as_blob().map_err(rusqlite::Error::from)?,
+                        out_len,
+                        &mut out_buf,
+                    )?)
+                    .map_err(|_| Error::new("store_item_unreadable"))?,
+                ),
+                (raw, None) => Some(
+                    std::str::from_utf8(raw.as_bytes().map_err(rusqlite::Error::from)?)
+                        .map_err(|_| Error::new("store_item_unreadable"))?,
+                ),
+            };
+            let failed: Option<bool> = row.get(7)?;
+            let kept = encode_step_json(id, &step, &tool, arguments, output, failed)?;
+            let size = kept.len() + 1;
             if full(bytes + size, read.len()) {
                 page.next = resume(&read);
                 break;
             }
             bytes += size;
-            read.push((kept, size));
+            read.push((id, step, kept, size));
         }
+        drop(rows);
         let from = match at {
             StepsOf::Node(node) => Some(node),
             StepsOf::Turn(_) => head,
         };
-        let named: Vec<&str> = (read.iter())
-            .filter_map(|(step, _)| step["call_id"].as_str())
-            .collect();
+        let named: Vec<&str> = read.iter().map(|(_, step, ..)| step.as_str()).collect();
         let mut related = match named.is_empty() {
             true => HashMap::new(),
             false => self.relations_on_steps(bot.bot_id, head, from, turn, call_id, &named)?,
         };
-        for (mut kept, size) in read {
-            let relations = kept["call_id"]
-                .as_str()
-                .and_then(|step| related.remove(step));
+        let mut last_id = None;
+        for (id, step, mut kept, size) in read {
+            let relations = related.remove(&step);
+            let rel_bytes = match &relations {
+                Some(relations) => Some(serde_json::to_vec(relations)?),
+                None => None,
+            };
             let size = size
-                + match &relations {
-                    Some(relations) => {
-                        crate::output::encoded_len(relations)? + r#","relations":"#.len()
-                    }
+                + match &rel_bytes {
+                    Some(rel) => rel.len() + r#","relations":"#.len(),
                     None => 0,
                 };
             if full(page.bytes + size, page.steps.len()) {
-                page.next = Some(match page.steps.last() {
-                    Some(step) => step["id"].clone(),
-                    None => json!(after.unwrap_or(0)),
-                });
+                page.next = Some(last_id.unwrap_or(after_id));
                 break;
             }
             page.bytes += size;
-            if let Some(relations) = relations {
-                kept["relations"] = json!(relations);
+            if let Some(rel) = rel_bytes {
+                kept.pop();
+                kept.extend_from_slice(br#","relations":"#);
+                kept.extend_from_slice(&rel);
+                kept.push(b'}');
             }
+            last_id = Some(id);
             page.steps.push(kept);
         }
         Ok(page)
     }
+    /// Batched counterpart of [`Database::calls_stepped`] for a multi-node
+    /// `history_items` request: one indexed probe on `stepped_calls` instead of
+    /// one query per node. Falls back to `calls_stepped` for single-node reads.
+    fn calls_stepped_batch(&self, wanted: &[i64]) -> Result<HashMap<i64, Vec<String>>> {
+        let mut by_node: HashMap<i64, Vec<String>> = HashMap::new();
+        if wanted.len() == 1 {
+            let calls = self.calls_stepped(wanted[0])?;
+            if !calls.is_empty() {
+                by_node.insert(wanted[0], calls);
+            }
+            return Ok(by_node);
+        }
+        use std::fmt::Write as _;
+        let mut list = String::with_capacity(wanted.len() * 10 + 2);
+        list.push('[');
+        for (i, &node) in wanted.iter().enumerate() {
+            if i > 0 {
+                list.push(',');
+            }
+            let _ = write!(&mut list, "{node}");
+        }
+        list.push(']');
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT c.node,c.call_id FROM stepped_calls c
+             WHERE c.node IN (SELECT value FROM json_each(?1))
+               AND NOT EXISTS(SELECT 1 FROM processes p WHERE p.turn=c.turn
+                   AND p.call_id=c.call_id AND p.status='running')",
+        )?;
+        let rows = stmt.query_map([list], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (node, call_id) = row?;
+            by_node.entry(node).or_default().push(call_id);
+        }
+        Ok(by_node)
+    }
     /// Fetch a byte-bounded batch after one ancestry walk for all requested IDs.
     pub fn history_items(&self, name: &str, wanted: &[i64]) -> Result<Value> {
+        match self.history_items_reply(name, wanted)? {
+            crate::output::Reply::Value(value) => Ok(value),
+            crate::output::Reply::Json(json) => Ok(serde_json::from_slice(&json)?),
+        }
+    }
+    /// Fetch a byte-bounded batch encoded once as `Reply::Json`, skipping
+    /// SQLite JSON1 `PICTURELESS` rewriting, N+1 `stepped_calls`/`cut_replies`
+    /// queries, and `serde_json::Value` round-trips on normal single-line items.
+    pub fn history_items_reply(&self, name: &str, wanted: &[i64]) -> Result<crate::output::Reply> {
         use std::collections::HashSet;
         if wanted.is_empty() || wanted.len() > 400 {
             return fail_with("invalid_history_limit", "nodes must name 1 to 400 nodes");
@@ -23468,27 +23832,29 @@ impl Database {
         // What the history holds said of each, read for the page at once.
         let (mut related, more) =
             self.relations_on(bot.bot_id, head, wanted, relations::PER_ENTRY)?;
-        let mut items = Vec::new();
-        let mut bytes = 0;
+        let mut stepped_by_node = self.calls_stepped_batch(wanted)?;
         let maximum = crate::output::MAX_EVENT - 1024;
-        // Check the encoded blob length in SQLite before allocating it. An
-        // unrenderable item gets its own error; adjacent items remain readable.
-        // A prompt another bot's turn or a named client sent says so. The
-        // bound is on the item as read, its pictures left out.
+        // Skip SQLite JSON1 `PICTURELESS`: for `length <= maximum` (99.9% of
+        // items), `OR` short-circuits and `instr` never scans the blob. Large
+        // blobs containing `"image"` are returned so Rust can strip inline
+        // pictures and re-check the stripped size against `maximum`.
         let mut query = self.conn.prepare_cached(&format!(
-            "SELECT CASE WHEN length(n.item)<=?2 THEN n.item END,s.bot,s.turn,s.bot_id,s.origin,
-                s.person,s.quotes,n.written_ms,s.attached,n.message,m.bot,x.node IS NOT NULL,
-                s.spoken IS NOT NULL,
-                (SELECT c.changes FROM metadata_changes c WHERE c.message=n.message)
-             FROM (SELECT id,{PICTURELESS} AS item,written_ms,message FROM
-                (SELECT n.id,COALESCE(d.item,{N_ITEM}) AS item,n.written_ms,n.message FROM nodes n LEFT JOIN declined d ON d.node=n.id WHERE n.id=?1)) n
-             LEFT JOIN senders s ON s.node=n.id LEFT JOIN messages m ON m.id=n.message
-             LEFT JOIN stop_notes x ON x.node=n.id"
+            "SELECT CASE WHEN length(n.item)<=?2 OR instr(n.item,X'696d616765')>0 THEN n.item END,
+                s.bot,s.turn,s.bot_id,s.origin,s.person,s.quotes,n.written_ms,s.attached,n.message,
+                m.bot,x.node IS NOT NULL,s.spoken IS NOT NULL,mc.changes,cr.facts
+             FROM (SELECT n.id,COALESCE(d.item,{N_ITEM}) AS item,n.written_ms,n.message
+                   FROM nodes n LEFT JOIN declined d ON d.node=n.id WHERE n.id=?1) n
+             LEFT JOIN senders s ON s.node=n.id
+             LEFT JOIN messages m ON m.id=n.message
+             LEFT JOIN stop_notes x ON x.node=n.id
+             LEFT JOIN metadata_changes mc ON mc.message=n.message
+             LEFT JOIN cut_replies cr ON cr.node=n.id"
         ))?;
-        let mut cuts = self
-            .conn
-            .prepare_cached("SELECT facts FROM cut_replies WHERE node=?")?;
-        for &node in wanted {
+        let mut out = Vec::with_capacity(wanted.len().min(64) * 512 + 32);
+        out.extend_from_slice(br#"{"items":["#);
+        let mut entry_buf = Vec::with_capacity(4096);
+        let mut bytes = 0usize;
+        for (count, &node) in wanted.iter().enumerate() {
             type Row = (
                 Option<Vec<u8>>,
                 Option<String>,
@@ -23503,6 +23869,7 @@ impl Database {
                 Option<String>,
                 bool,
                 bool,
+                Option<String>,
                 Option<String>,
             );
             let (
@@ -23520,6 +23887,7 @@ impl Database {
                 stop_note,
                 spoken,
                 metadata,
+                cut,
             ): Row = query.query_row(params![node, maximum as i64], |r| {
                 Ok((
                     r.get(0)?,
@@ -23536,15 +23904,35 @@ impl Database {
                     r.get(11)?,
                     r.get(12)?,
                     r.get(13)?,
+                    r.get(14)?,
                 ))
             })?;
-            let mut entry = match raw {
-                Some(raw) => json!({"node":node,"item":serde_json::from_slice::<Value>(&raw)?}),
-                None => json!({"node":node,"error":"item_too_large"}),
+            let item_bytes: Option<Vec<u8>> = match raw {
+                None => None,
+                Some(raw) => {
+                    let may_have_picture = memchr::memmem::find(&raw, b"input_image").is_some()
+                        || memchr::memmem::find(&raw, b"base64").is_some();
+                    if raw.len() > maximum && !may_have_picture {
+                        None
+                    } else if !may_have_picture
+                        && memchr::memchr2(b'\n', b'\r', &raw).is_none()
+                        && raw.first() == Some(&b'{')
+                        && raw.last() == Some(&b'}')
+                    {
+                        Some(raw)
+                    } else {
+                        let mut val: Value = serde_json::from_slice(&raw)?;
+                        if may_have_picture {
+                            strip_item_pictures(&mut val);
+                        }
+                        let encoded = serde_json::to_vec(&val)?;
+                        (encoded.len() <= maximum).then_some(encoded)
+                    }
+                }
             };
+            let mut entry = json!({"node": node});
             // The calls it answers that ran steps, which `step_calls` reads.
-            let stepped = self.calls_stepped(node)?;
-            if !stepped.is_empty() {
+            if let Some(stepped) = stepped_by_node.remove(&node) {
                 entry["stepped"] = json!(stepped);
             }
             // When it was written: none for items older than the store
@@ -23570,10 +23958,7 @@ impl Database {
             }
             // A reply the model's output cap cut: what cut it, and what of
             // it was kept beside the item, which the model is not sent.
-            if let Some(facts) = cuts
-                .query_row([node], |r| r.get::<_, String>(0))
-                .optional()?
-            {
+            if let Some(facts) = cut {
                 entry["cut"] = serde_json::from_str(&facts)?;
             }
             if let Some(relations) = related.remove(&node) {
@@ -23592,21 +23977,40 @@ impl Database {
                 attached.unwrap_or(false),
                 spoken,
             );
-            let mut size = serde_json::to_vec(&entry)?.len();
+            entry_buf.clear();
+            serde_json::to_writer(&mut entry_buf, &entry)?;
+            entry_buf.pop(); // strip trailing '}'
+            match item_bytes {
+                Some(ref raw) => {
+                    entry_buf.extend_from_slice(br#","item":"#);
+                    entry_buf.extend_from_slice(raw);
+                    entry_buf.push(b'}');
+                }
+                None => entry_buf.extend_from_slice(br#","error":"item_too_large"}"#),
+            }
+            let mut size = entry_buf.len();
             // Leave room for the protocol envelope, including extra escaping
             // or wrapper bytes beyond the stored representation.
             if size > maximum {
-                entry = json!({"node":node,"error":"item_too_large"});
-                size = serde_json::to_vec(&entry)?.len();
+                entry_buf.clear();
+                serde_json::to_writer(
+                    &mut entry_buf,
+                    &json!({"node":node,"error":"item_too_large"}),
+                )?;
+                size = entry_buf.len();
             }
-            if !items.is_empty() && bytes + size > 768 * 1024 {
+            if count > 0 && bytes + size > 768 * 1024 {
                 break;
             }
+            if count > 0 {
+                out.push(b',');
+            }
+            out.extend_from_slice(&entry_buf);
             bytes += size;
-            items.push(entry);
         }
+        out.extend_from_slice(b"]}");
         snapshot.commit()?;
-        Ok(json!({"items":items}))
+        Ok(crate::output::Reply::Json(out))
     }
     /// Counts a controller reads instead of scanning: parked turns and
     /// running background commands, both from the active-status indexes.
@@ -25044,9 +25448,58 @@ const STEP_PAGE_BYTES: usize = 768 * 1024;
 /// A page of a call's steps ([`Database::steps_page`]), the bytes it
 /// holds, and where the next starts when there is more.
 struct StepsPage {
-    steps: Vec<Value>,
-    next: Option<Value>,
+    steps: Vec<Vec<u8>>,
+    next: Option<i64>,
     bytes: usize,
+}
+/// Number of ASCII bytes in the decimal formatting of `n`.
+fn decimal_len(n: i64) -> usize {
+    let mut mag = n.unsigned_abs();
+    let mut len = if n < 0 { 2 } else { 1 };
+    while mag >= 10 {
+        mag /= 10;
+        len += 1;
+    }
+    len
+}
+/// Encode a single step entry directly to wire JSON bytes in canonical
+/// key order (`arguments`, `call_id`, [`failed`], `id`, `name`, [`output`]),
+/// matching `serde_json::to_vec` byte-for-byte without building a `Value`.
+fn encode_step_json(
+    id: i64,
+    call_id: &str,
+    name: &str,
+    arguments: &str,
+    output: Option<&str>,
+    failed: Option<bool>,
+) -> Result<Vec<u8>> {
+    use std::io::Write as _;
+    let cap = 64 + call_id.len() + name.len() + arguments.len() + output.map_or(0, str::len);
+    let mut out = Vec::with_capacity(cap);
+    out.extend_from_slice(br#"{"arguments":"#);
+    serde_json::to_writer(&mut out, arguments)?;
+    out.extend_from_slice(br#","call_id":"#);
+    serde_json::to_writer(&mut out, call_id)?;
+    if let Some(output) = output {
+        out.extend_from_slice(if failed.unwrap_or(false) {
+            br#","failed":true,"id":"#
+        } else {
+            br#","failed":false,"id":"#
+        });
+        write!(out, "{id}")?;
+        out.extend_from_slice(br#","name":"#);
+        serde_json::to_writer(&mut out, name)?;
+        out.extend_from_slice(br#","output":"#);
+        serde_json::to_writer(&mut out, output)?;
+        out.push(b'}');
+    } else {
+        out.extend_from_slice(br#","id":"#);
+        write!(out, "{id}")?;
+        out.extend_from_slice(br#","name":"#);
+        serde_json::to_writer(&mut out, name)?;
+        out.push(b'}');
+    }
+    Ok(out)
 }
 /// The keys of call `call_id`'s steps, `call_id/step`: from just past
 /// the slash to just before the character after it.
@@ -26658,6 +27111,72 @@ THEN CASE WHEN json_extract(CAST(item AS TEXT),'$.role')='user' AND json_type(CA
         FROM json_each(CAST(item AS TEXT),'$.output') AS p))) AS BLOB)
     ELSE item END
 ELSE item END";
+/// Rust counterpart of [`PICTURELESS`] for [`Database::history_items_reply`]:
+/// strips inline base64 / data-URL picture payloads in place and records
+/// `omitted_bytes` identically to the SQLite JSON1 expression.
+fn strip_picture_part(part: &mut Value) {
+    let Some(obj) = part.as_object_mut() else {
+        return;
+    };
+    match obj.get("type").and_then(Value::as_str) {
+        Some("input_image") => {
+            if let Some(url) = obj.get("image_url").and_then(Value::as_str)
+                && url
+                    .as_bytes()
+                    .get(..5)
+                    .is_some_and(|p| p.eq_ignore_ascii_case(b"data:"))
+            {
+                let comma = url.find(',').map_or(0, |i| i + 1);
+                let omitted = url[comma..].chars().count();
+                let prefix = url[..comma].to_owned();
+                obj.insert("image_url".into(), Value::String(prefix));
+                obj.insert("omitted_bytes".into(), json!(omitted));
+            }
+        }
+        Some("image") => {
+            if let Some(source) = obj.get_mut("source").and_then(Value::as_object_mut)
+                && source.get("type").and_then(Value::as_str) == Some("base64")
+            {
+                let omitted = match source.get("data") {
+                    Some(Value::String(s)) => json!(s.chars().count()),
+                    Some(Value::Null) | None => Value::Null,
+                    Some(other) => json!(other.to_string().chars().count()),
+                };
+                source.insert("data".into(), Value::String(String::new()));
+                obj.insert("omitted_bytes".into(), omitted);
+            }
+        }
+        _ => {}
+    }
+}
+fn strip_item_pictures(item: &mut Value) {
+    let Some(obj) = item.as_object_mut() else {
+        return;
+    };
+    if obj.get("role").and_then(Value::as_str) == Some("user") {
+        if let Some(content) = obj.get_mut("content").and_then(Value::as_array_mut) {
+            for block in content {
+                if block.get("type").and_then(Value::as_str) == Some("tool_result") {
+                    if let Some(inner) = block.get_mut("content").and_then(Value::as_array_mut) {
+                        for part in inner {
+                            strip_picture_part(part);
+                        }
+                    }
+                } else {
+                    strip_picture_part(block);
+                }
+            }
+        }
+    } else if matches!(
+        obj.get("type").and_then(Value::as_str),
+        Some("function_call_output" | "custom_tool_call_output")
+    ) && let Some(output) = obj.get_mut("output").and_then(Value::as_array_mut)
+    {
+        for part in output {
+            strip_picture_part(part);
+        }
+    }
+}
 /// The bot's oldest queued turn now waits only for a slot. Returns the
 /// promoted message id, if any, for `ready_lag` tracking.
 fn promote(tx: &Connection, bot: &str) -> Result<Option<i64>> {
@@ -31054,6 +31573,20 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_picture_url_with_a_wide_character_near_its_start_is_kept() {
+        // "€" spans bytes 4..7, so byte 5 is not a character boundary.
+        let mut part = json!({"type": "input_image", "image_url": "abcd€ef"});
+        strip_picture_part(&mut part);
+        assert_eq!(part, json!({"type": "input_image", "image_url": "abcd€ef"}));
+        let mut part = json!({"type": "input_image", "image_url": "DATA:image/png;base64,QUJD"});
+        strip_picture_part(&mut part);
+        assert_eq!(
+            part,
+            json!({"type": "input_image", "image_url": "DATA:image/png;base64,", "omitted_bytes": 4})
+        );
+    }
 
     #[test]
     fn a_checkpoint_counts_as_pinned_only_against_its_own_side_s_last() {
