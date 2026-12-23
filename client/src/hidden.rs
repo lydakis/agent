@@ -1,21 +1,39 @@
 //! The folders kept from agents: no sandboxed command reads, writes, links
 //! or renames what is in them, and nothing read for an agent outside its
 //! sandbox (the daemon's `read` tool, a client's template `file()`) gives
-//! it back. `~/.agent/keys`, the keys the CLI starts the daemon with and
-//! the ChatGPT sign-ins, is always one, and so is `~/.agent/sonny/programs`, the programs Sonny's
-//! tool host runs as the person, and `~/.agent/sonny/secrets`, the secrets
-//! the person gives agents, each of which reads its own again by its
-//! `readable` setting; the person adds more as `[sandbox] unreadable`.
+//! it back. `keys` in the agent's home, the keys the CLI starts the daemon
+//! with and the ChatGPT sign-ins, is always one, and so are `programs`, the
+//! programs Sonny's tool host runs as the person, and `secrets`, the
+//! secrets the person gives agents, each of which reads its own again by
+//! its `readable` setting; so are all three in agent's own default home
+//! where another is the agent's ([`crate::config::homes`]) and they are
+//! there. The person adds more as `[sandbox] unreadable`.
 use std::path::PathBuf;
 
-/// `~/.agent/keys`, Sonny's programs and secrets and the folders `config` lists, as
-/// named: the agent CLI starts the daemon with each as `--unreadable`,
-/// which makes the missing.
+/// The keys, programs and secrets of the homes and the folders `config`
+/// lists, as named: the agent CLI starts the daemon with each as
+/// `--unreadable`, which makes the missing.
 pub fn folders(config: &crate::config::Config) -> Vec<PathBuf> {
-    (crate::env_file::folder().into_iter())
-        .chain(crate::config::programs())
-        .chain(crate::config::secrets())
+    own()
+        .into_iter()
         .chain(crate::config::unreadable(config))
+        .collect()
+}
+
+/// `keys`, `programs` and `secrets` in the agent's home, and in each other
+/// of [`crate::config::homes`] where each is there, so none is made in
+/// another program's home.
+fn own() -> Vec<PathBuf> {
+    own_in(&crate::config::homes())
+}
+
+/// [`own`] for `homes`, the agent's own first.
+fn own_in(homes: &[PathBuf]) -> Vec<PathBuf> {
+    let names = ["keys", "programs", "secrets"];
+    (homes.iter().enumerate())
+        .flat_map(|(at, home)| names.map(|name| (at, home.join(name))))
+        .filter(|(at, folder)| *at == 0 || folder.is_dir())
+        .map(|(_, folder)| folder)
         .collect()
 }
 
@@ -62,4 +80,26 @@ pub fn opened(file: &impl std::os::fd::AsRawFd) -> Option<PathBuf> {
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn opened(_: &impl std::os::fd::AsRawFd) -> Option<PathBuf> {
     None
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn agents_default_homes_keys_programs_and_secrets_are_kept_once_there() {
+        // This test binary's own home, never the person's.
+        let home = crate::test_home::made().unwrap();
+        let names = ["keys", "programs", "secrets"];
+        let mine = names.map(|name| home.join(".agent").join(name));
+        assert_eq!(crate::config::homes(), [home.join(".agent")]);
+        assert_eq!(super::own(), mine);
+        // A client's home with agent's beside it: agent's is named only
+        // where each is there, so nothing is made in it.
+        let client = home.join(".client");
+        let homes = [client.clone(), home.join(".agent")];
+        let its = names.map(|name| client.join(name));
+        std::fs::create_dir_all(home.join(".agent/keys")).unwrap();
+        assert_eq!(super::own_in(&homes), [its.as_slice(), &mine[..1]].concat());
+        std::fs::remove_dir_all(home.join(".agent/keys")).unwrap();
+        assert_eq!(super::own_in(&homes), its);
+    }
 }

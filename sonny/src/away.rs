@@ -6,7 +6,7 @@
 //! The person is here when they use Sonny: a key, a click, a paste or focus
 //! in any window ([`crate::used::Marks`]), or a message through `sonny acp`,
 //! as from a chat bridge. Each use touches one file,
-//! `~/.agent/sonny/present`. With no window open and no message, nothing
+//! `~/.sonny/present`. With no window open and no message, nothing
 //! touches it, so they are away.
 //!
 //! Sonny's scheduler, which runs whether or not a window is open, looks at
@@ -14,7 +14,7 @@
 //! default, 0 never) have passed since it was touched, it runs `sonny away`,
 //! which attaches a note to every lead, starting no turn: the person is
 //! away since then. It keeps which leads it tells, and since when, in
-//! `~/.agent/sonny/away`, written before the first note: a lead the daemon
+//! `~/.sonny/away`, written before the first note: a lead the daemon
 //! did not answer for is told again the next minute, under the same request
 //! ID, until every lead answered, or with its back note when the person is
 //! back first. Every change to the file is made under a lock beside it, so
@@ -32,7 +32,7 @@
 //!
 //! Both notes say what happened and nothing about what to do: the lead's
 //! role says that. Leads of the daemon the scheduler reaches by default
-//! (`AGENT_SOCKET`, else that of `AGENT_STORE` or `~/.agent/state.sqlite`)
+//! (`AGENT_SOCKET`, else that of `AGENT_STORE` or `~/.sonny/state.sqlite`)
 //! are told, and that daemon, kept in the file, hears they are back.
 use agent_client::Client;
 use serde_json::{Map, Value, json};
@@ -47,7 +47,7 @@ pub const ORIGIN: &str = "sonny.away";
 
 /// Sonny's own folder.
 fn folder() -> Option<PathBuf> {
-    crate::own::folder()
+    agent_client::config::home()
 }
 
 /// The file each use touches.
@@ -60,7 +60,7 @@ fn away_file() -> Option<PathBuf> {
     Some(folder()?.join("away"))
 }
 
-/// What `~/.agent/sonny/away` keeps.
+/// What `~/.sonny/away` keeps.
 #[derive(Debug, Clone, PartialEq)]
 struct Away {
     /// When the person last used Sonny before the latest absence the leads
@@ -227,16 +227,14 @@ pub fn glance(text: &str) -> Option<&'static str> {
 }
 
 /// The socket of the daemon Sonny reaches by default (`AGENT_SOCKET`, else
-/// that of `AGENT_STORE` or `~/.agent/state.sqlite`).
+/// that of `AGENT_STORE` or `~/.sonny/state.sqlite`).
 fn socket() -> Result<PathBuf, String> {
     Ok(match std::env::var_os("AGENT_SOCKET") {
         Some(socket) => PathBuf::from(socket),
         None => {
             let store = match std::env::var_os("AGENT_STORE") {
                 Some(store) => PathBuf::from(store),
-                None => folder()
-                    .and_then(|sonny| Some(sonny.parent()?.join("state.sqlite")))
-                    .ok_or("no HOME")?,
+                None => folder().ok_or("no HOME")?.join("state.sqlite"),
             };
             agent_client::socket::default_socket(&store).map_err(|e| e.to_string())?
         }
@@ -300,7 +298,7 @@ pub fn cli() -> i32 {
     }
 }
 
-/// Change what `~/.agent/sonny/away` keeps, as one step among every
+/// Change what `~/.sonny/away` keeps, as one step among every
 /// Sonny's: a window's look and the scheduler each read, change and write
 /// it, and one's write never undoes another's. `change` gets what it keeps
 /// and gives what it keeps next, none to have it go.
@@ -320,7 +318,7 @@ fn change<T>(change: impl FnOnce(Option<Away>) -> (Option<Away>, T)) -> Result<T
     Ok(out)
 }
 
-/// Hold the lock beside `~/.agent/sonny/away` until the guard goes.
+/// Hold the lock beside `~/.sonny/away` until the guard goes.
 fn lock() -> Result<std::fs::File, String> {
     let file = away_file().ok_or("no HOME")?;
     if let Some(dir) = file.parent() {
@@ -564,6 +562,23 @@ mod tests {
     use super::*;
 
     const AT: i64 = 1_795_000_000_000;
+
+    #[test]
+    fn the_daemon_reached_by_default_is_that_of_the_store_in_sonnys_home() {
+        // Only where neither is set, as in CI: a shell an agent runs tests
+        // in may name its own daemon.
+        if ["AGENT_SOCKET", "AGENT_STORE"]
+            .iter()
+            .any(|name| std::env::var_os(name).is_some())
+        {
+            return;
+        }
+        let store = agent_client::config::home().unwrap().join("state.sqlite");
+        assert_eq!(
+            socket(),
+            Ok(agent_client::socket::default_socket(&store).unwrap())
+        );
+    }
 
     #[test]
     fn the_person_is_away_once_the_minutes_pass_and_told_once_for_each_absence() {

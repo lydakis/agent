@@ -4,7 +4,7 @@
 //! rather than let the page load `file://`. A `file://` page loads any
 //! `file://` it names, in a frame or an image, which the browser reads as
 //! the person, so a page the agent wrote showed a file kept from agents
-//! (`~/.agent/keys`) in a screenshot; a page from a web address loads no
+//! (`~/.sonny/keys`) in a screenshot; a page from a web address loads no
 //! `file://` at all. Each file the server sends is judged as opened: a
 //! file, anywhere the agent's sandbox reads, not in a folder kept from
 //! agents ([`agent_client::hidden`]). The path after the server's secret

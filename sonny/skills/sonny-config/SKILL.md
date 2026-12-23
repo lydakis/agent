@@ -1,6 +1,6 @@
 ---
 name: sonny-config
-description: Where Sonny and its agent daemon keep their settings, every key of ~/.agent/config.toml with its values and default, a project's own file, and which folders an agent's sandbox writes, and how a profile sets the model, tools and sandbox an agent starts with. Read before changing or explaining a setting, or when the sandbox keeps a command out of a folder it needs, instead of looking it up elsewhere.
+description: Where Sonny and its agent daemon keep their settings, every key of ~/.sonny/config.toml with its values and default, a project's own file, and which folders an agent's sandbox writes, and how a profile sets the model, tools and sandbox an agent starts with. Read before changing or explaining a setting, or when the sandbox keeps a command out of a folder it needs, instead of looking it up elsewhere.
 ---
 
 # Sonny's settings
@@ -11,7 +11,7 @@ each setting is; what to set is the person's call.
 
 ## Where they live
 
-- `~/.agent/config.toml`: the settings below, for every project. `/config`
+- `~/.sonny/config.toml`: the settings below, for every project. `/config`
   in Sonny lists and changes those a person changes, under its groups by
   the plain names the table's last column gives; those that only tune are
   set in the file alone. A key set back to its default has its line taken
@@ -19,7 +19,7 @@ each setting is; what to set is the person's call.
   stay. A setting is read when its time comes (a new agent, a new turn);
   one marked "read when it starts" waits for the daemon or Sonny to start
   again (`sonny agent shutdown` stops the daemon; Sonny starts it).
-- `~/.agent/keys/env`: provider keys only, one `NAME=value` a line, readable by
+- `~/.sonny/keys/env`: provider keys only, one `NAME=value` a line, readable by
   the person alone. `sonny setup --provider NAME --key-stdin` puts a key
   there; never write one anywhere else (see the sonny-setup skill).
 - `.agents/project.toml` in a project's folder: that project's own picks,
@@ -72,7 +72,7 @@ each setting is; what to set is the person's call.
   no sandboxed command reads, writes, links or renames and the `read` tool
   refuses, as Codex's `deny_read` (`unreadable = ["~/.aws"]`). Empty by
   default, so agents can use what the person keeps at home, such as a
-  browser's session cookies; `~/.agent/keys` is always unreadable. A
+  browser's session cookies; `~/.sonny/keys` is always unreadable. A
   folder not there yet is made, private. Read when the daemon starts.
 - `[context_windows]` in the config: a model's context window in
   tokens, which sets when its agents compact, by `PROVIDER/MODEL` with `*`
@@ -90,7 +90,7 @@ each setting is; what to set is the person's call.
   restart. A tier listed here that the provider refuses
   fails that call as `provider_speed_refused`, never retried at standard:
   list only what the provider documents.
-- The price sheet, `~/.agent/prices.toml`, or the file the config's
+- The price sheet, `~/.sonny/prices.toml`, or the file the config's
   `prices = "~/path/sheet.toml"` names: what a million tokens cost, which
   `/usage` turns into each model's cost and a total, by `PROVIDER/MODEL`
   with `*` wildcards, the most specific pattern winning, one row each:
@@ -103,7 +103,7 @@ each setting is; what to set is the person's call.
   included, is past `above` tokens is priced at those rates, on a `/usage`
   row of its own. Nothing is bundled: take the numbers from the provider's
   own pricing page. Read at each `/usage` refresh.
-- Command rules are not in the config: `~/.agent/rules/*.rules` holds
+- Command rules are not in the config: `~/.sonny/rules/*.rules` holds
   Codex-style `prefix_rule(pattern = ["mcpx"], decision = "allow")` lines
   (`allow` runs outside the sandbox without asking, `prompt` always asks,
   `forbidden` never runs, with a `justification`); `timeout`, `nice`,
@@ -190,9 +190,9 @@ key `profile`:
   `executablePath` in agent-browser's file), headless unless the file says
   `"headed": true`. To start it again
   from the person's profile, change `browser_profile` (another name, then
-  back) or remove `~/.agent/sonny/links/NAME/chrome`.
+  back) or remove `~/.sonny/linked/NAME/chrome`.
 
-## ~/.agent/config.toml
+## ~/.sonny/config.toml
 
 A key `table.key` goes under `[table]`; a bare key goes at the top.
 

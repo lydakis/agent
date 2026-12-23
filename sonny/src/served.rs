@@ -310,7 +310,7 @@ fn agents_of(agents: &Value, call: Made) -> Result<Vec<Made>, String> {
 /// The most of the person's model notes the start tool carries.
 const NOTED_BYTES: usize = 2048;
 
-/// The models the person wrote a note on in `~/.agent/models`, each with
+/// The models the person wrote a note on in `~/.sonny/models`, each with
 /// its note, for the start tool's model parameter; none, the command that
 /// lists every model. Only their own lines: discovery's catalog notes what
 /// the providers report, not what the person thinks of a model.

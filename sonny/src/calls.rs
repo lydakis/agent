@@ -233,7 +233,7 @@ fn in_home(program: &str) -> bool {
     };
     let named = std::path::Path::new(folder).file_name();
     matches!(folder, "$AGENT_HOME" | "${AGENT_HOME}")
-        || named.is_some_and(|name| name == ".agent")
+        || named.is_some_and(|name| name == ".agent" || name == ".sonny")
         || named.is_some_and(|name| {
             agent_client::config::home().is_some_and(|home| home.file_name() == Some(name))
         })
@@ -1913,7 +1913,7 @@ Keep the rest.'"#,
     #[test]
     fn memory_and_trigger_scripts_say_what_they_did() {
         let saved = said_or_none(
-            r#""$HOME/.agent/memory" save flow --type user -- -"#,
+            r#""$HOME/.sonny/memory" save flow --type user -- -"#,
             r#"{"duplicate":true,"saved":"flow"}"#,
         );
         assert_eq!(
@@ -1922,7 +1922,7 @@ Keep the rest.'"#,
         );
         assert!(saved.under.is_empty() && saved.output.is_none());
         let read = said_or_none(
-            r#""$HOME/.agent/memory" read flow --user"#,
+            r#""$HOME/.sonny/memory" read flow --user"#,
             r#"{"read":"flow","reads":3}"#,
         );
         assert_eq!(
@@ -1930,7 +1930,7 @@ Keep the rest.'"#,
             ("Read from memory", "flow")
         );
         let refused = said_or_none(
-            r#"~/.agent/automation add --bot shop.lead --cron '0 9 * * 1' -- Brief me"#,
+            r#"~/.sonny/automation add --bot shop.lead --cron '0 9 * * 1' -- Brief me"#,
             r#"{"error":"automations_unsupported","detail":"needs macOS"}"#,
         );
         assert_eq!(refused.verb, "Added the automation");
@@ -1939,7 +1939,7 @@ Keep the rest.'"#,
         let under: Vec<String> = refused.under.iter().map(text).collect();
         assert_eq!(under, ["Brief me", "needs macOS (automations_unsupported)"]);
         let removed = said_or_none(
-            r#""$HOME/.agent/automation" remove watch"#,
+            r#""$HOME/.sonny/automation" remove watch"#,
             r#"{"removed":"watch"}"#,
         );
         assert_eq!(

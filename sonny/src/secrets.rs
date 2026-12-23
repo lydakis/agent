@@ -209,7 +209,7 @@ pub fn name(label: &str) -> String {
     name.trim_end_matches('-').to_owned()
 }
 
-/// Where secrets are kept: `~/.agent/sonny/secrets`, kept from agents
+/// Where secrets are kept: `~/.sonny/secrets`, kept from agents
 /// ([`agent_client::hidden`]).
 pub fn root() -> Option<PathBuf> {
     agent_client::config::secrets()

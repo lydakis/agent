@@ -1424,7 +1424,7 @@ fn checked(add: &Value, sources: &[String]) -> Result<Sub, String> {
     };
     if let Some(unknown) = sub.sources.iter().find(|s| !known(s)) {
         let there = match sources.is_empty() {
-            true => "none: the person sets them up under [sonny.sources] in ~/.agent/config.toml"
+            true => "none: the person sets them up under [sonny.sources] in ~/.sonny/config.toml"
                 .to_owned(),
             false => sources.join(", "),
         };

@@ -1,4 +1,4 @@
-//! The helper's log: a file for each `/voice`, in `~/.agent/sonny/voice`,
+//! The helper's log: a file for each `/voice`, in `~/.sonny/voice`,
 //! readable by the person alone. The helper's stderr is pointed at it, so
 //! what the helper notes and what its audio half writes to stderr land in
 //! one place, each of the helper's lines stamped with the local time.
@@ -11,7 +11,7 @@ pub fn open(role: &str) {
     let Some(agent) = agent_client::config::home() else {
         return;
     };
-    let dir = agent.join("sonny/voice");
+    let dir = agent.join("voice");
     let made = std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)

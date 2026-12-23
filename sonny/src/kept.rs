@@ -85,7 +85,7 @@ impl Stamp {
     }
 }
 
-/// `~/.agent/config.toml` as last read, read again only once it changed:
+/// `~/.sonny/config.toml` as last read, read again only once it changed:
 /// for what looks at it on a timer, as the lookout does.
 pub fn config() -> Result<crate::config_file::Config, String> {
     static KEPT: Slot<Result<crate::config_file::Config, String>> = Mutex::new(None);

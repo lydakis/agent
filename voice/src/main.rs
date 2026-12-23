@@ -331,7 +331,7 @@ impl Model {
     }
 }
 
-/// The OpenAI API key, as the runtime finds it: ~/.agent/keys/env over this
+/// The OpenAI API key, as the runtime finds it: ~/.sonny/keys/env over this
 /// process's own.
 fn openai_key() -> Option<String> {
     const NAME: &str = "OPENAI_API_KEY";
@@ -367,7 +367,7 @@ fn polly_endpoint(listen: &frames::Listen) -> Result<polly::Endpoint, (&'static 
     polly::Endpoint::new(&region, aws).map_err(|why| ("network", why))
 }
 
-/// The AWS variables Sonny keeps in ~/.agent/keys/env (where setup keeps
+/// The AWS variables Sonny keeps in ~/.sonny/keys/env (where setup keeps
 /// `AWS_PROFILE`): they stand over this process's own, as when Sonny signs
 /// its MCP servers.
 fn aws_env() -> Vec<(String, String)> {

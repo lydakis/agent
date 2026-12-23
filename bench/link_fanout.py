@@ -34,6 +34,8 @@ from pathlib import Path
 peer = sys.argv[sys.argv.index('--') + 1]
 home = Path(os.environ['PEER_ROOT']) / peer
 os.environ['HOME'] = str(home)
+# As over SSH, nothing of the lender's environment reaches the peer.
+os.environ.pop('AGENT_HOME', None)
 args = shlex.split(sys.argv[-1])
 pidfile = home / 'relay.pid'
 if peer != 'peer0':
@@ -59,7 +61,7 @@ def message(tool, payload, body=b''):
 
 
 def call(peer, request, expected_meta, expected_bin=b''):
-    links = peer / '.agent/links'
+    links = peer / '.sonny/links'
     with socket.socket(socket.AF_UNIX) as conn:
         conn.settimeout(60)
         conn.connect(str(links / 'lender.sock'))
@@ -82,7 +84,7 @@ def bulk_calls(root, index, mib, rounds):
     name = f'bulk{index}.pdf'
     raw = bytes([index + 1]) * (mib << 20)
     upload = message('open', {'file': {'name': name}}, raw)
-    opened = root / 'lender/.agent/sonny/links/opened'
+    opened = root / 'lender/.sonny/linked/opened'
     (peer / 'ready').touch()
     wait_for(root / 'go')
     ends = []
@@ -124,11 +126,11 @@ def run(args):
     with tempfile.TemporaryDirectory(prefix='link-fanout-') as tmp, ExitStack() as stack:
         root = Path(tmp)
         home = root / 'lender'
-        (home / '.agent').mkdir(parents=True)
+        (home / '.sonny').mkdir(parents=True)
         peers = [root / f'peer{i}' for i in range(args.links)]
         for peer in peers:
             peer.mkdir()
-        (home / '.agent/config.toml').write_text('\n'.join(
+        (home / '.sonny/config.toml').write_text('\n'.join(
             f'[sonny.links.{p.name}]\nhost="{p.name}"\nmachine="lender"\ncommand={json.dumps(str(binary))}'
             for p in peers))
         executable(root / 'ssh', f'#!{sys.executable}\n' + PEER)
@@ -150,7 +152,7 @@ def run(args):
         request = message('file', {'path': str(small)})
         expected_meta = {'done': {'output': {'file': True}}}
         for peer in peers:
-            wait_for(peer / '.agent/links/lender.json')
+            wait_for(peer / '.sonny/links/lender.json')
             call(peer, request, expected_meta, small_bytes)
         procs = [psutil.Process(int((p / 'relay.pid').read_text())) for p in peers]
         lender = psutil.Process(host.pid)

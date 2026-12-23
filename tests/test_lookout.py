@@ -131,8 +131,8 @@ class LookoutTests(ModelFixture):
         """Code mode off, before the tool host starts: the test's model
         calls Sonny's tools itself, where code mode keeps them for scripts
         from the host's first look at the config, midway through a test."""
-        (self.path / '.agent').mkdir(exist_ok=True)
-        (self.path / '.agent/config.toml').write_text('[sonny]\ncode_mode = false\n')
+        (self.path / '.sonny').mkdir(exist_ok=True)
+        (self.path / '.sonny/config.toml').write_text('[sonny]\ncode_mode = false\n')
 
     def host(self):
         """The tool host, which answers Sonny's tools and tells the lookout
@@ -494,8 +494,8 @@ class LookoutTests(ModelFixture):
                           'echo \'{"text": "deploy failed on prod", "id": "d1", "from": "ci", "steer": true}\'\n'
                           'echo \'{"text": "deploy failed on prod", "id": "d1", "from": "ci"}\'\n'
                           'echo "$SONNY_SOURCE" > "$SONNY_SOURCE_DIR/ran"\n')
-        (self.path / '.agent').mkdir(exist_ok=True)
-        (self.path / '.agent' / 'config.toml').write_text(
+        (self.path / '.sonny').mkdir(exist_ok=True)
+        (self.path / '.sonny' / 'config.toml').write_text(
             f'[sonny.sources.chat]\ncommand = "sh {poller}"\nevery = "1h"\n')
         self.make('reviewer')
         folder = self.path / 'state.sqlite.lookout'
@@ -526,8 +526,8 @@ class LookoutTests(ModelFixture):
         poller.write_text(
             'echo \'{"text": "CR-1 search", "id": "1", "paths": ["src/search/index.rs"], "lines": 40}\'\n'
             'echo \'{"text": "CR-2 billing", "id": "2", "paths": ["src/billing/tax.rs", "README.md"], "lines": 7}\'\n')
-        (self.path / '.agent').mkdir(exist_ok=True)
-        (self.path / '.agent' / 'config.toml').write_text(
+        (self.path / '.sonny').mkdir(exist_ok=True)
+        (self.path / '.sonny' / 'config.toml').write_text(
             f'[sonny.sources.cr]\ncommand = "sh {poller}"\nevery = "1h"\n')
         self.make('reviewer')
         folder = self.path / 'state.sqlite.lookout'

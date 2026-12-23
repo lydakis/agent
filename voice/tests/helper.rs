@@ -215,7 +215,7 @@ fn an_audio_half_run_as_a_command_serves_the_session_and_says_why_it_cannot() {
     assert_eq!(said[0], json!({"type": "state", "state": "connecting"}));
     assert_eq!(said[1]["code"], "no_credentials", "{said:?}");
     // The mic lock is the audio half's, in its home.
-    assert!(home.join(".agent/sonny/voice.lock").exists());
+    assert!(home.join(".agent/voice.lock").exists());
     // A device that is not there: the audio half says so, and the session
     // passes on its code.
     let home = alsa_home("none", "type hw card 9");
@@ -295,7 +295,7 @@ fn a_newer_audio_half_takes_the_mic_and_the_older_one_says_whose_window_took_it(
     // Each half writes its pid once it holds the lock. Started before the
     // older one holds it, the newer would take it first and then be the one
     // to move, and the older never end.
-    let lock = home.join(".agent/sonny/voice.lock");
+    let lock = home.join(".agent/voice.lock");
     let holds = |pid: u32| {
         let until = std::time::Instant::now() + Duration::from_secs(30);
         while std::fs::read_to_string(&lock).unwrap_or_default() != pid.to_string() {
@@ -376,7 +376,7 @@ fn a_frame_the_helper_can_t_read_is_passed_over_and_each_voice_keeps_a_private_l
     assert!(frames(&out).contains(&skipped), "{:?}", frames(&out));
     // The log: one for this voice, the person's alone, with what it was
     // asked to start and the sizes of what it was told, not the words.
-    let dir = home.join(".agent/sonny/voice");
+    let dir = home.join(".agent/voice");
     let logs: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().collect();
     assert_eq!(logs.len(), 1);
     let name = logs[0].file_name().into_string().unwrap();
@@ -440,5 +440,5 @@ fn reading_aloud_with_no_voice_model_opens_the_speaker_alone() {
         json!({"type": "reading", "id": "7", "state": "failed"})
     );
     assert_eq!(said[2], json!({"type": "ended", "reason": "stopped"}));
-    assert!(!home.join(".agent/sonny/voice.lock").exists());
+    assert!(!home.join(".agent/voice.lock").exists());
 }

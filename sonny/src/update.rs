@@ -12,7 +12,7 @@
 //! --replace`: the old one stops at once, its running turns park and
 //! continue on the new one), the companions are checked on the new build
 //! and replaced where they are not ([`check_companions`]), and
-//! what names Sonny's program (the scripts in `~/.agent`, automations, the
+//! what names Sonny's program (the scripts in `~/.sonny`, automations, the
 //! scheduler's job) is written again by the path that outlives a release,
 //! and Sonny's own agent-browser and agent-desktop are brought to the
 //! versions its tools list.
@@ -1089,7 +1089,7 @@ fn agent_version(agent: &Path) -> String {
     .unwrap_or_else(|| VERSION.to_owned())
 }
 
-/// One update at a time, by a lock on `~/.agent/sonny/update.lock`, which
+/// One update at a time, by a lock on `~/.sonny/update.lock`, which
 /// names the process holding it.
 pub(crate) struct Lock {
     _file: std::fs::File,
@@ -1110,7 +1110,7 @@ impl Lock {
     }
 
     fn taken(wait: bool) -> Result<Self, String> {
-        let folder = crate::own::folder().ok_or("no HOME")?;
+        let folder = agent_client::config::home().ok_or("no HOME")?;
         Self::at(&folder.join("update.lock"), wait)
     }
 

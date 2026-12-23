@@ -40,7 +40,7 @@ class AppTests(ModelFixture):
         return reply['reply']
 
     def test_host_choices_only_return_connection_fields(self):
-        settings = self.path / '.agent/config.toml'
+        settings = self.path / '.sonny/config.toml'
         settings.parent.mkdir(exist_ok=True)
         settings.write_text('[sonny.links.test]\nhost = "example"\ncommand = "/fixture/bin/sonny"\nmachine = "other"\n')
         page = subprocess.check_output([self.sonny, 'app', 'hosts'], env=self.env, timeout=10)
