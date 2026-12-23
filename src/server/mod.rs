@@ -5136,8 +5136,26 @@ enum Reaped {
     Finished {
         next_ready: bool,
     },
-    Parked,
-    Paced(u64),
+    /// It parked; `steer` is the newest steer that waits to wake it.
+    Parked {
+        steer: Option<i64>,
+    },
+    Paced {
+        at: u64,
+        steer: Option<i64>,
+    },
+}
+
+/// The newest steer that waits to wake `turn`, which has just parked. One
+/// committed while the turn was parking on `wait` found it still running,
+/// so its wake-up comes from this read; one committed after finds it
+/// parked. A wait with a gated call after it parks until that lapses. A
+/// failed read leaves the steer for the wait's end.
+async fn steer_at_park(store: &Store, bot: &str, turn: i64) -> Option<i64> {
+    let bot = bot.to_owned();
+    let parked = store.read("steered_park", move |db| db.steered_park(&bot));
+    let (parked, steer) = parked.await.ok()??;
+    (parked == turn).then_some(steer)
 }
 
 /// A turn's run, with a panic in it ending that turn alone, failed with
@@ -6854,6 +6872,13 @@ impl Service {
             task.enter_ahead().await;
             let mut exit = contained(task.execute(cancelled.clone())).await;
             task.leave_ahead().await;
+            // Read here, not by the service, which every other turn waits on.
+            let steer = match &exit {
+                turn::Exit::Finished(_) => None,
+                turn::Exit::Parked | turn::Exit::Paced(_) => {
+                    steer_at_park(&task.store, &bot, id).await
+                }
+            };
             // An interrupt that came as the turn parked, after it last
             // looked, still ends it: its requester was told it would.
             if !matches!(exit, turn::Exit::Finished(_))
@@ -6891,11 +6916,11 @@ impl Service {
                 }
                 turn::Exit::Parked => {
                     task.drop_after();
-                    Ok(Reaped::Parked)
+                    Ok(Reaped::Parked { steer })
                 }
                 turn::Exit::Paced(at) => {
                     task.drop_after();
-                    Ok(Reaped::Paced(*at))
+                    Ok(Reaped::Paced { at: *at, steer })
                 }
             };
             drop(cancelled);
@@ -6922,7 +6947,7 @@ impl Service {
             self.active.remove(&bot);
         }
         self.storage_backoff = Duration::ZERO;
-        match exit {
+        let steer = match exit {
             Reaped::Finished { next_ready } => {
                 // The end promoted the bot's next message, also when an
                 // interrupt released the task's slot first. An end that
@@ -6941,29 +6966,23 @@ impl Service {
                 return Ok(());
             }
             // A wake-up may already have claimed the turn again.
-            Reaped::Paced(at) if !self.active.get(&bot).is_some_and(|a| a.turn == turn) => {
+            Reaped::Paced { at, steer }
+                if !self.active.get(&bot).is_some_and(|a| a.turn == turn) =>
+            {
                 // A pool already woke it for a place: it goes now.
                 let at = match self.pool_woken.remove(&turn) {
                     true => now_ms(),
                     false => at,
                 };
-                self.wakes.set(at, bot.clone(), turn)
+                self.wakes.set(at, bot.clone(), turn);
+                steer
             }
-            Reaped::Paced(_) | Reaped::Parked => {
+            Reaped::Paced { steer, .. } | Reaped::Parked { steer } => {
                 self.pool_woken.remove(&turn);
+                steer
             }
-        }
-        // A steer committed while the turn was parking on `wait` found it
-        // still running, so its wake-up comes from here; a wait with a
-        // gated call after it parks until that lapses. A failed read leaves
-        // the steer for the wait's end, as before.
-        let name = bot.clone();
-        if let Ok(Some((parked, steer))) = self
-            .store
-            .read("steered_park", move |db| db.steered_park(&name))
-            .await
-            && parked == turn
-        {
+        };
+        if let Some(steer) = steer {
             self.wake_for_steer(bot, turn, steer);
         }
         Ok(())
@@ -11962,7 +11981,7 @@ mod tests {
         };
         service.jobs.spawn(async move {
             drop(cancelled);
-            ("Bob".into(), turn, 1, Ok(Reaped::Parked))
+            ("Bob".into(), turn, 1, Ok(Reaped::Parked { steer: None }))
         });
         service.active["Bob"].cancel.closed().await;
         let output = Output::writer(tokio::io::sink());
@@ -12806,7 +12825,13 @@ mod tests {
             progress: Default::default(),
         });
         let later = now_ms() + 60_000;
-        for exit in [Reaped::Paced(later), Reaped::Parked] {
+        for exit in [
+            Reaped::Paced {
+                at: later,
+                steer: None,
+            },
+            Reaped::Parked { steer: None },
+        ] {
             service
                 .complete("Bob".into(), bob, 1, Ok(exit))
                 .await
@@ -12819,7 +12844,15 @@ mod tests {
         }
         // Task 2's own completion is the one that lets the bot go.
         service
-            .complete("Bob".into(), bob, 2, Ok(Reaped::Paced(later)))
+            .complete(
+                "Bob".into(),
+                bob,
+                2,
+                Ok(Reaped::Paced {
+                    at: later,
+                    steer: None,
+                }),
+            )
             .await
             .unwrap();
         assert!(service.active.is_empty());
@@ -12853,7 +12886,15 @@ mod tests {
         });
         service.pool_wake("Bob".into(), bob);
         service
-            .complete("Bob".into(), bob, 1, Ok(Reaped::Paced(later)))
+            .complete(
+                "Bob".into(),
+                bob,
+                1,
+                Ok(Reaped::Paced {
+                    at: later,
+                    steer: None,
+                }),
+            )
             .await
             .unwrap();
         assert!(service.wakes.next().is_some_and(|at| at <= now_ms()));
@@ -16057,7 +16098,10 @@ mod tests {
                 "Bob".into(),
                 turn,
                 0,
-                Ok(Reaped::Paced(now_ms() + 86_400_000)),
+                Ok(Reaped::Paced {
+                    at: now_ms() + 86_400_000,
+                    steer: None,
+                }),
             )
             .await
             .unwrap();
@@ -16238,6 +16282,44 @@ mod tests {
                 .unwrap(),
             "waiting"
         );
+        drop(service);
+        close(store, publications).await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_steer_that_came_as_its_turn_parked_wakes_it_once_reaped() {
+        let dir = scratch("steer-at-park");
+        let (store, publications) = Store::open(&dir.join("state.sqlite")).await.unwrap();
+        let turn = parked_on_wait(&store).await;
+        assert_eq!(steer_at_park(&store, "Bob", turn).await, None);
+        let options = TurnOptions {
+            delivery: Delivery::Steer,
+            ..TurnOptions::default()
+        };
+        let sent = store
+            .call(move |db| db.begin("Bob", "steer", "look", false, &options, |_, _| Ok(())))
+            .await
+            .unwrap()
+            .turn;
+        let steer = steer_at_park(&store, "Bob", turn).await;
+        assert_eq!(steer, Some(sent));
+        assert_eq!(steer_at_park(&store, "Bob", turn + 1).await, None);
+        let mut service = bare_service(&store);
+        let (resume, mut wakes) = mpsc::unbounded_channel();
+        service.handles = Handles::new(resume);
+        // The same steer wakes one wait of the turn, not each later one.
+        for _ in 0..2 {
+            service
+                .complete("Bob".into(), turn, 0, Ok(Reaped::Parked { steer }))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            wakes.try_recv().unwrap(),
+            ("Bob".into(), turn, WakeFor::Steer)
+        );
+        assert!(wakes.try_recv().is_err());
         drop(service);
         close(store, publications).await;
         std::fs::remove_dir_all(dir).unwrap();

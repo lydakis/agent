@@ -21345,3 +21345,28 @@ cases keep asking for every one:
   of it finding whose it is. A text of common words in no turn took 77.5 s by
   every third piece and 35.7 s by every one.
 
+
+## A parked turn's own task reads for a waiting steer, 2026-12-23
+
+When a turn parked, the run loop awaited a store read (`steered_park`) for a
+steer that had come as it parked, so every other bot waited on that read. The
+turn's task now reads it before it reports the park. The order that makes it
+safe is unchanged: a steer committed before the park is seen by the read made
+after it, and one committed later finds the turn parked in its own store job.
+Finding from #2118, which kept the read on the loop and skipped it by a flag.
+
+`bench.ends --end high --windows 16 --layout spread --scripts 48`, 10,000
+stored agents, 4 CPUs, release builds (LTO off, 16 codegen units) of main
+54e2ea65 and this change with the same Sonny, 6 runs a side in alternating
+order. Ranges, 20 s a run:
+
+| Measure | main | this change |
+| --- | ---: | ---: |
+| run loop held by `reap`, ms | 564 to 1,031 | 39 to 53 |
+| run loop held by all chores, ms | 2,080 to 2,682 | 1,461 to 1,787 |
+| scripts finished | 3,991 to 4,776 | 4,273 to 4,864 |
+| daemon CPU, % | 184.5 to 187.5 | 182.0 to 188.8 |
+| daemon RSS, MiB | 50.8 to 55.0 | 53.0 to 54.8 |
+
+Throughput, CPU and memory are even. Main's four lower RSS readings are its
+older binary file: a fresh copy of the same bytes read 54.0 and 55.0.
