@@ -673,85 +673,6 @@ pub fn row(home: &Path) -> Option<Value> {
     )
 }
 
-/// Upgrade migration (after 0.10.9): the nightly cleanup, an automation
-/// before, moves to its own job, keeping its time, model, effort, speed and
-/// daemon, and the automation goes. Done when there is none to move.
-pub const MOVED: &str = "cleanup-job";
-
-/// [`MOVED`]'s work: the automation `memory-cleanup` Sonny scheduled,
-/// moved to the job, on the lead's model (`lead`) when it named none.
-/// Done when there is none to move, or it moved.
-fn moved(home: &Path, sonny: &Path, lead: Option<&str>) -> bool {
-    let places = Places::under(home);
-    let Some(program) = std::fs::read_to_string(places.job(AGENT))
-        .ok()
-        .and_then(|text| trigger::Job::read(&text))
-        .map(|job| job.program)
-    else {
-        return true;
-    };
-    match moving(&program, lead) {
-        Moving::NotOurs => true,
-        Moving::NoModel => false,
-        Moving::To(schedule, daemon) => {
-            write(home, sonny, &schedule, &daemon).is_ok()
-                && trigger::remove(&places, AGENT).is_ok()
-        }
-    }
-}
-
-/// What becomes of an automation `memory-cleanup` an earlier Sonny wrote.
-#[derive(Debug, PartialEq)]
-enum Moving {
-    /// The person's own, in their words, or none of Sonny's: left.
-    NotOurs,
-    /// Sonny's, naming no model, with no lead's model to run it on yet.
-    NoModel,
-    /// Sonny's: the job, at its time, on its model and daemon.
-    To(Schedule, Daemon),
-}
-
-/// [`Moving`] for its program, read from its fire's arguments as they
-/// were written, since it no longer reads as an automation.
-fn moving(program: &[String], lead: Option<&str>) -> Moving {
-    let end = program.iter().position(|arg| arg == "--");
-    let message = end.map(|at| program[at + 1..].join(" "));
-    if program.get(1).map(String::as_str) != Some(trigger::FIRE_FLAG)
-        || message.as_deref() != Some(agent_client::memory::CLEANUP_ASK)
-    {
-        return Moving::NotOurs;
-    }
-    let flags = &program[..end.unwrap_or(program.len())];
-    let value = |flag: &str| {
-        let at = flags.iter().position(|arg| arg == flag)?;
-        flags.get(at + 1).cloned()
-    };
-    let cron = value("--when")
-        .and_then(|when| when.strip_prefix("cron ").map(str::to_owned))
-        .unwrap_or_else(|| NIGHTLY.into());
-    // One that messaged an agent of its own named no model: the lead's.
-    let (model, effort, speed) = match value("--model") {
-        Some(model) => (model, value("--effort"), value("--speed")),
-        None => match lead {
-            Some(lead) => (lead.to_owned(), None, None),
-            None => return Moving::NoModel,
-        },
-    };
-    let daemon = Daemon {
-        store: value("--store").map(PathBuf::from),
-        socket: value("--socket").map(PathBuf::from),
-    };
-    Moving::To(
-        Schedule {
-            cron,
-            model,
-            effort,
-            speed,
-        },
-        daemon,
-    )
-}
-
 /// The nightly cleanup is on by default: the first Sonny to open a lead
 /// schedules it, on that lead's model, on its daemon, as `memory schedule
 /// --model` would. One that could not be scheduled (no scheduler here)
@@ -776,10 +697,6 @@ pub fn by_default(lead: &Value, store: &Path, socket: &Path) {
         socket: Some(socket.to_owned()),
     };
     std::thread::spawn(move || {
-        let record = agent_client::config::home_in(&home).join("migrated");
-        if !crate::upgrade::once(&record, MOVED, || moved(&home, &sonny, model.as_deref())) {
-            return;
-        }
         if agent_client::memory::scheduled_once(&home) {
             return;
         }
@@ -957,80 +874,6 @@ mod tests {
         assert_eq!(scheduled(&places), None);
         assert!(unschedule(&home).unwrap_err().starts_with("not_scheduled"));
         std::fs::remove_dir_all(home).unwrap();
-    }
-
-    #[test]
-    fn only_sonnys_cleanup_automation_moves_keeping_its_time_model_and_daemon() {
-        let program = |flags: &[&str], message: &str| -> Vec<String> {
-            let mut program = args(&["/A/sonny", trigger::FIRE_FLAG, "--name", "memory-cleanup"]);
-            program.extend(args(flags));
-            program.extend(args(&["--", message]));
-            program
-        };
-        let ask = agent_client::memory::CLEANUP_ASK;
-        let fresh = program(
-            &[
-                "--start",
-                "memory-cleanup",
-                "--model",
-                "anthropic/opus",
-                "--effort",
-                "high",
-                "--speed",
-                "fast",
-                "--fresh",
-                "1",
-                "--when",
-                "cron 15 2 * * *",
-                "--turn-budget-tokens",
-                "1000000",
-                "--store",
-                "/s/state.sqlite",
-                "--socket",
-                "/s/agent.sock",
-            ],
-            ask,
-        );
-        assert_eq!(
-            moving(&fresh, Some("openai/mini")),
-            Moving::To(
-                Schedule {
-                    cron: "15 2 * * *".into(),
-                    model: "anthropic/opus".into(),
-                    effort: Some("high".into()),
-                    speed: Some("fast".into()),
-                },
-                Daemon {
-                    store: Some("/s/state.sqlite".into()),
-                    socket: Some("/s/agent.sock".into()),
-                }
-            )
-        );
-        // One that messaged its agent named no model: the lead's, once
-        // there is a lead.
-        let bot = program(
-            &[
-                "--bot",
-                "memory-cleanup",
-                "--bot-id",
-                "7",
-                "--when",
-                "cron 0 4 * * *",
-            ],
-            ask,
-        );
-        assert!(matches!(
-            moving(&bot, Some("openai/mini")),
-            Moving::To(Schedule { ref model, ref cron, .. }, _) if model == "openai/mini" && cron == "0 4 * * *"
-        ));
-        assert_eq!(moving(&bot, None), Moving::NoModel);
-        // The person's own words, by that name: theirs, left.
-        let theirs = program(
-            &["--bot", "memory-cleanup", "--bot-id", "7"],
-            "Tidy my notes.",
-        );
-        assert_eq!(moving(&theirs, Some("openai/mini")), Moving::NotOurs);
-        assert_eq!(moving(&args(&["/bin/sh"]), None), Moving::NotOurs);
     }
 
     #[test]

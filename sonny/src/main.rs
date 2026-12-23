@@ -4665,8 +4665,6 @@ async fn run() -> Result<bool, String> {
         // The program this window runs, so one installed over it later is
         // seen and reopened on.
         update::note_started();
-        // Before the daemon and its companions start on this build.
-        upgrade::at_start();
         // Before any lead is made, so its instructions list the skills.
         skills::install_own();
         trigger::at_start();

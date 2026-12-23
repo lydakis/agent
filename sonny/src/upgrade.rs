@@ -6,9 +6,10 @@
 //! operator, with a check in code that says when it is done. What a script
 //! does the same everywhere (a rewrite of Sonny's own files, or a key
 //! renamed in the person's config, kept only when the file reads as the
-//! same settings after) is a migration: code that runs once, through
-//! [`once`]. The store's schema is neither; its migrations stay in the
-//! daemon for good, since each new store replays them.
+//! same settings after) is a migration: code that runs once, its ID kept
+//! in a record once it is done. The store's schema is neither; its
+//! migrations stay in the daemon for good, since each new store replays
+//! them.
 //!
 //! Neither stays: each names the release it retires at, and a test fails
 //! once Sonny's version reaches it, as Chromium's flags fail a test past
@@ -74,37 +75,23 @@ pub const STEPS: &[Step] = &[
     },
 ];
 
-/// Something Sonny does once itself, by [`once`], for as long as it is
-/// listed.
+/// Something Sonny does once itself, for as long as it is listed.
+#[cfg_attr(not(test), allow(dead_code))]
 pub struct Migration {
     pub id: &'static str,
     /// The release it is deleted in, two after the one it ships in: a test
     /// fails from then on.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub retire: &'static str,
 }
 
-/// Every migration, through [`once`] or where it is read, so none outlives
-/// its release.
+/// Every migration, for the test that none outlives its release.
+#[cfg_attr(not(test), allow(dead_code))]
 pub const MIGRATIONS: &[Migration] = &[
     // Sonny's home moves from ~/.agent, which it shared with agent, to its
     // own ~/.sonny, once, before anything reads it (0.13.0).
     Migration {
         id: crate::home_move::MOVED,
         retire: "0.15.0",
-    },
-    // Sonny's nightly memory cleanup, an automation before, moves to its
-    // own job on the scheduler, keeping its time, model and daemon
-    // (0.11.0).
-    Migration {
-        id: crate::cleanup::MOVED,
-        retire: "0.13.0",
-    },
-    // An automation that started an agent of its own messages the agent
-    // it started, and the flags automations no longer take go (0.11.0).
-    Migration {
-        id: crate::trigger::START_GONE,
-        retire: "0.13.0",
     },
     // Every agent Sonny declared its tools on follows Sonny's tool sets
     // instead, keeping exactly the tools it has; the record is beside the
@@ -172,41 +159,11 @@ pub const MIGRATIONS: &[Migration] = &[
     },
 ];
 
-/// The migrations of Sonny's own files in this HOME, at a window's start
-/// and `sonny upgrade`'s, before either starts the daemon or its
-/// companions on this build. Once done, each costs a read of its record.
-pub fn at_start() {
-    if let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) {
-        crate::trigger::start_gone(&home);
-    }
-}
-
-/// Whether `record` says `id` is done.
+/// Whether `record` says `id` is done: a file of the ids done, a line
+/// each, beside the state they changed (`~/.sonny/migrated`, or one
+/// beside a store for what is the store's).
 pub(crate) fn done(record: &Path, id: &str) -> bool {
     lines(record).iter().any(|line| line == id)
-}
-
-/// `run` once for each `record`: a file of the ids done, a line each,
-/// beside the state they changed (`~/.sonny/migrated`, or one
-/// beside a store for what is the store's). What fails, `run` answering
-/// false, runs again next time. Whether `id` is done now.
-pub fn once(record: &Path, id: &str, run: impl FnOnce() -> bool) -> bool {
-    debug_assert!(
-        MIGRATIONS.iter().any(|m| m.id == id),
-        "{id} is not in upgrade::MIGRATIONS"
-    );
-    run_once(record, id, run)
-}
-
-fn run_once(record: &Path, id: &str, run: impl FnOnce() -> bool) -> bool {
-    if done(record, id) {
-        return true;
-    }
-    if !run() {
-        return false;
-    }
-    add(record, &[id.to_owned()]);
-    true
 }
 
 /// The lines of `path`, none when it is missing.
@@ -362,7 +319,6 @@ mod tests {
         }
     }
 
-    /// The store's file migrations run at Sonny's start, once each.
     #[test]
     fn nothing_outlives_its_release() {
         let overdue = overdue(env!("CARGO_PKG_VERSION"), STEPS, MIGRATIONS);
@@ -419,25 +375,5 @@ mod tests {
         for migration in MIGRATIONS {
             assert!(ids.insert(migration.id), "{} twice", migration.id);
         }
-    }
-
-    #[test]
-    fn a_migration_runs_once_and_again_after_failing() {
-        let dir = std::env::temp_dir().join(format!("sonny-once-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let record = dir.join("migrated");
-        let run = |answer: bool| {
-            let ran = std::cell::Cell::new(false);
-            let done = run_once(&record, "copy", || {
-                ran.set(true);
-                answer
-            });
-            (ran.get(), done)
-        };
-        assert_eq!(run(false), (true, false));
-        assert_eq!(run(true), (true, true));
-        assert_eq!(run(true), (false, true));
-        assert_eq!(lines(&record), ["copy"]);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

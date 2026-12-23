@@ -45,7 +45,7 @@ Every CLI reply is one JSON value on stdout; failures print `{"error": CODE, "de
 
 - **One job: wake an existing agent (`--agent NAME`):** An automation puts its message into the conversation of an agent that is there already, as cron runs a command or a scheduled message lands in a chat. Defaults to the calling shell's `AGENT_BOT`. Pinned by bot ID so a deleted/recreated bot is never messaged accidentally (`bot_not_found`). An agent for the job is made first with `start_task`, then named with `--agent`. A message to a closed agent reopens it, as any message does.
 - **Who added it:** Each automation records the agent whose shell added it (name and ID). An agent's `automations` tool lists, reads and removes the ones it added and the ones that wake it.
-- **Upgrading:** An automation an earlier Sonny wrote with `--start` is written again to message the agent it started, by ID (one with `--fresh`, its latest run's agent), keeping its name, time and what its fires kept; `--live` and the turn cap go from every automation. One whose agent never started stays a problem row naming `--start`, sending nothing until it is added again with `--agent`. What the upgrade writes, earlier Sonnys read too.
+- **Upgrading:** An automation from before 0.11.0 that still has a flag automations no longer take (`--start`, `--live`, the turn cap) is a problem row naming the flag, and sends nothing until it is added again with `--agent`. Sonny 0.11.0 to 0.12.x wrote these again without the flags.
 - **Pre-flight gate (`--if CMD`):** Runs `sh -c CMD` (60s timeout) before waking any agent. Exit `0` runs, exit `1` skips silently (zero model calls), any other exit or timeout fails the run and alerts the owner once on state change. Commands added by an agent run inside that agent's own sandbox (`agent sandbox --bot`); commands added by you run as your user.
 - **Stop conditions:** `--runs N` ends it once its time or event came `N` times, whatever each did (sent, its `--if` said no, or its agent was busy), as iCalendar's `COUNT`; `--until 'YYYY-MM-DD HH:MM'` ends it at that local time, as `UNTIL`. No token budget caps a run's turn.
 - **Hearing how a run went:** An automation starts work; how that work went is news. An agent that wants a run's answer follows the run's agent in the Lookout (`follows`), which tells it each run that replied words, failed or was stopped, with the follow's filter and digest. Sonny passes on no answer and sends no failure note of its own.
@@ -755,12 +755,7 @@ unschedule` (or `x` in `/background`), it stays off, since
 `~/.agents/memory` being a repository says it was scheduled once, and
 `schedule` turns it on again. `schedule` again replaces it: without
 `--model` it keeps the model (and effort and speed) it runs on, and without `--cron`
-its time, so moving the time is one call. The cleanup an earlier Sonny
-scheduled as the automation `memory-cleanup` moves to the job the first time
-a Sonny after 0.10.9 opens a lead, keeping its time, model, effort, speed and daemon
-(upgrade migration `cleanup-job`, retired at 0.13.0); one that messaged its
-agent and so names no model runs on the lead's. One the person renamed or
-sent other words is left as it is. The `memory-cleanup` skill
+its time, so moving the time is one call. The `memory-cleanup` skill
 ([SKILL.md](../sonny/skills/memory-cleanup/SKILL.md)) merges duplicates,
 drops superseded facts and dates relative ones, with `save` and `rm` only,
 and never removes a lasting fact for its age alone.
