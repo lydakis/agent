@@ -753,8 +753,8 @@ pub struct Entry {
 /// newest first until it is full.
 #[derive(Debug, Clone, Default)]
 pub struct Transcript {
-    /// Oldest first once `finish`ed.
-    pub entries: Vec<Entry>,
+    /// Oldest first once `finish`ed, each with the history node it is from.
+    pub entries: Vec<(i64, Entry)>,
     /// Entries were left out: older ones, or ones past their budget.
     pub cut: bool,
     messages: usize,
@@ -762,10 +762,11 @@ pub struct Transcript {
 }
 
 impl Transcript {
-    /// Keep `entry`, older than every kept one, cut to its share, when its
-    /// budget has room; an entry past it is left out and older ones are
-    /// still offered. False, and marked cut, when it is offered once full.
-    pub fn offer(&mut self, mut entry: Entry) -> bool {
+    /// Keep `node`'s `entry`, older than every kept one, cut to its share,
+    /// when its budget has room; an entry past it is left out and older
+    /// ones are still offered. False, and marked cut, when it is offered
+    /// once full.
+    pub fn offer(&mut self, node: i64, mut entry: Entry) -> bool {
         if self.entries.len() >= RECENT_ENTRIES {
             self.cut = true;
             return false;
@@ -781,7 +782,7 @@ impl Transcript {
             return true;
         }
         *spent += cost;
-        self.entries.push(entry);
+        self.entries.push((node, entry));
         true
     }
 
@@ -999,7 +1000,8 @@ pub struct Shown {
     /// The turn its last review was of.
     turn: i64,
     /// Each entry, by where it came from and what it said: one that said
-    /// something else since is shown again.
+    /// something else since is shown again, and so is one that says the
+    /// same from elsewhere, as call IDs may repeat across turns.
     entries: HashSet<u64>,
     /// Its own keys, so no agent's text can be made to read as another's.
     keys: RandomState,
@@ -1238,7 +1240,7 @@ pub fn build(intent: &Intent, budget: usize, shown: &mut Shown) -> State {
             break;
         }
         used += cost;
-        if shown.adds(&call.call, &entry) {
+        if shown.adds((intent.turn, &call.call), &entry) {
             allowed.push(entry);
         }
     }
@@ -1330,7 +1332,7 @@ pub fn build(intent: &Intent, budget: usize, shown: &mut Shown) -> State {
     // Its history, bounded as Codex bounds it, the newest kept.
     let mut transcript: Vec<Value> = Vec::new();
     let mut transcript_cut = intent.transcript.cut;
-    for entry in intent.transcript.entries.iter().rev() {
+    for (node, entry) in intent.transcript.entries.iter().rev() {
         let by = match entry.said {
             Said::Model => "model",
             Said::Call => "call",
@@ -1344,7 +1346,7 @@ pub fn build(intent: &Intent, budget: usize, shown: &mut Shown) -> State {
             transcript_cut = true;
             break;
         }
-        if shown.adds("transcript", &said) {
+        if shown.adds(node, &said) {
             transcript.push(said);
         }
     }
@@ -1691,7 +1693,7 @@ mod tests {
 
     impl Transcript {
         fn offer_plain(&mut self, entry: Entry) -> bool {
-            self.offer(entry)
+            self.offer(0, entry)
         }
     }
 
@@ -1710,7 +1712,7 @@ mod tests {
         // A long output is cut to its share, start and end kept.
         let mut transcript = Transcript::default();
         assert!(transcript.offer_plain(output("x".repeat(10 * TOOL_ENTRY_TOKENS * 3))));
-        let text = &transcript.entries[0].text;
+        let text = &transcript.entries[0].1.text;
         assert!(text.len() <= TOOL_ENTRY_TOKENS * 3 + 64 && text.contains("bytes not shown]"));
         // Tool entries stop at their budget; the model's words still fit,
         // and the transcript is marked cut.
@@ -1721,7 +1723,7 @@ mod tests {
         let tools: usize = transcript
             .entries
             .iter()
-            .filter(|entry| entry.said == Said::Output)
+            .filter(|(_, entry)| entry.said == Said::Output)
             .count();
         assert!(tools < 11 && transcript.cut);
         // At most forty entries; the oldest offered are left out.
@@ -1733,8 +1735,8 @@ mod tests {
         assert!(!transcript.offer_plain(model("older")));
         assert!(transcript.cut);
         let transcript = transcript.finish();
-        assert_eq!(transcript.entries[0].text, "39");
-        assert_eq!(transcript.entries[39].text, "0");
+        assert_eq!(transcript.entries[0].1.text, "39");
+        assert_eq!(transcript.entries[39].1.text, "0");
     }
 
     #[test]
@@ -2170,9 +2172,14 @@ mod tests {
         };
         let history = |calls: &[&str]| {
             let mut transcript = Transcript::default();
-            calls.iter().rev().for_each(|call| {
-                transcript.offer_plain(entry(call));
-            });
+            (0..)
+                .zip(calls)
+                .collect::<Vec<_>>()
+                .iter()
+                .rev()
+                .for_each(|(node, call)| {
+                    transcript.offer(*node, entry(call));
+                });
             transcript.finish()
         };
         let mut shown = Shown::default();
@@ -2235,6 +2242,16 @@ mod tests {
         );
         assert_eq!(state["earlier_prompts"].as_array().unwrap().len(), 1);
         assert_eq!(state["earlier_prompts"][0]["message"], 31);
+        // Its call by an earlier turn's ID, saying what that one said, as
+        // of a model whose IDs start over each turn.
+        intent.allowed = vec![call("a", "succeeded")];
+        intent.transcript = history(&["a", "b", "a"]);
+        let state = next(&intent);
+        assert_eq!(state["already_allowed"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            state["transcript"],
+            json!([{"by":"output","call_id":"a","text":"ok"}])
+        );
         // A delegated turn after it repeats words already shown: whole.
         intent.turn = 5;
         intent.request = vec![person(40, "yes"), said(50, By::Model, "go on")];

@@ -1805,7 +1805,7 @@ async fn transcript(
                 }
                 // An item's entries newest first, as the transcript is read.
                 for said in policy::entries(&entry["item"], judged).into_iter().rev() {
-                    if !transcript.offer(said) {
+                    if !transcript.offer(*node, said) {
                         break 'read;
                     }
                 }
