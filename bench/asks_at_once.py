@@ -198,7 +198,7 @@ def run(side, agent, sonny, seeded, work, env, want):
     shutil.rmtree(run_dir, ignore_errors=True)
     run_dir.mkdir()
     home = run_dir / 'home'
-    sonny_settings(home, '[sonny]\nchime = false\nsuggest = false\n')
+    sonny_settings(home, '[sonny]\nchime = false\nsuggest = false\n', sonny)
     env = {**env, 'HOME': str(home)}
     store, tapped = run_dir / 'state.sqlite', run_dir / 't.sock'
     for suffix in ('', '-wal', '-shm'):

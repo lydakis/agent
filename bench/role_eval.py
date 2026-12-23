@@ -489,7 +489,7 @@ every = "15s"
 [sonny.sources.ci]
 command = "{py} {root}/source.py {root} ci"
 every = "15s"
-''' + CONFIG)
+''' + CONFIG, own / 'sonny')
     env = {
         'HOME': str(home), 'AGENT_HOME': str(home / folder),
         'PATH': f'{bin_dir}:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin',
