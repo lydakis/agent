@@ -2010,6 +2010,22 @@ class AnthropicRuntimeTests(unittest.TestCase):
                 item = node_item(client, 'Bob', first['data']['node'])['result']
                 self.assertEqual(kinds(item), ['thinking', 'server_tool_use', 'tool_use'])
 
+    def test_a_fork_that_may_call_nothing_is_still_shown_the_search(self):
+        # The tools come first in the prompt cache, so a fork shown fewer
+        # than its source would read none of what the source cached.
+        client, model, path = self.start()
+        client.request('create', bot='Bob', workspace=str(path), effort='low',
+                       tools=['echo', 'shell', 'web_search'])
+        sent = []
+        for bot in ('Bob', 'Copy'):
+            if bot == 'Copy':
+                client.request('fork', source='Bob', bot='Copy', workspace=str(path), allow=[])
+            turn = client.request('submit', bot=bot, request_id='s1', prompt='hello')['result']['message']
+            self.assertEqual(client.finished(turn)['data']['status'], 'completed')
+            sent.append(model.requests.get(timeout=1))
+        self.assertEqual([t.get('name') for t in sent[0]['tools']], ['echo', 'shell', 'web_search'])
+        self.assertEqual(json.dumps(sent[1]['tools']), json.dumps(sent[0]['tools']))
+
     def test_a_hosted_search_kept_for_steps_is_not_declared(self):
         client, model, path = self.start()
         client.request('create', bot='Bob', workspace=str(path), effort='low',

@@ -2529,8 +2529,10 @@ none, and `null` fails with `invalid_allow`. A tool outside the source's list
 fails with `allow_not_in_source`, so a fork never widens. The fork is still
 shown every tool, since changing the definitions would rebuild the provider
 cache; a call outside the list is refused at dispatch with
-`tool_not_available` and never waits for an approver. `inspect` and `forked`
-report `allowed` when a bot has one (schema 37). The point must leave no tool call unanswered, or the fork
+`tool_not_available` and never waits for an approver. A web search the
+provider runs itself (Claude's on Anthropic's API, GPT's on Bedrock Mantle)
+never reaches dispatch, so a fork of a bot that has it can still search.
+`inspect` and `forked` report `allowed` when a bot has one (schema 37). The point must leave no tool call unanswered, or the fork
 fails with `fork_point_has_open_tool_calls`; a node outside the source's
 lineage fails with `node_not_in_source_history`. A Responses reasoning node
 cannot be separated from its following output item; selecting it fails with
