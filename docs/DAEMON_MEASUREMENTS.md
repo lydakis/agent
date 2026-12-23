@@ -20876,6 +20876,8 @@ allocating 0 bytes on connections that never read packed rows.
 
 ## Single-pass `step_calls_reply` / `calls_steps_reply` (covering-ID CTE, reusable zstd unpacking, `call_node` turn-jump, `relations_node` plan)
 
+## Single-pass `history_items_reply` (`Reply::Json`, Rust picture stripping, batched `stepped_calls`)
+
 Observed 2026-12-22 on Linux x86_64 (4 cores), matched release builds
 (`CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16`)
 comparing `main` (`33f8d65` / `a49e260`, same `agent` tree) against
@@ -20901,6 +20903,29 @@ with `12.1 KB` mean payload and up to `414` steps per turn). Previously, each
    `encoded_len`, and serialized the whole tree again for socket framing.
 
 ### End-to-end daemon Unix-socket `step_calls` / `calls_steps` (3 alternating ABBA rounds)
+
+`perf/daemon-history-items`.
+
+On the 60 GB production profile (`bench/load_profile.json`), `history_items`
+is the #4 store operation (`18,839` calls, `151.2 s` total `ran_ms`, `8.02 ms`
+mean, `1,056 ms` max). Previously, for each node in `wanted` (up to 400 per
+request), it ran SQLite's JSON1 `PICTURELESS` expression (casting and scanning
+every blob and rewriting any user/tool item whose prose mentioned `"image"`),
+executed two extra per-node queries (`calls_stepped` and `cut_replies`),
+parsed every blob into a `serde_json::Value` tree, allocated a full temporary
+`Vec<u8>` via `serde_json::to_vec(&entry)?.len()`, and re-serialized the whole
+`Value` again when framing the socket response.
+
+`Database::history_items_reply` eliminates all four layers of redundant work:
+- Short-circuits SQLite size gating (`length(item) <= max OR instr(item, X'696d616765') > 0`)
+  and strips inline `input_image` / `base64` pictures in Rust (`strip_item_pictures`)
+  only when `memchr::memmem` finds `input_image` or `base64`.
+- Folds `cut_replies` and `metadata_changes` as `LEFT JOIN`s and batches
+  `stepped_calls` into one indexed `json_each` probe (`calls_stepped_batch`).
+- Splices normal single-line JSON items directly into a reusable scratch buffer
+  and returns `Reply::Json`, measuring wire length in place and encoding once.
+
+### End-to-end daemon Unix-socket `history_items` (3 alternating ABBA rounds)
 
 Measured over the real daemon Unix socket (`base, head, head, base, base, head`),
 bit-for-bit identical decoded output checksums on every workload:
@@ -20928,6 +20953,17 @@ bit-for-bit identical decoded output checksums on every workload:
 | Counter: `tiny_2_steps_no_rel` | store `ran_ms/call` | 0.12 | 0.10 | -20.8% (1.26x) | 0.12–0.14 vs 0.09–0.11 (no overlap) |
 | Counter: `with_step_relations_and_filter` (`names=["read"]`, forked bot + 15 step rels) | e2e, ms | 1.03 | 0.63 | -38.2% (1.62x) | 1.02–1.07 vs 0.63–0.88 (no overlap) |
 | Counter: `with_step_relations_and_filter` | store `ran_ms/call` | 0.45 | 0.23 | -48.9% (1.96x) | 0.38–0.46 vs 0.23–0.29 (no overlap) |
+
+| `batch_100_plain` (100 × 4 KB plain) | e2e, ms | 6.95 | 2.70 | -61.2% (2.58x) | 6.55–7.16 vs 2.41–3.23 (no overlap) |
+| `batch_100_plain` | store `ran_ms/call` | 3.67 | 0.84 | -77.0% (4.37x) | 3.45–3.88 vs 0.82–0.85 (no overlap) |
+| `batch_100_prose_img` (25% mention `"image"` + `stepped_calls`) | e2e, ms | 7.71 | 2.63 | -66.0% (2.94x) | 7.57–7.80 vs 2.57–2.66 (no overlap) |
+| `batch_100_prose_img` | store `ran_ms/call` | 4.35 | 0.81 | -81.4% (5.37x) | 4.20–4.47 vs 0.80–0.82 (no overlap) |
+| Counter: `single_1_node` (`wanted.len() == 1`) | e2e, ms | 0.42 | 0.35 | -17.6% (1.21x) | 0.40–0.45 vs 0.34–0.35 (no overlap) |
+| Counter: `single_1_node` | store `ran_ms/call` | 0.12 | 0.08 | -37.0% | 0.11–0.13 vs 0.07–0.08 (no overlap) |
+| Counter: `batch_20_real_pics` (20 × 120 KB inline base64 images) | e2e, ms | 59.08 | 2.86 | -95.2% (20.68x) | 58.54–59.61 vs 2.77–2.99 (no overlap) |
+| Counter: `batch_20_real_pics` | store `ran_ms/call` | 58.02 | 2.38 | -95.9% (24.38x) | 57.53–58.53 vs 2.27–2.53 (no overlap) |
+| Counter: `batch_100_multiline` (100 pretty-printed JSON items) | e2e, ms | 5.71 | 2.78 | -51.3% (2.05x) | 5.59–5.87 vs 2.77–2.79 (no overlap) |
+| Counter: `batch_100_multiline` | store `ran_ms/call` | 2.99 | 1.16 | -61.2% (2.58x) | 2.96–3.04 vs 1.16–1.16 (no overlap) |
 
 ### Matched daemon `bench.perf_gate` screen
 
@@ -21022,3 +21058,20 @@ work.
 | lifecycle | peak RSS, MiB | 33.842 | 33.834 | -0.0% |
 
 Zero store-work-per-turn increases, zero daemon failures, and zero warnings.
+
+| Bench | Measure | Base (`33f8d65`) | Head | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 75.869 | 69.486 | -8.4% |
+| admission | burst submit p99, ms | 19.288 | 19.717 | +2.2% |
+| completion | release to terminal p99, ms | 34.474 | 33.974 | -1.4% |
+| footprint | idle RSS, MiB | 21.816 | 23.789 | +9.0% |
+| footprint | per idle bot, KiB | 2.756 | 2.294 | -16.8% |
+| footprint | RSS after a turn each, MiB | 35.443 | 36.912 | +4.1% |
+| footprint | CPU per turn, ms | 1.393 | 1.376 | -1.2% |
+| footprint | written to disk per turn, KiB | 31.216 | 31.378 | +0.5% |
+| lifecycle | CPU, s | 1.235 | 1.195 | -3.2% |
+| lifecycle | p95 turn, ms | 648.448 | 639.024 | -1.5% |
+| lifecycle | peak RSS, MiB | 33.613 | 34.426 | +2.4% |
+
+`store_jobs_per_turn` is identical (`6.007` vs `6.007`); zero daemon failures
+and zero warnings.

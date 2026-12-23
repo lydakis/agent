@@ -9967,7 +9967,10 @@ impl Service {
             Command::HistoryItems { bot, nodes } => {
                 let reader = store.reader();
                 self.observe(session, output, id, async move {
-                    (reader.read("history_items", move |db| db.history_items(&bot, &nodes))).await
+                    (reader.read("history_items", move |db| {
+                        db.history_items_reply(&bot, &nodes)
+                    }))
+                    .await
                 })
             }
             Command::StepCalls {

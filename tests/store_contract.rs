@@ -33502,3 +33502,177 @@ fn step_calls_reply_covering_cte_zstd_turn_jump_and_relations() {
     assert_eq!(err.code, "store_item_unreadable");
     drop(conn);
 }
+
+#[test]
+fn history_items_reply_strips_pictures_normalizes_multiline_and_batches_stepped_calls() {
+    let (_root, path) = store_path();
+    let mut db = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+    let ws = path.parent().unwrap().to_string_lossy().into_owned();
+    db.create("Bob", Some(&ws), binding()).unwrap();
+
+    let turn = db
+        .begin(
+            "Bob",
+            "r1",
+            "prompt with docker image mention",
+            true,
+            &TurnOptions::default(),
+            allow_provider,
+        )
+        .unwrap()
+        .turn;
+
+    // 1. User item with direct input_image (data URL), data URL without comma,
+    //    Anthropic base64 image, and nested tool_result containing both kinds.
+    let user_pictures = json!({
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "look at these"},
+            {"type": "input_image", "image_url": "data:image/png;base64,ABCDEFGH"},
+            {"type": "input_image", "image_url": "DATA:nocomma"},
+            {"type": "input_image", "image_url": "https://example.com/keep.png"},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "123456"}},
+            {
+                "type": "tool_result",
+                "tool_use_id": "t1",
+                "content": [
+                    {"type": "input_image", "image_url": "data:image/jpeg;base64,XYZ"},
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "9999"}}
+                ]
+            }
+        ]
+    });
+    // 2. function_call_output with >1 MiB inline base64 image (fits after stripping!).
+    let huge_b64 = "A".repeat(1_200_000);
+    let output_picture = json!({
+        "type": "function_call_output",
+        "call_id": "c1",
+        "output": [
+            {"type": "input_text", "text": "screenshot"},
+            {"type": "input_image", "image_url": format!("data:image/png;base64,{huge_b64}")}
+        ]
+    });
+    // 3. custom_tool_call_output with Anthropic base64 image.
+    let custom_picture = json!({
+        "type": "custom_tool_call_output",
+        "call_id": "c2",
+        "output": [
+            {"type": "image", "source": {"type": "base64", "media_type": "image/webp", "data": "QRSTU"}}
+        ]
+    });
+    // 4. Oversized non-image item (>1 MiB prose mentioning "image") -> item_too_large.
+    let huge_text = json!({
+        "role": "assistant",
+        "content": [{"type": "text", "text": format!("docker image {}", "x".repeat(1_100_000))}]
+    });
+    // 5. Pretty-printed multiline item -> must emit single-line JSONL in Reply::Json.
+    let multiline = serde_json::to_vec_pretty(&json!({
+        "role": "assistant",
+        "content": [{"type": "text", "text": "multiline ok"}]
+    }))
+    .unwrap();
+    // 6. Normal prose mentioning "image" (fast path, untouched).
+    let prose = json!({
+        "role": "assistant",
+        "content": [{"type": "text", "text": "docker image build succeeded"}]
+    });
+
+    db.append(
+        turn,
+        vec![
+            serde_json::to_vec(&user_pictures).unwrap().into(),
+            serde_json::to_vec(&output_picture).unwrap().into(),
+            serde_json::to_vec(&custom_picture).unwrap().into(),
+            serde_json::to_vec(&huge_text).unwrap().into(),
+            multiline.into(),
+            serde_json::to_vec(&prose).unwrap().into(),
+        ],
+        &[],
+        None,
+    )
+    .unwrap();
+    db.finish(turn, None).unwrap();
+
+    let refs = db.history_nodes("Bob", None, 50, None, false).unwrap();
+    let ids: Vec<i64> = refs["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .map(|n| n["node"].as_i64().unwrap())
+        .collect();
+    assert_eq!(ids.len(), 7);
+
+    // Attach stepped_calls on two nodes + cut_replies on one node.
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute(
+            "INSERT INTO stepped_calls(node,call_id,turn) VALUES (?1,'s-b',?2),(?1,'s-a',?2),(?3,'s-c',?2)",
+            rusqlite::params![ids[1], turn, ids[6]],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO cut_replies(node,facts) VALUES (?1,?2)",
+            rusqlite::params![ids[6], r#"{"reason":"max_tokens"}"#],
+        )
+        .unwrap();
+    }
+
+    // Verify Reply::Json is valid single-line JSON (no raw \n or \r).
+    let reply = db.history_items_reply("Bob", &ids).unwrap();
+    let agent_runtime::output::Reply::Json(raw_json) = reply else {
+        panic!("expected Reply::Json");
+    };
+    assert!(
+        !raw_json.contains(&b'\n') && !raw_json.contains(&b'\r'),
+        "Reply::Json must stay single-line JSONL"
+    );
+
+    let parsed: Value = serde_json::from_slice(&raw_json).unwrap();
+    let items = parsed["items"].as_array().unwrap();
+    assert_eq!(items.len(), 7);
+
+    // Check user_pictures stripping matches SQLite PICTURELESS exactly.
+    let c = items[1]["item"]["content"].as_array().unwrap();
+    assert_eq!(c[1]["image_url"], "data:image/png;base64,");
+    assert_eq!(c[1]["omitted_bytes"], 8);
+    assert_eq!(c[2]["image_url"], "");
+    assert_eq!(c[2]["omitted_bytes"], 12);
+    assert_eq!(c[3]["image_url"], "https://example.com/keep.png");
+    assert!(c[3]["omitted_bytes"].is_null());
+    assert_eq!(c[4]["source"]["data"], "");
+    assert_eq!(c[4]["omitted_bytes"], 6);
+    let nested = c[5]["content"].as_array().unwrap();
+    assert_eq!(nested[0]["image_url"], "data:image/jpeg;base64,");
+    assert_eq!(nested[0]["omitted_bytes"], 3);
+    assert_eq!(nested[1]["source"]["data"], "");
+    assert_eq!(nested[1]["omitted_bytes"], 4);
+    // Batched stepped_calls preserved ascending call_id order.
+    assert_eq!(items[1]["stepped"], json!(["s-a", "s-b"]));
+
+    // Oversized >1 MiB inline image fits once stripped.
+    let out_pic = items[2]["item"]["output"].as_array().unwrap();
+    assert_eq!(out_pic[1]["image_url"], "data:image/png;base64,");
+    assert_eq!(out_pic[1]["omitted_bytes"], 1_200_000);
+
+    // custom_tool_call_output image stripped.
+    let cust = items[3]["item"]["output"].as_array().unwrap();
+    assert_eq!(cust[0]["source"]["data"], "");
+    assert_eq!(cust[0]["omitted_bytes"], 5);
+
+    // Oversized non-image returns item_too_large.
+    assert_eq!(items[4]["error"], "item_too_large");
+
+    // Multiline normalized and prose untouched, plus cut_replies + stepped_calls.
+    assert_eq!(items[5]["item"]["content"][0]["text"], "multiline ok");
+    assert_eq!(
+        items[6]["item"]["content"][0]["text"],
+        "docker image build succeeded"
+    );
+    assert_eq!(items[6]["stepped"], json!(["s-c"]));
+    assert_eq!(items[6]["cut"], json!({"reason": "max_tokens"}));
+
+    // Single-node read matches multi-node read for stepped_calls and cut_replies.
+    let single = db.history_items("Bob", &[ids[6]]).unwrap();
+    assert_eq!(single["items"][0], items[6]);
+}

@@ -23553,8 +23553,54 @@ impl Database {
         }
         Ok(page)
     }
+    /// Batched counterpart of [`Database::calls_stepped`] for a multi-node
+    /// `history_items` request: one indexed probe on `stepped_calls` instead of
+    /// one query per node. Falls back to `calls_stepped` for single-node reads.
+    fn calls_stepped_batch(&self, wanted: &[i64]) -> Result<HashMap<i64, Vec<String>>> {
+        let mut by_node: HashMap<i64, Vec<String>> = HashMap::new();
+        if wanted.len() == 1 {
+            let calls = self.calls_stepped(wanted[0])?;
+            if !calls.is_empty() {
+                by_node.insert(wanted[0], calls);
+            }
+            return Ok(by_node);
+        }
+        use std::fmt::Write as _;
+        let mut list = String::with_capacity(wanted.len() * 10 + 2);
+        list.push('[');
+        for (i, &node) in wanted.iter().enumerate() {
+            if i > 0 {
+                list.push(',');
+            }
+            let _ = write!(&mut list, "{node}");
+        }
+        list.push(']');
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT c.node,c.call_id FROM stepped_calls c
+             WHERE c.node IN (SELECT value FROM json_each(?1))
+               AND NOT EXISTS(SELECT 1 FROM processes p WHERE p.turn=c.turn
+                   AND p.call_id=c.call_id AND p.status='running')",
+        )?;
+        let rows = stmt.query_map([list], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (node, call_id) = row?;
+            by_node.entry(node).or_default().push(call_id);
+        }
+        Ok(by_node)
+    }
     /// Fetch a byte-bounded batch after one ancestry walk for all requested IDs.
     pub fn history_items(&self, name: &str, wanted: &[i64]) -> Result<Value> {
+        match self.history_items_reply(name, wanted)? {
+            crate::output::Reply::Value(value) => Ok(value),
+            crate::output::Reply::Json(json) => Ok(serde_json::from_slice(&json)?),
+        }
+    }
+    /// Fetch a byte-bounded batch encoded once as `Reply::Json`, skipping
+    /// SQLite JSON1 `PICTURELESS` rewriting, N+1 `stepped_calls`/`cut_replies`
+    /// queries, and `serde_json::Value` round-trips on normal single-line items.
+    pub fn history_items_reply(&self, name: &str, wanted: &[i64]) -> Result<crate::output::Reply> {
         use std::collections::HashSet;
         if wanted.is_empty() || wanted.len() > 400 {
             return fail_with("invalid_history_limit", "nodes must name 1 to 400 nodes");
@@ -23574,27 +23620,29 @@ impl Database {
         // What the history holds said of each, read for the page at once.
         let (mut related, more) =
             self.relations_on(bot.bot_id, head, wanted, relations::PER_ENTRY)?;
-        let mut items = Vec::new();
-        let mut bytes = 0;
+        let mut stepped_by_node = self.calls_stepped_batch(wanted)?;
         let maximum = crate::output::MAX_EVENT - 1024;
-        // Check the encoded blob length in SQLite before allocating it. An
-        // unrenderable item gets its own error; adjacent items remain readable.
-        // A prompt another bot's turn or a named client sent says so. The
-        // bound is on the item as read, its pictures left out.
+        // Skip SQLite JSON1 `PICTURELESS`: for `length <= maximum` (99.9% of
+        // items), `OR` short-circuits and `instr` never scans the blob. Large
+        // blobs containing `"image"` are returned so Rust can strip inline
+        // pictures and re-check the stripped size against `maximum`.
         let mut query = self.conn.prepare_cached(&format!(
-            "SELECT CASE WHEN length(n.item)<=?2 THEN n.item END,s.bot,s.turn,s.bot_id,s.origin,
-                s.person,s.quotes,n.written_ms,s.attached,n.message,m.bot,x.node IS NOT NULL,
-                s.spoken IS NOT NULL,
-                (SELECT c.changes FROM metadata_changes c WHERE c.message=n.message)
-             FROM (SELECT id,{PICTURELESS} AS item,written_ms,message FROM
-                (SELECT n.id,COALESCE(d.item,{N_ITEM}) AS item,n.written_ms,n.message FROM nodes n LEFT JOIN declined d ON d.node=n.id WHERE n.id=?1)) n
-             LEFT JOIN senders s ON s.node=n.id LEFT JOIN messages m ON m.id=n.message
-             LEFT JOIN stop_notes x ON x.node=n.id"
+            "SELECT CASE WHEN length(n.item)<=?2 OR instr(n.item,X'696d616765')>0 THEN n.item END,
+                s.bot,s.turn,s.bot_id,s.origin,s.person,s.quotes,n.written_ms,s.attached,n.message,
+                m.bot,x.node IS NOT NULL,s.spoken IS NOT NULL,mc.changes,cr.facts
+             FROM (SELECT n.id,COALESCE(d.item,{N_ITEM}) AS item,n.written_ms,n.message
+                   FROM nodes n LEFT JOIN declined d ON d.node=n.id WHERE n.id=?1) n
+             LEFT JOIN senders s ON s.node=n.id
+             LEFT JOIN messages m ON m.id=n.message
+             LEFT JOIN stop_notes x ON x.node=n.id
+             LEFT JOIN metadata_changes mc ON mc.message=n.message
+             LEFT JOIN cut_replies cr ON cr.node=n.id"
         ))?;
-        let mut cuts = self
-            .conn
-            .prepare_cached("SELECT facts FROM cut_replies WHERE node=?")?;
-        for &node in wanted {
+        let mut out = Vec::with_capacity(wanted.len().min(64) * 512 + 32);
+        out.extend_from_slice(br#"{"items":["#);
+        let mut entry_buf = Vec::with_capacity(4096);
+        let mut bytes = 0usize;
+        for (count, &node) in wanted.iter().enumerate() {
             type Row = (
                 Option<Vec<u8>>,
                 Option<String>,
@@ -23609,6 +23657,7 @@ impl Database {
                 Option<String>,
                 bool,
                 bool,
+                Option<String>,
                 Option<String>,
             );
             let (
@@ -23626,6 +23675,7 @@ impl Database {
                 stop_note,
                 spoken,
                 metadata,
+                cut,
             ): Row = query.query_row(params![node, maximum as i64], |r| {
                 Ok((
                     r.get(0)?,
@@ -23642,15 +23692,35 @@ impl Database {
                     r.get(11)?,
                     r.get(12)?,
                     r.get(13)?,
+                    r.get(14)?,
                 ))
             })?;
-            let mut entry = match raw {
-                Some(raw) => json!({"node":node,"item":serde_json::from_slice::<Value>(&raw)?}),
-                None => json!({"node":node,"error":"item_too_large"}),
+            let item_bytes: Option<Vec<u8>> = match raw {
+                None => None,
+                Some(raw) => {
+                    let may_have_picture = memchr::memmem::find(&raw, b"input_image").is_some()
+                        || memchr::memmem::find(&raw, b"base64").is_some();
+                    if raw.len() > maximum && !may_have_picture {
+                        None
+                    } else if !may_have_picture
+                        && memchr::memchr2(b'\n', b'\r', &raw).is_none()
+                        && raw.first() == Some(&b'{')
+                        && raw.last() == Some(&b'}')
+                    {
+                        Some(raw)
+                    } else {
+                        let mut val: Value = serde_json::from_slice(&raw)?;
+                        if may_have_picture {
+                            strip_item_pictures(&mut val);
+                        }
+                        let encoded = serde_json::to_vec(&val)?;
+                        (encoded.len() <= maximum).then_some(encoded)
+                    }
+                }
             };
+            let mut entry = json!({"node": node});
             // The calls it answers that ran steps, which `step_calls` reads.
-            let stepped = self.calls_stepped(node)?;
-            if !stepped.is_empty() {
+            if let Some(stepped) = stepped_by_node.remove(&node) {
                 entry["stepped"] = json!(stepped);
             }
             // When it was written: none for items older than the store
@@ -23676,10 +23746,7 @@ impl Database {
             }
             // A reply the model's output cap cut: what cut it, and what of
             // it was kept beside the item, which the model is not sent.
-            if let Some(facts) = cuts
-                .query_row([node], |r| r.get::<_, String>(0))
-                .optional()?
-            {
+            if let Some(facts) = cut {
                 entry["cut"] = serde_json::from_str(&facts)?;
             }
             if let Some(relations) = related.remove(&node) {
@@ -23698,21 +23765,40 @@ impl Database {
                 attached.unwrap_or(false),
                 spoken,
             );
-            let mut size = serde_json::to_vec(&entry)?.len();
+            entry_buf.clear();
+            serde_json::to_writer(&mut entry_buf, &entry)?;
+            entry_buf.pop(); // strip trailing '}'
+            match item_bytes {
+                Some(ref raw) => {
+                    entry_buf.extend_from_slice(br#","item":"#);
+                    entry_buf.extend_from_slice(raw);
+                    entry_buf.push(b'}');
+                }
+                None => entry_buf.extend_from_slice(br#","error":"item_too_large"}"#),
+            }
+            let mut size = entry_buf.len();
             // Leave room for the protocol envelope, including extra escaping
             // or wrapper bytes beyond the stored representation.
             if size > maximum {
-                entry = json!({"node":node,"error":"item_too_large"});
-                size = serde_json::to_vec(&entry)?.len();
+                entry_buf.clear();
+                serde_json::to_writer(
+                    &mut entry_buf,
+                    &json!({"node":node,"error":"item_too_large"}),
+                )?;
+                size = entry_buf.len();
             }
-            if !items.is_empty() && bytes + size > 768 * 1024 {
+            if count > 0 && bytes + size > 768 * 1024 {
                 break;
             }
+            if count > 0 {
+                out.push(b',');
+            }
+            out.extend_from_slice(&entry_buf);
             bytes += size;
-            items.push(entry);
         }
+        out.extend_from_slice(b"]}");
         snapshot.commit()?;
-        Ok(json!({"items":items}))
+        Ok(crate::output::Reply::Json(out))
     }
     /// Counts a controller reads instead of scanning: parked turns and
     /// running background commands, both from the active-status indexes.
@@ -26813,6 +26899,70 @@ THEN CASE WHEN json_extract(CAST(item AS TEXT),'$.role')='user' AND json_type(CA
         FROM json_each(CAST(item AS TEXT),'$.output') AS p))) AS BLOB)
     ELSE item END
 ELSE item END";
+/// Rust counterpart of [`PICTURELESS`] for [`Database::history_items_reply`]:
+/// strips inline base64 / data-URL picture payloads in place and records
+/// `omitted_bytes` identically to the SQLite JSON1 expression.
+fn strip_picture_part(part: &mut Value) {
+    let Some(obj) = part.as_object_mut() else {
+        return;
+    };
+    match obj.get("type").and_then(Value::as_str) {
+        Some("input_image") => {
+            if let Some(url) = obj.get("image_url").and_then(Value::as_str)
+                && url.len() >= 5
+                && url[..5].eq_ignore_ascii_case("data:")
+            {
+                let comma = url.find(',').map_or(0, |i| i + 1);
+                let omitted = url[comma..].chars().count();
+                let prefix = url[..comma].to_owned();
+                obj.insert("image_url".into(), Value::String(prefix));
+                obj.insert("omitted_bytes".into(), json!(omitted));
+            }
+        }
+        Some("image") => {
+            if let Some(source) = obj.get_mut("source").and_then(Value::as_object_mut)
+                && source.get("type").and_then(Value::as_str) == Some("base64")
+            {
+                let omitted = match source.get("data") {
+                    Some(Value::String(s)) => json!(s.chars().count()),
+                    Some(Value::Null) | None => Value::Null,
+                    Some(other) => json!(other.to_string().chars().count()),
+                };
+                source.insert("data".into(), Value::String(String::new()));
+                obj.insert("omitted_bytes".into(), omitted);
+            }
+        }
+        _ => {}
+    }
+}
+fn strip_item_pictures(item: &mut Value) {
+    let Some(obj) = item.as_object_mut() else {
+        return;
+    };
+    if obj.get("role").and_then(Value::as_str) == Some("user") {
+        if let Some(content) = obj.get_mut("content").and_then(Value::as_array_mut) {
+            for block in content {
+                if block.get("type").and_then(Value::as_str) == Some("tool_result") {
+                    if let Some(inner) = block.get_mut("content").and_then(Value::as_array_mut) {
+                        for part in inner {
+                            strip_picture_part(part);
+                        }
+                    }
+                } else {
+                    strip_picture_part(block);
+                }
+            }
+        }
+    } else if matches!(
+        obj.get("type").and_then(Value::as_str),
+        Some("function_call_output" | "custom_tool_call_output")
+    ) && let Some(output) = obj.get_mut("output").and_then(Value::as_array_mut)
+    {
+        for part in output {
+            strip_picture_part(part);
+        }
+    }
+}
 /// The bot's oldest queued turn now waits only for a slot. Returns the
 /// promoted message id, if any, for `ready_lag` tracking.
 fn promote(tx: &Connection, bot: &str) -> Result<Option<i64>> {
