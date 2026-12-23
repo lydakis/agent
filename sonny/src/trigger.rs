@@ -2165,6 +2165,22 @@ impl Ask {
     }
 }
 
+/// Ask once more for a fire of `name` that Sonny's move ended while it
+/// waited out a pause, before it sent: it goes from the new home, waiting
+/// there as it did. None when an ask it took is still there, which runs
+/// again on its own, or the trigger is gone.
+pub(crate) fn ask_after_move(places: &Places, name: &str) -> Result<(), String> {
+    valid_name(name)?;
+    let _lock = Lock::take(places)?;
+    let queued = [places.asks(name), places.taking(name)]
+        .iter()
+        .any(|dir| std::fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_some()));
+    if queued || !stored(&places.job(name)) {
+        return Ok(());
+    }
+    ask(places, name, Ask::Fire).map(drop)
+}
+
 /// How the name of an ask for a fire run again starts, before its own
 /// ([`again`]): the ask is the same one, its name without it.
 const AGAIN: &str = "again.";

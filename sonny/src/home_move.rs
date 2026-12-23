@@ -39,6 +39,9 @@ const NOTICE: &str = ".moved";
 /// The folder of Sonny's own files in the old home, folded into the new.
 const SONNY: &str = "sonny";
 
+/// How long a daemon shut down may hold its store's lock.
+const STOPPING: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// How long the move waits for automations' fires already running.
 const FIRES: std::time::Duration = std::time::Duration::from_secs(180);
 
@@ -47,6 +50,15 @@ type Pair<'a> = (&'a Path, &'a Path);
 
 /// The detached commands running on a store.
 type Detached<'a> = dyn Fn(&Path) -> Result<Vec<String>, String> + 'a;
+
+/// End the processes holding a lock, but this one.
+type End<'a> = dyn Fn(&Path) -> Result<(), String> + 'a;
+
+/// Whether the fire of an automation, by its name, waits out a pause.
+type Waits<'a> = dyn Fn(&str) -> bool + 'a;
+
+/// The pause held on a store, as who pulled it and why, if one is.
+type Paused<'a> = dyn Fn(&Path) -> Result<Option<String>, String> + 'a;
 
 /// `agent store rehome` on a store, for each pair.
 type Rehome<'a> = dyn Fn(&Path, &[Pair]) -> Result<(), String> + 'a;
@@ -60,6 +72,10 @@ pub(crate) struct Outside<'a> {
     /// The detached commands running on `store`, each as `agent ps`
     /// names it.
     pub detached: &'a Detached<'a>,
+    /// The pause held on `store`, which the fires on it wait out.
+    pub paused: &'a Paused<'a>,
+    /// End the processes holding the lock at `path`, but this one.
+    pub end: &'a End<'a>,
     /// Start the daemon of `store` on `socket` again.
     pub start: &'a dyn Fn(&Path, &Path) -> Result<(), String>,
     /// Rewrite the paths `store` keeps from under each `from` to under its
@@ -67,6 +83,11 @@ pub(crate) struct Outside<'a> {
     pub rehome: &'a Rehome<'a>,
     /// Have the system let go of this HOME's scheduler.
     pub let_go: &'a dyn Fn(),
+    /// Have the system stop this HOME's scheduler, its job kept as it is.
+    pub hold: &'a dyn Fn(),
+    /// Start the scheduler held again as it was: a move refused before
+    /// the rename leaves the old home's automations as they were.
+    pub put_back: &'a dyn Fn(),
     /// Set the scheduler up again.
     pub schedule: &'a dyn Fn(),
 }
@@ -90,6 +111,8 @@ pub fn at_start(scheduler: bool) -> Result<(), String> {
     let outside = Outside {
         stop: &stop,
         detached: &detached,
+        paused: &paused,
+        end: &end,
         start: &|store, socket| {
             // Started by the system, with none of the login's settings, as
             // an automation's daemon is.
@@ -106,21 +129,49 @@ pub fn at_start(scheduler: bool) -> Result<(), String> {
                 crate::scheduler::let_go_here(&home)
             }
         },
-        // The scheduler is running already; writing its job again would
-        // stop it here. The next window's start writes it.
-        schedule: &|| {
+        hold: &|| {
             if !scheduler {
-                crate::scheduler::at_start()
+                crate::scheduler::hold_here(&home)
             }
         },
+        put_back: &|| {
+            if !scheduler {
+                crate::scheduler::put_back_here(&home)
+            }
+        },
+        // The scheduler is running already; loading its job again would
+        // stop it here. Its file is written for the next login or load,
+        // which would find the old home's program gone.
+        schedule: &|| match scheduler {
+            true => {
+                if let Err(error) = crate::scheduler::rewrite_job() {
+                    eprintln!("sonny: {error}");
+                }
+            }
+            false => crate::scheduler::at_start(),
+        },
     };
+    let new = home.join(".sonny");
+    let moving = !new.join(NOTICE).exists();
     move_in(&home, &outside, own_fire()).inspect_err(|error| {
         if scheduler {
             // Said before the system stops this process.
             eprintln!("sonny: {error}");
             crate::scheduler::let_go_here(&home);
         }
-    })
+    })?;
+    // The memory skills name the old home's `~/.agent/memory`: written
+    // again before an automation's agent reads one, not only when a window
+    // opens. Files alone, nothing started: this process is still one
+    // thread, as what it does next with its environment needs.
+    if moving && new.join(NOTICE).exists() {
+        crate::skills::install("memory", include_str!("../skills/memory/SKILL.md"));
+        crate::skills::install(
+            "memory-cleanup",
+            include_str!("../skills/memory-cleanup/SKILL.md"),
+        );
+    }
+    Ok(())
 }
 
 /// `args` with each path from before the move where the move put it, and
@@ -461,12 +512,38 @@ fn move_now(homes: &Homes, outside: &Outside, mine: Option<(u64, u64)>) -> Resul
     // No fire starts from here, and the fires running end before their
     // daemons stop: one stopped under a fire would be started again by
     // it. Until the rename, a refusal sets the automations up again.
-    (outside.let_go)();
+    (outside.hold)();
     let refused = |why: String| {
-        (outside.schedule)();
+        (outside.put_back)();
         not_moved(why)
     };
-    fires(&homes.old, mine).map_err(refused)?;
+    // A paused daemon holds every fire on it until a person resumes it,
+    // which the move would wait out in vain. Those fires have sent
+    // nothing: each ends and is asked for again, so it goes from the new
+    // home, where the pause, kept in the store, holds it as before. A fire
+    // on a daemon not paused is waited for.
+    let mut paused = Vec::new();
+    for (store, socket) in &listed {
+        if within(store) && held(store) && (outside.paused)(store).map_err(&refused)?.is_some() {
+            paused.push((same(store), same(socket)));
+        }
+    }
+    let waits = |name: &str| {
+        let (store, socket) = target(&homes.old, name);
+        (paused.iter()).any(|(s, k)| store.as_ref() == Some(s) || socket.as_ref() == Some(k))
+    };
+    let end = (!paused.is_empty()).then_some((&waits as &Waits, outside.end));
+    let mut ended = Vec::new();
+    let drained = fires(&homes.old, mine, end, &mut ended);
+    // Asked for again whatever came of the rest: a fire ended stays ended,
+    // and the scheduler put back would not run its time again.
+    let automations = homes.old.join("automations");
+    let places = crate::trigger::Places {
+        jobs: automations.join("jobs"),
+        state: automations,
+    };
+    let asked = (ended.iter()).try_for_each(|name| crate::trigger::ask_after_move(&places, name));
+    drained.and(asked).map_err(&refused)?;
     let mut stopped = Vec::new();
     for (store, socket) in &listed {
         if within(store) && held(store) {
@@ -481,8 +558,15 @@ fn move_now(homes: &Homes, outside: &Outside, mine: Option<(u64, u64)>) -> Resul
             stopped.push((store, socket));
         }
     }
+    // A daemon lets go of its lock as its process ends, a moment after it
+    // said it shut down; so does a process forked meanwhile, until it runs
+    // what it started.
+    let gone = std::time::Instant::now() + STOPPING;
+    while running(true).is_some() && std::time::Instant::now() < gone {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
     if let Some((store, _)) = running(true) {
-        (outside.schedule)();
+        (outside.put_back)();
         return Err(still(store));
     }
     let marker = homes.old.join(MARKER);
@@ -758,7 +842,12 @@ fn fire_lock(fd: i32) -> Option<(u64, u64)> {
 
 /// Wait for the automations' fires running now to end, but this one's:
 /// each holds its lock until it does.
-fn fires(old: &Path, mine: Option<(u64, u64)>) -> Result<(), String> {
+fn fires(
+    old: &Path,
+    mine: Option<(u64, u64)>,
+    end: Option<(&Waits, &End)>,
+    ended: &mut Vec<String>,
+) -> Result<(), String> {
     use std::os::unix::fs::MetadataExt;
     let deadline = std::time::Instant::now() + FIRES;
     let locks = old.join("automations/.scheduler");
@@ -771,17 +860,51 @@ fn fires(old: &Path, mine: Option<(u64, u64)>) -> Result<(), String> {
         if path.extension().is_none_or(|e| e != "lock") || ours == mine {
             continue;
         }
+        let name = path.file_stem().unwrap_or_default().to_string_lossy();
+        if let Some((waits, end)) = end
+            && waits(&name)
+            && let Err(std::fs::TryLockError::WouldBlock) = file.try_lock()
+        {
+            end(&path)?;
+            ended.push(name.clone().into_owned());
+        }
         while let Err(std::fs::TryLockError::WouldBlock) = file.try_lock() {
             if std::time::Instant::now() > deadline {
                 return Err(format!(
-                    "an automation's fire still runs ({}); start Sonny again once it ends",
-                    path.file_stem().unwrap_or_default().to_string_lossy()
+                    "an automation's fire still runs ({name}); start Sonny again once it ends"
                 ));
             }
             std::thread::sleep(std::time::Duration::from_millis(200));
         }
     }
     Ok(())
+}
+
+/// A path as the file system names it, for comparing two spellings.
+fn same(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned())
+}
+
+/// The store and socket the automation `name` of the home `old` fires at,
+/// from its definition's `--store` and `--socket`.
+fn target(old: &Path, name: &str) -> (Option<PathBuf>, Option<PathBuf>) {
+    let job = old.join("automations/jobs").join(format!("{name}.json"));
+    let program = std::fs::read_to_string(job)
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .map(|job| job["program"].clone());
+    let args: Vec<&str> = (program
+        .as_ref()
+        .and_then(|p| p.as_array())
+        .into_iter()
+        .flatten())
+    .filter_map(|arg| arg.as_str())
+    .collect();
+    let given = |flag: &str| {
+        let at = args.iter().position(|arg| *arg == flag)?;
+        args.get(at + 1).map(|value| same(Path::new(value)))
+    };
+    (given("--store"), given("--socket"))
 }
 
 /// The name a file of Sonny's folder takes in the new home: its own, but
@@ -1221,6 +1344,98 @@ fn detached(store: &Path) -> Result<Vec<String>, String> {
     listed.collect::<rusqlite::Result<_>>().map_err(failed)
 }
 
+/// The pause held on `store`, read from it as [`detached`] is: who pulled
+/// it and why.
+fn paused(store: &Path) -> Result<Option<String>, String> {
+    let failed = |e: rusqlite::Error| format!("reading {}: {e}", store.display());
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY;
+    let db = rusqlite::Connection::open_with_flags(store, flags).map_err(failed)?;
+    db.busy_timeout(std::time::Duration::from_secs(5))
+        .map_err(failed)?;
+    let has = |table: &str| -> Result<bool, String> {
+        let found: i64 = db
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?1",
+                [table],
+                |r| r.get(0),
+            )
+            .map_err(failed)?;
+        Ok(found > 0)
+    };
+    // Kept once lifted since schema 72; a single row before that.
+    let held = match (has("pauses")?, has("pause")?) {
+        (true, _) => "SELECT pulled_by,reason FROM pauses WHERE resumed_ms IS NULL",
+        (false, true) => "SELECT pulled_by,reason FROM pause",
+        (false, false) => return Ok(None),
+    };
+    let mut rows = db.prepare(held).map_err(failed)?;
+    let mut held = rows
+        .query_map([], |r| {
+            let by: Option<String> = r.get(0)?;
+            let why: Option<String> = r.get(1)?;
+            Ok(format!(
+                "{}: {}",
+                by.unwrap_or_default(),
+                why.unwrap_or_default()
+            ))
+        })
+        .map_err(failed)?;
+    held.next().transpose().map_err(failed)
+}
+
+/// End each process but this one holding the lock at `path`: on Linux
+/// those with it open under `/proc`, on macOS those `lsof` names.
+fn end(path: &Path) -> Result<(), String> {
+    let me = std::process::id();
+    for pid in holders(path)? {
+        if pid != me {
+            // SAFETY: a signal to a process id, which has no memory effects.
+            unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn holders(path: &Path) -> Result<Vec<u32>, String> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let wanted = (meta.dev(), meta.ino());
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse().ok()) else {
+            continue;
+        };
+        let fds = entry.path().join("fd");
+        let open = std::fs::read_dir(&fds).into_iter().flatten().flatten();
+        if open
+            .filter_map(|fd| std::fs::metadata(fd.path()).ok())
+            .any(|m| (m.dev(), m.ino()) == wanted)
+        {
+            found.push(pid);
+        }
+    }
+    Ok(found)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn holders(path: &Path) -> Result<Vec<u32>, String> {
+    // `-t` prints only process ids, one a line; none found exits 1.
+    let out = std::process::Command::new("/usr/sbin/lsof")
+        .arg("-t")
+        .arg("--")
+        .arg(path)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("lsof: {e}"))?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    Ok(text
+        .lines()
+        .filter_map(|line| line.trim().parse().ok())
+        .collect())
+}
+
 /// `agent store rehome` on `store`, every pair in one pass.
 fn rehome(store: &Path, pairs: &[Pair]) -> Result<(), String> {
     let mut command = std::process::Command::new(crate::agent_bin_or_missing()?);
@@ -1416,14 +1631,35 @@ mod tests {
         refuse_back: RefCell<Option<String>>,
         /// The detached commands each daemon says it runs.
         detached: RefCell<Vec<String>>,
+        /// The pause each store holds.
+        paused: RefCell<Option<String>>,
+        /// The fire's lock that ending its holders lets go of.
+        fire: RefCell<Option<std::fs::File>>,
+        /// The daemon's lock, which stopping it lets go of.
+        daemon: RefCell<Option<std::fs::File>>,
+        /// Shutting a daemon down fails.
+        stop_fails: std::cell::Cell<bool>,
     }
 
     fn moved(home: &Home, asked: &Asked) -> Result<(), String> {
         let say = |line: String| asked.said.borrow_mut().push(line);
         let outside = Outside {
             detached: &|_| Ok(asked.detached.borrow().clone()),
+            paused: &|_| Ok(asked.paused.borrow().clone()),
+            end: &|lock| {
+                say(format!(
+                    "end {}",
+                    lock.file_name().unwrap().to_string_lossy()
+                ));
+                asked.fire.borrow_mut().take();
+                Ok(())
+            },
             stop: &|store, _| {
                 say(format!("stop {}", store.display()));
+                if asked.stop_fails.get() {
+                    return Err("timed out".into());
+                }
+                asked.daemon.borrow_mut().take();
                 Ok(())
             },
             start: &|store, _| {
@@ -1445,6 +1681,8 @@ mod tests {
                 }
             },
             let_go: &|| say("let go".into()),
+            hold: &|| say("hold".into()),
+            put_back: &|| say("put back".into()),
             schedule: &|| say("schedule".into()),
         };
         move_in(&home.0, &outside, None)
@@ -1570,7 +1808,7 @@ mod tests {
         assert_eq!(
             *asked.said.borrow(),
             [
-                "let go".to_owned(),
+                "hold".to_owned(),
                 format!("rehome {} {}", store.display(), said(&pairs)),
                 "schedule".to_owned(),
             ]
@@ -1631,6 +1869,8 @@ mod tests {
         let say = |line: String| asked.said.borrow_mut().push(line);
         let outside = Outside {
             detached: &|_| Ok(Vec::new()),
+            paused: &|_| Ok(None),
+            end: &|_| Ok(()),
             stop: &|store, socket| {
                 lock.unlock().unwrap();
                 say(format!("stop {} {}", store.display(), socket.display()));
@@ -1643,6 +1883,8 @@ mod tests {
             rehome: &|_, _| Ok(()),
             // No fire starts once the daemon is stopped, to start it again.
             let_go: &|| say("let go".into()),
+            hold: &|| say("hold".into()),
+            put_back: &|| say("put back".into()),
             schedule: &|| say("schedule".into()),
         };
         move_in(&home.0, &outside, None).unwrap();
@@ -1650,7 +1892,7 @@ mod tests {
         assert_eq!(
             *asked.said.borrow(),
             [
-                "let go".to_owned(),
+                "hold".to_owned(),
                 format!("stop {} {}", store.display(), socket.display()),
                 format!(
                     "start {} {}",
@@ -1677,6 +1919,8 @@ mod tests {
         let say = |line: String| asked.said.borrow_mut().push(line);
         let outside = Outside {
             detached: &|_| Ok(Vec::new()),
+            paused: &|_| Ok(None),
+            end: &|_| Ok(()),
             stop: &|store, _| {
                 lock.unlock().unwrap();
                 say(format!("stop {}", store.display()));
@@ -1688,6 +1932,8 @@ mod tests {
             },
             rehome: &|_, _| Ok(()),
             let_go: &|| {},
+            hold: &|| {},
+            put_back: &|| {},
             schedule: &|| {},
         };
         move_in(&link, &outside, None).unwrap();
@@ -1726,6 +1972,165 @@ mod tests {
         // Nothing stopped, nothing moved; the automations go on.
         assert!(asked.said.borrow().is_empty());
         assert!(home.old().join("sonny").exists() && !home.new_home().exists());
+    }
+
+    /// The install's daemon running, its lock held by `asked`.
+    fn running(home: &Home, asked: &Asked) {
+        let daemon = std::fs::File::create(home.0.join(".agent/state.sqlite.owner-lock")).unwrap();
+        daemon.lock().unwrap();
+        *asked.daemon.borrow_mut() = Some(daemon);
+    }
+
+    /// A fire of automation `name` running, its lock held by `asked`.
+    fn firing(home: &Home, asked: &Asked, name: &str) {
+        let dir = home.old().join("automations/.scheduler");
+        std::fs::create_dir_all(&dir).unwrap();
+        let lock = std::fs::File::create(dir.join(format!("{name}.lock"))).unwrap();
+        lock.lock().unwrap();
+        *asked.fire.borrow_mut() = Some(lock);
+    }
+
+    #[test]
+    fn fires_waiting_on_a_paused_daemon_end_and_the_move_goes_on() {
+        let home = Home::new("paused");
+        home.shared_install();
+        let asked = Asked::default();
+        running(&home, &asked);
+        *asked.paused.borrow_mut() = Some("george: saving tokens".into());
+        firing(&home, &asked, "a");
+        // A fire on another daemon, not paused, is waited for.
+        let other = home.0.join("other.sqlite").display().to_string();
+        home.put(
+            ".agent/automations/jobs/b.json",
+            &serde_json::json!({"program": ["/bin/sonny", "--trigger-fire", "--name", "b",
+                "--store", other, "--", "hi"]})
+            .to_string(),
+        );
+        let lock = std::fs::File::create(home.old().join("automations/.scheduler/b.lock")).unwrap();
+        lock.lock().unwrap();
+        let fire = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            drop(lock);
+        });
+        let started = std::time::Instant::now();
+        moved(&home, &asked).unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        fire.join().unwrap();
+        let said = asked.said.borrow();
+        assert_eq!(said[..2], ["hold", "end a.lock"]);
+        assert!(said[2].starts_with("stop "), "{said:?}");
+        assert!(home.new_home().join("state.sqlite").exists() && !home.old().exists());
+        assert!(!said.iter().any(|line| line == "end b.lock"), "{said:?}");
+        // Not lost: asked for again, it goes from the new home.
+        let asks = home.new_home().join("automations/a.asks");
+        assert_eq!(std::fs::read_dir(&asks).unwrap().count(), 1);
+        // Not asked twice when the fire held an ask of its own.
+        let home = Home::new("paused-asked");
+        home.shared_install();
+        let asked = Asked::default();
+        running(&home, &asked);
+        *asked.paused.borrow_mut() = Some("george: saving tokens".into());
+        firing(&home, &asked, "a");
+        home.put(".agent/automations/a.taking/1.2.3", "");
+        moved(&home, &asked).unwrap();
+        assert!(!home.new_home().join("automations/a.asks").exists());
+    }
+
+    #[test]
+    fn a_fire_running_on_a_daemon_not_paused_is_waited_for() {
+        let home = Home::new("unpaused");
+        home.shared_install();
+        let asked = Asked::default();
+        running(&home, &asked);
+        let dir = home.old().join("automations/.scheduler");
+        std::fs::create_dir_all(&dir).unwrap();
+        let lock = std::fs::File::create(dir.join("a.lock")).unwrap();
+        lock.lock().unwrap();
+        let fire = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            drop(lock);
+        });
+        moved(&home, &asked).unwrap();
+        fire.join().unwrap();
+        let said = asked.said.borrow();
+        assert!(
+            !said.iter().any(|line| line.starts_with("end ")),
+            "{said:?}"
+        );
+        assert_eq!(said[0], "hold");
+    }
+
+    #[test]
+    fn a_move_refused_once_under_way_puts_the_old_scheduler_back_as_it_was() {
+        let home = Home::new("put-back");
+        home.shared_install();
+        let asked = Asked::default();
+        running(&home, &asked);
+        asked.stop_fails.set(true);
+        let error = moved(&home, &asked).unwrap_err();
+        assert!(error.contains("shutting down the daemon"), "{error}");
+        // Its job as it was, not the new home's: nothing is made there,
+        // which the next start would find beside the old.
+        let said = asked.said.borrow();
+        assert_eq!(said[0], "hold");
+        assert_eq!(said.last().map(String::as_str), Some("put back"));
+        assert!(
+            !said
+                .iter()
+                .any(|line| line == "schedule" || line == "let go")
+        );
+        assert!(home.old().join("sonny").exists() && !home.new_home().exists());
+    }
+
+    #[test]
+    fn a_pause_is_read_from_the_store_and_its_lock_holders_end() {
+        let home = Home::new("pause-store");
+        let store = home.0.join("state.sqlite");
+        let db = rusqlite::Connection::open(&store).unwrap();
+        assert_eq!(paused(&store).unwrap(), None);
+        // Before schema 72: one row while held.
+        db.execute_batch("CREATE TABLE pause(reason TEXT, pulled_by TEXT, at_ms INTEGER);")
+            .unwrap();
+        assert_eq!(paused(&store).unwrap(), None);
+        db.execute_batch("INSERT INTO pause VALUES('old','ann',1);")
+            .unwrap();
+        assert_eq!(paused(&store).unwrap().as_deref(), Some("ann: old"));
+        db.execute_batch(
+            "DROP TABLE pause;
+             CREATE TABLE pauses(id INTEGER PRIMARY KEY, reason TEXT, pulled_by TEXT,
+               at_ms INTEGER, parked TEXT, resumed_by TEXT, resumed_ms INTEGER);
+             INSERT INTO pauses VALUES(1,'lifted','ann',1,NULL,'ann',2);",
+        )
+        .unwrap();
+        assert_eq!(paused(&store).unwrap(), None);
+        db.execute_batch("INSERT INTO pauses VALUES(2,'saving tokens','george',3,NULL,NULL,NULL);")
+            .unwrap();
+        assert_eq!(
+            paused(&store).unwrap().as_deref(),
+            Some("george: saving tokens")
+        );
+        // A process with the lock open ends; this one, which has it open
+        // too, goes on.
+        let lock = home.0.join("a.lock");
+        let file = std::fs::File::create(&lock).unwrap();
+        let mut child = agent_client::process::spawn(
+            std::process::Command::new("sleep")
+                .arg("60")
+                .stdin(file.try_clone().unwrap()),
+        )
+        .unwrap();
+        let mut found = false;
+        for _ in 0..50 {
+            found = holders(&lock).unwrap().contains(&child.id());
+            if found {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(found, "{:?}", holders(&lock));
+        end(&lock).unwrap();
+        let status = child.wait().unwrap();
+        assert!(!status.success());
     }
 
     #[test]
@@ -1811,7 +2216,7 @@ mod tests {
         );
         // The automations stay stopped, and nothing is started again.
         let said = asked.said.take();
-        assert_eq!(said.iter().filter(|line| *line == "let go").count(), 1);
+        assert_eq!(said.iter().filter(|line| *line == "hold").count(), 1);
         assert!(
             !said
                 .iter()
