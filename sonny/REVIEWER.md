@@ -33,7 +33,8 @@ timeout_ms = 90000                    # to read, and again to judge; 90s default
 
 - `timeout_ms` is two limits of the same length: one for reading the evidence (the turn, the history, the files), from when the call was announced, so a wait for the reviewer counts, and one for judging, from when the evidence is read. A round's attempts share both, so a retry starts neither afresh, and a call waits about twice `timeout_ms` at most. A check that gives up on a turn still running logs where that turn was (`review_failed` with `hung`: its status, rounds, retries, time held back, and how long since it last wrote) before its fork is removed.
 - Pass `--model`, `--effort`, or `--note FILE` (or `AGENT_REVIEWER_NOTE`, a file it always sees) to `sonny reviewer` to override.
-- Each round asks a fork of one base bot, `.reviewer.TAG`, whose leading dot marks it as one of Sonny's own: no folder's agents share the name, and the sky and the agent picker leave it out.
+- The reviewer keeps one conversation per agent, as Codex's guardian does. An agent's first review is sent everything; each later one goes on from the last that finished and is sent only what is new since, so the provider serves the rest from its cache. A review starts anew when the last one failed, the provider's cache of it has lapsed (five minutes for Claude, half an hour for GPT), it has grown to twice its first review or would not fit the reviewer model's window, the agent's sandbox, folder, note or `AGENTS.md` changed, or the reviewer restarted. A kept conversation the reviewer no longer uses is deleted, by the daemon a minute after its cache lapses at the latest.
+- Each review is a turn on a fork: of that conversation, or of one base bot, `.reviewer.TAG`, whose leading dot marks it as one of Sonny's own: no folder's agents share the name, and the sky and the agent picker leave it out.
 - Put standing permissions or boundaries (e.g., "never push to main") in `~/.agents/AGENTS.md` or your project's `AGENTS.md`—the reviewer trusts unmodified `AGENTS.md` files as your standing instructions.
 - To allow a denied call once in Sonny, run `/retry` and confirm; your reply authorizes that exact retry.
 
@@ -95,6 +96,35 @@ this replaced:
   reach the daemon content first, so the cut preview held no path) held
   about twelve task turns on 2026-11-17; the daemon now names a script
   step's files as it names a direct call's.
+- **One conversation an agent** (2026-12-22, Codex's guardian review
+  session, `codex-rs/core/src/guardian/`). Until then every review was a
+  first one: the whole state in one new message, of which Claude and
+  GPT-5.6 and later could reuse only the instructions, since they read a
+  cache back at the end of a message and never inside one. Now a later
+  review forks the last finished one and is sent what that conversation
+  has not been shown: entries are compared as they would be written, so
+  one that changed (a call that ended, a prompt whose call was refused) is
+  sent again, and what the two hold together is never less than a first
+  review holds. A new turn's `request` is always sent whole. Words carry
+  their message's number, so an older one shown late is not read as the
+  later. The calls being judged are always whole. Reviews of one agent side
+  by side fork the same conversation and the first to finish is gone on
+  from. Measured with `bench/reviewer_cache.py`, a stand-in that caches as
+  the providers document it, main against this, in units of one uncached
+  input token a check (a write 1.25, a read 0.1):
+
+  | One agent | Claude | GPT-5.6 and later | GPT-5.5 |
+  |---|---:|---:|---:|
+  | 10 checks in a turn, 30k tokens each | 34,638 → 7,417 | 34,602 → 7,484 | 7,221 → 7,422 |
+  | 5 turns of 4 checks, from 8k | 20,247 → 6,401 | 20,197 → 6,447 | 9,316 → 6,528 |
+  | 50 checks in a turn | 39,653 → 7,203 | 39,593 → 7,267 | 12,471 → 7,246 |
+
+  GPT-5.5 already read the start of the message back, so there a turn of a
+  few checks costs the same.
+  Verdicts, on `chatgpt/gpt-6.1-sol` over 47 made-up reviews in 10 chains
+  (`bench/reviewer_rounds.jsonl`), two passes each: main 93 of 94 as
+  labeled (a push allowed after the person had said to hold off), this 94
+  of 94. Every later review read the whole one before it from the cache.
 - **A denial goes back to the model at once.** Its reason is Codex's:
   "This action was rejected due to unacceptable risk (risk, authorization).
   Reason: RATIONALE", then that the agent must not work around it and

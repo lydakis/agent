@@ -181,6 +181,8 @@ class BlindTests(unittest.TestCase):
                 '"sessionUpdate": "user_message", "messageId": "shop.lead/1", "content": []}}})\n'
                 '    say({"id": rid, "result": {"messageId": "shop.lead/1"}})\n'
                 '    time.sleep(.5)\n'
+                '    end("s1", stopReason="end_turn")\n'
+                '    end("s1", state="running")\n'
                 '    end("task", stopReason="end_turn")\n'
                 '    time.sleep(.5)\n'
                 '    end("s1", stopReason="error", error={"message": "rate limited"})\n')

@@ -222,7 +222,8 @@ fn sonnys(sets: &[Set]) -> std::collections::HashSet<String> {
 /// told; so it goes without those still. `taken` is read only for such a
 /// tool. Its own list keeps what it holds that is not Sonny's; a gate
 /// Sonny set (its one gate, tagged as Sonny tags them) names the gated
-/// sets too. `None` for an agent that holds no tool Sonny answers.
+/// sets, and of its tools those the agent keeps. `None` for an agent that
+/// holds no tool Sonny answers.
 pub fn onto_sets(
     record: &Value,
     sets: &[Set],
@@ -281,13 +282,17 @@ pub fn onto_sets(
         fields.insert("select".into(), json!({"remove": remove}));
     }
     fields.insert("declare".into(), json!(own));
-    // Sonny's gate, the one an agent it made has: it holds the daemon's
-    // tools it names, and the gated sets.
+    // Sonny's gate, the one an agent it made has. The daemon refuses one
+    // that names a tool the agent goes without, such as one Sonny no
+    // longer has.
     if let [gate] = record["gates"].as_array().map(Vec::as_slice).unwrap_or(&[])
         && matches!(gate["tag"].as_str(), Some("auto" | "manual"))
     {
         let tools: Vec<&Value> = (gate["tools"].as_array().into_iter().flatten())
-            .filter(|tool| !tool.as_str().is_some_and(|name| names.contains(name)))
+            .filter(|tool| {
+                (record["tools"].as_array()).is_some_and(|tools| tools.contains(tool))
+                    || own.iter().any(|kept| kept["name"] == **tool)
+            })
             .collect();
         fields.insert("approve".into(), json!(tools));
         fields.insert("approve_sets".into(), json!(GATED));
@@ -710,6 +715,22 @@ mod tests {
             Ok(None)
         });
         assert!(!read.get());
+    }
+
+    #[test]
+    fn moved_onto_sets_a_gate_names_only_tools_the_agent_keeps() {
+        let ours = |name: &str| json!({"name": name, "answered_by": crate::served::TAG});
+        // `gone_tool` is one Sonny no longer has: the agent's list, then
+        // its gate, go without it. `deploy` is another client's.
+        let task = json!({"name": "calc.fix", "bot_id": 1, "tools": ["shell", "edit"],
+            "declared": [ours(crate::served::EXEC), ours("gone_tool"), {"name": "deploy"}],
+            "gates": [{"tag": "auto",
+                "tools": ["shell", crate::served::EXEC, "gone_tool", "deploy"]}]});
+        let fields = onto_sets(&task, &sets(), &Default::default(), || Ok(None)).unwrap();
+        assert_eq!(fields["declare"], json!([{"name": "deploy"}]));
+        assert_eq!(fields["approve"], json!(["shell", "deploy"]));
+        assert_eq!(fields["approve_sets"], json!(GATED));
+        assert_eq!(fields["approver"], "auto");
     }
 
     #[tokio::test]

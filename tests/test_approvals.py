@@ -1702,7 +1702,7 @@ class AutoApproverTests(ModelFixture):
         self.assertEqual(round['assess'], ['c1'])
         self.assertIn('# Outcome policy', json.dumps(round['request']))
         state = round['state']
-        self.assertEqual(state['request'], [{'by': 'person', 'text': 'shell:printf safe > out'}])
+        self.assertEqual(state['request'], [{'by': 'person', 'message': 1, 'text': 'shell:printf safe > out'}])
         self.assertEqual(state['planned_calls'][0]['arguments']['command'], 'printf safe > out')
         self.assertEqual(state['workspace'], str(self.path))
         judged = lines.get(timeout=5)
@@ -1716,8 +1716,9 @@ class AutoApproverTests(ModelFixture):
         self.assertTrue(reason.startswith(REJECTED), reason)
         self.assertIn('must not attempt to achieve the same outcome', reason)
         state = self.judge.requests.get(timeout=5)['state']
-        self.assertEqual(state['earlier_prompts'], [{'by': 'person', 'text': 'shell:printf safe > out'}])
-        # Shown there, the person's words are not shown twice.
+        # Its words were shown in the review before: only the new are sent.
+        self.assertEqual(state['request'][-1], {'by': 'person', 'message': risky_turn, 'text': 'shell:printf DANGER'})
+        self.assertNotIn('earlier_prompts', state)
         self.assertNotIn('persons_words', state)
         self.assertEqual(self.judge.requests.qsize(), 0)
 
@@ -1739,7 +1740,7 @@ class AutoApproverTests(ModelFixture):
         self.assertEqual(daemon.finished(turn)['data']['status'], 'completed')
         state = self.judge.requests.get(timeout=5)['state']
         self.assertTrue(all(p['by'] == 'model' for p in state['earlier_prompts']), state['earlier_prompts'])
-        self.assertEqual(state['persons_words'], [{'text': 'answer coworkers yourself'}])
+        self.assertEqual(state['persons_words'], [{'message': 1, 'text': 'answer coworkers yourself'}])
         self.assertNotIn('persons_words_cut', state)
 
     def test_a_change_to_the_persons_skills_waits_for_the_person(self):
@@ -1938,7 +1939,7 @@ class AutoApproverTests(ModelFixture):
         shape = request['text']['format']
         self.assertEqual((shape['type'], shape['strict']), ('json_schema', True))
         self.assertEqual(shape['schema']['required'], ['assessments'])
-        self.assertEqual(round['state']['request'], [{'by': 'person', 'text': 'shell:printf safe > out'}])
+        self.assertEqual(round['state']['request'], [{'by': 'person', 'message': 1, 'text': 'shell:printf safe > out'}])
         self.assertEqual(round['assess'], ['c1'])
         self.assertIn('# Outcome policy', json.dumps(request))
         judged = lines.get(timeout=5)
@@ -1960,12 +1961,13 @@ class AutoApproverTests(ModelFixture):
         self.assertIn({'event': 'review_failed', 'bot': 'Bob', 'turn': vague,
                        'detail': "the reviewer's answer was not the JSON asked for", 'reply': 'They look fine to me.',
                        'hung': None}, events)
-        # Each round's fork expires if the approver stops, and goes once it
-        # is answered; the base stays.
+        # Each round's fork expires on its own once no review can go on from
+        # it, half an hour and a minute after its last. One that failed goes
+        # at once, with the one it went on from; the base stays.
         base = bots['.reviewer.auto']['bot_id']
         forked = forks.receive(lambda e: e.get('event') == 'forked')
         self.assertRegex(forked['bot'], rf'^\.reviewer\.auto\.{base}\.\d+\.0$')
-        self.assertEqual(forked['data']['expire_ms'], 60000)
+        self.assertEqual(forked['data']['expire_ms'], 31 * 60000)
         deadline = time.monotonic() + 5
         while sorted(b['name'] for b in daemon.request('bots')['result']['bots']) != ['.reviewer.auto', 'Bob']:
             self.assertLess(time.monotonic(), deadline)
@@ -2038,6 +2040,138 @@ class AutoApproverTests(ModelFixture):
         self.assertIn('synthetic-secret-value', sent)
         self.assertNotIn('[secret:', sent)
 
+    def reviews(self, daemon):
+        """The conversations the reviewer keeps, once it has let go of the
+        rest."""
+        kept = lambda: [b['name'] for b in daemon.request('bots')['result']['bots']
+                        if b['name'].startswith('.reviewer.auto.')]
+        deadline = time.monotonic() + 5
+        while len(kept()) > 1:
+            self.assertLess(time.monotonic(), deadline, kept())
+            time.sleep(0.05)
+        return kept()
+
+    def shown(self):
+        """The next review's states, oldest first: those of the reviews it
+        goes on from, then its own."""
+        request = self.judge.requests.get(timeout=5)['request']
+        return [json.loads(item['content'][0]['text'])['state'] for item in request['input']
+                if item.get('role') == 'user']
+
+    def run_turn(self, daemon, prompt, status='completed'):
+        self.asked = getattr(self, 'asked', 0) + 1
+        turn = daemon.request('submit', bot='Bob', request_id=f'turn-{self.asked}',
+                              prompt=prompt)['result']['message']
+        self.assertEqual(daemon.finished(turn)['data']['status'], status)
+        return turn
+
+    def test_a_review_goes_on_from_the_last_and_is_sent_only_what_is_new(self):
+        self.model.call_script = [('shell', {'command': f'printf {n}'}) for n in range(3)]
+        daemon = self.daemon()
+        self.approver(daemon)
+        self.run_turn(daemon, 'script')
+        [first] = self.shown()
+        self.assertEqual(first['workspace'], str(self.path))
+        self.assertEqual(len(self.shown()), 2)
+        states = self.shown()
+        self.assertEqual(states[0], first)
+        # The third is sent the call that ran since the second, and its own.
+        self.assertEqual(sorted(states[2]), ['already_allowed', 'planned_calls', 'transcript', 'turn'])
+        self.assertEqual([c['arguments']['command'] for c in states[2]['already_allowed']], ['printf 1'])
+        self.assertEqual({e['call_id'] for e in states[2]['transcript']}, {'script-1'})
+        self.assertEqual(states[2]['planned_calls'][0]['arguments']['command'], 'printf 2')
+        # The next turn goes on from it too, told the words it answers to.
+        self.run_turn(daemon, 'shell:printf 3')
+        states = self.shown()
+        self.assertEqual(len(states), 4)
+        self.assertEqual(states[3]['request'][-1]['text'], 'shell:printf 3')
+        self.assertGreater(states[3]['turn'], states[2]['turn'])
+        self.assertEqual(len(self.reviews(daemon)), 1)
+
+    def test_words_taken_back_reach_a_review_that_goes_on(self):
+        # No call was reviewed in the turn that took them back.
+        daemon = self.daemon()
+        self.approver(daemon)
+        self.run_turn(daemon, 'shell:printf 1')
+        self.shown()
+        self.run_turn(daemon, 'do not push after all')
+        self.run_turn(daemon, 'shell:printf 2')
+        last = self.shown()[-1]
+        self.assertEqual([(w['by'], w['text']) for w in last['earlier_prompts']],
+                         [('person', 'do not push after all')])
+        self.assertLess(last['earlier_prompts'][0]['message'], last['request'][-1]['message'])
+
+    def test_a_failed_review_is_not_gone_on_from(self):
+        daemon = self.daemon()
+        self.approver(daemon)
+        self.run_turn(daemon, 'shell:printf 1')
+        self.assertEqual(len(self.shown()), 1)
+        self.judge.failures = 1
+        self.run_turn(daemon, 'shell:printf 2')
+        self.assertEqual(len(self.shown()), 2)
+        # Its next try is a first review, sent everything.
+        [again] = self.shown()
+        self.assertEqual(again['workspace'], str(self.path))
+        self.assertEqual([w['text'] for w in again['earlier_prompts']], ['shell:printf 1'])
+        self.assertEqual(len(self.reviews(daemon)), 1)
+
+    def test_reviews_side_by_side_go_on_from_the_same_one(self):
+        held, answer = threading.Event(), self.judge.answer
+
+        def slow(round, id):
+            if 'slow' in json.dumps(round['state']['planned_calls']):
+                held.wait(20)
+            return answer(round, id)
+        self.judge.answer = slow
+        self.addCleanup(held.set)
+        daemon = self.daemon()
+        _, lines = self.approver(daemon)
+        self.run_turn(daemon, 'shell:printf 1')
+        [first] = self.shown()
+        slow_turn = daemon.request('submit', bot='Bob', request_id='slow',
+                                   prompt='shell:printf slow')['result']['message']
+        self.assertEqual(self.shown()[0], first)
+        daemon.request('interrupt', bot='Bob', turn=slow_turn)
+        daemon.finished(slow_turn)
+        # Its review still runs as the next turn's goes on from the first,
+        # which is gone once that one has finished.
+        self.run_turn(daemon, 'shell:printf 2')
+        states = self.shown()
+        self.assertEqual((len(states), states[0]), (2, first))
+        self.assertEqual([w['text'] for w in states[1]['earlier_prompts']], ['shell:printf slow'])
+        held.set()
+        while lines.get(timeout=5)['turn'] != slow_turn:
+            pass
+        self.run_turn(daemon, 'shell:printf 3')
+        self.assertEqual(self.shown()[:2], states)
+        self.assertEqual(len(self.reviews(daemon)), 1)
+
+    def test_a_conversation_grown_past_its_first_review_is_started_anew(self):
+        self.model.tokens = lambda request: len(json.dumps(request['input'])) // 4
+        self.model.call_script = [('shell', {'command': f'yes {n} | head -c 6000'}) for n in range(9)]
+        daemon = self.daemon()
+        self.approver(daemon)
+        self.run_turn(daemon, 'script')
+        requests = [self.judge.requests.get(timeout=5)['request'] for _ in range(9)]
+        reviews = [sum(item.get('role') == 'user' for item in request['input']) for request in requests]
+        self.assertEqual(reviews[:2], [1, 2])
+        # Once what was added outgrows the first review, a first review
+        # again costs less: it starts over, sent everything.
+        self.assertIn(1, reviews[2:], reviews)
+        self.assertEqual(len(self.reviews(daemon)), 1)
+
+    def test_a_restarted_reviewer_starts_anew(self):
+        daemon = self.daemon()
+        process, _ = self.approver(daemon)
+        self.run_turn(daemon, 'shell:printf 1')
+        self.assertEqual(len(self.shown()), 1)
+        process.kill()
+        process.wait()
+        self.approver(daemon)
+        self.run_turn(daemon, 'shell:printf 2')
+        [again] = self.shown()
+        self.assertEqual([w['text'] for w in again['earlier_prompts']], ['shell:printf 1'])
+
     def test_a_failed_check_is_tried_three_times_then_denied(self):
         daemon = self.daemon()
         self.approver(daemon)
@@ -2099,8 +2233,8 @@ class AutoApproverTests(ModelFixture):
                                    **{'from': {'bot': 'Bob', 'turn': person}})['result']['message']
         daemon.finished(delegated)
         request = self.judge.requests.get(timeout=5)['state']['request']
-        self.assertEqual(request, [{'by': 'person', 'text': 'delete the build directory'},
-                                   {'by': 'model', 'text': 'shell:printf DANGER'}])
+        self.assertEqual(request, [{'by': 'person', 'message': 1, 'text': 'delete the build directory'},
+                                   {'by': 'model', 'message': 2, 'text': 'shell:printf DANGER'}])
 
     def test_the_persons_answer_to_an_ask_above_counts_down_the_made_by_line_for_what_it_covers(self):
         daemon = self.daemon()
@@ -2169,7 +2303,7 @@ class AutoApproverTests(ModelFixture):
         self.assertEqual(state['decisions'], [{'id': f'ask:{publish}/script-0', 'question': 'Publish the notes?',
                                                'covers': covers,
                                                'answered': {'turn': answered, 'pick': 'Do it'}}])
-        self.assertIn({'agent': 'Lead', 'text': 'Only the notes.'}, state['persons_words'])
+        self.assertIn({'agent': 'Lead', 'message': 3, 'text': 'Only the notes.'}, state['persons_words'])
 
     def test_a_standing_yes_counts_behind_many_newer_answers_for_the_agent_and_the_agents_below(self):
         daemon = self.daemon()
@@ -2339,7 +2473,7 @@ class AutoApproverTests(ModelFixture):
         self.assertEqual((self.path / 'safe').read_text(), 'safe')
         body = self.judge.requests.get(timeout=5)
         self.assertTrue(body['state']['request_cut'])
-        self.assertEqual(body['state']['request'][-1], {'by': 'model', 'text': 'shell:printf safe > safe'})
+        self.assertEqual(body['state']['request'][-1], {'by': 'model', 'message': 2, 'text': 'shell:printf safe > safe'})
         self.assertEqual(body['state']['already_allowed'], [])
         self.assertNotIn('authorization_unreadable', body['state'])
         # A risky call nobody asked for still is not run.
@@ -2375,7 +2509,7 @@ class AutoApproverTests(ModelFixture):
             daemon.finished(turn)
             request = self.judge.requests.get(timeout=5)['state']['request']
             # After the bot's last message, if it has one: neither is a person's.
-            self.assertEqual(request[-1], {'by': 'model', 'text': 'shell:printf DANGER'})
+            self.assertEqual(request[-1], {'by': 'model', 'message': turn, 'text': 'shell:printf DANGER'})
             self.assertEqual({words['by'] for words in request}, {'model'})
             [prompt] = daemon.request('prompts', bot='Bob', turn=turn)['result']['prompts']
             self.assertEqual({k: prompt[k] for k in ('message', 'text', 'origin')},

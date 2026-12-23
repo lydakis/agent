@@ -20966,6 +20966,36 @@ work.
 | lifecycle | p95 turn, ms | 574 | 573 |
 | lifecycle | peak RSS, MiB | 32.7 | 33.0 |
 
+## A hosted search left open, 2026-12-23
+
+A request now leaves out a hosted search of Claude's that something other
+than tool results follows before its answer. Reading the history for a
+request adds two substring searches per stored item, on the storage thread:
+0.9 ms over 2,000 items of 4 KB (8 MB), the best of 50 passes. Only an item
+with a search still open is parsed again, and only then are the items after
+it read ahead, up to the first that is not a tool result. No store job, task
+or per-bot memory is added.
+
+Matched screen on a 4-core Linux x86_64 container against `a63ae21`, two
+alternating rounds, daemon benches only:
+
+| Bench | Measure | Base | Head | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 44.707 | 43.309 | -3.1% |
+| admission | burst submit p99, ms | 6.979 | 7.708 | +10.4% |
+| completion | release to terminal p99, ms | 16.345 | 14.451 | -11.6% |
+| footprint | idle RSS, MiB | 19.9 | 21.607 | +8.6% |
+| footprint | per idle bot, KiB | 2.396 | 2.32 | -3.2% |
+| footprint | RSS after a turn each, MiB | 38.623 | 38.508 | -0.3% |
+| footprint | CPU per turn, ms | 1.306 | 1.341 | +2.7% |
+| footprint | written to disk per turn, KiB | 49.97 | 53.214 | +6.5% |
+| lifecycle | CPU, s | 0.755 | 0.825 | +9.3% |
+| lifecycle | p95 turn, ms | 581.51 | 594.897 | +2.3% |
+| lifecycle | peak RSS, MiB | 32.709 | 33.551 | +2.6% |
+
+Store work per turn did not rise, and no measure passed the screen's
+warning line.
+
 ## The audit trail indexed by bot, 2026-12-22
 
 One bot's page of the audit trail looked through every row written since its
@@ -21017,32 +21047,34 @@ added; its text turns write no audit row, and their CPU a turn moved with the
 machine (0.96 to 1.26 ms main, 1.08 to 1.48 this; in 5 more pairs, 1.05 to 1.50
 and 0.93 to 1.43).
 
-## A hosted search left open, 2026-12-23
+## A long text's search of one bot's history asks for a third of the index, 2026-12-23
 
-A request now leaves out a hosted search of Claude's that something other
-than tool results follows before its answer. Reading the history for a
-request adds two substring searches per stored item, on the storage thread:
-0.9 ms over 2,000 items of 4 KB (8 MB), the best of 50 passes. Only an item
-with a search still open is parsed again, and only then are the items after
-it read ahead, up to the first that is not a tool result. No store job, task
-or per-bot memory is added.
+`history_search` asked the history index for every three characters of its
+text, so a long text read the index's list for each of them. A search of one
+bot's history for 30 characters or more now asks for every third three, and
+the last. Each item's view still decides, so answers are the same.
 
-Matched screen on a 4-core Linux x86_64 container against `a63ae21`, two
-alternating rounds, daemon benches only:
+Synthetic store of 4.6 million nodes, 16 GB, with a 2.5 GB index: 12,000
+agents grown through the daemon on public source and docs, copied eight times
+(`bench.store_gen`'s `Copier`). Release builds of main 8b41335 and this
+change, 4 CPUs, the daemon's memory held to 1 GiB, page cache included. 60
+searches a build in alternating order, six at once, each of 30 to 200
+characters in one of the eight longest histories. Milliseconds:
 
-| Bench | Measure | Base | Head | Change |
-| --- | --- | ---: | ---: | ---: |
-| admission | lone submit CPU, ms | 44.707 | 43.309 | -3.1% |
-| admission | burst submit p99, ms | 6.979 | 7.708 | +10.4% |
-| completion | release to terminal p99, ms | 16.345 | 14.451 | -11.6% |
-| footprint | idle RSS, MiB | 19.9 | 21.607 | +8.6% |
-| footprint | per idle bot, KiB | 2.396 | 2.32 | -3.2% |
-| footprint | RSS after a turn each, MiB | 38.623 | 38.508 | -0.3% |
-| footprint | CPU per turn, ms | 1.306 | 1.341 | +2.7% |
-| footprint | written to disk per turn, KiB | 49.97 | 53.214 | +6.5% |
-| lifecycle | CPU, s | 0.755 | 0.825 | +9.3% |
-| lifecycle | p95 turn, ms | 581.51 | 594.897 | +2.3% |
-| lifecycle | peak RSS, MiB | 32.709 | 33.551 | +2.6% |
+| Build | p50 | p95 | Max |
+| --- | ---: | ---: | ---: |
+| main | 2,363 | 4,439 | 5,323 |
+| this change | 391 | 1,544 | 1,923 |
 
-Store work per turn did not rise, and no measure passed the screen's
-warning line.
+Every answer was the same, `next_before` included.
+
+Asking for fewer pieces names more items that don't hold the text, so two
+cases keep asking for every one:
+
+- Shorter texts. The items named count toward a page's 65,536, and "new
+  input" named 32,392 of the store's nodes by every piece and 745,640 by
+  every third: one page or twelve, in a history that long. Of 34 texts of 29
+  to 80 characters, none took another page.
+- Searches of many bots. Each item named costs about 0.33 ms cold there, most
+  of it finding whose it is. A text of common words in no turn took 77.5 s by
+  every third piece and 35.7 s by every one.

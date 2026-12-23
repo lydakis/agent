@@ -10281,12 +10281,13 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    #[tokio::test]
-    async fn a_sky_behind_on_the_past_reads_on_from_the_last_event_it_took() {
+    #[test]
+    fn a_sky_behind_on_the_past_reads_on_from_the_last_event_it_took() {
+        in_a_folder(a_sky_behind_on_the_past_reads_on);
+    }
+
+    async fn a_sky_behind_on_the_past_reads_on(dir: PathBuf) {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-        let dir = std::env::temp_dir().join(format!("sky-behind-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
         let socket = dir.join("agent.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         tokio::spawn(async move {
@@ -10379,7 +10380,19 @@ mod tests {
             }
         }
         assert_eq!(seen, ["5", "6", "7", "9", "through 9", "ready"]);
-        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Runs `test` in a folder of its own. A follow keeps what it found on
+    /// a blocking thread, which outlives it: the folder goes once the
+    /// runtime has ended and waited for that.
+    fn in_a_folder<T: Future<Output = ()>>(test: impl FnOnce(PathBuf) -> T) {
+        let scratch = agent_client::test_home::Scratch::new().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(test(scratch.path().to_owned()));
+        drop(runtime);
     }
 
     /// Where a daemon's burst comes.
@@ -10502,11 +10515,7 @@ mod tests {
     /// connection's budget, and it reads on from where it fell behind
     /// until every event came, once each and in order, with the cord as
     /// the last connection found it.
-    async fn a_slow_sky_holds_its_budget_and_loses_nothing(at: Burst) {
-        let dir =
-            std::env::temp_dir().join(format!("sky-slow-{}-{}", at as u8, std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+    async fn a_slow_sky_holds_its_budget_and_loses_nothing(dir: PathBuf, at: Burst) {
         let socket = dir.join("agent.sock");
         // Some 50 MiB, past the budget of both the connection and the view.
         let count = 24_000;
@@ -10563,22 +10572,21 @@ mod tests {
         );
         // Pulled while it was behind, which no replay brings.
         assert_eq!(cord.as_deref(), Some("paused"));
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
-    #[tokio::test]
-    async fn a_slow_sky_reading_the_past_holds_its_budget_and_loses_nothing() {
-        a_slow_sky_holds_its_budget_and_loses_nothing(Burst::Past).await;
+    #[test]
+    fn a_slow_sky_reading_the_past_holds_its_budget_and_loses_nothing() {
+        in_a_folder(|dir| a_slow_sky_holds_its_budget_and_loses_nothing(dir, Burst::Past));
     }
 
-    #[tokio::test]
-    async fn a_slow_sky_live_holds_its_budget_and_loses_nothing() {
-        a_slow_sky_holds_its_budget_and_loses_nothing(Burst::Replay).await;
+    #[test]
+    fn a_slow_sky_live_holds_its_budget_and_loses_nothing() {
+        in_a_folder(|dir| a_slow_sky_holds_its_budget_and_loses_nothing(dir, Burst::Replay));
     }
 
-    #[tokio::test]
-    async fn a_slow_sky_whose_roll_finds_the_connection_gone_reads_on() {
-        a_slow_sky_holds_its_budget_and_loses_nothing(Burst::Live).await;
+    #[test]
+    fn a_slow_sky_whose_roll_finds_the_connection_gone_reads_on() {
+        in_a_folder(|dir| a_slow_sky_holds_its_budget_and_loses_nothing(dir, Burst::Live));
     }
 
     #[tokio::test]
