@@ -20715,3 +20715,208 @@ at random places gain less from the disk's read-ahead than reading a table
 through.
 Sonny asks past a minute, so an upgrade that would take 45 s or more may be
 asked about.
+
+Those stores' new indexes hold few of the rows they read. For one that holds
+every row, `events_kind_bot_cursor` built anew over 4 million synthetic
+events, reading the table told only part of it: sorting and writing the rows
+was left out. The estimate now builds the index over the 10,000 IDs it read
+too, in memory, and scales that by the rows and, as a sort does, by the
+logarithm of their number. One round a row; "old" is the lowest and highest of
+three answers asked apart:
+
+| Store | Page cache | Old said, s | Says now, s | Took, s |
+| --- | --- | ---: | ---: | ---: |
+| 0.9 GB, every row in the index | warm | 0.5 to 0.7 | 4.5 | 4.1 |
+| 0.9 GB, every row in the index | dropped | 1.7 to 4.5 | 6.4 | 4.6 |
+| 4.9 GB, every row in the index | warm | 1.5 to 2.0 | 5.3 | 4.6 |
+| 4.9 GB, every row in the index | dropped | 5.8 to 11.3 | 8.8 | 7.8 |
+| 1.4 GB, few rows in the indexes | warm | not asked | 0.7 | 0.5 |
+| 1.4 GB, few rows in the indexes | dropped | not asked | 1.9 | 1.4 |
+
+The answer still takes under 0.1 s here; it took 0.2 s once with a slower
+disk. The disk's own speed varied several times over between rounds, so only
+the two numbers of one row compare.
+
+## Drop completed non-lifted `answers` rows in `tool_finish` (`perf/daemon-tool-calls`), 2026-12-22
+
+Observed 2026-12-22 on Linux x86_64 (`perf/daemon-tool-calls`, based on
+`eb95d39`, matched release `--locked` builds: base `3429e78c200ef51a` vs head
+`a663968c599f46fd`). Anchored to `bench/load_profile.json` where
+`store_ops.tool_calls` was the #9 store operation (83.1 s across 6,200 calls,
+13.40 ms mean, 565 ms slowest) and `answers` held 2,368 rows (7.4 MiB, 3,136 B
+mean) across ~104 active/waiting turns.
+
+Completed running-turn answered tool calls previously kept their `answers` rows
+with `output IS NULL` inside the `answers_waiting` partial index until
+`finish_noting`, forcing every `tool_calls(after=0)` sweep to scan all prior
+completed calls of active turns and probe `turns` + `tools` only to discard
+them. `tool_finish` now deletes completed non-lifted `answers` rows atomically
+in its existing savepoint (retaining lifted/yielded rows, preserving
+`call_already_answered` via `live.taken`, pinning `INDEXED BY answers_waiting`
+in `tool_calls`, and purging pre-upgrade completed rows and orphaned
+`command_call`s on `release_unanswered` / `Database::open`). Zero schema
+changes, zero extra store jobs.
+
+### Matched release ABBA (`tool_calls` scaling + counter-workloads)
+
+4 alternating ABBA rounds (`base, head, head, base`) against a synthetic
+OpenAI Responses server issuing answered `exec` calls (~3.1 KiB arguments,
+matching `load_profile.json`). At each checkpoint (0 / 200 / 800 / 2,000 prior
+completed running-turn calls across 10 open turns), 10 live executing calls
+remain open while 100 `tool_calls(tag="sonny", after=0, limit=256)` reads run
+over the daemon Unix socket:
+
+| Workload / Measure | Base (`eb95d39`) | Head | Change | Ranges |
+| --- | ---: | ---: | ---: | --- |
+| `tiny` 0-stale p50, ms (1 bot, 1 live) | 0.449 | 0.390 | -13.0% | 0.358–0.539 vs 0.386–0.395 |
+| `tiny` 0-stale store `ran_ms/call` | 0.040 | 0.040 | +0.0% | 0.030–0.050 vs 0.040–0.040 |
+| `cp=0` p50, ms (10 live, 0 completed) | 0.946 | 0.698 | -26.2% | 0.724–1.168 vs 0.696–0.701 |
+| `cp=200` p50, ms | 1.141 | 0.961 | -15.8% | 0.960–1.322 vs 0.696–1.226 |
+| `cp=800` p50, ms | 4.014 | 0.714 | -82.2% (5.62x) | 3.943–4.085 vs 0.712–0.717 (no overlap) |
+| `cp=2000` p50, ms | 9.020 | 0.941 | -89.6% (9.59x) | 8.431–9.610 vs 0.734–1.148 (no overlap) |
+| `cp=2000` p95, ms | 10.745 | 2.101 | -80.4% (5.11x) | 9.288–12.203 vs 1.334–2.868 (no overlap) |
+| `cp=2000` store `tool_calls` `ran_ms/call` | 8.055 | 0.220 | -97.3% (36.61x) | 7.510–8.600 vs 0.220–0.220 (no overlap) |
+| `cp=2000` `answers` rows | 2,010 | 10 | -99.5% (201x) | exact |
+| `tool_finish` store `ran_ms/call` (2,000 calls) | 0.351 | 0.397 | +13.3% (+46 µs) | 0.337–0.365 vs 0.390–0.405 |
+
+### Matched daemon `bench.perf_gate` screen
+
+2 alternating rounds per side (`base/head`, `head/base`), same binaries
+(`sonny` screen omitted as no Sonny code changed):
+
+| Bench | Measure | Base (`eb95d39`) | Head | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 78.898 | 74.315 | -5.8% |
+| admission | burst submit p99, ms | 19.009 | 18.692 | -1.7% |
+| completion | release to terminal p99, ms | 36.477 | 35.831 | -1.8% |
+| footprint | idle RSS, MiB | 19.447 | 20.617 | +6.0% |
+| footprint | per idle bot, KiB | 2.302 | 2.246 | -2.4% |
+| footprint | RSS after a turn each, MiB | 31.682 | 32.297 | +1.9% |
+| footprint | CPU per turn, ms | 1.335 | 1.354 | +1.5% |
+| footprint | written to disk per turn, KiB | 29.732 | 30.022 | +1.0% |
+| lifecycle | CPU, s | 1.160 | 1.110 | -4.3% |
+| lifecycle | p95 turn, ms | 644.764 | 646.564 | +0.3% |
+| lifecycle | peak RSS, MiB | 30.295 | 31.152 | +2.8% |
+
+Zero store-work-per-turn increases, zero failures, and zero warnings
+(`bench.perf_gate` daemon checks: 0 failed, 0 warned).
+
+## Client `configure` off the run loop and single reader-pool `inspect`, 2026-12-22
+
+`Command::Configure` previously ran `switch_begin` (`store.op("inspect")`), a
+second `store.op("inspect")`, optional `spawn_blocking(confine)`, and
+`store.op("configure")` sequentially while holding the daemon's single-threaded
+run loop. Client configures now run beside the run loop in an unordered
+`Configuring` `JoinSet` (tracking in-flight bots so same-bot requests drain
+only that bot's configure and `ends_turns()` requests drain all configures),
+never head-of-line blocking unrelated writes on `writing.lane`, and reusing a
+single SQLite reader-pool `store.read("inspect")` instead of 1–2 writer-thread
+`inspect` jobs.
+
+Matched full-release builds against base `e249524` (same `sonny` release
+binary on `e249524` across both sides):
+
+### `bench.ends --end high` (32 windows, spread, 10,000 stored bots, 3 alternating ABBA rounds)
+
+| Measure | Base (`e249524`) | Head | Change |
+| --- | ---: | ---: | ---: |
+| `loop_held_ms["configure"]` | `11,546–11,805 ms` | **`17–24 ms`** | **-99.8% (575×)** |
+| `writes_behind_ms` | `33,685–36,429 ms` | **`5,267–5,636 ms`** | **-84.2%** |
+| `writes_behind_most_ms` | `66–84 ms` | **`8–13 ms`** | **-86%** |
+| `scripts_finished` | `333–359` | **`487–499`** | **+42.0%** |
+| `turns_finished` | `4,422–4,569` | **`4,871–5,006`** | **+10.3%** |
+| Daemon RSS, MiB | `41.0–41.3` | `40.5–41.1` | even |
+
+### `bench.ends --end high --windows 16 --layout spread --scripts 48` (2 alternating ABBA rounds)
+
+| Measure | Base (`e249524`) | Head | Change |
+| --- | ---: | ---: | ---: |
+| `loop_held_ms["configure"]` | `9,350–9,621 ms` | **`9–15 ms`** | **-99.9%** |
+| `writes_behind_ms` | `161,292–178,532 ms` | **`30,195–30,446 ms`** | **-82.2%** |
+| `writes_behind_most_ms` | `83–84 ms` | **`26–28 ms`** | **-68%** |
+| `scripts_finished` | `1,437–1,443` | **`1,594–1,693`** | **+14.1%** |
+| `key_ms` p99 | `20.11–22.72 ms` | **`11.67–12.36 ms`** | **-44%** |
+| `window_start_ms` p99 | `519.0–520.8 ms` | **`425.1–496.1 ms`** | **-11%** |
+
+### `bench.tool_host_start` (`AGENTS=50,500 IN_USE=0.1`, 2 alternating ABBA rounds)
+
+| Agents | Measure | Base (`e249524`) | Head | Change |
+| ---: | --- | ---: | ---: | ---: |
+| 50 | `first_read_ms` p50 | `4.01–4.51 ms` | **`1.03–1.20 ms`** | **-74%** |
+| 50 | `first_read_ms` p99 | `10.32–11.77 ms` | **`3.23–4.68 ms`** | **-64%** |
+| 500 | `first_read_ms` p50 | `4.03–4.70 ms` | **`0.87–0.88 ms`** | **-80% (5.0×)** |
+| 500 | `first_read_ms` p99 | `13.66–15.00 ms` | **`2.54–2.82 ms`** | **-81% (5.3×)** |
+| 500 | `daemon_rss_mib` | `28.9–29.2 MiB` | `26.3–27.5 MiB` | -7% |
+
+### Counter-workload: `bench.ends --end low` (10 agents, 1 window, 2 alternating ABBA rounds)
+
+| Measure | Base (`e249524`) | Head |
+| --- | ---: | ---: |
+| `window_start_s` | `0.495–0.587 s` | `0.484–0.550 s` |
+| `key_ms` p99 | `1.71–3.10 ms` | `1.41–2.40 ms` |
+| `turn_ms` p50 | `21.6–21.9 ms` | `19.1–19.8 ms` |
+| Idle daemon CPU / RSS | `0.0%` / `25.0–25.2 MiB` | `0.0%` / `25.1–25.3 MiB` |
+
+### Matched daemon `bench.perf_gate` screen
+
+2 alternating rounds per side (`base/head`, `head/base`), same binaries
+(`sonny` screen omitted as no Sonny code changed):
+
+| Bench | Measure | Base (`e249524`) | Head | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 72.741 | 64.249 | -11.7% |
+| admission | burst submit p99, ms | 16.411 | 24.049 | +46.5% (overlapping rounds; 0 warnings) |
+| completion | release to terminal p99, ms | 35.333 | 35.302 | -0.1% |
+| footprint | idle RSS, MiB | 20.781 | 20.484 | -1.4% |
+| footprint | per idle bot, KiB | 2.246 | 2.408 | +7.2% |
+| footprint | RSS after a turn each, MiB | 32.311 | 32.504 | +0.6% |
+| footprint | CPU per turn, ms | 1.277 | 1.246 | -2.4% |
+| footprint | written to disk per turn, KiB | 31.048 | 32.084 | +3.3% |
+| lifecycle | CPU, s | 1.065 | 1.160 | +8.9% |
+| lifecycle | p95 turn, ms | 640.873 | 639.743 | -0.2% |
+| lifecycle | peak RSS, MiB | 31.004 | 30.141 | -2.8% |
+
+Zero store-work-per-turn increases, zero daemon failures, and zero warnings
+(`bench.perf_gate` daemon checks: 0 failed, 0 warned).
+
+## One daemon list per user, outside any home, 2026-12-17
+
+Every daemon lists itself in one folder per person, and each entry now
+carries that daemon's unreadable, walled and protected folders, which every
+other daemon applies to its sandboxes and to the reads it does for
+sandboxed bots. A command's sandbox still reads the list with one `stat`
+while no daemon starts. A sandboxed bot's daemon-side read now builds its
+policy in a blocking task, since that reads the list too. A batch builds it
+only when it holds a read.
+
+Policy builds, release build, 20,000 each, one other daemon listed, Linux
+x86_64 container:
+
+| Measure | Main | Change |
+| --- | ---: | ---: |
+| `Policy::new`, a command's sandbox | 39.4 µs | 44.9 µs |
+| read policy, inline on the runtime thread | 0.05 µs | (not built there) |
+| read policy, in a blocking task, awaited on a current-thread runtime | (none) | 28 to 32 µs |
+
+The extra 5 µs per command is the other daemon's keys, wall and home
+checked in each root, against a bubblewrap or Seatbelt start measured in
+milliseconds. The read policy's 30 µs is mostly the hop to the blocking pool
+and back, the same kind of hop the read already takes to open its file and
+again to page it. The runtime thread itself does no file work for it.
+
+Matched screen from the Perf workflow on this change (head 52e9255 against
+base 6e66a7b). The screen runs no sandboxed bots, so it takes none of the
+changed paths. The batch fix came after this screen, and it only removes
+work.
+
+| Bench | Measure | Base | Head |
+| --- | --- | ---: | ---: |
+| admission | lone submit CPU, ms | 30.1 | 29.5 |
+| admission | burst submit p99, ms | 3.44 | 3.20 |
+| completion | release to terminal p99, ms | 6.83 | 7.03 |
+| footprint | idle RSS, MiB | 21.9 | 21.9 |
+| footprint | RSS after a turn each, MiB | 46.1 | 43.0 |
+| footprint | CPU per turn, ms | 0.665 | 0.660 |
+| lifecycle | CPU, s | 0.430 | 0.425 |
+| lifecycle | p95 turn, ms | 574 | 573 |
+| lifecycle | peak RSS, MiB | 32.7 | 33.0 |

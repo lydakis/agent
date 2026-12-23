@@ -15,7 +15,7 @@ use crate::served::Server;
 
 mod startup;
 pub(crate) use startup::Pages;
-use startup::{Pending, histories, refresh};
+use startup::{Passed, Pending, histories, refresh};
 #[cfg(test)]
 mod startup_tests;
 
@@ -441,6 +441,7 @@ async fn follow_config(client: Arc<Client>, store: PathBuf) {
     let sets = crate::declared::sets();
     let declared = publish(&client, &sets).await;
     let record = beside(&store, ".sonny-migrated");
+    let passed = beside(&store, ".sonny-configured");
     let home = std::env::var_os("HOME").map(PathBuf::from);
     if !crate::upgrade::done(&record, crate::QUESTION_READS_GONE)
         && crate::forget_question_reads(&store)
@@ -454,7 +455,7 @@ async fn follow_config(client: Arc<Client>, store: PathBuf) {
     // must neither delay current rules nor run beside a later connection.
     tokio::join!(
         histories(&client, &record, home.as_deref(), &store),
-        watch(&client, &record, sets, declared),
+        watch(&client, &record, &passed, sets, declared),
         // The agents open before this build read their own secrets and
         // their project's, once.
         async {
@@ -483,6 +484,7 @@ async fn follow_config(client: Arc<Client>, store: PathBuf) {
 async fn watch(
     client: &Client,
     record: &Path,
+    passed: &Path,
     mut sets: Vec<crate::declared::Set>,
     mut declared: bool,
 ) {
@@ -495,6 +497,8 @@ async fn watch(
     let mut sheet: Option<PathBuf> = None;
     let mut seen = None;
     let mut pending = Pending::default();
+    // The pass under way, until every agent has what it gives.
+    let mut pass: Option<Passed> = None;
     let mut moved = false;
     let mut read = inputs();
     loop {
@@ -557,27 +561,49 @@ async fn watch(
             if let Ok(config) = &config {
                 let mut tally = Tally::default();
                 let sweep = changed || pending.rescan;
+                let since = match sweep {
+                    true => {
+                        let begun =
+                            Passed::begins(client, config, prices.as_deref(), rules.as_ref());
+                        let since = begun.since(passed);
+                        pass = Some(begun);
+                        since
+                    }
+                    false => None,
+                };
                 refresh(
                     client,
                     config,
                     prices.as_deref(),
                     rules.as_ref(),
+                    since,
                     &mut pending,
                     &mut tally,
                 )
                 .await;
+                // A `configure` refused is tried again only by a host
+                // started again, which so looks at every agent.
+                if tally.failed > 0 && !pending.rescan {
+                    pass = None;
+                    let _ = std::fs::remove_file(passed);
+                }
+                if pending.busy.is_empty()
+                    && !pending.rescan
+                    && let Some(pass) = pass.take()
+                {
+                    pass.keep(passed);
+                }
                 if sweep {
                     let event = if tally.incomplete {
                         "pass_incomplete"
                     } else {
                         "pass"
                     };
-                    say(
-                        json!({"event": event, "config": changed, "bots": tally.bots,
+                    say(json!({"event": event, "config": changed, "since": since,
+                        "bots": tally.bots,
                         "read": tally.read, "configured": tally.configured,
                         "busy": tally.busy, "failed": tally.failed,
-                        "ms": started.elapsed().as_millis() as u64}),
-                    );
+                        "ms": started.elapsed().as_millis() as u64}));
                 }
             } else {
                 // Do not spin on an invalid file. Its next stamp starts
@@ -760,7 +786,8 @@ async fn apply(client: &Client, given: &Given<'_>, bot: &Value, record: &Value) 
 /// gives it, to what `given` gives an agent on its model when it is made
 /// ([`crate::made`]); none when it is there, or isn't Sonny's. An agent
 /// made by another goes by its creator's rules, which the daemon keeps,
-/// while that creator is there.
+/// while that creator is there. Giving anything new here bumps
+/// [`startup::PASSED`], or the agents done keep what they had.
 fn configured(record: &Value, given: &Given<'_>) -> Option<serde_json::Map<String, Value>> {
     // Compared with what the agent will be once the daemon takes what it
     // keeps for its turn's end, so a file that undoes a kept change says so.

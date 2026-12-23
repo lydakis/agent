@@ -405,6 +405,12 @@ impl Follower {
         }
     }
 
+    /// Whether anything waits to be taken.
+    pub fn waits(&self) -> bool {
+        let kept = self.kept.lock().unwrap();
+        !kept.listing && (kept.changes.snapshot.is_some() || !kept.changes.moved.is_empty())
+    }
+
     /// As though an event had moved `bot`.
     #[cfg(test)]
     pub fn moved(&self, bot: &str) {

@@ -678,12 +678,19 @@ pub fn run() -> Option<PathBuf> {
     home().map(|home| home.join("run"))
 }
 
-/// Where every daemon of the person's lists its store and socket,
-/// `run/daemons` in the agent's home, so each keeps the others' out of its
-/// sandboxes as it keeps its own: a sandboxed command reaches no daemon but
-/// through its own bot's socket, and writes no daemon's store.
+/// Where every daemon of the person's lists itself, so each keeps the
+/// others' stores, sockets and kept folders from its sandboxes as it keeps
+/// its own: a sandboxed command reaches no daemon but through its own
+/// bot's socket, writes no daemon's store and reads no daemon's keys. One
+/// place per person, outside any daemon's home, so daemons with different
+/// homes share it: `~/.local/state/agent/daemons` on Linux and
+/// `~/Library/Application Support/agent/daemons` on macOS.
 pub fn daemons() -> Option<PathBuf> {
-    run().map(|run| run.join("daemons"))
+    let home = PathBuf::from(std::env::var_os("HOME")?);
+    Some(match cfg!(target_os = "macos") {
+        true => home.join("Library/Application Support/agent/daemons"),
+        false => home.join(".local/state/agent/daemons"),
+    })
 }
 
 /// The person's command rules, `rules` in the agent's home: each `*.rules`
