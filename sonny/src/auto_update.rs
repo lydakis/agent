@@ -65,9 +65,9 @@ pub(crate) struct Failed {
     pub detail: String,
 }
 
-/// `~/.agent/sonny`, where `sonny upgrade` keeps its lock.
+/// Sonny's own folder, where `sonny upgrade` keeps its lock.
 fn dir() -> Option<PathBuf> {
-    Some(PathBuf::from(std::env::var_os("HOME")?).join(".agent/sonny"))
+    crate::own::folder()
 }
 
 fn state_file() -> Option<PathBuf> {

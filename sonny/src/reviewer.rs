@@ -952,7 +952,10 @@ fn own_home_in(home: PathBuf, given: &[String]) -> policy::Home {
     // differs.
     let places: Vec<(PathBuf, Option<PathBuf>, policy::Kept)> = (policy::KEPT.iter())
         .map(|(name, kept)| {
-            let place = home.join(name);
+            let place = match kept {
+                policy::Kept::Agent => agent_client::config::home_in(&home),
+                policy::Kept::Agents => home.join(name),
+            };
             let real = agent_client::files::real(&place).filter(|real| *real != place);
             (place, real, *kept)
         })

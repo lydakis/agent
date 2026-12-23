@@ -10,6 +10,7 @@ fn live(home: &Path, folder: &Path, markdown: &str) -> serde_json::Value {
             .args(["tool", "live"])
             .current_dir(folder)
             .env("HOME", home)
+            .env_remove("AGENT_HOME")
             .env("AGENT_TEST_HOME", home)
             .env("AGENT_BOT", "Reader")
             .env_remove("AGENT_STORE")

@@ -48,9 +48,9 @@ impl Places {
         Ok(Self {
             home: home.clone(),
             agents: home.join(".agents"),
-            config: home.join(".agent/config.toml"),
+            config: agent_client::config::home_in(&home).join("config.toml"),
             repo: home.join("agent-home"),
-            state: home.join(".agent/sonny/home.json"),
+            state: crate::own::folder_in(&home).join("home.json"),
         })
     }
 }
