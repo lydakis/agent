@@ -208,9 +208,21 @@ struct Sent {
 /// sent it.
 type Bounce = (String, i64, String);
 
+/// A closed bot, and its follows that end with its close, once it is told.
+struct Closed {
+    name: String,
+    id: i64,
+    at_ms: i64,
+    follows: Vec<subs::Sub>,
+}
+
 /// The origin of a note telling an agent that its message ended in line
 /// without being carried out.
 pub const BOUNCE_ORIGIN: &str = "lookout.bounce";
+
+/// The origin of a note telling a closed agent which of its follows ended:
+/// word of its close, not news the lookout heard.
+pub const CLOSED_ORIGIN: &str = "sonny.close";
 
 /// FNV-1a, 64-bit: the same note twice is one submit.
 fn digest(text: &str) -> String {
@@ -267,6 +279,40 @@ async fn closed(client: &Client, to: &str, to_id: Option<i64>) -> agent_client::
 /// The words of a bounce: whose turn, and how it ended.
 fn bounce_note(bot: &str, turn: i64, error: &str) -> String {
     format!("[your message to {bot} was not carried out: turn {turn} ended {error}]")
+}
+
+/// Tell a closed bot which of its follows end with its close: attached, so
+/// it stays closed and reads it with whatever opens it again. Its request id
+/// names the close, so it is told once.
+async fn tell_closed(client: &Client, closed: &Closed) -> agent_client::Result<()> {
+    let submit = json!({"bot": closed.name, "bot_id": closed.id,
+        "request_id": format!("closed.{}.{}", closed.id, closed.at_ms),
+        "prompt": closed_note(&closed.follows), "delivery": "attach", "origin": CLOSED_ORIGIN});
+    client.request("submit", submit).await.map(drop)
+}
+
+/// The words a closed bot is told: each of `follows`, and what it watched.
+/// Those of the commons that end, as work's thread does, are not the ones
+/// that stay.
+fn closed_note(follows: &[subs::Sub]) -> String {
+    let ended: Vec<String> = (follows.iter())
+        .map(|sub| {
+            let watched: Vec<String> = (sub.tasks_of.iter().map(|bot| format!("tasks of {bot}")))
+                .chain(sub.agents.iter().cloned())
+                .chain(sub.sources.iter().map(|source| format!("source {source}")))
+                .collect();
+            format!("{} ({})", sub.name, watched.join(", "))
+        })
+        .collect();
+    let commons = |source: &String| sources::named(source).0 == crate::config_file::COMMONS_SOURCE;
+    let other = match (follows.iter()).any(|sub| sub.sources.iter().any(commons)) {
+        true => "other ",
+        false => "",
+    };
+    format!(
+        "You were closed, and these follows of yours ended: {}. Your {other}commons follows stay.",
+        ended.join(", ")
+    )
 }
 
 /// How far back in a task's history a turn's reply, or a call, is looked
@@ -1312,9 +1358,7 @@ impl Service {
             self.subscribers = subs::all(&self.store).into_iter().collect();
         }
         // And bots closed while it was away, or before it first watched.
-        if self.closed_unheard() {
-            self.subscribers = subs::all(&self.store).into_iter().collect();
-        }
+        let mut closed = self.closed_unheard();
         self.read_at.clear();
         subs::take(&mut self.read_at, &revisions, epoch_ms());
         subs::took(&self.store, &self.read_at);
@@ -1400,6 +1444,7 @@ impl Service {
         // The notes' connection dropped under a bounce: the watch ends, and
         // the replay of the next tells it again.
         let (notes_lost, mut lost_notes) = tokio::sync::mpsc::channel::<()>(1);
+        let (closed_told, mut told_closed) = tokio::sync::mpsc::channel::<Closed>(64);
         // Its answer is awaited beside the events too: the replay may come
         // ahead of it.
         let follow = json!({"bot": "*", "after": after, "kinds": KINDS});
@@ -1416,6 +1461,19 @@ impl Service {
         nudge.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut reread: Option<Instant> = None;
         loop {
+            // Told before its follows end on disk: a stop between tells it
+            // again, under the same request.
+            for closed in closed.drain(..) {
+                let (client, told, lost) = (notes.clone(), closed_told.clone(), notes_lost.clone());
+                tokio::spawn(async move {
+                    let sent = tell_closed(&client, &closed).await;
+                    if sent.is_err_and(|error| error.code == DROPPED) {
+                        let _ = lost.try_send(());
+                        return;
+                    }
+                    let _ = told.send(closed).await;
+                });
+            }
             // Every connection full: the loop gives way, so reads answered
             // meanwhile make room for the next before more events come, as
             // a replay of thousands would otherwise keep them waiting.
@@ -1524,9 +1582,12 @@ impl Service {
                         && event["event"] == "closed"
                         && let Some(name) = event["bot"].as_str()
                         && (live || self.listed_closed(name))
-                        && self.closed(name)
+                        && let Some(at_ms) = event["data"]["closed_ms"].as_i64()
+                        && let Some(ended) = self.closed(name, at_ms)
                     {
-                        self.reread();
+                        self.runner.wanted_by(&self.subscribers);
+                        self.resubscribe_some(std::slice::from_ref(&ended.name));
+                        closed.push(ended);
                     }
                     // The senders of a message that ended in line, to
                     // bounce it back.
@@ -1592,6 +1653,12 @@ impl Service {
                 }
                 Some(key) = bounce_taken.recv() => {
                     self.bouncing.remove(&key);
+                }
+                Some(closed) = told_closed.recv() => {
+                    for sub in &closed.follows {
+                        self.end_sub(&closed.name, sub, "its subscriber was closed");
+                    }
+                    touched = Some(Vec::new());
                 }
                 // What sources say is read whether or not the stream is
                 // live yet, so no source waits on a replay to say more or
@@ -2177,36 +2244,39 @@ impl Service {
         any
     }
 
-    /// A bot was closed: the subscriptions it held end, but those that
-    /// outlive a close. Another's that watch it stay: it can be sent work
-    /// again. Whether any ended.
-    fn closed(&self, name: &str) -> bool {
-        if !self.subscribers.contains_key(name) {
-            return false;
+    /// A bot was closed: the subscriptions it holds are heard no more, but
+    /// those that outlive a close, and end once it is told. Another's that
+    /// watch it stay: it can be sent work again. None when none ends.
+    fn closed(&mut self, name: &str, at_ms: i64) -> Option<Closed> {
+        let record = self.records.get(name)?;
+        let id = record["bot_id"].as_i64()?;
+        let subs = self.subscribers.get_mut(name)?;
+        let follows: Vec<subs::Sub> = subs
+            .extract_if(.., |sub| !sub.outlives_close && sub.held_by(record))
+            .collect();
+        if subs.is_empty() {
+            self.subscribers.remove(name);
         }
-        let id = (self.records.get(name)).and_then(|record| record["bot_id"].as_i64());
-        let ended = subs::closed(&self.store, name, id);
-        let any = ended.as_ref().is_ok_and(|n| *n > 0) || ended.is_err();
-        if any {
-            self.write(
-                &json!({"at_ms": epoch_ms(), "lead": name, "ended": "all but what outlives a close",
-                "why": "its subscriber was closed", "error": ended.err()}),
-            );
-        }
-        any
+        (!follows.is_empty()).then(|| Closed {
+            name: name.to_owned(),
+            id,
+            at_ms,
+            follows,
+        })
     }
 
     /// Subscribers the listing shows closed, as after closes the lookout
     /// was away for: what they held ends, as for one it hears closed.
-    /// Whether any did.
-    fn closed_unheard(&self) -> bool {
-        let mut any = false;
-        for name in self.subscribers.keys() {
-            if self.listed_closed(name) {
-                any |= self.closed(name);
-            }
-        }
-        any
+    fn closed_unheard(&mut self) -> Vec<Closed> {
+        let closed: Vec<(String, i64)> = (self.subscribers.keys())
+            .filter_map(|name| {
+                let at_ms = self.records.get(name)?["closed_ms"].as_i64()?;
+                Some((name.clone(), at_ms))
+            })
+            .collect();
+        (closed.iter())
+            .filter_map(|(name, at_ms)| self.closed(name, *at_ms))
+            .collect()
     }
 
     /// Whether the listing shows `name` closed: none of its turns has
@@ -8116,36 +8186,47 @@ mod tests {
         // A close the replay tells, of a bot the listing shows open, a
         // turn having opened it again since, is not its to end.
         assert!(!service.listed_closed("shop.fix"));
-        assert!(service.closed("shop.fix"));
-        let names = |subscriber: &str| -> Vec<String> {
-            (subs::read(&store, subscriber).into_iter())
-                .map(|s| s.name)
+        let closed = service.closed("shop.fix", 1_000).unwrap();
+        assert_eq!((closed.id, closed.at_ms), (2, 1_000));
+        assert_eq!(
+            closed_note(&closed.follows),
+            "You were closed, and these follows of yours ended: mine (shop.lead), ci (source ci), \
+             both (source ci, source commons:t2), threads (source commons). \
+             Your other commons follows stay."
+        );
+        assert_eq!(
+            closed_note(&closed.follows[..2]),
+            "You were closed, and these follows of yours ended: mine (shop.lead), ci (source ci). \
+             Your commons follows stay."
+        );
+        let names = |service: &Service, subscriber: &str| -> Vec<String> {
+            (service.subscribers.get(subscriber).into_iter().flatten())
+                .map(|s| s.name.clone())
                 .collect()
         };
         // What posting in a thread subscribed outlives it; a follow of the
         // commons it added itself does not.
-        assert_eq!(names("shop.fix"), ["commons.t1"]);
+        assert_eq!(names(&service, "shop.fix"), ["commons.t1"]);
+        // On disk they end once it is told: a stop before then tells it again.
+        assert_eq!(subs::read(&store, "shop.fix").len(), 5);
         // It still is, and may be sent work again: who watches it still does.
-        assert_eq!(names("shop.lead"), ["fix"]);
+        assert_eq!(names(&service, "shop.lead"), ["fix"]);
         // Closed again, nothing more ends.
-        service.subscribers = subs::all(&store).into_iter().collect();
-        assert!(!service.closed("shop.fix"));
+        assert!(service.closed("shop.fix", 2_000).is_none());
         // One with no follows of its own ends nothing.
-        assert!(!service.closed("shop.docs"));
+        assert!(service.closed("shop.docs", 1_000).is_none());
         // Closed while the lookout was away, or before it first watched:
         // the listing shows it closed still.
-        service.subscribers = subs::all(&store).into_iter().collect();
-        assert!(!service.closed_unheard());
-        assert_eq!(names("shop.lead"), ["fix"]);
+        assert!(service.closed_unheard().is_empty());
+        assert_eq!(names(&service, "shop.lead"), ["fix"]);
         (service.records).insert(
             "shop.lead".into(),
             json!({"name": "shop.lead", "bot_id": 1, "closed_ms": 1_000}),
         );
         assert!(service.listed_closed("shop.lead"));
-        assert!(service.closed_unheard());
-        assert!(names("shop.lead").is_empty());
-        let log = std::fs::read_to_string(&service.log).unwrap();
-        assert!(log.contains("its subscriber was closed"), "{log}");
+        let closed = service.closed_unheard();
+        assert_eq!((closed[0].id, closed[0].at_ms), (1, 1_000));
+        assert!(names(&service, "shop.lead").is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -8174,15 +8255,14 @@ mod tests {
         service.log = dir.join("state.sqlite.lookout.jsonl");
         service.subscribers = subs::all(&store).into_iter().collect();
         assert!(service.listed_closed("calc.lead"));
-        assert!(service.closed("calc.lead"));
-        let names: Vec<String> = (subs::read(&store, "calc.lead").into_iter())
-            .map(|s| s.name)
+        assert_eq!(service.closed("calc.lead", 1_000).unwrap().follows.len(), 1);
+        let names: Vec<&String> = (service.subscribers["calc.lead"].iter())
+            .map(|s| &s.name)
             .collect();
         assert_eq!(names, ["tasks"]);
         // Closed again, or as the listing shows it at a start, it keeps it.
-        service.subscribers = subs::all(&store).into_iter().collect();
-        assert!(!service.closed("calc.lead"));
-        assert!(!service.closed_unheard());
+        assert!(service.closed("calc.lead", 1_000).is_none());
+        assert!(service.closed_unheard().is_empty());
         // Its lookout still watches the task, whose turn's end is news to
         // it: the note, a message, opens it again.
         assert!(service.place(&lead));

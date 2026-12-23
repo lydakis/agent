@@ -148,12 +148,12 @@ class LookoutTests(ModelFixture):
         prompt = self.prompt_for(bot, timeout, having, starting, origin)
         return prompt and prompt['text']
 
-    def notes(self, bot):
-        """Every lookout note the bot was sent, oldest first."""
+    def notes(self, bot, origin='lookout'):
+        """Every note of `origin`'s the bot was sent, oldest first."""
         notes = []
         for message in self.daemon.request('messages', bot=bot, after=0)['result']['messages']:
             prompt = self.daemon.request('prompts', bot=bot, turn=message['message'])['result']['prompts'][0]
-            if prompt.get('origin') == 'lookout':
+            if prompt.get('origin') == origin:
                 notes.append(untimed(prompt['text']))
         return notes
 
@@ -420,6 +420,36 @@ class LookoutTests(ModelFixture):
         # What it followed no longer wakes it, and so never opens it again.
         self.daemon.request('submit', bot='ops.deploy', request_id='d', prompt='ship it')
         self.assertIsNone(self.note_for('reviewer', timeout=5))
+        listed = self.daemon.request('bots', name='reviewer')['result']['bots']
+        self.assertIsNotNone(listed[0].get('closed_ms'), listed)
+        # It was told which ended, and reads it with what opens it again.
+        note = ('You were closed, and these follows of yours ended: deploys (ops.*). '
+                'Your commons follows stay.')
+        self.assertEqual(self.notes('reviewer', 'sonny.close'), [note])
+        self.model.bodies = []
+        opened = self.daemon.request('submit', bot='reviewer', request_id='o', prompt='look again')['result']['message']
+        self.assertEqual(self.daemon.finished(opened)['data']['status'], 'completed')
+        read = self.model.bodies[-1].decode()
+        self.assertIn(note, read)
+        self.assertIn('look again', read)
+
+    def test_a_bot_closed_while_the_lookout_was_down_is_told_once_what_ended(self):
+        self.make('reviewer', 'ops.deploy')
+        self.daemon.request('close', bot='reviewer')
+        folder = self.path / 'state.sqlite.lookout'
+        folder.mkdir(exist_ok=True)
+        held = folder / 'reviewer.json'
+        # The second start is as after a stop between the note and the end.
+        for _ in range(2):
+            held.write_text(json.dumps({'subscriptions': [{'name': 'deploys', 'agents': ['ops.*']}]}))
+            service = self.start()
+            deadline = time.monotonic() + 20
+            while held.exists():
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(.1)
+            self.assertEqual(len(self.notes('reviewer', 'sonny.close')), 1)
+            service.kill()
+            service.wait(timeout=5)
         listed = self.daemon.request('bots', name='reviewer')['result']['bots']
         self.assertIsNotNone(listed[0].get('closed_ms'), listed)
 
