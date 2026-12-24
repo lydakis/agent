@@ -2083,8 +2083,9 @@ impl Service {
                 }
                 continue;
             };
+            let record = self.records.get(name).unwrap_or(&lookout.record);
             let subs: Vec<subs::Sub> = (file.iter())
-                .filter(|sub| sub.heard_by(&lookout.record))
+                .filter(|sub| sub.heard_by(record))
                 .cloned()
                 .collect();
             if subs == lookout.subs {
@@ -2180,10 +2181,7 @@ impl Service {
             return;
         }
         record["closed_ms"] = at_ms.clone();
-        if let Some(lookout) = self.lookouts.get_mut(name) {
-            lookout.record["closed_ms"] = at_ms.clone();
-            self.resubscribe_some(&[name.to_owned()]);
-        }
+        self.resubscribe_some(&[name.to_owned()]);
     }
 
     /// Whether `event` ends a call of Sonny's that wrote files the lookout
@@ -2327,8 +2325,9 @@ impl Service {
             kept
         });
         for (name, lookout) in self.lookouts.iter_mut() {
+            let record = self.records.get(name).unwrap_or(&lookout.record);
             let subs: Vec<subs::Sub> = (subscribers.get(name).into_iter().flatten())
-                .filter(|sub| sub.heard_by(&lookout.record))
+                .filter(|sub| sub.heard_by(record))
                 .cloned()
                 .collect();
             if all || subs != lookout.subs {
@@ -8076,6 +8075,12 @@ mod tests {
         service.closed("shop.fix", &Value::Null);
         assert_eq!(names(&service, "shop.fix"), ["commons.t1", "mine"]);
         assert_eq!(service.hearing(&ended("shop.lead")), ["shop.fix"]);
+        // So it does when it was opened while the lookout was away, as the
+        // listing of its next connection shows.
+        service.closed("shop.fix", &json!(2_000));
+        service.records.insert("shop.fix".into(), fix);
+        service.resubscribe(true);
+        assert_eq!(names(&service, "shop.fix"), ["commons.t1", "mine"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

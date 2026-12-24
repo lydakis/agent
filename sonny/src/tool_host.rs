@@ -143,7 +143,6 @@ async fn serve(store: PathBuf, socket: PathBuf) -> Result<(), String> {
             let follow = json!({"bot": "*", "after": cursor, "kinds": KINDS});
             match client.request("follow", follow).await {
                 Ok(_) => {
-                    let mut live = false;
                     let mut tick = tokio::time::interval(SAVE_EVERY);
                     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                     loop {
@@ -151,24 +150,18 @@ async fn serve(store: PathBuf, socket: PathBuf) -> Result<(), String> {
                             event = events.recv() => {
                                 let Some(event) = event else { break };
                                 server.event(&event);
-                                // Closes from before now, as the daemon
-                                // lists them.
-                                if event["event"] == "follow_live" {
-                                    live = true;
+                                // The follows a close ends: as each comes,
+                                // and once live, any it missed.
+                                let closed = match event["event"].as_str() {
+                                    Some("follow_live") => Some(None),
+                                    Some("closed") => event["bot"].as_str().map(Some),
+                                    _ => None,
+                                };
+                                if let Some(bot) = closed {
                                     let (client, store) = (client.clone(), store.clone());
+                                    let bot = bot.map(str::to_owned);
                                     tokio::spawn(async move {
-                                        closes::all(&client, store).await;
-                                    });
-                                }
-                                if live
-                                    && event["event"] == "closed"
-                                    && let Some(bot) = event["bot"].as_str()
-                                    && let Some(at_ms) = event["data"]["closed_ms"].as_i64()
-                                {
-                                    let (client, store) = (client.clone(), store.clone());
-                                    let bot = bot.to_owned();
-                                    tokio::spawn(async move {
-                                        closes::closed(&client, store, bot, at_ms).await;
+                                        closes::settle(&client, store, bot).await;
                                     });
                                 }
                                 // One cut short is withdrawn at the next
