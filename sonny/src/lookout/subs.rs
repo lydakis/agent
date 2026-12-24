@@ -155,6 +155,12 @@ impl Sub {
             .is_none_or(|owner| record["bot_id"].as_i64().is_none_or(|id| id == owner))
     }
 
+    /// Whether the bot of `record` hears by it now: it holds it, and is
+    /// open or it outlives a close.
+    pub fn heard_by(&self, record: &Value) -> bool {
+        self.held_by(record) && (self.outlives_close || record["closed_ms"].is_null())
+    }
+
     /// Whether it hears this event of a source: it names the source, or
     /// the source and the event's topic, and its filter, if any, matches.
     pub fn hears(&self, event: &super::sources::Event) -> bool {

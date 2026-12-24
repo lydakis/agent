@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use crate::lookout::{beside, hold, identity, replace};
 use crate::served::Server;
 
+pub(crate) mod closes;
 mod startup;
 pub(crate) use startup::Pages;
 use startup::{Passed, Pending, histories, refresh};
@@ -32,8 +33,8 @@ const GONE_AFTER: Duration = Duration::from_secs(30);
 /// it runs ended, that a script it runs is asked to yield, that a turn
 /// started, whose task's worktree it makes again if it was removed, that
 /// an agent was made, which it has read its own secrets, that
-/// an agent was closed, whose open questions it withdraws and whose own
-/// secrets it removes, that one was deleted, whose own secrets it
+/// an agent was closed, whose open questions it withdraws, whose own
+/// secrets it removes and whose follows it ends, that one was deleted, whose own secrets it
 /// removes too, or that an
 /// agent made another, whose maker it has follow it. The calls themselves
 /// it reads from the daemon.
@@ -142,6 +143,7 @@ async fn serve(store: PathBuf, socket: PathBuf) -> Result<(), String> {
             let follow = json!({"bot": "*", "after": cursor, "kinds": KINDS});
             match client.request("follow", follow).await {
                 Ok(_) => {
+                    let mut live = false;
                     let mut tick = tokio::time::interval(SAVE_EVERY);
                     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                     loop {
@@ -149,6 +151,26 @@ async fn serve(store: PathBuf, socket: PathBuf) -> Result<(), String> {
                             event = events.recv() => {
                                 let Some(event) = event else { break };
                                 server.event(&event);
+                                // Closes from before now, as the daemon
+                                // lists them.
+                                if event["event"] == "follow_live" {
+                                    live = true;
+                                    let (client, store) = (client.clone(), store.clone());
+                                    tokio::spawn(async move {
+                                        closes::all(&client, store).await;
+                                    });
+                                }
+                                if live
+                                    && event["event"] == "closed"
+                                    && let Some(bot) = event["bot"].as_str()
+                                    && let Some(at_ms) = event["data"]["closed_ms"].as_i64()
+                                {
+                                    let (client, store) = (client.clone(), store.clone());
+                                    let bot = bot.to_owned();
+                                    tokio::spawn(async move {
+                                        closes::closed(&client, store, bot, at_ms).await;
+                                    });
+                                }
                                 // One cut short is withdrawn at the next
                                 // connect.
                                 if event["event"] == "closed"
