@@ -1311,10 +1311,6 @@ impl Service {
         if self.unheld(listed_at) {
             self.subscribers = subs::all(&self.store).into_iter().collect();
         }
-        // And bots closed while it was away, or before it first watched.
-        if self.closed_unheard() {
-            self.subscribers = subs::all(&self.store).into_iter().collect();
-        }
         self.read_at.clear();
         subs::take(&mut self.read_at, &revisions, epoch_ms());
         subs::took(&self.store, &self.read_at);
@@ -1515,18 +1511,15 @@ impl Service {
                             }
                         }
                     }
-                    // Closed, it still is: what it held ends but what
-                    // outlives a close, only as news, as for a delete. A
-                    // close the replay tells ends it only if the listing
-                    // shows it closed still: one a turn opened again since
-                    // keeps what it holds now.
-                    if news
-                        && event["event"] == "closed"
-                        && let Some(name) = event["bot"].as_str()
-                        && (live || self.listed_closed(name))
-                        && self.closed(name)
-                    {
-                        self.reread();
+                    // Closed, it hears only what outlives a close, until a
+                    // turn opens it again. Before it is live, the listing
+                    // says which are.
+                    if live && let Some(name) = event["bot"].as_str() {
+                        match event["event"].as_str() {
+                            Some("closed") => self.closed(name, &event["data"]["closed_ms"]),
+                            Some("accepted") => self.closed(name, &Value::Null),
+                            _ => {}
+                        }
                     }
                     // The senders of a message that ended in line, to
                     // bounce it back.
@@ -2090,8 +2083,9 @@ impl Service {
                 }
                 continue;
             };
+            let record = self.records.get(name).unwrap_or(&lookout.record);
             let subs: Vec<subs::Sub> = (file.iter())
-                .filter(|sub| sub.held_by(&lookout.record))
+                .filter(|sub| sub.heard_by(record))
                 .cloned()
                 .collect();
             if subs == lookout.subs {
@@ -2177,42 +2171,17 @@ impl Service {
         any
     }
 
-    /// A bot was closed: the subscriptions it held end, but those that
-    /// outlive a close. Another's that watch it stay: it can be sent work
-    /// again. Whether any ended.
-    fn closed(&self, name: &str) -> bool {
-        if !self.subscribers.contains_key(name) {
-            return false;
+    /// A bot closed at `at_ms`, or, null, opened again: closed, its lookout
+    /// hears only what outlives a close.
+    fn closed(&mut self, name: &str, at_ms: &Value) {
+        let Some(record) = self.records.get_mut(name) else {
+            return;
+        };
+        if record["closed_ms"] == *at_ms {
+            return;
         }
-        let id = (self.records.get(name)).and_then(|record| record["bot_id"].as_i64());
-        let ended = subs::closed(&self.store, name, id);
-        let any = ended.as_ref().is_ok_and(|n| *n > 0) || ended.is_err();
-        if any {
-            self.write(
-                &json!({"at_ms": epoch_ms(), "lead": name, "ended": "all but what outlives a close",
-                "why": "its subscriber was closed", "error": ended.err()}),
-            );
-        }
-        any
-    }
-
-    /// Subscribers the listing shows closed, as after closes the lookout
-    /// was away for: what they held ends, as for one it hears closed.
-    /// Whether any did.
-    fn closed_unheard(&self) -> bool {
-        let mut any = false;
-        for name in self.subscribers.keys() {
-            if self.listed_closed(name) {
-                any |= self.closed(name);
-            }
-        }
-        any
-    }
-
-    /// Whether the listing shows `name` closed: none of its turns has
-    /// started since it was.
-    fn listed_closed(&self, name: &str) -> bool {
-        (self.records.get(name)).is_some_and(|bot| !bot["closed_ms"].is_null())
+        record["closed_ms"] = at_ms.clone();
+        self.resubscribe_some(&[name.to_owned()]);
     }
 
     /// Whether `event` ends a call of Sonny's that wrote files the lookout
@@ -2301,7 +2270,9 @@ impl Service {
         lookout.replay_over = self.replay_over;
         // What it subscribed to before it was made, or made again.
         // Less what was made for another bot of its name.
-        lookout.subs = file.into_iter().filter(|sub| sub.held_by(record)).collect();
+        lookout.subs = (file.into_iter())
+            .filter(|sub| sub.heard_by(record))
+            .collect();
         lookout.watch_quiet();
         lookout.roots(&self.records, &self.made);
         lookout.restore(held_file(&self.store, lead));
@@ -2354,8 +2325,9 @@ impl Service {
             kept
         });
         for (name, lookout) in self.lookouts.iter_mut() {
+            let record = self.records.get(name).unwrap_or(&lookout.record);
             let subs: Vec<subs::Sub> = (subscribers.get(name).into_iter().flatten())
-                .filter(|sub| sub.held_by(&lookout.record))
+                .filter(|sub| sub.heard_by(record))
                 .cloned()
                 .collect();
             if all || subs != lookout.subs {
@@ -8069,83 +8041,46 @@ mod tests {
     }
 
     #[test]
-    fn a_closed_bot_keeps_only_its_commons_follows_and_others_keep_watching_it() {
+    fn a_closed_bot_hears_only_what_outlives_a_close_until_it_is_opened_again() {
         let dir = std::env::temp_dir().join(format!("sonny-closed-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let store = dir.join("state.sqlite");
-        let add = |subscriber: &str, owner: i64, sub: Value| {
-            subs::change(
-                &store,
-                subscriber,
-                Some(owner),
-                Some(&sub),
-                None,
-                &["ci".into(), "commons".into()],
-            )
-            .unwrap();
-        };
-        add(
-            "shop.fix",
-            2,
-            json!({"name": "mine", "agents": ["shop.lead"]}),
-        );
-        add("shop.fix", 2, json!({"name": "ci", "sources": ["ci"]}));
-        add(
-            "shop.fix",
-            2,
-            json!({"name": "both", "sources": ["ci", "commons:t2"]}),
-        );
-        // As posting in a commons thread subscribes it.
-        subs::ensure(&store, "shop.fix", subs::Sub::commons("t1", Some(2))).unwrap();
-        add(
-            "shop.fix",
-            2,
-            json!({"name": "threads", "sources": ["commons"]}),
-        );
-        add(
-            "shop.lead",
-            1,
-            json!({"name": "fix", "agents": ["shop.fix"]}),
-        );
+        subs::put(&store, "shop.fix", sub("mine", &[], &["shop.lead"])).unwrap();
+        subs::put(&store, "shop.fix", subs::Sub::commons("t1", Some(2))).unwrap();
+        subs::put(&store, "shop.lead", sub("fix", &[], &["shop.fix"])).unwrap();
         let lead = json!({"name": "shop.lead", "bot_id": 1});
         let fix = json!({"name": "shop.fix", "bot_id": 2});
-        let mut service = service(store.clone(), &[lead, fix]);
-        service.log = dir.join("state.sqlite.lookout.jsonl");
+        let mut service = service(store.clone(), &[lead.clone(), fix.clone()]);
         service.subscribers = subs::all(&store).into_iter().collect();
-        // A close the replay tells, of a bot the listing shows open, a
-        // turn having opened it again since, is not its to end.
-        assert!(!service.listed_closed("shop.fix"));
-        assert!(service.closed("shop.fix"));
-        let names = |subscriber: &str| -> Vec<String> {
-            (subs::read(&store, subscriber).into_iter())
-                .map(|s| s.name)
+        assert!(service.place(&lead) && service.place(&fix));
+        service.index();
+        let names = |service: &Service, bot: &str| -> Vec<String> {
+            (service.lookouts[bot].subs.iter())
+                .map(|s| s.name.clone())
                 .collect()
         };
-        // What posting in a thread subscribed outlives it; a follow of the
-        // commons it added itself does not.
-        assert_eq!(names("shop.fix"), ["commons.t1"]);
+        let ended = |bot: &str| ev(bot, 1, "turn_finished", json!({"status": "completed"}));
+        assert_eq!(service.hearing(&ended("shop.lead")), ["shop.fix"]);
+        service.closed("shop.fix", &json!(1_000));
+        assert_eq!(names(&service, "shop.fix"), ["commons.t1"]);
+        assert!(service.hearing(&ended("shop.lead")).is_empty());
+        // Its file is the tool host's to end them in, and read again before
+        // then brings none back.
+        service.resubscribe(true);
+        assert_eq!(names(&service, "shop.fix"), ["commons.t1"]);
         // It still is, and may be sent work again: who watches it still does.
-        assert_eq!(names("shop.lead"), ["fix"]);
-        // Closed again, nothing more ends.
-        service.subscribers = subs::all(&store).into_iter().collect();
-        assert!(!service.closed("shop.fix"));
-        // One with no follows of its own ends nothing.
-        assert!(!service.closed("shop.docs"));
-        // Closed while the lookout was away, or before it first watched:
-        // the listing shows it closed still.
-        service.subscribers = subs::all(&store).into_iter().collect();
-        assert!(!service.closed_unheard());
-        assert_eq!(names("shop.lead"), ["fix"]);
-        (service.records).insert(
-            "shop.lead".into(),
-            json!({"name": "shop.lead", "bot_id": 1, "closed_ms": 1_000}),
-        );
-        assert!(service.listed_closed("shop.lead"));
-        assert!(service.closed_unheard());
-        assert!(names("shop.lead").is_empty());
-        let log = std::fs::read_to_string(&service.log).unwrap();
-        assert!(log.contains("its subscriber was closed"), "{log}");
+        assert_eq!(service.hearing(&ended("shop.fix")), ["shop.lead"]);
+        // Opened again, it hears what its file still holds.
+        service.closed("shop.fix", &Value::Null);
+        assert_eq!(names(&service, "shop.fix"), ["commons.t1", "mine"]);
+        assert_eq!(service.hearing(&ended("shop.lead")), ["shop.fix"]);
+        // So it does when it was opened while the lookout was away, as the
+        // listing of its next connection shows.
+        service.closed("shop.fix", &json!(2_000));
+        service.records.insert("shop.fix".into(), fix);
+        service.resubscribe(true);
+        assert_eq!(names(&service, "shop.fix"), ["commons.t1", "mine"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -8173,19 +8108,13 @@ mod tests {
         let mut service = service(store.clone(), &[lead.clone(), fix]);
         service.log = dir.join("state.sqlite.lookout.jsonl");
         service.subscribers = subs::all(&store).into_iter().collect();
-        assert!(service.listed_closed("calc.lead"));
-        assert!(service.closed("calc.lead"));
-        let names: Vec<String> = (subs::read(&store, "calc.lead").into_iter())
-            .map(|s| s.name)
-            .collect();
-        assert_eq!(names, ["tasks"]);
-        // Closed again, or as the listing shows it at a start, it keeps it.
-        service.subscribers = subs::all(&store).into_iter().collect();
-        assert!(!service.closed("calc.lead"));
-        assert!(!service.closed_unheard());
         // Its lookout still watches the task, whose turn's end is news to
         // it: the note, a message, opens it again.
         assert!(service.place(&lead));
+        let names: Vec<&String> = (service.lookouts["calc.lead"].subs.iter())
+            .map(|s| &s.name)
+            .collect();
+        assert_eq!(names, ["tasks"]);
         service.index();
         let ended = json!({"status": "completed"});
         let finished = ev("calc.fix", 1, "turn_finished", ended.clone());

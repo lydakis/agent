@@ -148,12 +148,12 @@ class LookoutTests(ModelFixture):
         prompt = self.prompt_for(bot, timeout, having, starting, origin)
         return prompt and prompt['text']
 
-    def notes(self, bot):
-        """Every lookout note the bot was sent, oldest first."""
+    def notes(self, bot, origin='lookout'):
+        """Every note of `origin`'s the bot was sent, oldest first."""
         notes = []
         for message in self.daemon.request('messages', bot=bot, after=0)['result']['messages']:
             prompt = self.daemon.request('prompts', bot=bot, turn=message['message'])['result']['prompts'][0]
-            if prompt.get('origin') == 'lookout':
+            if prompt.get('origin') == origin:
                 notes.append(untimed(prompt['text']))
         return notes
 
@@ -397,6 +397,7 @@ class LookoutTests(ModelFixture):
                 {'name': 'commons.t1', 'sources': ['commons:t1'], 'outlives_close': True}]
         (folder / 'reviewer.json').write_text(json.dumps({'subscriptions': subs}))
         self.start()
+        self.host()
         time.sleep(1)
         # The person closes it, as a bot closes one it made: it still is.
         # What posting in a commons thread subscribed outlives it.
@@ -408,18 +409,39 @@ class LookoutTests(ModelFixture):
                 break
             self.assertLess(time.monotonic(), deadline, held)
             time.sleep(.1)
-        # The lookout may be writing its log's next line as it is read:
-        # only whole lines count, until the one looked for is there.
-        while True:
-            written = (self.path / 'state.sqlite.lookout.jsonl').read_text()
-            log = [json.loads(line) for line in written[:written.rfind('\n') + 1].splitlines()]
-            if any(line.get('why') == 'its subscriber was closed' and line['lead'] == 'reviewer' for line in log):
-                break
-            self.assertLess(time.monotonic(), deadline, log)
-            time.sleep(.1)
         # What it followed no longer wakes it, and so never opens it again.
         self.daemon.request('submit', bot='ops.deploy', request_id='d', prompt='ship it')
         self.assertIsNone(self.note_for('reviewer', timeout=5))
+        listed = self.daemon.request('bots', name='reviewer')['result']['bots']
+        self.assertIsNotNone(listed[0].get('closed_ms'), listed)
+        # It was told which ended, and reads it with what opens it again.
+        note = ('You were closed, and these follows of yours ended: deploys (ops.*). '
+                'Your commons follows stay.')
+        self.assertEqual(self.notes('reviewer', 'sonny.close'), [note])
+        self.model.bodies = []
+        opened = self.daemon.request('submit', bot='reviewer', request_id='o', prompt='look again')['result']['message']
+        self.assertEqual(self.daemon.finished(opened)['data']['status'], 'completed')
+        read = self.model.bodies[-1].decode()
+        self.assertIn(note, read)
+        self.assertIn('look again', read)
+
+    def test_a_bot_closed_while_the_tool_host_was_down_is_told_once_what_ended(self):
+        self.make('reviewer', 'ops.deploy')
+        self.daemon.request('close', bot='reviewer')
+        folder = self.path / 'state.sqlite.lookout'
+        folder.mkdir(exist_ok=True)
+        held = folder / 'reviewer.json'
+        # The second start is as after a stop between the note and the end.
+        for _ in range(2):
+            held.write_text(json.dumps({'subscriptions': [{'name': 'deploys', 'agents': ['ops.*']}]}))
+            service = self.host()
+            deadline = time.monotonic() + 20
+            while held.exists():
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(.1)
+            self.assertEqual(len(self.notes('reviewer', 'sonny.close')), 1)
+            service.kill()
+            service.wait(timeout=5)
         listed = self.daemon.request('bots', name='reviewer')['result']['bots']
         self.assertIsNotNone(listed[0].get('closed_ms'), listed)
 
@@ -635,8 +657,8 @@ class LookoutTests(ModelFixture):
         self.daemon.request('create', bot='calc.side', created_by='calc.fix', created_by_id=made['calc.fix'],
                             expire_ms=60000, **common)
         # 0.12.15 had a maker's follow outlive its close: calc.docs's is
-        # written again to end at it, calc.old's, closed, ends; the step
-        # leaves calc.old's own follow, which its close would have ended.
+        # written again to end at it, calc.old's, closed, ends; its
+        # own follow is not the step's, and ends as its close has it.
         folder = self.path / 'state.sqlite.lookout'
         folder.mkdir(exist_ok=True)
         old = lambda bot: {'name': 'tasks', 'tasks_of': [bot], 'outlives_close': True}
@@ -657,7 +679,11 @@ class LookoutTests(ModelFixture):
         subs = lambda bot: json.loads((folder / f'{bot}.json').read_text())['subscriptions']
         self.assertEqual(subs('calc.fix'), [{'name': 'tasks', 'tasks_of': ['calc.fix']}])
         self.assertEqual(subs('calc.docs'), [{'name': 'tasks', 'tasks_of': ['calc.docs']}])
-        self.assertEqual(subs('calc.old'), [own])
+        while (folder / 'calc.old.json').exists():
+            self.assertLess(time.monotonic(), deadline, subs('calc.old'))
+            time.sleep(.05)
+        self.assertEqual(self.notes('calc.old', 'sonny.close'), [
+            'You were closed, and these follows of yours ended: ci (source ci). Your commons follows stay.'])
         # A lead's lasts while it is closed, as before.
         self.assertEqual(subs('calc.lead')[0]['tasks_of'], ['calc.lead'])
         self.assertTrue(subs('calc.lead')[0]['outlives_close'])

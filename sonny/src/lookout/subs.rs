@@ -155,6 +155,12 @@ impl Sub {
             .is_none_or(|owner| record["bot_id"].as_i64().is_none_or(|id| id == owner))
     }
 
+    /// Whether the bot of `record` hears by it now: it holds it, and is
+    /// open or it outlives a close.
+    pub fn heard_by(&self, record: &Value) -> bool {
+        self.held_by(record) && (self.outlives_close || record["closed_ms"].is_null())
+    }
+
     /// Whether it hears this event of a source: it names the source, or
     /// the source and the event's topic, and its filter, if any, matches.
     pub fn hears(&self, event: &super::sources::Event) -> bool {
@@ -1083,29 +1089,9 @@ fn drop_named(
 /// all of them, but one held by another bot of the name. How many ended.
 pub fn forget(store: &Path, subscriber: &str, id: Option<i64>) -> Result<usize, String> {
     let _held = held(store)?;
-    end_held(store, subscriber, id, |_| false)
-}
-
-/// End the subscriptions the closed bot of `id` held as `subscriber`, as
-/// `forget` does when it is deleted, but for those that outlive a close.
-/// How many ended.
-pub fn closed(store: &Path, subscriber: &str, id: Option<i64>) -> Result<usize, String> {
-    let _held = held(store)?;
-    end_held(store, subscriber, id, |sub| sub.outlives_close)
-}
-
-/// End what the bot of `id` held as `subscriber`, but what `keep` keeps
-/// and what another bot of the name holds, with the edit lock held. How
-/// many ended.
-fn end_held(
-    store: &Path,
-    subscriber: &str,
-    id: Option<i64>,
-    keep: impl Fn(&Sub) -> bool,
-) -> Result<usize, String> {
     let mut subs = read_whole(store, subscriber)?;
     let before = subs.len();
-    subs.retain(|sub| sub.owner.is_some_and(|owner| Some(owner) != id) || keep(sub));
+    subs.retain(|sub| sub.owner.is_some_and(|owner| Some(owner) != id));
     if subs.len() < before {
         write(store, subscriber, &subs)?;
     }

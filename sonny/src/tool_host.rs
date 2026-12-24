@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use crate::lookout::{beside, hold, identity, replace};
 use crate::served::Server;
 
+pub(crate) mod closes;
 mod startup;
 pub(crate) use startup::Pages;
 use startup::{Passed, Pending, histories, refresh};
@@ -32,8 +33,8 @@ const GONE_AFTER: Duration = Duration::from_secs(30);
 /// it runs ended, that a script it runs is asked to yield, that a turn
 /// started, whose task's worktree it makes again if it was removed, that
 /// an agent was made, which it has read its own secrets, that
-/// an agent was closed, whose open questions it withdraws and whose own
-/// secrets it removes, that one was deleted, whose own secrets it
+/// an agent was closed, whose open questions it withdraws, whose own
+/// secrets it removes and whose follows it ends, that one was deleted, whose own secrets it
 /// removes too, or that an
 /// agent made another, whose maker it has follow it. The calls themselves
 /// it reads from the daemon.
@@ -149,6 +150,20 @@ async fn serve(store: PathBuf, socket: PathBuf) -> Result<(), String> {
                             event = events.recv() => {
                                 let Some(event) = event else { break };
                                 server.event(&event);
+                                // The follows a close ends: as each comes,
+                                // and once live, any it missed.
+                                let closed = match event["event"].as_str() {
+                                    Some("follow_live") => Some(None),
+                                    Some("closed") => event["bot"].as_str().map(Some),
+                                    _ => None,
+                                };
+                                if let Some(bot) = closed {
+                                    let (client, store) = (client.clone(), store.clone());
+                                    let bot = bot.map(str::to_owned);
+                                    tokio::spawn(async move {
+                                        closes::settle(&client, store, bot).await;
+                                    });
+                                }
                                 // One cut short is withdrawn at the next
                                 // connect.
                                 if event["event"] == "closed"

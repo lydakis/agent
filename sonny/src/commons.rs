@@ -6544,9 +6544,6 @@ mod tests {
         // A board's follow hears the board's steps, not who was asked.
         let board = crate::board::follow("shop/errors", Some(7));
         assert!(!heard(&board, &addressed("asked", "shop.w.1", 4).line()));
-        // Closing the agent leaves it.
-        assert_eq!(subs::closed(&store, "shop.w.1", Some(7)).unwrap(), 0);
-        assert_eq!(subs::read(&store, "shop.w.1").len(), 1);
         // The agent's own change to it stands: here, asks alone, as a
         // digest.
         let mine = subs::Sub {

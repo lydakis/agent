@@ -2717,11 +2717,10 @@ mod tests {
         );
         crate::lookout::subs::put(&store, "shop.lead", work_follow).unwrap();
         commons::subscribed(&store, "shop.lead", Some(1), "idea", None).unwrap();
-        assert_eq!(
-            crate::lookout::subs::closed(&store, "shop.lead", Some(1)),
-            Ok(2)
-        );
-        let kept: Vec<String> = (crate::lookout::subs::read(&store, "shop.lead").into_iter())
+        let follows = crate::lookout::subs::read(&store, "shop.lead");
+        assert_eq!(follows.len(), 3);
+        let kept: Vec<String> = (follows.into_iter())
+            .filter(|sub| sub.outlives_close)
             .map(|sub| sub.name)
             .collect();
         assert_eq!(kept, ["commons.idea"]);
