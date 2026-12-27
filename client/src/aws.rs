@@ -10,8 +10,9 @@
 //! never the environment's: a stray key pair cannot sign as another account. Temporary keys are re-resolved in the
 //! background shortly before they expire, and once when the caller says the
 //! service called them expired, so a long-lived process outlives any one
-//! session and no request waits on the CLI while its keys still work. Keys
-//! are held in memory only, never written anywhere.
+//! session and no request waits on the CLI while its keys still work. Work
+//! that waits on a sign-in asks a signer whether it is back ([`Aws::back`]).
+//! Keys are held in memory only, never written anywhere.
 //!
 //! A body is digested as it streams ([`payload`]) or whole ([`digest`]), or
 //! sent as [`UNSIGNED_PAYLOAD`] where the service takes that over TLS.
@@ -144,9 +145,9 @@ const RESOLVE_TIMEOUT: Duration = Duration::from_secs(30);
 /// binding's first call.
 const START: Duration = Duration::from_secs(3);
 
-/// What the AWS CLI gave when the process started, asked once per profile
-/// for every signer opened with it: signers of one profile read the same
-/// keys.
+/// What the AWS CLI gave when the process started, or at one look at the
+/// sign-ins ([`Aws::back`]), asked once per profile for every signer of it:
+/// signers of one profile read the same keys.
 #[derive(Default)]
 pub struct Start(std::sync::Mutex<HashMap<Option<String>, Answer>>);
 /// The AWS CLI's answer for one profile, asked once.
@@ -318,6 +319,8 @@ enum Source {
 /// runs under over the process's own, an empty value unsetting one.
 struct Cli {
     argv: Box<[String]>,
+    /// The profile `argv` names, if it names one.
+    profile: Option<Box<str>>,
     env: Box<[(String, String)]>,
 }
 impl Cli {
@@ -325,6 +328,7 @@ impl Cli {
     fn new(argv: Box<[String]>) -> Self {
         Self {
             argv,
+            profile: None,
             env: Box::default(),
         }
     }
@@ -338,8 +342,34 @@ impl Cli {
         }
         Self {
             argv: argv.into(),
+            profile: profile.map(Into::into),
             env: env.into(),
         }
+    }
+}
+
+/// Whether the AWS CLI still gives a signer keys, as its calls found it.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum SignIn {
+    #[default]
+    Good,
+    /// A call failed for want of keys, and none have come since.
+    Out,
+    /// Keys came after that, and [`Aws::back`] has not said so yet.
+    Back,
+}
+
+/// A signer's re-resolutions: when the last began, and what they found.
+#[derive(Default)]
+struct Refresh {
+    last: Option<Instant>,
+    sign_in: SignIn,
+}
+impl Refresh {
+    /// A call fails with `error`, for want of keys.
+    fn out(&mut self, error: Error) -> Error {
+        self.sign_in = SignIn::Out;
+        error
     }
 }
 
@@ -349,8 +379,8 @@ pub struct Aws {
     service: Box<str>,
     source: Source,
     keys: RwLock<Arc<Keys>>,
-    /// Single flight for re-resolution, and when it last began.
-    refresh: Arc<tokio::sync::Mutex<Option<Instant>>>,
+    /// Single flight for re-resolution.
+    refresh: Arc<tokio::sync::Mutex<Refresh>>,
 }
 impl std::fmt::Debug for Aws {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -515,6 +545,43 @@ impl Aws {
         *self.keys.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(keys);
     }
 
+    /// Sign with `fresh` from now on, as the AWS CLI just gave them: a
+    /// sign-in that was out is back when they are other keys than those
+    /// that failed, and still work. Whether they are other keys.
+    fn renew(&self, refresh: &mut Refresh, fresh: Keys) -> bool {
+        let other = fresh != *self.held();
+        if other {
+            if refresh.sign_in == SignIn::Out && !fresh.expired(SystemTime::now()) {
+                refresh.sign_in = SignIn::Back;
+            }
+            self.install(fresh);
+        }
+        other
+    }
+
+    /// Whether the sign-in was out and is back, said once. While it is out
+    /// this asks the AWS CLI for keys, once for every signer of a profile
+    /// asked with one `asked`; keys another call got meanwhile count too,
+    /// and the keys that failed, given again, do not.
+    pub async fn back(&self, asked: &Start) -> bool {
+        let Source::Cli(cli) = &self.source else {
+            return false;
+        };
+        let mut refresh = self.refresh.lock().await;
+        if refresh.sign_in == SignIn::Out {
+            refresh.last = Some(Instant::now());
+            let answer = asked.of(cli.profile.as_deref());
+            if let Ok(fresh) = answer.get_or_init(|| resolve(cli)).await {
+                self.renew(&mut refresh, fresh.clone());
+            }
+        }
+        let back = refresh.sign_in == SignIn::Back;
+        if back {
+            refresh.sign_in = SignIn::Good;
+        }
+        back
+    }
+
     /// The keys to sign with now. Keys inside the refresh window keep
     /// signing while one background task re-resolves them, so no request
     /// waits on the CLI while they still work; a failed attempt keeps them.
@@ -530,52 +597,52 @@ impl Aws {
             return Ok(held);
         }
         if !held.expired(now) {
-            if let Ok(mut last) = Arc::clone(&self.refresh).try_lock_owned()
-                && due(*last)
+            if let Ok(mut refresh) = Arc::clone(&self.refresh).try_lock_owned()
+                && due(refresh.last)
             {
-                *last = Some(Instant::now());
+                refresh.last = Some(Instant::now());
                 let aws = Arc::clone(self);
                 tokio::spawn(async move {
                     // The lock is held until the run ends: one run at a time.
-                    let _last = last;
                     if let Source::Cli(command) = &aws.source
                         && let Ok(fresh) = resolve(command).await
                     {
-                        aws.install(fresh);
+                        aws.renew(&mut refresh, fresh);
                     }
                 });
             }
             return Ok(held);
         }
-        let mut last = self.refresh.lock().await;
-        if self.held().stale(SystemTime::now()) && due(*last) {
-            *last = Some(Instant::now());
-            self.install(resolve(command).await?);
+        let mut refresh = self.refresh.lock().await;
+        if self.held().stale(SystemTime::now()) && due(refresh.last) {
+            refresh.last = Some(Instant::now());
+            let fresh = resolve(command).await.map_err(|error| refresh.out(error))?;
+            self.renew(&mut refresh, fresh);
         }
-        usable(self.held(), SystemTime::now())
+        usable(self.held(), SystemTime::now()).map_err(|error| refresh.out(error))
     }
 
     /// After the service refused `refused` as expired or unrecognized: use
     /// keys another call has already installed, or re-resolve. True when
-    /// different keys are now held, so the caller may retry.
+    /// different keys are now held, so the caller may retry. Fails when the
+    /// AWS CLI has none to give, or had none when just asked.
     pub async fn reload(&self, refused: &Keys) -> Result<bool> {
         let Source::Cli(command) = &self.source else {
             return Ok(false);
         };
-        let mut last = self.refresh.lock().await;
+        let mut refresh = self.refresh.lock().await;
         if *self.held() != *refused {
             return Ok(true);
         }
-        if !due(*last) {
-            return Ok(false);
+        if !due(refresh.last) {
+            return match refresh.sign_in {
+                SignIn::Out => Err(Error::new("provider_aws_credentials_expired")),
+                SignIn::Good | SignIn::Back => Ok(false),
+            };
         }
-        *last = Some(Instant::now());
-        let fresh = resolve(command).await?;
-        let changed = fresh != *refused;
-        if changed {
-            self.install(fresh);
-        }
-        Ok(changed)
+        refresh.last = Some(Instant::now());
+        let fresh = resolve(command).await.map_err(|error| refresh.out(error))?;
+        Ok(self.renew(&mut refresh, fresh))
     }
 
     /// The headers that sign one request to `url` at `now`, whose body is
@@ -1486,6 +1553,7 @@ exit 252
         expired.expires = Some(UNIX_EPOCH);
         let mut aws = Aws::fixed("us-east-1", "execute-api", expired);
         aws.source = Source::Cli(Cli {
+            profile: None,
             argv: [
                 "sh".into(),
                 "-c".into(),
@@ -1621,7 +1689,7 @@ echo '{{"Version":1,"AccessKeyId":"FRESH","SecretAccessKey":"S"}}'"#,
         // After the interval, the next call starts a run whose keys replace
         // the stale ones.
         std::fs::write(&fresh, "").unwrap();
-        *aws.refresh.lock().await = Some(Instant::now() - RELOAD_INTERVAL);
+        aws.refresh.lock().await.last = Some(Instant::now() - RELOAD_INTERVAL);
         assert_eq!(aws.current().await.unwrap().access, "STALE");
         settled().await;
         assert_eq!(runs(), 2);
@@ -1629,7 +1697,7 @@ echo '{{"Version":1,"AccessKeyId":"FRESH","SecretAccessKey":"S"}}'"#,
 
         std::fs::remove_file(&fresh).unwrap();
         aws.install(expiring("EXPIRED", -1));
-        *aws.refresh.lock().await = None;
+        aws.refresh.lock().await.last = None;
         let error = aws.current().await.unwrap_err();
         assert_eq!(
             (error.code.as_str(), error.detail.as_deref()),
@@ -1644,9 +1712,84 @@ echo '{{"Version":1,"AccessKeyId":"FRESH","SecretAccessKey":"S"}}'"#,
         // hold's wait (a minute at least, past the interval), asks the CLI
         // again and signs with what it gives.
         std::fs::write(&fresh, "").unwrap();
-        *aws.refresh.lock().await = Some(Instant::now() - RELOAD_INTERVAL);
+        aws.refresh.lock().await.last = Some(Instant::now() - RELOAD_INTERVAL);
         assert_eq!(aws.current().await.unwrap().access, "FRESH");
         assert_eq!(runs(), 4);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A sign-in that was out is back once, when other keys that work come,
+    /// by a look or by another call: never on the keys the service refused,
+    /// given again, and not when the AWS CLI never failed.
+    #[tokio::test]
+    async fn a_sign_in_that_was_out_is_back_once_on_other_keys_that_work() {
+        let dir = std::env::temp_dir().join(format!("agent-aws-back-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (calls, keys) = (dir.join("calls"), dir.join("keys"));
+        let script = format!(
+            "echo >> '{}'; cat '{}' 2>/dev/null || {{ echo down >&2; exit 1; }}",
+            calls.display(),
+            keys.display()
+        );
+        let runs = || std::fs::read_to_string(&calls).map_or(0, |text| text.lines().count());
+        let give = |access: &str, expires: &str| {
+            let text = format!(
+                r#"{{"Version":1,"AccessKeyId":"{access}","SecretAccessKey":"S"{expires}}}"#
+            );
+            std::fs::write(&keys, text).unwrap();
+        };
+        let signer = || {
+            let mut aws = Aws::unresolved("us-east-1".into(), "bedrock", Source::Environment);
+            let command: Box<[String]> = ["sh".into(), "-c".into(), script.clone()].into();
+            aws.source = Source::Cli(Cli::new(command));
+            Arc::new(aws)
+        };
+        let again = async |aws: &Aws| aws.refresh.lock().await.last = None;
+        let (aws, beside) = (signer(), signer());
+
+        // Never out: not asked.
+        assert!(!aws.back(&Start::new()).await);
+        assert_eq!(runs(), 0);
+        // Out: one run a look for both signers of the profile.
+        aws.current().await.unwrap_err();
+        beside.current().await.unwrap_err();
+        assert_eq!(runs(), 2);
+        let asked = Start::new();
+        assert!(!aws.back(&asked).await && !beside.back(&asked).await);
+        assert_eq!(runs(), 3);
+        // Keys already expired are no sign-in.
+        give("DEAD", r#","Expiration":"2015-08-30T12:36:00Z""#);
+        assert!(!aws.back(&Start::new()).await);
+        give("FIRST", "");
+        let asked = Start::new();
+        assert!(aws.back(&asked).await && beside.back(&asked).await);
+        assert_eq!(runs(), 5);
+        assert!(!aws.back(&Start::new()).await);
+        assert_eq!(runs(), 5);
+
+        // The service refuses keys the AWS CLI gives still: it is not out.
+        let refused = aws.current().await.unwrap();
+        again(&aws).await;
+        assert!(!aws.reload(&refused).await.unwrap());
+        assert!(!aws.back(&Start::new()).await);
+        // It refuses them and the CLI has none: out, for every call that
+        // is refused them, until the CLI gives others.
+        std::fs::remove_file(&keys).unwrap();
+        again(&aws).await;
+        for code in ["unavailable", "expired"] {
+            let error = aws.reload(&refused).await.unwrap_err();
+            assert_eq!(error.code, format!("provider_aws_credentials_{code}"));
+        }
+        give("FIRST", "");
+        assert!(!aws.back(&Start::new()).await);
+        // Another call gets them before the next look does.
+        give("SECOND", "");
+        again(&aws).await;
+        assert!(aws.reload(&refused).await.unwrap());
+        let ran = runs();
+        assert!(aws.back(&Start::new()).await);
+        assert!(!aws.back(&Start::new()).await);
+        assert_eq!(runs(), ran);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

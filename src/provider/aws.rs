@@ -68,6 +68,15 @@ pub async fn open(
     Ok((aws, unresolved.map(Error::from)))
 }
 
+/// Whether a call failed with `code` for want of a sign-in to AWS: the
+/// keys expired, or the AWS CLI had none to give.
+pub fn signed_out(code: &str) -> bool {
+    matches!(
+        code,
+        "provider_aws_credentials_expired" | "provider_aws_credentials_unavailable"
+    )
+}
+
 /// Runtime computes the body's digest into the canonical request whatever
 /// `x-amz-content-sha256` says; Mantle accepts `UNSIGNED-PAYLOAD`.
 pub fn signs_payload(aws: &Aws) -> bool {

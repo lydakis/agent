@@ -119,6 +119,16 @@ impl Provider {
         }
     }
 
+    /// The AWS signer of each instance that has one.
+    pub fn signers(&self) -> Vec<std::sync::Arc<super::aws::Aws>> {
+        match &self.instances {
+            Some(all) => (all.each.iter())
+                .filter_map(|one| one.provider.aws.clone())
+                .collect(),
+            None => self.aws.iter().cloned().collect(),
+        }
+    }
+
     /// This provider on the instance a bot whose cache key is `key` calls
     /// `model` on now, as [`Self::choose`] picks it. Borrowed when that is
     /// this one.

@@ -8,6 +8,7 @@ mod hub;
 mod lane;
 mod reload;
 mod session;
+mod sign_ins;
 mod socket;
 mod steps;
 
@@ -20,7 +21,7 @@ use agent_runtime::{
     codec::{Family, IMAGES, IMAGES_BYTES, split_model},
     fail, fail_with,
     output::{self, Output},
-    provider::{Listed, Provider, STREAMS_PER_CONNECTION, Transport},
+    provider::{Listed, Provider, STREAMS_PER_CONNECTION, Transport, aws::signed_out},
     store::{
         Answer, Binding, Bot, Decision, Delivery, ENV_JSON, FOLDERS_JSON, Fork, Gate, MAX_GATES,
         Publication, RULES_JSON, Replaced, Settings, Started, Step, Stepped, Store, TurnOptions,
@@ -2904,6 +2905,10 @@ struct Service {
     /// When the first turn held in line on a cause is tried again, kept as
     /// `lapses` is.
     holds: Option<tokio::time::Instant>,
+    /// The looks for an AWS sign-in that turns are held on.
+    sign_ins: sign_ins::SignIns,
+    /// The newest turn task begun when every held turn was last tried again.
+    retried: u64,
 }
 
 /// Summaries started as their turns ended (see [`turn::Ahead`]): each turn
@@ -4120,6 +4125,8 @@ pub async fn run(config: Configuration) -> Result<()> {
         expiry: None,
         lapses: None,
         holds: None,
+        sign_ins: Default::default(),
+        retried: 0,
     };
     // The stdio owner's session is open from the start, as a socket's is
     // once it connects.
@@ -4426,6 +4433,10 @@ pub async fn run(config: Configuration) -> Result<()> {
                     } else {
                         service.holds_now().await?;
                     }
+                }
+                // Turns held on an AWS sign-in go again once it is back.
+                () = service.sign_ins.back(&service.store, &service.providers), if !service.draining() => {
+                    service.signed_in().await?;
                 }
                 // A parked turn's time comes due (a pool reopens, a gate lapses,
                 // a lost wake-up is retried): resume it like any parked turn,
@@ -5133,15 +5144,13 @@ fn poll_stall<F: Future + Unpin>(
 enum Reaped {
     /// It ended; `next_ready` says the end left the bot's next message
     /// ready to start.
-    Finished {
-        next_ready: bool,
-    },
+    Finished { next_ready: bool },
     /// It parked; `steer` is the newest steer that waits to wake it.
-    Parked {
-        steer: Option<i64>,
-    },
+    Parked { steer: Option<i64> },
     Paced {
         at: u64,
+        /// The code of the cause that holds it, if one does.
+        held: Option<String>,
         steer: Option<i64>,
     },
 }
@@ -6022,8 +6031,12 @@ impl Service {
 
     /// Try every held turn again now, or only `bot`'s, as the person may
     /// have fixed what held them: those parked on a call wake, and those
-    /// held in line go to the dispatcher. Returns how many.
+    /// held in line go to the dispatcher. One running now that is held after
+    /// all goes again as its park lands. Returns how many.
     async fn retry_held(&mut self, bot: Option<String>) -> Result<usize> {
+        if bot.is_none() {
+            self.retried = self.next_task;
+        }
         let (parked, lined) = self
             .store
             .op("retry_held", move |db| db.retry_held(bot.as_deref()))
@@ -6624,6 +6637,21 @@ impl Service {
         Ok(())
     }
 
+    /// Try every held turn again as an AWS sign-in is back, or after a
+    /// backoff while the store refuses writes.
+    async fn signed_in(&mut self) -> Result<()> {
+        let chore = std::time::Instant::now();
+        match self.retry_held(None).await {
+            Err(error) if error.code == "storage_error" => {
+                let delay = self.storage_retry();
+                (self.sign_ins).say_again(tokio::time::Instant::now() + delay);
+            }
+            retried => drop(retried?),
+        }
+        self.chores.count("signed_in", chore);
+        Ok(())
+    }
+
     /// The wait after the store refused to start a turn: doubling from
     /// 10 ms up to a second, until one starts.
     fn storage_retry(&mut self) -> Duration {
@@ -6915,11 +6943,12 @@ impl Service {
                     let steer = steer_at_park(&task.store, &bot, id).await;
                     Ok(Reaped::Parked { steer })
                 }
-                turn::Exit::Paced(at) => {
+                turn::Exit::Paced { at, held } => {
                     task.drop_after();
                     drop(cancelled);
                     let steer = steer_at_park(&task.store, &bot, id).await;
-                    Ok(Reaped::Paced { at: *at, steer })
+                    let (at, held) = (*at, held.clone());
+                    Ok(Reaped::Paced { at, held, steer })
                 }
             };
             (bot, id, task_id, result)
@@ -6964,11 +6993,17 @@ impl Service {
                 return Ok(());
             }
             // A wake-up may already have claimed the turn again.
-            Reaped::Paced { at, steer }
+            Reaped::Paced { at, held, steer }
                 if !self.active.get(&bot).is_some_and(|a| a.turn == turn) =>
             {
-                // A pool already woke it for a place: it goes now.
-                let at = match self.pool_woken.remove(&turn) {
+                if held.as_deref().is_some_and(signed_out) {
+                    self.sign_ins.look();
+                }
+                // A pool already woke it for a place, or held turns were
+                // tried again since its task began, so what held it may be
+                // fixed: it goes now.
+                let retried = held.is_some() && task <= self.retried;
+                let at = match self.pool_woken.remove(&turn) || retried {
                     true => now_ms(),
                     false => at,
                 };
@@ -11734,6 +11769,8 @@ mod tests {
             expiry: None,
             lapses: None,
             holds: None,
+            sign_ins: Default::default(),
+            retried: 0,
             reserved: 0,
             storage_backoff: Duration::ZERO,
             ready_retry_at: None,
@@ -11972,6 +12009,8 @@ mod tests {
             expiry: None,
             lapses: None,
             holds: None,
+            sign_ins: Default::default(),
+            retried: 0,
             reserved: 0,
             storage_backoff: Duration::ZERO,
             ready_retry_at: None,
@@ -12306,6 +12345,8 @@ mod tests {
             expiry: None,
             lapses: None,
             holds: None,
+            sign_ins: Default::default(),
+            retried: 0,
             reserved: 0,
             storage_backoff: Duration::ZERO,
             ready_retry_at: None,
@@ -12573,6 +12614,8 @@ mod tests {
             expiry: None,
             lapses: None,
             holds: None,
+            sign_ins: Default::default(),
+            retried: 0,
             reserved: 0,
             storage_backoff: Duration::ZERO,
             ready_retry_at: None,
@@ -12826,6 +12869,7 @@ mod tests {
         for exit in [
             Reaped::Paced {
                 at: later,
+                held: None,
                 steer: None,
             },
             Reaped::Parked { steer: None },
@@ -12848,6 +12892,7 @@ mod tests {
                 2,
                 Ok(Reaped::Paced {
                     at: later,
+                    held: None,
                     steer: None,
                 }),
             )
@@ -12890,6 +12935,7 @@ mod tests {
                 1,
                 Ok(Reaped::Paced {
                     at: later,
+                    held: None,
                     steer: None,
                 }),
             )
@@ -15909,6 +15955,180 @@ mod tests {
         turn
     }
 
+    /// Turns held three hours on an AWS sign-in all go on within a minute of
+    /// it, each keeping when its hold began, with another account still
+    /// signed out. A look asks the AWS CLI once an account, and keys that
+    /// work wake the held turns once.
+    #[tokio::test]
+    async fn turns_held_on_an_aws_sign_in_go_on_within_a_minute_of_it() {
+        use agent_runtime::provider::aws::Aws;
+        let dir = scratch("sign-in");
+        let (store, _publications) = Store::open(&dir.join("state.sqlite")).await.unwrap();
+        let aws = dir.join("aws").display().to_string();
+        // The AWS CLI: a profile's keys are the file of its name, if any.
+        let script = format!(
+            "cat > '{aws}' <<'EOF' && chmod 755 '{aws}'\n#!/bin/sh\n\
+             echo \"$6\" >> '{0}/calls'\ncat \"{0}/$6\" 2>/dev/null || {{ echo expired >&2; exit 255; }}\nEOF",
+            dir.display()
+        );
+        let mut made = std::process::Command::new("sh");
+        assert!(made.args(["-c", &script]).status().unwrap().success());
+        let sign_in = |profile: &str, key: &str| {
+            let keys = json!({"Version":1,"AccessKeyId":key,"SecretAccessKey":"synthetic"});
+            std::fs::write(dir.join(profile), keys.to_string()).unwrap();
+        };
+        let calls = || {
+            let calls = std::fs::read_to_string(dir.join("calls")).unwrap_or_default();
+            let _ = std::fs::remove_file(dir.join("calls"));
+            let mut calls: Vec<String> = calls.lines().map(str::to_owned).collect();
+            calls.sort();
+            calls
+        };
+        let signer = |service: &str, profile: &str| {
+            let path = format!("{}:{}", dir.display(), std::env::var("PATH").unwrap());
+            let env = vec![("PATH".to_owned(), path)];
+            Arc::new(Aws::new(
+                "us-east-1".into(),
+                service,
+                Some(profile),
+                None,
+                env,
+            ))
+        };
+        // One account through Runtime and Mantle, Claude and GPT, and
+        // another account beside it.
+        let signers = [
+            signer("bedrock", "work"),
+            signer("bedrock-mantle", "work"),
+            signer("bedrock", "other"),
+        ];
+        let transport = Transport::new(64, 1).unwrap();
+        let bound = |at: usize, family, url: &str| {
+            Provider::new(transport.clone(), family, url, None)
+                .unwrap()
+                .with_aws(signers[at].clone())
+                .unwrap()
+        };
+        let runtime = "https://bedrock-runtime.us-east-1.amazonaws.com/anthropic/v1";
+        let mantle = "https://bedrock-mantle.us-east-1.api.aws/openai/v1";
+        let claude = Provider::over(vec![
+            ("claude@work".into(), bound(0, Family::Anthropic, runtime)),
+            ("claude@other".into(), bound(2, Family::Anthropic, runtime)),
+        ]);
+        let mut service = bare_service(&store);
+        service.providers = Arc::new(HashMap::from([
+            ("claude".into(), claude.unwrap()),
+            ("gpt".into(), bound(1, Family::Responses, mantle)),
+        ]));
+        for signer in &signers {
+            signer.current().await.unwrap_err();
+        }
+        calls();
+
+        let turns = running(&store, &["Ann".into(), "Bob".into(), "Cat".into()]).await;
+        let (since, later) = (now_ms() - 3 * 3_600_000, now_ms() + 3_600_000);
+        let hold = |turn: i64| {
+            let blocked = agent_runtime::store::Blocked {
+                code: "provider_aws_credentials_unavailable".into(),
+                detail: Some("expired".into()),
+                since_ms: since,
+            };
+            store.call(move |db| {
+                db.suspend_paced(
+                    turn,
+                    later,
+                    1,
+                    0,
+                    0,
+                    0,
+                    0,
+                    false,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(blocked),
+                    None,
+                    None,
+                    (false, None, None),
+                    false,
+                )
+            })
+        };
+        let held = || {
+            Ok(Reaped::Paced {
+                at: later,
+                held: Some("provider_aws_credentials_unavailable".into()),
+                steer: None,
+            })
+        };
+        service.next_task = 3;
+        for (task, (bot, turn)) in (1..).zip(&turns) {
+            hold(*turn).await.unwrap();
+            service
+                .complete(bot.clone(), *turn, task, held())
+                .await
+                .unwrap();
+        }
+        assert_eq!(service.wakes.next(), Some(later));
+
+        // Whether a sign-in is back by the end of the next minute's look.
+        async fn a_minute(service: &mut Service) -> bool {
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(60)).await;
+            tokio::time::resume();
+            let looks = (service.sign_ins).back(&service.store, &service.providers);
+            let back = tokio::time::timeout(Duration::from_secs(3), looks).await;
+            back.is_ok()
+        }
+        // Still signed out: one run an account, and nothing wakes.
+        assert!(!a_minute(&mut service).await);
+        assert_eq!(calls(), ["other", "work"]);
+        assert_eq!(service.wakes.next(), Some(later));
+
+        sign_in("work", "NEW");
+        assert!(a_minute(&mut service).await);
+        assert_eq!(calls(), ["other", "work"]);
+        service.signed_in().await.unwrap();
+        for _ in &turns {
+            let (_, turn, _) = service.wakes.pop().unwrap();
+            assert!(turns.iter().any(|(_, held)| *held == turn));
+        }
+        assert_eq!(service.wakes.next(), None);
+        let since_ms = |held: Value| held["held"][0]["blocked"]["since_ms"].clone();
+        let page = store.read("held", |db| db.held(0, 1, None)).await.unwrap();
+        assert_eq!(since_ms(page), since);
+
+        // A turn whose try failed before the sign-in, and lands after it,
+        // goes at once; one tried since waits, as on the account still out,
+        // whose looks go on without waking the rest again.
+        let (bot, turn) = &turns[0];
+        service
+            .complete(bot.clone(), *turn, 3, held())
+            .await
+            .unwrap();
+        assert!(service.wakes.pop().is_some());
+        service.next_task = 4;
+        service
+            .complete(bot.clone(), *turn, 4, held())
+            .await
+            .unwrap();
+        assert_eq!(service.wakes.next(), Some(later));
+        assert!(!a_minute(&mut service).await);
+        assert_eq!(calls(), ["other"]);
+
+        // No turn held on one any more: nothing is asked.
+        rusqlite::Connection::open(dir.join("state.sqlite"))
+            .unwrap()
+            .execute_batch("UPDATE turns SET status='failed'")
+            .unwrap();
+        assert!(!a_minute(&mut service).await);
+        assert_eq!(calls(), Vec::<String>::new());
+        drop(service);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Bob with one turn parked on the verdict for a gated `shell` call,
     /// which the store holds as allowed.
     async fn parked_on_verdict(store: &Store) -> i64 {
@@ -16098,6 +16318,7 @@ mod tests {
                 0,
                 Ok(Reaped::Paced {
                     at: now_ms() + 86_400_000,
+                    held: None,
                     steer: None,
                 }),
             )
