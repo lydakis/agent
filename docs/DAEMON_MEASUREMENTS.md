@@ -21377,3 +21377,36 @@ order. Medians and ranges, 20 s a run:
 
 Throughput, CPU and memory are even. Key p99 is within the spread: it was
 higher here in the first three pairs and lower in five of the last six.
+
+## Turns held on an AWS sign-in go again once it is back, 2026-12-27
+
+While a turn is held on AWS keys, one AWS CLI run a minute asks each profile
+that is signed out for keys, beside the run loop, and every held turn is
+tried again once when one gives them. With no turn held on them nothing runs:
+a park held on a cause looks at the cause's code, and the run loop's new arm
+waits on nothing.
+
+170 bots on five Bedrock bindings of two profiles (Claude and GPT, Runtime
+and Mantle) against a TLS stand-in on this machine that answers in 1 s, with
+a stand-in `aws` that takes 0.3 s. Every turn was held, its hold dated back
+three hours, and the daemon started again, so every next try was an hour off.
+Then one profile gave keys, and later the other. 4 CPUs, release builds of
+main 36d8147 and this change, one run each:
+
+| Measure | main | this change |
+| --- | ---: | ---: |
+| first profile signs in: its turns done within 75 s | 0 | 127 of 127 |
+| from that sign-in to the first and last turn done, s | none | 57.7 and 58.0 |
+| second profile signs in: its 43 turns done, s | not run | 43.0 |
+| AWS CLI runs in a look with both profiles out | none | 2 |
+| AWS CLI runs in 65 s with no turn held | not run | 0 |
+
+Many turns starting at once is what a start of the daemon does with held
+turns, and takes the same time: 127 turns ended within 0.26 s of each other
+here, and all 170 within 0.19 s of each other on main, started again with the
+keys in place.
+
+Keys the provider refuses wake nothing twice. With 24 turns held the same way
+and both profiles giving keys that the stand-in answered with 403, the look
+woke each turn once: 24 requests and 2 AWS CLI runs in 185 s, the turns then
+held on `provider_http_403`.

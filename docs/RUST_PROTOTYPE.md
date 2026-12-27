@@ -397,6 +397,7 @@ requests: `reap` (a turn's task ended), `start_ready`, `claimed` (a
 parked turn's claim landed and its turn started), `resume` (as the
 daemon stops, the claims on their way landing before the running turns
 stop), `admission` (a queued admission answered), `lapse`, `holds`,
+`signed_in` (held turns tried again after an AWS sign-in),
 `expire` and `reload`. `writes` and `claims` count the clients' writes and
 the parked turns' claims that landed (`landed`), and how long they waited
 after landing for the loop to take them up, behind an older one still on
@@ -3309,8 +3310,8 @@ error is often not the one who sent the message. Held on its call: a login
 refused or expired (`provider_login_rejected`, `provider_login_expired`,
 `provider_login_unavailable`), AWS keys expired or the AWS CLI unable to
 give any (`provider_aws_credentials_expired`,
-`provider_aws_credentials_unavailable`; each try asks the CLI again, so
-`aws sso login` lets the next one through), a key the daemon started without
+`provider_aws_credentials_unavailable`; a sign-in to AWS wakes them within
+about a minute, [below](#held-turns-and-aws)), a key the daemon started without
 (`provider_key_unavailable`), a key or account the provider refuses
 (`provider_http_401`, `provider_http_403`), a provider quota spent
 (`provider_quota_exhausted`), or a transient failure still failing past the
@@ -3385,8 +3386,23 @@ or only `bot`'s, and answers `{retried: N}`; a sandboxed bot's own socket
 refuses it with `not_permitted`, since what held the turn is the person's to
 fix. The daemon tries every held turn at once when it starts, since a
 restart may follow a fix to the config or a key, and `agent login chatgpt`
-asks the running daemon to once it has saved the new sign-in. A turn is
-held for its bot's `hold_ms` from when the hold began, five days unset, as
+asks the running daemon to once it has saved the new sign-in. A turn held
+after that whose try began before it goes again at once too.
+
+<a id="held-turns-and-aws"></a>An AWS sign-in is made outside the daemon, by
+`aws sso login` or whatever else gives the AWS CLI its keys, so nothing tells
+the daemon of it. While a turn is held on `provider_aws_credentials_expired`
+or `provider_aws_credentials_unavailable`, the daemon asks the AWS CLI for
+keys once a minute, one run for each profile that is signed out, with no turn
+and no model call. Once a profile that was signed out gives keys that work,
+whether to that look or to another agent's call, every held turn is tried
+again, once. A turn that is held again, on an account still signed out, keeps
+its `since_ms`, and the looks go on for it. The keys the provider refused,
+given again, wake nothing. Nothing is asked when no turn is held on those two
+codes, nor for keys from the environment, which cannot change while the
+daemon runs.
+
+A turn is held for its bot's `hold_ms` from when the hold began, five days unset, as
 mail is retried for four to five days (RFC 5321) before it is returned to
 its sender. Its last try comes when the hold ends, sooner than its backoff
 would bring it, and if that fails the turn fails with its cause, as it

@@ -993,7 +993,11 @@ pub enum Exit {
     Parked,
     /// Parked on a rate-limited pool, or on a verdict whose gate lapses;
     /// the service resumes it at this time unless something resumes it first.
-    Paced(u64),
+    Paced {
+        at: u64,
+        /// The code of the cause that holds it, one a person can fix.
+        held: Option<String>,
+    },
 }
 
 /// Completion as one storage job: the terminal event, the outcome its
@@ -1134,6 +1138,7 @@ impl Turn {
         let (retries, paced_ms) = accounting.totals();
         let summary_ms = self.side.summary_ms.swap(0, Relaxed);
         let turn = self.turn;
+        let mut held = None;
         let flushed = if let Ok(Round::Paced(at)) = &result {
             let (at, attempts, spent) = (*at, accounting.call_attempts, accounting.call_spent_ms);
             let fallback = accounting.call_fallback.take();
@@ -1142,6 +1147,7 @@ impl Turn {
             let copied = accounting.copied.take().filter(|_| compaction);
             let route = accounting.route.get().cloned();
             let blocked = accounting.blocked.take();
+            held = blocked.as_ref().map(|blocked| blocked.code.clone());
             let retrying = accounting.backing_off.take();
             let held_since = accounting.held_since;
             let (refilled, unproven) = (accounting.refilled, accounting.unproven);
@@ -1237,9 +1243,9 @@ impl Turn {
         }
         let error = match result {
             Ok(Round::Parked) => return Exit::Parked,
-            Ok(Round::Paced(resume_at_ms)) => return Exit::Paced(resume_at_ms),
+            Ok(Round::Paced(at)) => return Exit::Paced { at, held },
             // The park is committed; the service only keeps its wake-up.
-            Ok(Round::Lapses(at)) => return Exit::Paced(at),
+            Ok(Round::Lapses(at)) => return Exit::Paced { at, held: None },
             Ok(Round::Finished) => None,
             // Drained became a stop's park above; this is never reached.
             Ok(Round::Drained) => Some(Error::new(SHUTDOWN)),
@@ -11985,7 +11991,7 @@ mod tests {
         let exit = tokio::time::timeout(Duration::from_secs(5), task.execute(cancelled))
             .await
             .unwrap();
-        assert!(matches!(exit, Exit::Paced(0)));
+        assert!(matches!(exit, Exit::Paced { at: 0, .. }));
         let (status, waiting) = store
             .op("parked", move |db| {
                 let waiting = db.waiting_turns()?.into_iter().find(|w| w.turn == turn);
@@ -12154,10 +12160,15 @@ mod tests {
                 .unwrap();
             // Tried again after the first hold's wait, a minute: by then the
             // signer may ask the CLI again, so a login made meanwhile is used.
-            let Exit::Paced(resume_at) = exit else {
+            let Exit::Paced {
+                at: resume_at,
+                held,
+            } = exit
+            else {
                 panic!("{name}: the turn did not park on its hold");
             };
             assert!(resume_at >= began + 60_000, "{name}");
+            assert_eq!(held.as_deref(), Some(code), "{name}");
             let status = store
                 .op("status", move |db| db.turn_status(name, turn))
                 .await
