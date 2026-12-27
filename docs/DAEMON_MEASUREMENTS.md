@@ -21410,3 +21410,33 @@ Keys the provider refuses wake nothing twice. With 24 turns held the same way
 and both profiles giving keys that the stand-in answered with 403, the look
 woke each turn once: 24 requests and 2 AWS CLI runs in 185 s, the turns then
 held on `provider_http_403`.
+
+The run loop waits on one more thing each round, so the four daemon screens
+compare main 36d8147 with this change on turns that no sign-in holds:
+`bench.admission_burst --repeat 5`, `bench.completion_burst --repeat 5`,
+`bench.footprint --repeat 2` and `bench.lifecycle --transport socket --agents
+32 --mode echo --tools echo,shell,read,write,edit --repeat 1`. Six rounds,
+the order swapped each round, on the same 4 CPUs and release builds. Medians,
+with the lowest and highest measured run (30 a side for admission and
+completion, 12 for footprint, 6 for lifecycle):
+
+| Bench | Measure | main | this change | Change |
+| --- | --- | ---: | ---: | ---: |
+| admission | lone submit CPU, ms | 44.9 (35.7 to 58.2) | 46.4 (37.0 to 59.2) | +3.3% |
+| admission | burst submit p99, ms | 5.33 (3.63 to 34.2) | 5.54 (3.98 to 24.2) | +3.9% |
+| completion | release to terminal p99, ms | 11.5 (9.3 to 15.7) | 11.7 (9.0 to 19.5) | +2.0% |
+| footprint | RSS after a turn each, MiB | 41.9 (38.3 to 50.3) | 39.7 (36.6 to 43.8) | -5.2% |
+| footprint | CPU per turn, ms | 1.05 (0.83 to 1.26) | 1.04 (0.81 to 1.25) | -0.2% |
+| footprint | written to disk per turn, KiB | 46.7 (42.8 to 53.2) | 44.6 (41.9 to 56.1) | -4.5% |
+| lifecycle | CPU, s | 0.78 (0.60 to 0.91) | 0.72 (0.68 to 0.85) | -8.3% |
+| lifecycle | p95 turn, ms | 589 (576 to 603) | 586 (579 to 610) | -0.4% |
+| lifecycle | peak RSS, MiB | 35.5 (35.1 to 36.0) | 32.9 (31.8 to 35.9) | -7.5% |
+
+`bench.perf_gate` found no more store work and nothing to warn about, and
+every range overlaps. The lower memory is not a gain: idle memory moved in
+steps with the binary's file, not its code. This change's file read 25 to 26
+MiB at idle in the first two rounds, 19.7 in the next four, and 25 again
+after them. So idle memory was measured again with a new copy of the binary
+for every run, in turn, three copies a side, two starts each: 21.6 to 22.3 MiB
+on main and 21.8 to 22.1 MiB here, with 1.88 to 2.13 KiB for each idle bot on
+main and 1.80 to 2.26 KiB here.
