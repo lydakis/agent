@@ -39,7 +39,7 @@ memchr = "2.8"
 # Packs the messages of agents idle a week, as Codex packs its idle
 # rollouts (codex-rs/rollout: zstd, level 3), and the copy of the store
 # taken before it migrates, on every core as `zstd -T0` does (zstdmt).
-zstd = { version = "=0.14.5", default-features = false, features = ["zstdmt"] }
+zstd = { version = "=0.14.6", default-features = false, features = ["zstdmt"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
