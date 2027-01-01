@@ -4915,9 +4915,14 @@ const SEARCH_NODE_CONTAINS: &str = concat!(
     unpacked!(n),
     ") AS item FROM nodes n LEFT JOIN declined d ON d.node=n.id WHERE n.id=?1)"
 );
-/// The bots GLOB `?2` names with nodes past `?1`, oldest first. `+id` reads
-/// them from `bots_head`, as `id` would read every bot to save a sort.
+/// Whether more than `?2` bots have nodes past `?1`.
+const MANY_UNINDEXED_BOTS: &str = "SELECT 1 FROM bots WHERE head>?1 LIMIT 1 OFFSET ?2";
+/// The bots GLOB `?2` names with nodes past `?1`, oldest first. Reads every
+/// bot, which costs less than `bots_head` while the index is far behind.
 const UNINDEXED_BOTS: &str = "SELECT name,head FROM bots WHERE head>?1 AND name GLOB ?2
+    AND status!='deleting' ORDER BY id";
+/// The same, where `+id` reads only the bots past `?1`, from `bots_head`.
+const FEW_UNINDEXED_BOTS: &str = "SELECT name,head FROM bots WHERE head>?1 AND name GLOB ?2
     AND status!='deleting' ORDER BY +id";
 /// The forks GLOB `?1` names, oldest first, and what each was forked from.
 /// `forks.bot_id` reads `forks` in its own order, as `b.id` would read every bot.
@@ -12415,8 +12420,17 @@ impl Database {
             // above `to`.
             if before.is_none_or(|b| b > to + 1) {
                 let tail_bots: Vec<(String, i64)> = if prefix.is_empty() {
+                    let many = self
+                        .conn
+                        .prepare_cached(MANY_UNINDEXED_BOTS)?
+                        .exists([to, SEARCH_PIECE])?;
+                    let list = if many {
+                        UNINDEXED_BOTS
+                    } else {
+                        FEW_UNINDEXED_BOTS
+                    };
                     self.conn
-                        .prepare_cached(UNINDEXED_BOTS)?
+                        .prepare_cached(list)?
                         .query_map(params![to, pattern], |r| Ok((r.get(0)?, r.get(1)?)))?
                         .collect::<rusqlite::Result<_>>()?
                 } else {
@@ -33144,7 +33158,7 @@ mod tests {
             assert_eq!(found["matches"].as_array().unwrap().len(), 1);
             assert_eq!(found["matches"][0]["bot"], "found");
             // Neither list of bots a page starts from reads every bot.
-            for (list, most) in [(UNINDEXED_BOTS, 0), (FORKED_BOTS, 1)] {
+            for (list, most) in [(FEW_UNINDEXED_BOTS, 0), (FORKED_BOTS, 1)] {
                 let list = reader.conn.prepare_cached(list).unwrap();
                 assert!(list.get_status(rusqlite::StatementStatus::Run) > 0);
                 let scanned = list.get_status(rusqlite::StatementStatus::FullscanStep);
@@ -33165,6 +33179,66 @@ mod tests {
         }
         assert!(owner_steps[0] > 0);
         assert_eq!(owner_steps[0], owner_steps[1], "{owner_steps:?}");
+    }
+
+    /// A page reads the bots past the index alone while a piece or fewer are,
+    /// and every bot once more are. The matches are those of a full index.
+    #[test]
+    fn a_search_of_every_bot_lists_those_past_the_index_either_way() {
+        use super::super::history_index::Indexer;
+        let tools = vec!["read".to_owned()];
+        for past in [SEARCH_PIECE, SEARCH_PIECE + 1] {
+            let root = agent_client::test_home::Scratch::new().unwrap();
+            let path = root.path().join("state.sqlite");
+            let mut writer = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+            writer.conn.execute_batch("PRAGMA synchronous=OFF").unwrap();
+            let say = |writer: &mut Database, name: &str, key: &str| {
+                let options = TurnOptions::default();
+                let turn = writer
+                    .begin(name, key, "a needle", true, &options, |_, _| Ok(()))
+                    .unwrap()
+                    .turn;
+                writer.finish(turn, None).unwrap();
+            };
+            for i in 0..300 {
+                let name = format!("bot.{i}");
+                writer
+                    .create(&name, Some("/synthetic"), search_test_binding(&tools))
+                    .unwrap();
+                say(&mut writer, &name, "indexed");
+            }
+            let indexer = Indexer::open(&path).unwrap();
+            while indexer.step().unwrap() {}
+            // Newest first, so that `bots_head` and `id` order them apart.
+            for i in (0..past).rev() {
+                say(&mut writer, &format!("bot.{i}"), "past");
+            }
+            let found = || {
+                let reader =
+                    Database::reader(Connection::open(&path).unwrap(), writer.shared()).unwrap();
+                let (mut matches, mut before) = (Vec::new(), None);
+                loop {
+                    let page = reader
+                        .history_search_bots("*", "needle", before, None)
+                        .unwrap();
+                    matches.extend(page["matches"].as_array().unwrap().clone());
+                    before = page["next_before"].as_i64();
+                    if before.is_none() {
+                        break;
+                    }
+                }
+                let ran = [FEW_UNINDEXED_BOTS, UNINDEXED_BOTS].map(|list| {
+                    let list = reader.conn.prepare_cached(list).unwrap();
+                    list.get_status(rusqlite::StatementStatus::Run) > 0
+                });
+                (matches, ran)
+            };
+            let (matches, ran) = found();
+            assert_eq!(ran, [past == SEARCH_PIECE, past > SEARCH_PIECE]);
+            assert_eq!(matches.len() as i64, 300 + past);
+            while indexer.step().unwrap() {}
+            assert_eq!(found().0, matches);
+        }
     }
 
     #[test]
