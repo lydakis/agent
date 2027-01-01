@@ -1737,26 +1737,22 @@ pub fn held_cause(code: &str, detail: Option<&str>) -> (String, String) {
     }
     let fix = match code {
         "provider_login_rejected" | "provider_login_expired" | "provider_login_unavailable" => {
-            "run agent login chatgpt; held turns go on at once".to_owned()
+            "run sonny agent login chatgpt; held turns go on at once".to_owned()
         }
-        // The profile the daemon signs with is the one Sonny starts it with.
         _ if code.starts_with("provider_aws_credentials") => {
-            match agent_client::env_file::var("AWS_PROFILE") {
-                Some(profile) => format!("run aws sso login --profile {profile}, then agent retry"),
-                None => "run aws sso login, then agent retry".to_owned(),
-            }
+            "renew your AWS sign-in; held turns go on within a minute".to_owned()
         }
         "provider_key_unavailable" => {
             "set the key in ~/.sonny/keys/env and restart the daemon".to_owned()
         }
         "provider_http_401" => "fix the key in ~/.sonny/keys/env and restart the daemon".to_owned(),
-        "provider_http_403" => "check the account's access, then agent retry".to_owned(),
+        "provider_http_403" => "check the account's access, then sonny agent retry".to_owned(),
         "provider_unavailable" => format!(
             "add {} to ~/.sonny/config.toml and restart the daemon",
             detail.unwrap_or("it")
         ),
-        "workspace_required" => "give the agent a folder, then agent retry".to_owned(),
-        _ => format!("{code}; tried again on its own, or now with agent retry"),
+        "workspace_required" => "give the agent a folder, then sonny agent retry".to_owned(),
+        _ => format!("{code}; tried again on its own, or now with sonny agent retry"),
     };
     (cause(code), fix)
 }
@@ -2365,7 +2361,10 @@ mod tests {
             alerts[0].said,
             "ChatGPT sign-in · 2 agents waiting: api, web"
         );
-        assert!(alerts[0].detail.starts_with("run agent login chatgpt"));
+        assert_eq!(
+            alerts[0].detail,
+            "run sonny agent login chatgpt; held turns go on at once"
+        );
         assert_eq!(
             alerts[1].said,
             "provider not set up · 1 agent waiting: docs"
@@ -2405,8 +2404,10 @@ mod tests {
         let alerts = held_alerts(&aws);
         assert_eq!(alerts.len(), 1);
         assert_eq!(alerts[0].said, "AWS sign-in · 2 agents waiting: api, web");
-        assert!(alerts[0].detail.starts_with("run aws sso login"));
-        assert!(alerts[0].detail.ends_with(", then agent retry"));
+        assert_eq!(
+            alerts[0].detail,
+            "renew your AWS sign-in; held turns go on within a minute"
+        );
     }
 
     /// The state of a listed agent `row`, with what is known `beside`
