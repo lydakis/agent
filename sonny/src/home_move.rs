@@ -2179,7 +2179,7 @@ mod tests {
         assert!(asked.said.borrow().is_empty());
         // Once it stops, the move goes on, and that store's paths are
         // rewritten too.
-        drop(lock);
+        lock.unlock().unwrap();
         moved(&home, &asked).unwrap();
         assert_moved(&home);
         assert!(
