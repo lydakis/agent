@@ -765,12 +765,16 @@ Projects, switch lead, `/status`, scroll back, type, sit idle), and for each
 step it records the requests the window made by op, the bytes it was sent,
 and the SQLite virtual machine steps of every statement the daemon ran
 (`src/counted.rs`, a test in the daemon's binary that serves with each
-statement's steps counted). It fails when a measure grows from N to 4N that
-`KNOWN` does not name, when a known one grows past its recorded ratio by a
-quarter or stops growing (so the list stays true), and when the window asks
-for an op `DECLARED` does not hold. There is no millisecond threshold.
-The Perf workflow runs it on every pull request that touches `src/` or
-`sonny/`.
+statement's steps counted). Steps are judged one statement at a time,
+per request and the most in one run, never added up over a step: most of
+a start's steps are growth `KNOWN` names, so their sum hid new growth,
+and it sat close enough to its limit that a window reconnecting once
+more failed the check. It fails when a measure grows from N to 4N that
+`KNOWN` does not name, when a known one grows past its recorded ratio by
+a quarter or stops growing (so the list stays true), and when the window
+asks for an op `DECLARED` does not hold. There is no millisecond
+threshold. The Perf workflow runs it on every pull request that touches
+`src/` or `sonny/`.
 
 The counted run reports the **first window** separately, from opening it
 through its original display, CPU lull and close. It keeps elapsed seconds,
