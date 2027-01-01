@@ -21440,3 +21440,48 @@ after them. So idle memory was measured again with a new copy of the binary
 for every run, in turn, three copies a side, two starts each: 21.6 to 22.3 MiB
 on main and 21.8 to 22.1 MiB here, with 1.88 to 2.13 KiB for each idle bot on
 main and 1.80 to 2.26 KiB here.
+
+## A search of every bot reads a hit's text before its owner, 2027-01-01
+
+A pattern's `history_search` found whose each node the history index named
+was, then read the node's text. For `*` every bot matches, so only the text
+rules a node out, and it costs less to read than the owner (0.08 of 0.33 ms
+cold, the 2026-12-23 entry's store). `*` now reads the text first. Other patterns
+keep their order: most nodes named are other bots', known without their text.
+
+A turn found to be left out is passed over by its start from then on, before
+any text is read. Without that, a bot whose own running turn held the text in
+2,000 tool outputs waited 44 ms for its search instead of 29; with it, 29.
+
+Synthetic stores: `big`, 12,000 agents grown through the daemon on public
+source and docs, copied six times (5.9 million nodes, 20 GB); `few words`,
+5,000 agents of `bench.grow_store`'s 40-word text, copied four times (1.6
+million nodes); `deleted`, the first before copying, with half its agents
+deleted and its index still naming their nodes. Release builds of main 37464d8
+and this change, 4 CPUs, 16 GB of memory. Cold drops the store and index from
+the page cache and restarts the daemon. Medians of three runs in alternating
+order, up to six pages a search, milliseconds:
+
+| `*` search | Cold, main | Cold, change | Warm, main | Warm, change |
+| --- | ---: | ---: | ---: | ---: |
+| big, "return store value the" (in no turn) | 5,185 | 3,170 | 944 | 637 |
+| big, "coder will be the de", 6 pages | 2,402 | 1,524 | 563 | 419 |
+| big, 52 characters of common words, in no turn | 2,377 | 1,962 | 955 | 899 |
+| big, "store", 6 pages | 255 | 246 | 151 | 154 |
+| big, all 42 searches | 39,726 | 30,978 | 14,165 | 13,018 |
+| few words, seven common words in no turn | 2,351 | 1,633 | 617 | 495 |
+| few words, "schema schema bot daemon", 3 pages | 4,504 | 2,484 | 799 | 443 |
+| few words, all 12 searches | 14,849 | 9,316 | 3,358 | 2,360 |
+| deleted, all 15 searches | 4,397 | 3,498 | 1,020 | 909 |
+
+Every page was the same, `next_before` included. A text that nearly every named
+node holds gains nothing. There this build read 0 to 3% slower warm (36.9 and
+37.3 ms a page), as it did for a text the index names no node for, which runs
+none of the changed lines; callgrind counts 42.4 million instructions a search
+of "store" on main and 42.3 million here (the store before copying).
+
+Six `*` searches at once, the daemon's memory held to 1 GiB, page cache
+included, 96 a build on `big`: p50 1,280 to 1,098 ms, p95 9,085 to 4,499, max
+9,259 to 5,257. Beside three without pause, a short turn took 2,006 ms p50 on
+main and 1,642 here, a `history_nodes` page 2,005 and 1,640 (16 and 20 of
+each).
