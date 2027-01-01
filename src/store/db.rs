@@ -4915,6 +4915,16 @@ const SEARCH_NODE_CONTAINS: &str = concat!(
     unpacked!(n),
     ") AS item FROM nodes n LEFT JOIN declined d ON d.node=n.id WHERE n.id=?1)"
 );
+/// The bots GLOB `?2` names with nodes past `?1`, oldest first. `+id` reads
+/// them from `bots_head`, as `id` would read every bot to save a sort.
+const UNINDEXED_BOTS: &str = "SELECT name,head FROM bots WHERE head>?1 AND name GLOB ?2
+    AND status!='deleting' ORDER BY +id";
+/// The forks GLOB `?1` names, oldest first, and what each was forked from.
+/// `forks.bot_id` reads `forks` in its own order, as `b.id` would read every bot.
+const FORKED_BOTS: &str = "SELECT forks.source,b.id,b.name,b.head
+    FROM forks JOIN bots b ON b.id=forks.bot_id
+    WHERE b.name GLOB ?1 AND b.head IS NOT NULL AND b.status!='deleting'
+    ORDER BY forks.bot_id";
 /// Text shown on each side of a history search's match.
 const HISTORY_AROUND_BYTES: usize = 160;
 
@@ -12406,10 +12416,7 @@ impl Database {
             if before.is_none_or(|b| b > to + 1) {
                 let tail_bots: Vec<(String, i64)> = if prefix.is_empty() {
                     self.conn
-                        .prepare_cached(
-                            "SELECT name,head FROM bots WHERE head>?1 AND name GLOB ?2
-                                AND status!='deleting' ORDER BY id",
-                        )?
+                        .prepare_cached(UNINDEXED_BOTS)?
                         .query_map(params![to, pattern], |r| Ok((r.get(0)?, r.get(1)?)))?
                         .collect::<rusqlite::Result<_>>()?
                 } else {
@@ -12639,12 +12646,10 @@ impl Database {
         }
         let fork_rows: Vec<(i64, i64, String, i64)> = if prefix.is_empty() {
             self.conn
-                .prepare_cached(
-                    "SELECT forks.source,b.id,b.name,b.head FROM forks JOIN bots b ON b.id=forks.bot_id
-                     WHERE b.name GLOB ?1 AND b.head IS NOT NULL AND b.status!='deleting'
-                     ORDER BY b.id",
-                )?
-                .query_map([pattern], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                .prepare_cached(FORKED_BOTS)?
+                .query_map([pattern], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })?
                 .collect::<rusqlite::Result<_>>()?
         } else {
             self.conn
@@ -33138,6 +33143,17 @@ mod tests {
             assert_eq!(found["done"], true);
             assert_eq!(found["matches"].as_array().unwrap().len(), 1);
             assert_eq!(found["matches"][0]["bot"], "found");
+            // Neither list of bots a page starts from reads every bot.
+            for (list, most) in [(UNINDEXED_BOTS, 0), (FORKED_BOTS, 1)] {
+                let list = reader.conn.prepare_cached(list).unwrap();
+                assert!(list.get_status(rusqlite::StatementStatus::Run) > 0);
+                let scanned = list.get_status(rusqlite::StatementStatus::FullscanStep);
+                assert!(
+                    scanned <= most,
+                    "{scanned} rows scanned: {}",
+                    list.expanded_sql().unwrap()
+                );
+            }
             owner_steps.push(
                 reader
                     .conn
