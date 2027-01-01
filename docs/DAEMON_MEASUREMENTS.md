@@ -21455,8 +21455,11 @@ any text is read. Without that, a bot whose own running turn held the text in
 
 Each page of a pattern with no prefix (`*`, `*-review`) also asked which bots
 have nodes past the index and which are forks, and SQLite scanned every bot
-for each, to save a sort: about 9 of a 12 ms page at 18,000 bots. Ordered by
-`+id` and by `forks.bot_id`, they start from `bots_head` and from `forks`.
+for each, to save a sort: about 9 of a 12 ms page at 18,000 bots. The forks are
+now read from `forks`, ordered by its own key. The bots past the index are read
+from `bots_head` while 256 or fewer are, and by the same scan as before once
+more are, as while an index is built: `bots_head`'s order jumps around the
+table, and costs more than a scan once over a tenth of the bots are past.
 
 Synthetic stores: `big`, 12,000 agents grown through the daemon on public
 source and docs, copied six times (72,000 agents, 5.9 million nodes, 20 GB);
@@ -21464,9 +21467,9 @@ source and docs, copied six times (72,000 agents, 5.9 million nodes, 20 GB);
 times (1.6 million nodes); `deleted`, the first before copying, with half its
 agents deleted and its index still naming their nodes; `forks`, the same one
 with 6,000 of its agents forked through the daemon. Release builds of main
-37464d8 and 5844589, 4 CPUs, 16 GB of memory. Cold drops the store and index
-from the page cache and restarts the daemon. Medians of three runs in
-alternating order, up to six pages a search, milliseconds:
+37464d8 and 5844589 (without the limit of 256), 4 CPUs, 16 GB of memory. Cold
+drops the store and index from the page cache and restarts the daemon. Medians
+of three runs in alternating order, up to six pages a search, milliseconds:
 
 | `*` search | Cold, main | Cold, change | Warm, main | Warm, change |
 | --- | ---: | ---: | ---: | ---: |
@@ -21482,20 +21485,28 @@ alternating order, up to six pages a search, milliseconds:
 Every page was the same, `next_before` included. Each of the 84 searches had a
 faster warm median, by 4 to 92%. Cold, all 54 on `big` and `few words` were
 faster; 6 of the 30 on the two smaller stores read 1 to 14% slower over three
-runs. The three furthest off, over twelve, read 588, 194 and 137 ms against
-main's 588, 205 and 143, and a copy of main's binary 632, 206 and 140.
+runs. Over twelve, with the limit of 256 in place, all six read faster, by 3 to
+12%, where a copy of main's binary read from 1% faster to 7% slower.
 
 With all but one of the 18,000 agents on `forks` made a fork, 14 warm first
 pages read 6.6% faster on average, 13.6% faster to 0.7% slower, where a copy of
 main's binary read 4.5% faster to 4.9% slower.
 
-Slower than main: a page that starts above the index while that index is still
-being built, as on a store's first start with one. Reading the bots in
-`bots_head`'s order costs more than a scan once over a tenth of them have nodes
-past it. With no index, a first page of "store" took 54 ms, 38 on main, on
-`forks`, and 120 against 77 on `big`; one of "run:99999999:" 460 against 492
-and 511 against 458. Finding the rows first and reading them in the table's
-order would take back about half of that.
+With the limit in place (2f781d1), medians of ten or twelve first pages, the
+daemon started again and the index replaced before each, milliseconds:
+
+| First page of `*` | main | Copy of main | Change |
+| --- | ---: | ---: | ---: |
+| forks, no index, "store" | 38.8 | 40.4 | 40.1 |
+| forks, no index, "run:99999999:" | 479 | 478 | 448 |
+| forks, index half built, "store" | 37.3 | 37.4 | 38.3 |
+| forks, index half built, "run:99999999:" | 395 | 407 | 392 |
+| big, no index, "store" | 78.2 | 77.7 | 75.5 |
+| big, no index, "run:99999999:" | 486 | 478 | 465 |
+
+Without it, "store" took 54 and 120 ms on the two stores with no index. Asking
+whether more than 256 are past costs 4 µs. Fourteen warm first pages with the index whole read 29%
+faster than main on `forks` and 82% on `big`, as they did without the limit.
 
 Before those two lists were fixed, the change read slower than main for a text
 nearly every named node holds: 20 of the 42 searches on `big`, by 3.7% at most.
@@ -21506,8 +21517,9 @@ On an 18,000-agent store, main with an unrelated function added read 1.2%
 slower in one run, and in the next the change read even with main. Callgrind
 counts as many instructions for "store" on both.
 
-Also before that fix, six `*` searches at once, the daemon's memory held to
-1 GiB, page cache included, 96 a build on `big`: p50 1,280 to 1,098 ms, p95
-9,085 to 4,499, max 9,259 to 5,257. Beside three without pause, a short turn
-took 2,006 ms p50 on main and 1,642 here, a `history_nodes` page 2,005 and
-1,640 (16 and 20 of each).
+Six `*` searches at once, the daemon's memory held to 1 GiB, page cache
+included, 96 a build on `big`, with the limit in place: p50 2,533 to 1,697 ms,
+p95 15,951 to 8,121, max 17,768 to 9,315, and every answer the same. Measured
+before the two lists were fixed: beside three without pause, a short turn took
+2,006 ms p50 on main and 1,642 here, a `history_nodes` page 2,005 and 1,640 (16
+and 20 of each).
