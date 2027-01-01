@@ -12701,6 +12701,9 @@ impl Database {
         let mut head_depth: HashMap<i64, i64> = HashMap::new();
         let mut candidate_budget = sampled_nodes.min(looks);
         let mut budget_exact = all_small || candidate_budget == looks;
+        // `*` matches every bot, so only its text rules a node out, and reading
+        // that costs less than finding whose the node is.
+        let text_first = pattern == "*";
         let mut rows = candidates.query(params![fts, upper, 1_i64])?;
         let mut looked = 0;
         let mut outcome = IndexedBots::Done(None);
@@ -12713,6 +12716,9 @@ impl Database {
             looked += 1;
             if let Some(p) = place(&self.conn, id)?
                 && let Some(start) = p.start
+                // A turn known to be left out, as the searching one is.
+                && !matches!(turn_cache.get(&start), Some(None))
+                && (!text_first || contains.query_row(params![id, needle], |r| r.get(0))?)
             {
                 let cached = match turn_cache.entry(start) {
                     std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
@@ -12815,7 +12821,7 @@ impl Database {
                         }
                     }
                     if let Some(bot) = owner
-                        && contains.query_row(params![id, needle], |r| r.get::<_, bool>(0))?
+                        && (text_first || contains.query_row(params![id, needle], |r| r.get(0))?)
                         && let Some((kind, text)) = read_match(&mut reading, id, needle)?
                     {
                         matches.push(json!({"bot":bot,"type":kind,"text":text,
@@ -33088,6 +33094,63 @@ mod tests {
         );
     }
 
+    /// `*` finds whose an item is only once its text holds the query: items
+    /// with no more than the query's pieces add no owner lookup.
+    #[test]
+    fn a_search_of_every_bot_looks_up_owners_of_matching_texts_alone() {
+        use super::super::history_index::Indexer;
+        let tools = vec!["read".to_owned()];
+        let mut owner_steps = Vec::new();
+        for pieces in [300, 600] {
+            let root = agent_client::test_home::Scratch::new().unwrap();
+            let path = root.path().join("state.sqlite");
+            let mut writer = Database::initialize(Connection::open(&path).unwrap()).unwrap();
+            writer.conn.execute_batch("PRAGMA synchronous=OFF").unwrap();
+            for i in 0..=pieces {
+                let (name, prompt) = match i {
+                    0 => ("found".to_owned(), "a needle"),
+                    _ => (format!("other.{i}"), "need edle"),
+                };
+                writer
+                    .create(&name, Some("/synthetic"), search_test_binding(&tools))
+                    .unwrap();
+                let turn = writer
+                    .begin(
+                        &name,
+                        "k1",
+                        prompt,
+                        true,
+                        &TurnOptions::default(),
+                        |_, _| Ok(()),
+                    )
+                    .unwrap()
+                    .turn;
+                writer.finish(turn, None).unwrap();
+            }
+            let indexer = Indexer::open(&path).unwrap();
+            while indexer.step().unwrap() {}
+            drop(indexer);
+            let reader =
+                Database::reader(Connection::open(&path).unwrap(), writer.shared()).unwrap();
+            let found = reader
+                .history_search_bots("*", "needle", None, None)
+                .unwrap();
+            assert_eq!(found["done"], true);
+            assert_eq!(found["matches"].as_array().unwrap().len(), 1);
+            assert_eq!(found["matches"][0]["bot"], "found");
+            owner_steps.push(
+                reader
+                    .conn
+                    .prepare_cached("SELECT turn_seq FROM nodes WHERE id=?")
+                    .unwrap()
+                    .get_status(rusqlite::StatementStatus::VmStep),
+            );
+            drop((reader, writer));
+        }
+        assert!(owner_steps[0] > 0);
+        assert_eq!(owner_steps[0], owner_steps[1], "{owner_steps:?}");
+    }
+
     #[test]
     fn indexed_history_search_bots_bounds_work_at_256_and_257_target_nodes() {
         use super::super::history_index::Indexer;
@@ -33641,7 +33704,8 @@ mod tests {
             )
             .unwrap();
         writer.delete_bot("gone.src").unwrap();
-        // Add 135 more bots (`b.000`..`b.134`), every 15th holding "needle".
+        // Add 135 more bots (`b.000`..`b.134`), every 15th holding "needle",
+        // the others only its three-character pieces, which the index names too.
         let mut skip_turn = None;
         for i in 0..135 {
             let name = format!("b.{i:03}");
@@ -33649,9 +33713,9 @@ mod tests {
                 .create(&name, Some("/synthetic"), search_test_binding(&tools))
                 .unwrap();
             let prompt = if i % 15 == 0 {
-                format!("bot {i} needle")
+                format!("bot {i} {}", "needle ".repeat(40))
             } else {
-                format!("bot {i} plain")
+                format!("bot {i} {}", "need edle ".repeat(40))
             };
             let t = writer
                 .begin(
@@ -33701,6 +33765,26 @@ mod tests {
             }
         }
         drop(indexer);
+        // Packed items answer the same.
+        let walked = search_bots_pages(&writer, "*", "needle", None, usize::MAX).0;
+        let mut from = 0;
+        while let Pack::Batch(batch) = writer.to_pack(i64::MAX / 2, from, true).unwrap() {
+            from = batch.bot_id();
+            assert!(writer.packed(batch).unwrap());
+        }
+        let packed: i64 = writer
+            .conn
+            .query_row(
+                "SELECT count(*) FROM nodes WHERE packed IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(packed > 0);
+        for looks in [4, usize::MAX] {
+            let got = search_bots_pages(&reader, "*", "needle", None, looks).0;
+            assert_eq!(got, walked, "packed, looks={looks}");
+        }
         // Rebuild races on both small-set (`f.*`) and large-set (`*`) indexed pattern searches.
         let index = index_path(&path);
         for pattern in ["f.*", "*"] {
