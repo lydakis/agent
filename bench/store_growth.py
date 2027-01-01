@@ -27,8 +27,8 @@ Report the first window and any transition to a migrated store separately.
 The measured startup is the next window, not a cold start.
 
 It fails when, from N to K times N, a step's requests of an op, its bytes
-or SQLite steps per request, or a statement's most steps in one run grow
-past GROWS, unless KNOWN names it; when N grown by the daemon alone counts
+per request, or a statement's steps, per request or the most in one run,
+grow past GROWS, unless KNOWN names it; when N grown by the daemon alone counts
 unlike the generated N, as growth would (the generator no longer makes
 what the daemon does); or when the window asks the daemon for an op
 DECLARED does not hold, so a new read is looked at before it ships. Prints
@@ -68,15 +68,13 @@ IDLE = 20
 N = {'projects': 4, 'agents': 128, 'lead_turns': 96}
 # Growth past this from N to K times N, in proportion and at least the
 # absolute amount, is the store's or the fleet's: a read bounded by an
-# index and a page does the same work at every size.
+# index and a page does the same work at every size. Each statement is held
+# to it alone, never a step's statements added up: known growth is most of
+# what a start runs, so in a sum it hides new growth, and the sum sits close
+# enough to a limit that one more reconnect (45 to 53 requests) crosses it.
 GROWS = (1.5, 200)
 REQUESTS_GROW = (1.5, 4)
 BYTES_GROW = (1.5, 16 * 1024)
-# A step's SQLite steps per request mix every read it made, and which reads
-# land in a step moves with timing (at start, 1.07x to 1.52x across runs
-# with no change), so only twice as many fails; one statement that grows
-# is caught by its most steps in one run, at GROWS.
-STEPS_GROW = (2.0, 200)
 # A known growth under this has been fixed.
 BOUNDED = 1.2
 
@@ -107,7 +105,7 @@ DECLARED = {
     'serve_approvals': 'the window serving its approvals',
 }
 # Growth main already has, measured from N to 4 times N (the most of
-# three runs): key -> (ratio, why). A key here warns while it holds; it
+# the runs measured): key -> (ratio, why). A key here warns while it holds; it
 # fails past its ratio by a quarter, or once under BOUNDED (fixed: take it
 # out), so the list stays true.
 FLEET = 'the window pages every agent (bots `*.*`) for Projects and the status bar'
@@ -118,7 +116,6 @@ WINDOW = ("the window read walks the lead's whole context, which grows with its 
           'compaction (bench/store_gen.py keeps the daemon\'s window start, as grown)')
 LEADS = ('Projects matches the `.lead` name end across all agents, including closed ones; '
          'no index on that suffix')
-MIXED = 'Projects reads recent agents and every lead, including closed ones, beside the indexed open range'
 PROJECTS = 'Projects lists every project, and this axis has 4 times as many'
 RAN = ('Projects reads the agents with a turn in the last week (bots `turn_since_ms`), closed ones '
        'too, and bench/store_gen.py dates every copied agent\'s turns now, so this whole axis ran '
@@ -127,10 +124,14 @@ KIN = ('a lead attached with a changed `env` rewrites it on every agent it made,
        '(daemon configure, INHERITED keys)')
 KNOWN = {
     'lead start one run 050a38c6': (3.99, WINDOW),
+    'lead start steps per request 050a38c6': (4.41, WINDOW),
+    'lead start steps per request cfd6925e': (4.42, WINDOW),
     'agents lead one run 4dd443db': (4.02, KIN),
     'agents start requests bots': (2.14, FLEET),
     'agents start bytes per request': (2.75, FLEET),
-    'agents projects steps per request': (3.29, MIXED),
+    'agents start steps per request bf3186c8': (3.78, FLEET),
+    'agents projects steps per request 68199937': (2.0, RAN),
+    'agents projects steps per request bf3186c8': (1.92, LEADS),
     'agents projects one run bf3186c8': (3.84, LEADS),
     'agents projects requests bots': (2.5, RAN),
     'agents projects bytes per request': (1.93, RAN),
@@ -139,13 +140,16 @@ KNOWN = {
     'agents lead requests history_items': (3.95, FIRST_OPEN),
     'store start requests bots': (1.86, FLEET),
     'store start bytes per request': (2.27, FLEET),
+    'store start steps per request bf3186c8': (2.94, FLEET),
     'store projects bytes per request': (3.75, PROJECTS),
-    'store projects steps per request': (3.62, MIXED),
+    'store projects steps per request 68199937': (2.0, RAN),
+    'store projects steps per request bf3186c8': (1.99, LEADS),
     'store projects one run 31fcc8f2': (3.99, PROJECTS),
     'store projects one run bf3186c8': (3.98, LEADS),
     'store projects requests bots': (2.5, RAN),
     'store lead requests bots': (2.0, FLEET),
     'store lead bytes per request': (2.2, FLEET),
+    'store lead steps per request bf3186c8': (2.94, FLEET),
 }
 
 
@@ -516,8 +520,9 @@ def digest(sql):
 def growth(axis, small, big):
     """Each measure from N to K times N, by key: whether it grew, the
     ratio, and words that say what. The measures: the window's requests by
-    op; per request, the bytes sent back and the SQLite steps; and each
-    statement's most steps in one run."""
+    op; the bytes sent back per request; and each statement's steps, per
+    request (it runs more often, as once for each agent) and the most in one
+    run (it reads more)."""
     found = {}
 
     def measure(key, was, now, limits, words):
@@ -531,15 +536,11 @@ def growth(axis, small, big):
         ra, rb = max(sum(a['requests'].values()), 1), max(sum(b['requests'].values()), 1)
         measure(f'{step} bytes per request', a['bytes'] / ra, b['bytes'] / rb, (GROWS[0], BYTES_GROW[1] / ra),
                 'bytes per request')
-        steps = [sum(s[1] for s in side['statements'].values()) for side in (a, b)]
-        top = sorted(b['statements'], key=lambda sql: a['statements'].get(sql, (0, 0, 0))[1] - b['statements'][sql][1])
-        measure(f'{step} steps per request', steps[0] / ra, steps[1] / rb, STEPS_GROW,
-                'SQLite steps per request, most from '
-                + '; '.join(f'{sql[:120]} ({a["statements"].get(sql, (0, 0))[1]} -> {b["statements"][sql][1]})'
-                            for sql in top[:2]) + ':')
-        for sql, (_, _, most) in b['statements'].items():
-            measure(f'{step} one run {digest(sql)}', a['statements'].get(sql, (0, 0, 0))[2], most, GROWS,
-                    f'{sql[:300]}: most steps in one run')
+        for sql, (_, steps, most) in b['statements'].items():
+            _, was, was_most = a['statements'].get(sql, (0, 0, 0))
+            measure(f'{step} steps per request {digest(sql)}', was / ra, steps / rb, GROWS,
+                    f'{sql[:300]}: steps per request')
+            measure(f'{step} one run {digest(sql)}', was_most, most, GROWS, f'{sql[:300]}: most steps in one run')
     return found
 
 
