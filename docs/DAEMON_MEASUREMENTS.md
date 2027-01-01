@@ -21475,10 +21475,19 @@ order, up to six pages a search, milliseconds:
 | deleted, all 15 searches | 4,397 | 3,498 | 1,020 | 909 |
 
 Every page was the same, `next_before` included. A text that nearly every named
-node holds gains nothing. There this build read 0 to 3% slower warm (36.9 and
-37.3 ms a page), as it did for a text the index names no node for, which runs
-none of the changed lines; callgrind counts 42.4 million instructions a search
-of "store" on main and 42.3 million here (the store before copying).
+node holds gains nothing. Of the 42 searches on `big`, 20 had a slower warm
+median, by 3.7% at most ("run:99999999:", four pages, 112.2 to 116.3 ms), and
+in 8 of those every run was slower than every run of main.
+
+To find the cause, 14 warm first pages of such texts on `big`, twelve rounds in
+rotating order, seven calls a round, against main: a copy of main's binary read
+0.1% faster on average, this change 0.9% slower (-0.1 to 2.2%), and this change
+built with its switch off, so `*` keeps main's order, 1.5% slower (0.5 to
+2.6%). A text the index names no node for, which reaches none of the changed
+lines, read 0.7 and 1.7% slower. So the new order is not what costs the 1%; what
+is left is how the compiler laid out this build. Callgrind counts 42.3 million
+instructions a search of "store" here and 42.4 million on main (the store
+before copying).
 
 Six `*` searches at once, the daemon's memory held to 1 GiB, page cache
 included, 96 a build on `big`: p50 1,280 to 1,098 ms, p95 9,085 to 4,499, max
