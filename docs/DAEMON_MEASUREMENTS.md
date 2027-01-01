@@ -21453,44 +21453,61 @@ A turn found to be left out is passed over by its start from then on, before
 any text is read. Without that, a bot whose own running turn held the text in
 2,000 tool outputs waited 44 ms for its search instead of 29; with it, 29.
 
+Each page of a pattern with no prefix (`*`, `*-review`) also asked which bots
+have nodes past the index and which are forks, and SQLite scanned every bot
+for each, to save a sort: about 9 of a 12 ms page at 18,000 bots. Ordered by
+`+id` and by `forks.bot_id`, they start from `bots_head` and from `forks`.
+
 Synthetic stores: `big`, 12,000 agents grown through the daemon on public
-source and docs, copied six times (5.9 million nodes, 20 GB); `few words`,
-5,000 agents of `bench.grow_store`'s 40-word text, copied four times (1.6
-million nodes); `deleted`, the first before copying, with half its agents
-deleted and its index still naming their nodes. Release builds of main 37464d8
-and this change, 4 CPUs, 16 GB of memory. Cold drops the store and index from
-the page cache and restarts the daemon. Medians of three runs in alternating
-order, up to six pages a search, milliseconds:
+source and docs, copied six times (72,000 agents, 5.9 million nodes, 20 GB);
+`few words`, 5,000 agents of `bench.grow_store`'s 40-word text, copied four
+times (1.6 million nodes); `deleted`, the first before copying, with half its
+agents deleted and its index still naming their nodes; `forks`, the same one
+with 6,000 of its agents forked through the daemon. Release builds of main
+37464d8 and 5844589, 4 CPUs, 16 GB of memory. Cold drops the store and index
+from the page cache and restarts the daemon. Medians of three runs in
+alternating order, up to six pages a search, milliseconds:
 
 | `*` search | Cold, main | Cold, change | Warm, main | Warm, change |
 | --- | ---: | ---: | ---: | ---: |
-| big, "return store value the" (in no turn) | 5,185 | 3,170 | 944 | 637 |
-| big, "coder will be the de", 6 pages | 2,402 | 1,524 | 563 | 419 |
-| big, 52 characters of common words, in no turn | 2,377 | 1,962 | 955 | 899 |
-| big, "store", 6 pages | 255 | 246 | 151 | 154 |
-| big, all 42 searches | 39,726 | 30,978 | 14,165 | 13,018 |
-| few words, seven common words in no turn | 2,351 | 1,633 | 617 | 495 |
-| few words, "schema schema bot daemon", 3 pages | 4,504 | 2,484 | 799 | 443 |
-| few words, all 12 searches | 14,849 | 9,316 | 3,358 | 2,360 |
-| deleted, all 15 searches | 4,397 | 3,498 | 1,020 | 909 |
+| big, "return store value the" (in no turn) | 12,213 | 5,886 | 1,143 | 731 |
+| big, "coder will be the de", 6 pages | 5,445 | 2,759 | 716 | 349 |
+| big, 66 characters of common words, in no turn | 5,011 | 4,645 | 1,022 | 969 |
+| big, "store", 6 pages | 353 | 209 | 184 | 16 |
+| big, all 42 searches | 84,047 | 55,805 | 17,501 | 10,984 |
+| few words, all 12 searches | 29,323 | 16,455 | 4,053 | 2,477 |
+| deleted, all 15 searches | 9,522 | 7,580 | 1,334 | 1,046 |
+| forks, all 15 searches | 6,341 | 4,973 | 1,677 | 1,262 |
 
-Every page was the same, `next_before` included. A text that nearly every named
-node holds gains nothing. Of the 42 searches on `big`, 20 had a slower warm
-median, by 3.7% at most ("run:99999999:", four pages, 112.2 to 116.3 ms), and
-in 8 of those every run was slower than every run of main.
+Every page was the same, `next_before` included. Each of the 84 searches had a
+faster warm median, by 4 to 92%. Cold, all 54 on `big` and `few words` were
+faster; 6 of the 30 on the two smaller stores read 1 to 14% slower over three
+runs. The three furthest off, over twelve, read 588, 194 and 137 ms against
+main's 588, 205 and 143, and a copy of main's binary 632, 206 and 140.
 
-To find the cause, 14 warm first pages of such texts on `big`, twelve rounds in
-rotating order, seven calls a round, against main: a copy of main's binary read
-0.1% faster on average, this change 0.9% slower (-0.1 to 2.2%), and this change
-built with its switch off, so `*` keeps main's order, 1.5% slower (0.5 to
-2.6%). A text the index names no node for, which reaches none of the changed
-lines, read 0.7 and 1.7% slower. So the new order is not what costs the 1%; what
-is left is how the compiler laid out this build. Callgrind counts 42.3 million
-instructions a search of "store" here and 42.4 million on main (the store
-before copying).
+With all but one of the 18,000 agents on `forks` made a fork, 14 warm first
+pages read 6.6% faster on average, 13.6% faster to 0.7% slower, where a copy of
+main's binary read 4.5% faster to 4.9% slower.
 
-Six `*` searches at once, the daemon's memory held to 1 GiB, page cache
-included, 96 a build on `big`: p50 1,280 to 1,098 ms, p95 9,085 to 4,499, max
-9,259 to 5,257. Beside three without pause, a short turn took 2,006 ms p50 on
-main and 1,642 here, a `history_nodes` page 2,005 and 1,640 (16 and 20 of
-each).
+Slower than main: a page that starts above the index while that index is still
+being built, as on a store's first start with one. Reading the bots in
+`bots_head`'s order costs more than a scan once over a tenth of them have nodes
+past it. With no index, a first page of "store" took 54 ms, 38 on main, on
+`forks`, and 120 against 77 on `big`; one of "run:99999999:" 460 against 492
+and 511 against 458. Finding the rows first and reading them in the table's
+order would take back about half of that.
+
+Before those two lists were fixed, the change read slower than main for a text
+nearly every named node holds: 20 of the 42 searches on `big`, by 3.7% at most.
+That has no proven cause. Over 14 warm first pages on `big`, twelve rounds, a
+copy of main's binary read 0.1% faster on average, the change 0.9% slower, and
+the change built with its switch off, so `*` keeps main's order, 1.5% slower.
+On an 18,000-agent store, main with an unrelated function added read 1.2%
+slower in one run, and in the next the change read even with main. Callgrind
+counts as many instructions for "store" on both.
+
+Also before that fix, six `*` searches at once, the daemon's memory held to
+1 GiB, page cache included, 96 a build on `big`: p50 1,280 to 1,098 ms, p95
+9,085 to 4,499, max 9,259 to 5,257. Beside three without pause, a short turn
+took 2,006 ms p50 on main and 1,642 here, a `history_nodes` page 2,005 and
+1,640 (16 and 20 of each).
