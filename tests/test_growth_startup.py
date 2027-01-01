@@ -2,7 +2,7 @@
 import json
 import unittest
 
-from bench.store_growth import Startup, growth, judged, idle_footer
+from bench.store_growth import Startup, digest, growth, judged, idle_footer
 
 
 def reply(link, ident, op='bots', after=None):
@@ -106,6 +106,27 @@ class StartupTests(unittest.TestCase):
         found = growth('store', steps(6), steps(14))
         failed, _ = judged({key: found[key]}, {key: (1.86, 'fleet')})
         self.assertIn('bots requests 6 -> 14', failed[0])
+
+    def test_a_reconnect_does_not_grow_a_start_and_a_read_of_every_agent_does(self):
+        # The start CI failed on: the small store's window connected once
+        # more (52 requests, not 47), and the walk of the lead's window is known.
+        walk, page, new = 'WITH RECURSIVE chain', 'SELECT page', 'SELECT one agent'
+
+        def start(requests, walked, **more):
+            return {'start': {'requests': {'bots': requests}, 'bytes': 0, 'statements': {
+                walk: [1, walked, walked], page: [5, 61682, 12336], **more}}}
+
+        def failures(small, big):
+            found = growth('lead', small, big)
+            known = {f'lead start {kind} {digest(walk)}': (4.41, 'window') for kind in ('one run', 'steps per request')}
+            return judged(found, known)[0]
+
+        self.assertEqual(failures(start(52, 23273), start(47, 92825)), [])
+        self.assertEqual(failures(start(45, 23273), start(53, 92825)), [])
+        # Bounded in each run, and run once for each agent.
+        failed = failures(start(47, 23273, **{new: [512, 5632, 11]}), start(47, 92825, **{new: [2048, 22528, 11]}))
+        self.assertEqual(len(failed), 1)
+        self.assertIn(f'steps per request {digest(new)}: {new}', failed[0])
 
 
 class TraceTests(unittest.TestCase):
