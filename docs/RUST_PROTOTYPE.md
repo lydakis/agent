@@ -1861,7 +1861,11 @@ rejects is moved aside as the store opens, kept with its WAL as
 `STORE-index.damaged-MS`, and a fresh one is built in the background while
 searches walk. A move that fails leaves it in place. If SQLite rejects one only at attach time, the reader leaves
 it alone and walks the primary store instead. Errors reading the primary
-still fail the open. A pattern's search still walks.
+still fail the open. A pattern's search asks the index too, unless its bots
+hold 256 nodes or fewer together, for every three characters whatever the
+query's length. It finds whose each named node is before it reads the node's
+text, as most are other bots'; for `*`, which matches every bot, it reads the
+text first.
 
 `history_nodes` lists immutable node references in a bot's lineage, newest first,
 including inherited fork history. `from` is an inclusive node ID and defaults to
